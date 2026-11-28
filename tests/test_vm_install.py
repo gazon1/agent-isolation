@@ -30,6 +30,7 @@ import pathlib
 import shlex
 import subprocess
 import sys
+import time
 import unittest
 
 TESTS_DIR = pathlib.Path(__file__).resolve().parent
@@ -271,7 +272,169 @@ class VMInstallTest(unittest.TestCase):
         self.assertIn('previous', self.guest_text('sudo', 'cat', marker))
         self.assertIn('agent-account', self.guest_text(BIN, '--help'))
 
-    def test_09_uninstall_removes_code_and_leaves_the_account(self):
+    def test_09_a_sigkill_during_apply_leaves_a_journal_rollback_can_use(self):
+        """`kill -9` mid-provisioning: the one interruption no `finally` can see.
+
+        The in-process tests can fail the playbook at a seam, and the process then
+        unwinds normally — buffers flush, temp files come back, the lock is closed
+        by code. A SIGKILL does none of that, and it is the failure an operator
+        actually causes (Ctrl-C twice, a dropped ssh, an OOM kill, a crash).
+
+        What must survive is the ONLY thing rollback restores from: the journal. So
+        this asserts that after a hard kill the state file still parses through the
+        application's own loader, still names what was created, and that `rollback`
+        can act on it and undo a half-made account.
+
+        The kill is aimed DEEP: the poll waits for the journal AND for the playbook
+        to have created the account, so the interruption lands after real system
+        change. Killing on the first journal write would only prove the first few
+        lines run.
+
+        The run is started in its own transient unit and killed through the CGROUP.
+        Killing a pid is not enough and was measured to be unreliable here:
+        `sudo` interposes its own process, so the pid the shell backgrounds is not
+        the one running the tool, and the real work is spread across the python
+        process and `ansible-playbook`. A `pkill -f` on the command line is worse
+        still — it matched the shell that issued it and SIGKILLed the test itself.
+        `systemctl kill` on the unit's cgroup takes the whole tree, deterministically.
+        """
+        wt = '/srv/agent-work/wt'
+        state = '/var/lib/agent-account/state.json'
+        unit = 'aa-kill-apply'
+
+        # Self-contained: in a full run `test_01` installed and `test_06` provisioned,
+        # but this case must also pass when selected alone (`-k test_09`), and the
+        # kill is meaningless without something to kill.
+        if self.vm.ssh('test', '-x', BIN, check=False).returncode != 0:
+            installed = self.install()
+            self.assertIn('Installed:', installed.stdout)
+        for argv in (
+            # Root-owned since `test_06` made it with `sudo install -d`.
+            ('sudo', 'rm', '-rf', '/srv/agent-work'),
+            ('sudo', 'install', '-d', '-m', '0755', '-o', BUILDER, '-g', BUILDER, '/srv/agent-work'),
+            ('git', 'init', '-q', wt),
+            ('chown', '-R', f'{BUILDER}:{BUILDER}', wt),
+            ('git', '-C', wt, 'config', 'user.email', 'a@b'),
+            ('git', '-C', wt, 'config', 'user.name', 'a'),
+            ('sh', '-c', f'echo x > {wt}/f && git -C {wt} add f && git -C {wt} commit -qm one'),
+        ):
+            self.vm.ssh(*argv)
+
+        # Start from an empty journal: in a full run `test_06` provisioned this host,
+        # and its records would make "recovered from the journal" mean nothing — the
+        # journal would be the earlier, successful one.
+        cleared = self.vm.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        self.assertEqual(0, cleared.returncode, cleared.stdout + cleared.stderr)
+        self.assertNotEqual(0, self.vm.ssh('test', '-e', state, check=False).returncode,
+                            'rollback left a journal behind, so the kill would be tested '
+                            'against stale records')
+        self.assertNotEqual(0, self.vm.ssh('getent', 'passwd', 'agent', check=False).returncode,
+                            'rollback left the account behind, so the kill would land on '
+                            'a host that was already provisioned')
+
+        def restore_the_host():
+            """Leave the host provisioned, whatever happened here.
+
+            `test_10` observes that `--uninstall` keeps the account, which is only
+            meaningful if the account exists when it runs.
+            """
+            self.vm.ssh('sudo', 'systemctl', 'kill', '--signal=KILL', unit, check=False)
+            self.vm.ssh('sudo', 'systemctl', 'reset-failed', unit, check=False)
+            if self.vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0:
+                self.vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+
+        self.addCleanup(restore_the_host)
+
+        # A transient unit of its own, so the kill takes the whole tree: the CLI, the
+        # re-executed root half, and the `ansible-playbook` it is driving.
+        self.vm.ssh('sudo', 'systemctl', 'reset-failed', unit, check=False)
+        self.vm.ssh('sudo', 'systemd-run', '--unit', unit, '--collect', '--quiet',
+                    BIN, 'apply', '--dev', BUILDER, wt)
+
+        # Wait for real system change, not for the first line: a journal AND the
+        # account. Both, or the interruption is not mid-provisioning.
+        #
+        # The verdict is the EXIT CODE, not a printed word: `NEVER-REACHED` contains
+        # `REACHED`, and a substring assertion on it passed while the poll had in fact
+        # timed out — measured, and it let a run with no journal at all reach the kill
+        # and fail later with the misleading "unit not loaded".
+        script = f'''
+i=0
+while [ "$i" -lt 2400 ]; do
+    if [ -s {state} ] && getent passwd agent >/dev/null 2>&1; then
+        exit 0
+    fi
+    sleep 0.05
+    i=$((i+1))
+done
+exit 3
+'''
+        waited = self.vm.ssh('sh', '-c', script, check=False, timeout=900)
+        self.assertEqual(
+            0, waited.returncode,
+            'apply never reached the account-creation phase, so the kill tested '
+            'nothing (journal present: '
+            f'{self.vm.ssh("test", "-s", state, check=False).returncode == 0}, '
+            'account present: '
+            f'{self.vm.ssh("getent", "passwd", "agent", check=False).returncode == 0}):\n'
+            + waited.stdout + waited.stderr)
+
+        killed = self.vm.ssh('sudo', 'systemctl', 'kill', '--signal=KILL', unit, check=False)
+        self.assertEqual(0, killed.returncode, f'could not kill the unit: {killed.stderr}')
+
+        # Let the kernel finish reaping, then confirm the run really stopped.
+        deadline = 60
+        while deadline:
+            if self.vm.ssh('systemctl', 'is-active', '--quiet', unit, check=False).returncode != 0:
+                break
+            time.sleep(1)
+            deadline -= 1
+        self.assertNotEqual(0, self.vm.ssh('systemctl', 'is-active', '--quiet', unit, check=False).returncode,
+                            'the killed unit is still running, so nothing was interrupted')
+
+        # Sanity: `apply` did not reach its final line. The journal existing and the
+        # account existing only says it got past the identity phase.
+        finished = self.vm.ssh('sudo', 'journalctl', '-u', unit, '--no-pager', check=False)
+        self.assertNotIn('=== done;', finished.stdout)
+
+        # THE ASSERTION THIS TEST EXISTS FOR: the journal survived a SIGKILL and is
+        # still loadable by the code that will read it.
+        probe = (
+            'from agent_isolation.state import StateStore; '
+            's = StateStore("/var/lib/agent-account").load(); '
+            'print("user=" + str(s.owned.get("user"))); '
+            'print("sudoers=" + str(s.owns("sudoers"))); '
+            'print("targets=" + str(len(s.targets)))'
+        )
+        journal = self.guest_text('sudo', f'{LIB}/agent-isolation/bin/python', '-I', '-c', probe)
+        self.assertIn('user=created', journal,
+                      'the journal lost the account record across the kill: ' + journal)
+        self.assertIn('sudoers=True', journal,
+                      'the journal lost the sudoers record across the kill: ' + journal)
+        self.assertNotIn('targets=0', journal,
+                         'the journal lost its snapshots across the kill: ' + journal)
+
+        # RECOVERY: rollback acts on that journal and undoes the half-made account.
+        rolled = self.vm.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        self.assertEqual(0, rolled.returncode,
+                         'rollback could not recover from the killed apply:\n'
+                         + rolled.stdout + rolled.stderr)
+        self.assertIn('rolled back', rolled.stdout)
+        self.assertNotEqual(
+            0, self.vm.ssh('getent', 'passwd', 'agent', check=False).returncode,
+            'rollback left the half-created account behind')
+        self.assertNotEqual(
+            0, self.vm.ssh('test', '-e', state, check=False).returncode,
+            'rollback left the journal behind')
+
+        # And the host is not wedged: a clean apply still works afterwards.
+        final = self.vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        self.assertEqual(0, final.returncode, final.stdout + final.stderr)
+        self.assertEqual(
+            0, self.vm.ssh('getent', 'passwd', 'agent', check=False).returncode,
+            'the host could not be re-provisioned after the kill')
+
+    def test_10_uninstall_removes_code_and_leaves_the_account(self):
         """The account, its ACLs and its journal belong to `agent-account`, not to
         the installer: `--uninstall` removes code only."""
         result = self.install('--uninstall')
