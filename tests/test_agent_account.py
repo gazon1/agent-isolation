@@ -1712,11 +1712,16 @@ class SnapshotTest(Base):
         store = aa.StateStore(self.tmp / 'state')
         self.quiet(build_provisioner(ctx, store).apply)
         first = aa.State.from_json(store.path.read_text()).targets[str(self.wt)].dump
+        first_text = store.read_dump(first)
 
         ctx2 = self.context(roots=(self.wt,))
         ctx2.runner.responses = ((('getfacl',), aa.Result(0, '# file: /x\nuser::rwx:changed\n', '')),)
         self.quiet(build_provisioner(ctx2, store).apply)
-        self.assertEqual(first, aa.State.from_json(store.path.read_text()).targets[str(self.wt)].dump)
+        second = aa.State.from_json(store.path.read_text()).targets[str(self.wt)].dump
+        # The dump NAME is a hash of the path, so comparing names proves nothing:
+        # the CONTENT is what a second apply must not rewrite.
+        self.assertEqual('user::rwx\n', first_text.splitlines()[-1] + '\n')
+        self.assertEqual(first_text, store.read_dump(second), 'the first snapshot was overwritten')
 
     def test_a_node_record_is_upgraded_to_a_tree(self):
         """A tree dump COVERS a node one, so a record is upgraded, never narrowed."""
@@ -1744,6 +1749,232 @@ class SnapshotTest(Base):
         with self.assertRaises(aa.AgentAccountError) as caught:
             self.quiet(build_provisioner(ctx, store).apply)
         self.assertIn('could not snapshot', str(caught.exception))
+
+    # -- several authorized roots sharing one git store ---------------------
+
+    def wt2(self) -> pathlib.Path:
+        """A second linked worktree of the same clone.
+
+        `common_dir` in the fixture answers one shared store for every root, so this
+        only needs its own directory and `.git` POINTER — which is exactly the shape
+        `git worktree add` produces.
+        """
+        other = self.tmp / 'wt2'
+        other.mkdir()
+        (other / '.git').write_text(f'gitdir: {self.common}/worktrees/wt2\n', encoding='utf-8')
+        return other
+
+    def test_a_shared_common_dir_is_snapshotted_once(self):
+        """Two linked worktrees of one clone report the SAME common dir.
+
+        A per-root loop would dump it twice under the same key. The second dump is
+        taken after the outer grant has already written there, so it would record
+        the collaboration group as the "previous" state and rollback would then
+        reintroduce the very grant it was meant to remove.
+        """
+        ctx = self.context(roots=(self.wt, self.wt))
+        ctx.runner.responses = ((('getfacl',), aa.Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = aa.StateStore(self.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        provisioner._snapshot_targets(str(self.agent_home))
+
+        dumps = [c for c in ctx.runner.commands() if c.startswith('getfacl')]
+        shared = [c for c in dumps if str(self.common) in c]
+        self.assertEqual(1, len(shared), f'the shared common dir was dumped {len(shared)} times')
+
+    def test_every_target_is_dumped_before_any_grant_is_written(self):
+        """THE invariant the two-pass loop exists for.
+
+        A repository nested inside another authorized root lies within the outer
+        tree's recursive dump. Snapshotting interleaved would record, for the inner
+        root, the collaboration group the outer grant had already written — and
+        rollback would then reintroduce the grant it was meant to remove.
+
+        Asserted by ORDER: the last `getfacl` precedes the first write.
+        """
+        inner = self.wt / 'nested'
+        inner.mkdir()
+        (inner / '.git').write_text(f'gitdir: {self.common}/worktrees/nested\n', encoding='utf-8')
+        ctx = self.context(roots=(self.wt, inner))
+        ctx.runner.responses = ((('getfacl',), aa.Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = aa.StateStore(self.tmp / 'state')
+        self.quiet(build_provisioner(ctx, store).apply)
+
+        commands = ctx.runner.commands()
+        # The SNAPSHOT dumps are `--physical` (what `_snapshot_targets` runs);
+        # `getfacl` without it is the mask inspection inside grant calculation,
+        # which happens later and is a read, not a write.
+        dumps = [i for i, c in enumerate(commands) if c.startswith('getfacl --absolute-names --physical')]
+        writes = [i for i, c in enumerate(commands)
+                  if c.startswith(('setfacl', 'usermod', 'useradd', 'visudo', 'printf'))]
+        self.assertTrue(dumps, 'nothing was dumped')
+        self.assertTrue(writes, 'nothing was written')
+        self.assertLess(max(dumps), min(writes),
+                        'a grant was written before every target had been dumped')
+        # Both roots and the shared store are in that first pass.
+        for target in (self.wt, inner, self.common):
+            self.assertTrue(any(c.endswith(str(target)) for c in commands[: max(dumps) + 1]),
+                            f'{target} was not dumped in the snapshot pass')
+
+    def test_a_root_nested_in_another_is_dumped_in_its_own_right(self):
+        """Being covered by the outer tree dump is not enough: the inner root needs a
+        record of its OWN, or rollback cannot tell what was there."""
+        inner = self.wt / 'nested'
+        inner.mkdir()
+        (inner / '.git').write_text(f'gitdir: {self.common}/worktrees/nested\n', encoding='utf-8')
+        ctx = self.context(roots=(self.wt, inner))
+        ctx.runner.responses = ((('getfacl',), aa.Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = aa.StateStore(self.tmp / 'state')
+        build_provisioner(ctx, store)._snapshot_targets(str(self.agent_home))
+
+        dumps = [c for c in ctx.runner.commands() if c.startswith('getfacl')]
+        self.assertTrue([c for c in dumps if c.endswith(str(inner))],
+                        'the nested root was never dumped as a target of its own')
+
+    def test_distinct_roots_are_each_snapshotted(self):
+        """The dedupe must not collapse roots that merely share a parent."""
+        other = self.wt2()
+        ctx = self.context(roots=(self.wt, other))
+        ctx.runner.responses = ((('getfacl',), aa.Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = aa.StateStore(self.tmp / 'state')
+        build_provisioner(ctx, store)._snapshot_targets(str(self.agent_home))
+
+        recorded = aa.State.from_json(store.path.read_text()).targets
+        self.assertIn(str(self.wt), recorded)
+        self.assertIn(str(other), recorded)
+
+    def test_both_roots_are_granted_when_they_share_a_common_dir(self):
+        """Each worktree still needs its own recursive rwX; sharing the store does
+        not make the second root reachable through the first."""
+        other = self.wt2()
+        ctx = self.context(roots=(self.wt, other))
+        declared = declared_grants(ctx)
+        for root in (self.wt, other):
+            grants = [g for g in declared if g['path'] == str(root)]
+            self.assertTrue(grants, f'{root} received no grant of its own')
+            self.assertEqual(['rwX', 'rwX'], [g['permissions'] for g in grants])
+
+
+# ---------------------------------------------------------------------------
+# interrupted provisioning
+# ---------------------------------------------------------------------------
+
+
+class InterruptedApplyTest(Base):
+    """A failure at ANY phase must leave a record, or rollback has nothing to undo.
+
+    The whole point of the journal is that a half-provisioned host is still
+    repairable. `apply` writes the account, group and password records BEFORE the
+    first mutating command, so an interruption after the sudoers file or after an
+    ACL grant still has a record to work from.
+    """
+
+    def _apply_spying_on_writes(self, ctx, store):
+        """Run apply, returning the journal state at every write."""
+        observed = []
+        original = store.save
+
+        def spy(state):
+            observed.append((len(ctx.runner.executed), state.model_copy(deep=True)))
+            return original(state)
+
+        store.save = spy
+        with self.assertRaises(aa.AgentAccountError):
+            self.quiet(build_provisioner(ctx, store).apply)
+        return observed
+
+    def _failing_playbook(self, ctx, fail_on_call: int):
+        """Fail the Nth playbook run, which is a specific phase of apply."""
+        calls = {'n': 0}
+        real = ctx.ansible.run
+
+        def run(variables, check=False):
+            calls['n'] += 1
+            if calls['n'] == fail_on_call:
+                raise aa.AgentAccountError(f'playbook failed on call {calls["n"]}')
+            return real(variables, check=check)
+
+        ctx.ansible.run = run
+
+    def test_the_record_precedes_every_mutating_command(self):
+        """The ordering the journal depends on. A record written after the write it
+        describes leaves an account nothing claims."""
+        ctx = self.context(roots=(self.wt,))
+        ctx.runner.responses = ((('getfacl',), aa.Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = aa.StateStore(self.tmp / 'state')
+        self._failing_playbook(ctx, 1)
+        observed = self._apply_spying_on_writes(ctx, store)
+
+        self.assertTrue(observed, 'apply recorded nothing before failing')
+        commands = ctx.runner.commands()
+        writes = [i for i, c in enumerate(commands)
+                  if c.startswith(('visudo', 'printf', 'setfacl', 'usermod', 'useradd'))]
+        self.assertTrue(writes, 'nothing was written, so the ordering is untested')
+        first_write = min(writes)
+        for index, state in observed:
+            self.assertLessEqual(index, first_write,
+                                 'a mutation happened before the journal recorded it')
+        # And the record actually names the account, not an empty state. The
+        # fixture's account pre-exists, so the correct record is `adopted`.
+        self.assertEqual('adopted', observed[0][1].owned.get('user'))
+
+    def test_a_failure_in_the_identity_phase_still_leaves_the_account_recorded(self):
+        ctx = self.context(roots=(self.wt,))
+        ctx.runner.responses = ((('getfacl',), aa.Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = aa.StateStore(self.tmp / 'state')
+        self._failing_playbook(ctx, 1)
+        self._apply_spying_on_writes(ctx, store)
+
+        saved = aa.State.from_json(store.path.read_text())
+        self.assertEqual('adopted', saved.owned.get('user'))
+        self.assertEqual('created', saved.owned.get('sudoers'))
+        self.assertTrue(saved.targets, 'the snapshots were recorded before the write')
+
+    def test_a_failure_in_the_acl_phase_still_leaves_the_snapshots(self):
+        """The second playbook run is where the worktree grants land. A rollback
+        after that must be able to restore them, so the dumps have to exist."""
+        ctx = self.context(roots=(self.wt,))
+        ctx.runner.responses = ((('getfacl',), aa.Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = aa.StateStore(self.tmp / 'state')
+        self._failing_playbook(ctx, 2)
+        self._apply_spying_on_writes(ctx, store)
+
+        saved = aa.State.from_json(store.path.read_text())
+        self.assertIn(str(self.wt), saved.targets)
+        self.assertIsNotNone(saved.targets[str(self.wt)].dump)
+        self.assertTrue(store.dump_exists(saved.targets[str(self.wt)].dump),
+                        'the dump file is missing, so rollback cannot restore it')
+
+    def test_rollback_after_a_failed_apply_restores_what_was_snapshotted(self):
+        """End to end: apply fails in the ACL phase, rollback runs and puts the
+        recorded targets back rather than removing entries blind."""
+        ctx = self.context(roots=(self.wt,))
+        ctx.runner.responses = ((('getfacl',), aa.Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = aa.StateStore(self.tmp / 'state')
+        self._failing_playbook(ctx, 2)
+        self._apply_spying_on_writes(ctx, store)
+
+        restore_ctx = self.context(roots=(self.wt,))
+        restore_ctx.runner.responses = ()
+        rollback = build_rollback(restore_ctx, store)
+        # The account still exists (the playbook failed before removing anything).
+        _, out, _ = self.quiet(rollback.run)
+        restored = [c for c in restore_ctx.runner.commands() if c.startswith('setfacl --restore')]
+        self.assertTrue(restored, 'rollback did not restore any snapshot')
+        self.assertIn('restored', out)
+
+    def test_a_failed_apply_releases_the_lock_for_the_rollback(self):
+        """The lock is held by the CLI loop, not by apply. A failure inside it must
+        not leave the host unable to roll back."""
+        ctx = self.context(roots=(self.wt,))
+        ctx.runner.responses = ((('getfacl',), aa.Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = aa.StateStore(self.tmp / 'state')
+        self._failing_playbook(ctx, 1)
+        with self.assertRaises(aa.AgentAccountError):
+            with store.lock():
+                self.quiet(build_provisioner(ctx, store).apply)
+        with store.lock():
+            pass  # the next verb can run
 
 
 # ---------------------------------------------------------------------------
@@ -1879,6 +2110,120 @@ class StateStoreTest(unittest.TestCase):
         with self.assertRaises(aa.AgentAccountError) as caught:
             aa.State.from_json('{"version": 99}')
         self.assertIn('not one this script understands', str(caught.exception))
+
+    # -- the lock: one writer at a time --------------------------------------
+
+    def test_a_second_holder_is_refused_while_the_lock_is_held(self):
+        """The property the whole journal rests on: two interleaved applies would
+        each snapshot the other's half-written grants as the host's own config."""
+        store = aa.StateStore(self.tmp / 'state')
+        with store.lock():
+            with self.assertRaises(aa.AgentAccountError) as caught:
+                with store.lock():
+                    pass
+        self.assertIn('another apply/rollback is running', str(caught.exception))
+
+    def test_the_lock_is_released_when_the_block_exits(self):
+        store = aa.StateStore(self.tmp / 'state')
+        with store.lock():
+            pass
+        with store.lock():
+            pass  # a second apply after the first finished is the normal case
+
+    def test_the_lock_is_released_when_the_block_raises(self):
+        """A crash mid-apply must not wedge the host against every later rollback."""
+        store = aa.StateStore(self.tmp / 'state')
+        with self.assertRaises(RuntimeError):
+            with store.lock():
+                raise RuntimeError('failed mid-apply')
+        with store.lock():
+            pass
+
+    def test_a_dry_run_takes_no_lock(self):
+        """`--dry-run` changes nothing, so it must not be refused by, or block, a
+        real run. It is also the one path an unprivileged caller can take."""
+        store = aa.StateStore(self.tmp / 'state', dry_run=True)
+        with store.lock():
+            with store.lock():
+                pass
+
+    def test_two_processes_cannot_hold_the_lock_at_once(self):
+        """`flock` is per open-file-description, so this is the REAL property; an
+        in-process check alone would pass even if the lock were a no-op."""
+        import subprocess
+        import textwrap
+
+        root = pathlib.Path(__file__).resolve().parent.parent
+        child = textwrap.dedent(f'''
+            import sys
+            sys.path.insert(0, {str(root / 'src')!r})
+            from agent_isolation.state import StateStore
+            from agent_isolation.errors import AgentAccountError
+            try:
+                with StateStore({str(self.tmp / 'state')!r}).lock():
+                    print('ACQUIRED')
+            except AgentAccountError:
+                print('REFUSED')
+        ''')
+        store = aa.StateStore(self.tmp / 'state')
+        with store.lock():
+            held = subprocess.run([sys.executable, '-c', child], capture_output=True, text=True)
+        self.assertEqual('REFUSED', held.stdout.strip(),
+                         f'a competing process acquired the held lock: {held.stderr[:200]}')
+
+        free = subprocess.run([sys.executable, '-c', child], capture_output=True, text=True)
+        self.assertEqual('ACQUIRED', free.stdout.strip(), 'the lock never became available again')
+
+    def test_the_journal_file_survives_a_competing_writer(self):
+        """The journal is rewritten atomically under the lock, so a reader that loses
+        the race sees the OLD record — never a half-written one."""
+        store = aa.StateStore(self.tmp / 'state')
+        store.save(aa.State(owned={'user': 'adopted'}, passwd='P'))
+        before = store.path.read_text()
+
+        # A truncated / interleaved write is what a non-atomic store produces.
+        store.path.write_text(before[: len(before) // 2], encoding='utf-8')
+        with self.assertRaises(aa.AgentAccountError):
+            store.load()  # the half-write is refused, not silently accepted
+
+        store.save(aa.State(owned={'user': 'created'}))
+        self.assertEqual('created', store.load().owned['user'])
+
+    def test_a_reader_never_sees_a_half_written_journal(self):
+        """The atomicity claim, tested against a REAL competing writer.
+
+        `atomic_write` uses `mkstemp` + `fsync` + `os.replace`, so a concurrent
+        reader sees the old record or the new one — never a truncated one. The lock
+        keeps two APPLIES apart, but nothing stops `check` or an operator from
+        reading while a write lands, and a torn file there would read as corruption.
+        """
+        import textwrap
+
+        root = pathlib.Path(__file__).resolve().parent.parent
+        store = aa.StateStore(self.tmp / 'state')
+        store.save(aa.State(owned={'user': 'created'}))
+
+        writer = textwrap.dedent(f'''
+            import sys
+            sys.path.insert(0, {str(root / 'src')!r})
+            from agent_isolation.state import State, StateStore
+            store = StateStore({str(self.tmp / 'state')!r})
+            for _ in range(200):
+                store.save(State(owned={{"user": "created"}}, passwd="P"))
+        ''')
+        torn = reads = 0
+        with subprocess.Popen([sys.executable, '-c', writer],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+            while process.poll() is None:
+                try:
+                    store.load()
+                    reads += 1
+                except aa.AgentAccountError as error:
+                    torn += 1
+                    self.fail(f'a half-written journal was read: {error}')
+            process.wait(timeout=60)
+        self.assertGreater(reads, 100, 'the reader never got a chance to race the writer')
+        self.assertEqual(0, torn)
 
     def test_the_dumps_are_0600_and_their_directory_0755(self):
         """`rollback --dry-run` runs unprivileged and has to stat the dumps."""
@@ -3270,6 +3615,118 @@ class RollbackTest(Base):
         rollback = build_rollback(ctx, store)
         _, out, _ = self.quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
         self.assertIn('returning agent to wheel', out)
+
+    def test_a_primary_group_taken_away_comes_back_as_the_primary_group(self):
+        """An adopted account whose PRIMARY gid was `docker` must not come back with
+        `docker` in the supplementary list: `usermod -G` cannot restore a primary
+        gid, so the boundary would be permanently changed for that account.
+        """
+        ctx = self.context()
+        store = aa.StateStore(self.tmp / 'state')
+        state = aa.State(owned={'user': 'adopted', 'group': 'adopted'})
+        state.record_removed_group('docker', 969, True)
+        store.save(state)
+        ctx.accounts.groups['docker'] = aa.GroupEntry('docker', 969, ())
+        rollback = build_rollback(ctx, store)
+        _, out, _ = self.quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+
+        updates = ctx.ansible.variables['agent_user_updates']
+        self.assertIn('primary_group', str(updates), 'a primary gid is restored as a primary gid')
+        self.assertTrue(
+            any(u.get('primary_group') == 'docker' for u in updates),
+            f'the primary group was not restored: {updates}',
+        )
+        self.assertIn("primary group to docker", out)
+        # And it is NOT smuggled into the supplementary list.
+        for update in updates:
+            self.assertNotIn('docker', update.get('groups') or [],
+                             'a primary gid restored through -G is the wrong facet')
+
+    def test_a_primary_group_whose_gid_is_gone_is_skipped(self):
+        """The gid may have been deleted since apply. Naming a group that no longer
+        exists aborts the whole task, taking the restorable groups with it."""
+        ctx = self.context()
+        store = aa.StateStore(self.tmp / 'state')
+        state = aa.State(owned={'user': 'adopted', 'group': 'adopted'})
+        state.record_removed_group('vanished', 4242, True)
+        store.save(state)
+        rollback = build_rollback(ctx, store)
+        self.quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        updates = ctx.ansible.variables['agent_user_updates']
+        self.assertFalse(any(u.get('primary_group') for u in updates),
+                         'a group that is gone cannot be restored')
+
+    def test_primary_and_supplementary_restorations_are_both_emitted(self):
+        """One adopted account can have held `docker` as its primary AND `wheel` as
+        a supplementary membership; both have to come back, through their own facet."""
+        ctx = self.context()
+        store = aa.StateStore(self.tmp / 'state')
+        state = aa.State(owned={'user': 'adopted', 'group': 'created'})
+        state.record_removed_group('docker', 969, True)
+        state.record_removed_group('wheel', 10, False)
+        store.save(state)
+        ctx.accounts.groups['docker'] = aa.GroupEntry('docker', 969, ())
+        ctx.accounts.groups['wheel'] = aa.GroupEntry('wheel', 10, ())
+        rollback = build_rollback(ctx, store)
+        self.quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+
+        updates = ctx.ansible.variables['agent_user_updates']
+        self.assertTrue(any(u.get('primary_group') == 'docker' for u in updates))
+        supplementary = [u for u in updates if u.get('groups') is not None]
+        self.assertEqual(1, len(supplementary))
+        self.assertIn('wheel', supplementary[0]['groups'])
+
+    def test_a_primary_group_that_is_still_in_place_costs_no_update(self):
+        """Rollback runs against a host that may not have lost it. Re-declaring an
+        unchanged primary group is noise that hides a real change."""
+        ctx = self.context()
+        store = aa.StateStore(self.tmp / 'state')
+        state = aa.State(owned={'user': 'adopted', 'group': 'created'})
+        store.save(state)
+        rollback = build_rollback(ctx, store)
+        self.quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        updates = ctx.ansible.variables['agent_user_updates']
+        self.assertFalse(any(u.get('primary_group') for u in updates))
+
+    def test_an_adopted_account_is_restored_across_every_recorded_facet(self):
+        """The whole adopted-account case in one run: a primary privileged group, a
+        supplementary one, the seam this script added, and a lockable password.
+
+        Each facet is restored through its OWN mechanism — `primary_group`,
+        `append: false` groups, `password_lock` — and the pieces the script must NOT
+        touch (an unrelated group the owner chose) stay out of every list.
+        """
+        ctx = self.context()
+        ctx.runner.responses = ((('passwd', '--status'), aa.Result(0, 'agent L 01/01/2026\n', '')),)
+        store = aa.StateStore(self.tmp / 'state')
+        state = aa.State(owned={'user': 'adopted', 'group': 'created'}, passwd='P')
+        state.record_removed_group('docker', 969, True)   # was the PRIMARY gid
+        state.record_removed_group('wheel', 10, False)    # was supplementary
+        store.save(state)
+
+        ctx.accounts.groups['docker'] = aa.GroupEntry('docker', 969, ())
+        ctx.accounts.groups['wheel'] = aa.GroupEntry('wheel', 10, ())
+        # The agent is in the seam now, and in an unrelated group its owner chose.
+        ctx.accounts.groups[SEAM] = aa.GroupEntry(SEAM, 2002, (AGENT,))
+        ctx.accounts.groups['audio'] = aa.GroupEntry('audio', 63, (AGENT,))
+
+        rollback = build_rollback(ctx, store)
+        self.quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        updates = ctx.ansible.variables['agent_user_updates']
+
+        self.assertTrue(any(u.get('primary_group') == 'docker' for u in updates),
+                        'the primary gid was not restored')
+        grouped = [u for u in updates if u.get('groups') is not None]
+        self.assertEqual(1, len(grouped))
+        self.assertIn('wheel', grouped[0]['groups'], 'the supplementary group did not come back')
+        self.assertIn('audio', grouped[0]['groups'], 'an unrelated group was dropped')
+        self.assertNotIn(SEAM, grouped[0]['groups'], 'the seam is deleted in the same run')
+        self.assertTrue(any(u.get('password_lock') is False for u in updates),
+                        'the lock apply added was left in place')
+        # And nothing removes the account itself.
+        self.assertFalse(ctx.ansible.variables['agent_remove_user'])
+        # The group this script created IS removed.
+        self.assertTrue(ctx.ansible.variables['agent_remove_group'])
 
     def test_the_password_lock_is_undone_for_an_adopted_account(self):
         ctx = self.context()
