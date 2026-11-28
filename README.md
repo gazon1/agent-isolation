@@ -329,11 +329,18 @@ infrastructure leaves (`acl`, `state`, `git`, `ansible`) → `accounts` → `con
 `runner` → `errors`. `pyproject.toml` states that as Import Linter contracts and
 `uv run lint-imports` fails when an arrow points backwards, so a workflow cannot
 quietly reach for the CLI and nothing below the composition root can import Click.
-The graph is built in `bootstrap.py` with plain factories: ten objects, constructed
-once per process, with the `StateStore` lock held by the verb that needs it rather
-than owned by a container. A Dishka spike was run and recorded as a no-go — it
-resolved the graph, but the provider declarations only restated constructors and
-it could not express the lock's lifetime.
+The graph is built in `bootstrap.py` with plain factories: seven objects for
+`apply` (`Config`, `Runner`, `SystemAccounts`, `Git`, `Ansible`, `StateStore`,
+`Provisioner`), constructed once per process, with the `StateStore` lock held by
+the verb that needs it rather than owned by a container.
+
+Dishka was spiked and rejected. Its providers resolved the graph, but they only
+restated the constructors `bootstrap.py` already writes, and it cannot express the
+one lifecycle that matters here — the lock has to be held by the VERB across
+several steps, not owned by a scope. A container would have added a `Provider`
+class per dependency and a `Deps`-shaped object back for tests, which is what
+`Deps` already is. Revisit only if a scope or resource lifecycle appears that
+explicit factories genuinely cannot express.
 
 The split is deliberate: Ansible makes the host match a declaration, and knows nothing
 about *which* resources may be removed, which targets need a snapshot first, who wrote the
