@@ -3074,6 +3074,52 @@ class RunBoundaryTest(Base):
             ctx.require_boundary()
         self.assertIn('cannot verify', str(caught.exception))
 
+    def test_an_unrecognised_listing_failure_is_refused(self):
+        """Role-A review finding: only "a password is required" is interpretable.
+
+        Every other nonzero listing result — a policy-plugin error, an audit error,
+        a syntax problem — says nothing about the rule set. Reading it as the
+        password case launched the agent because the password happened to be
+        locked. Measured before the fix: it launched.
+        """
+        for message in (
+            'sudo: unable to initialize policy plugin',
+            'sudo: error initializing audit plugin sudoers_audit',
+            'sudo: parse error in /etc/sudoers near line 12',
+            '',
+        ):
+            with self.subTest(message=message):
+                ctx = self.context()
+
+                def sudo(argv, input_text, capture, _m=message):
+                    argv = list(argv)
+                    if '-l' in argv:
+                        return aa.Result(1, '', _m)
+                    if '--status' in argv:
+                        return aa.Result(0, 'agent L 01/01/2026\n', '')
+                    return aa.Result(0, '2001\n', '')
+
+                ctx.runner._exec = sudo
+                with self.assertRaises(aa.AgentAccountError) as caught:
+                    ctx.require_boundary()
+                self.assertIn('unrecognised reason', str(caught.exception))
+
+    def test_the_password_case_is_the_only_interpretable_failure(self):
+        """The one message that is: `-n` cannot satisfy a password-requiring rule."""
+        ctx = self.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '-l' in argv:
+                return aa.Result(1, '', 'sudo: a password is required')
+            if '--status' in argv:
+                self.assertIn('--user=agent', argv)
+                return aa.Result(0, 'agent L 01/01/2026\n', '')
+            return aa.Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        ctx.require_boundary()  # locked password => the rule cannot be satisfied
+
     def test_a_password_gated_rule_is_not_an_escalation_path(self):
         """A password-requiring rule lists EXACTLY like no rule at all (measured).
 

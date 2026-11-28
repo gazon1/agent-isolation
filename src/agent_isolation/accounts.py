@@ -356,14 +356,33 @@ def require_boundary(cfg: Config, accounts: SystemAccounts, runner: Runner) -> N
                 f"recognises — run '{SELF_NAME} check' (as root)"
             )
     else:
-        # `-n -l` could not list: either no rule at all or a rule requiring a
-        # password (both answer "a password is required", measured). A locked
-        # password makes a password-gated rule unusable, so it is not an escalation
-        # path; a usable one WOULD be, and an unreadable state is unknown.
-        # Read INSIDE the transition: the developer is not allowed to view another
-        # account's password state ("You may not view or modify password information
-        # for agent"), while the agent may read its own. Measured on a host with the
-        # documented narrow rule.
+        # `-n -l` could not list. EXACTLY ONE failure is interpretable: the account
+        # holds a rule that demands a password, which `-n` cannot satisfy, and whose
+        # text sudo does not print. Measured, that is the one case where a rule and
+        # no rule are indistinguishable:
+        #
+        #     sudo: a password is required
+        #
+        # ANY other failure — a policy-plugin error, an audit error, a syntax
+        # problem, a message this code does not recognise — says nothing about the
+        # rule set. Treating it as the password case was a fail-open: measured as
+        # "sudo: unable to initialize policy plugin" launching the agent because the
+        # password happened to be locked.
+        if "a password is required" not in (listing.err + listing.out):
+            raise AgentAccountError(
+                f"cannot verify {agent}'s sudo rights: the policy listing failed for an "
+                f"unrecognised reason ({(listing.err or listing.out).strip()[:120]}) — "
+                f"run '{SELF_NAME} check' (as root)"
+            )
+
+        # The password case is only safe because a locked password cannot satisfy the
+        # prompt. That holds for local password authentication; `passwd --status`
+        # does not speak for an external directory or a second-factor module, so this
+        # is the assumption the boundary rests on and it is stated, not hidden.
+        #
+        # Read INSIDE the transition: the developer may not view another account's
+        # password state ("You may not view or modify password information for
+        # agent"), while the agent may read its own — measured.
         status = runner.capture(
             "sudo", "--non-interactive", f"--user={agent}", "--",
             SUDO_COMMAND, "-i", "PATH=/usr/local/bin:/usr/bin:/bin", "LC_ALL=C",
@@ -371,15 +390,15 @@ def require_boundary(cfg: Config, accounts: SystemAccounts, runner: Runner) -> N
         )
         if status.rc != 0:
             raise AgentAccountError(
-                f"cannot verify {agent}'s sudo rights: its policy is unreadable and its "
+                f"cannot verify {agent}'s sudo rights: its policy needs a password and its "
                 f"password state could not be read — run '{SELF_NAME} check' (as root)"
             )
         state = parse_password_status(status, agent)
         if state != "L":
             raise AgentAccountError(
-                f"cannot verify {agent}'s sudo rights: the policy is unreadable and its "
-                f"password is {state}, so a password-gated rule would be an escalation path "
-                f"— run '{SELF_NAME} check' (as root)"
+                f"cannot verify {agent}'s sudo rights: the policy needs a password and the "
+                f"password is {state}, so the agent could satisfy it — run "
+                f"'{SELF_NAME} check' (as root)"
             )
 
     # The transition works, which `run` relies on next.

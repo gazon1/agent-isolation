@@ -101,7 +101,7 @@ What runs as which identity:
 | Step | Runs as | Purpose |
 |---|---|---|
 | `uv build --wheel` | invoking user (`$SUDO_USER`) | build wheel from checkout without root build hooks |
-| `uv export --frozen --format requirements-txt` | invoking user (`$SUDO_USER`) | export the committed lock as hashed requirements (artifact hashes included) |
+| `uv export --frozen --format requirements-txt --no-emit-project --no-dev` | invoking user (`$SUDO_USER`) | export the committed lock as hashed requirements (artifact hashes included). `--no-dev` keeps the development-only tools — `ruff`, `import-linter` — out of the **root-owned** runtime venv, which the elevated half re-executes |
 | Path/trust checks, staging, `uv venv`, `uv pip install --require-hashes --no-deps --no-build`, symlink, `chown`/`chmod`, install rollback | root | trusted filesystem and package placement into the install prefix; dependency artifacts are verified against lock hashes |
 | `ansible-galaxy collection install` | invoking user (`$SUDO_USER`) | install collections without executing artifact code as root |
 | Post-install `python -I -c ...` / `ansible-playbook --version` checks | invoking user (`$SUDO_USER`) | verify installed artifact without executing it as root |

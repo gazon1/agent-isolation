@@ -149,6 +149,7 @@ def build_config(
     roots: Sequence[Path],
     dry_run: bool = False,
     allow_in_home: bool = False,
+    needs_ansible: bool = True,
 ) -> tuple[Config, Runner]:
     """The validated configuration, and the runner built for its dry-run mode.
 
@@ -156,7 +157,10 @@ def build_config(
     this pair, and nothing below needs to know how the environment was resolved.
     """
     name, home = resolve_dev(deps.accounts, dev)
-    playbook, collections = resolve_ansible()
+    # Only the verbs that run the playbook need the installation's Ansible. `check`
+    # and `run` must keep working on a host whose install is damaged — a verdict and
+    # a launch do not depend on it, and refusing there would hide the real problem.
+    playbook, collections = resolve_ansible() if needs_ansible else (Config.model_fields["ansible_playbook"].default, "")
     try:
         cfg = Config(
             agent_user=agent_user,
@@ -180,6 +184,11 @@ def build_config(
 
 def git(deps: Deps, cfg: Config, runner: Runner) -> Git:
     return Git(runner, accounts=deps.accounts, agent_user=cfg.agent_user)
+
+
+def store(cfg: Config) -> StateStore:
+    """The journal store for this process. The command holds its lock, not this."""
+    return StateStore(cfg.state_dir, cfg.dry_run)
 
 
 def provisioner(deps: Deps, cfg: Config, runner: Runner, store: StateStore) -> Provisioner:

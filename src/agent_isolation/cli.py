@@ -135,7 +135,6 @@ from . import bootstrap
 from .accounts import require_boundary, require_unprivileged_uid
 from .errors import SELF_NAME, AgentAccountError
 from .git import validate_roots
-from .state import StateStore
 
 # ---------------------------------------------------------------------------
 # command line
@@ -220,7 +219,8 @@ def apply(deps: bootstrap.Deps, dry_run: bool, allow_in_home: bool, roots: tuple
     # Everything that can refuse, refuses before the first write.
     validate_roots(cfg, bootstrap.git(deps, cfg, runner))
     bootstrap.elevate(deps, cfg, "apply")
-    store = StateStore(cfg.state_dir, cfg.dry_run)
+    # The command holds the LOCK, not the store: one apply/rollback at a time.
+    store = bootstrap.store(cfg)
     with store.lock():
         bootstrap.provisioner(deps, cfg, runner, store).apply()
 
@@ -236,7 +236,7 @@ def check(deps: bootstrap.Deps, roots: tuple[Path, ...],
     Exits 3, not 0, when a security boundary could not be examined — reading
     another user's sudo rules needs root. Run through sudo to get a 0.
     """
-    cfg, runner = bootstrap.build_config(deps, roots=roots, **identity)
+    cfg, runner = bootstrap.build_config(deps, roots=roots, needs_ansible=False, **identity)
     click.get_current_context().exit(bootstrap.checker(deps, cfg, runner).run())
 
 
@@ -252,7 +252,7 @@ def run(deps: bootstrap.Deps, command: tuple[str, ...], **identity: object) -> N
     otherwise. Reading them needs root, so a caller without it gets a refusal
     pointing at `check`; the developer who ran `apply` has the rights already.
     """
-    cfg, runner = bootstrap.build_config(deps, roots=(), **identity)
+    cfg, runner = bootstrap.build_config(deps, roots=(), needs_ansible=False, **identity)
     # The invariant belongs on the verb that EXECUTES, not only on the one that
     # provisions: `run -- id` must not answer uid 0 — and must not start an agent
     # that acquired `docker` since `apply` ran.
@@ -271,7 +271,7 @@ def rollback(deps: bootstrap.Deps, dry_run: bool, roots: tuple[Path, ...],
     """Undo what apply did, from the record it left. Needs root."""
     cfg, runner = bootstrap.build_config(deps, roots=roots, dry_run=dry_run, **identity)
     bootstrap.elevate(deps, cfg, "rollback")
-    store = StateStore(cfg.state_dir, cfg.dry_run)
+    store = bootstrap.store(cfg)
     with store.lock():
         bootstrap.rollback(deps, cfg, runner, store).run()
 

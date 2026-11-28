@@ -79,9 +79,11 @@ include_external_packages = true
 # DIRECTION, not a picture. Each contract fails the build when an arrow points
 # backwards, so an import that would make a workflow depend on the CLI cannot land.
 [[tool.importlinter.contracts]]
-name = "no cycles"
+name = "one-way layering"
 type = "layers"
-# Bottom row is imported by the row above it, and never the other way round.
+# `layers` enforces DIRECTION, not adjacency: a module may import anything below
+# it, so this is what "one-way" means here and the contracts below name the
+# shortcuts that must not appear. Bottom row is imported by the row above.
 layers = [
     "agent_isolation.cli",
     "agent_isolation.bootstrap",
@@ -169,6 +171,43 @@ type = "forbidden"
 source_modules = ["agent_isolation.state"]
 forbidden_modules = [
     "agent_isolation.check",
+    "agent_isolation.launcher",
+    "agent_isolation.provision",
+    "agent_isolation.rollback",
+]
+
+[[tool.importlinter.contracts]]
+# A workflow must not reach into the composition root or the CLI: the graph is
+# built FOR it, it does not build itself.
+name = "workflows do not import the composition root"
+type = "forbidden"
+source_modules = [
+    "agent_isolation.check",
+    "agent_isolation.launcher",
+    "agent_isolation.provision",
+    "agent_isolation.rollback",
+]
+forbidden_modules = ["agent_isolation.bootstrap", "agent_isolation.cli"]
+
+[[tool.importlinter.contracts]]
+# Persistence, ACL policy, git and Ansible are leaves: they may know accounts and
+# config, never a workflow or the root.
+name = "leaves never reach upward"
+type = "forbidden"
+source_modules = [
+    "agent_isolation.accounts",
+    "agent_isolation.acl",
+    "agent_isolation.ansible",
+    "agent_isolation.config",
+    "agent_isolation.errors",
+    "agent_isolation.git",
+    "agent_isolation.runner",
+    "agent_isolation.state",
+]
+forbidden_modules = [
+    "agent_isolation.bootstrap",
+    "agent_isolation.check",
+    "agent_isolation.cli",
     "agent_isolation.launcher",
     "agent_isolation.provision",
     "agent_isolation.rollback",
