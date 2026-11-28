@@ -3005,29 +3005,133 @@ class RunBoundaryTest(Base):
         self.assertIn('sudo rule', str(caught.exception))
 
     def test_sudo_acquired_after_provisioning_refuses_to_start(self):
-        """P1: an unreadable `sudo -l -U` must not be read as "the account is clean".
+        """P1: a rule found by the IN-TRANSITION listing refuses the launch.
 
-        Reproduces the reported sequence: apply provisions correctly, an
-        administrator then grants `agent ALL=(ALL) NOPASSWD: ALL`, and the caller of
-        `run` is not root — so the listing fails. The old code continued on that
-        failure and started an agent that can become root.
+        The listing is read as the agent, inside the transition the launcher is
+        about to make — not via `-U`, which the documented developer is not
+        permitted to use.
         """
         ctx = self.context()
 
-        def sudo(argv, input_text, capture, _argv=tuple()):
-            if '--list' in argv:
-                return aa.Result(1, '', 'sudo: a password is required')
-            # The behavioural question: `sudo -n true` AS the agent succeeds.
-            if argv[-3:] == ['/usr/bin/sudo', '-n', 'true']:
-                return aa.Result(0, '', '')
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '-l' in argv:
+                return aa.Result(
+                    0,
+                    'User agent may run the following commands on host:\n    (ALL) NOPASSWD: ALL\n',
+                    '',
+                )
             return aa.Result(0, '2001\n', '')
 
         ctx.runner._exec = sudo
         with self.assertRaises(aa.AgentAccountError) as caught:
             ctx.require_boundary()
-        # Either verdict is a refusal; which one depends on whether the policy could
-        # be read. Both stop the launch, which is the property.
-        self.assertRegex(str(caught.exception), r'CAN run sudo|cannot verify')
+        self.assertIn('sudo rule', str(caught.exception))
+
+    def test_a_command_scoped_nopasswd_rule_is_detected_inside_the_transition(self):
+        """The escape the listing exists to catch, read where it can be read.
+
+        `agent ALL=(root) NOPASSWD: /usr/bin/bash` refuses a behavioural `sudo -n
+        true` while granting `bash`. Only the policy listing sees it.
+        """
+        ctx = self.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '-l' in argv:
+                return aa.Result(
+                    0,
+                    'User agent may run the following commands on host:\n'
+                    '    (root) NOPASSWD: /usr/bin/bash\n',
+                    '',
+                )
+            return aa.Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            ctx.require_boundary()
+        self.assertIn('/usr/bin/bash', str(caught.exception))
+
+    def test_an_incomplete_or_malformed_listing_is_refused(self):
+        """Fail closed: output that names no rule must not be read as "no rules".
+
+        A listing that succeeded but whose text this parser cannot follow is an
+        unknown boundary, and an unknown boundary is not a launch licence.
+        """
+        ctx = self.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '-l' in argv:
+                # rc=0, but no commands section: not a clean account, an unreadable one.
+                return aa.Result(0, 'weird output this parser cannot follow\n', '')
+            if '--status' in argv:
+                return aa.Result(0, 'agent P 01/01/2026\n', '')  # usable password
+            return aa.Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            ctx.require_boundary()
+        self.assertIn('cannot verify', str(caught.exception))
+
+    def test_a_password_gated_rule_is_not_an_escalation_path(self):
+        """A password-requiring rule lists EXACTLY like no rule at all (measured).
+
+        Both answer rc=1 "a password is required". The agent's password is locked by
+        `apply`, so such a rule is not a way out — and `passwd --status`, read inside
+        the transition, is what distinguishes the two cases.
+        """
+        ctx = self.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '-l' in argv:
+                return aa.Result(1, '', 'sudo: a password is required')
+            if '--status' in argv:
+                # The developer is NOT allowed to view another account's password
+                # state; the agent is. So this read has to happen inside the
+                # transition, and the assertion below pins that.
+                self.assertIn('--user=agent', argv)
+                return aa.Result(0, 'agent L 01/01/2026\n', '')
+            return aa.Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        ctx.require_boundary()  # locked password => no launch-blocking rule
+
+    def test_a_usable_password_with_an_unlistable_policy_is_refused(self):
+        """The other half of that ambiguity: if the password is usable, a
+        password-gated rule WOULD be an escalation path, so refuse."""
+        ctx = self.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '-l' in argv:
+                return aa.Result(1, '', 'sudo: a password is required')
+            if '--status' in argv:
+                self.assertIn('--user=agent', argv, 'read the password state as the agent')
+                return aa.Result(0, 'agent P 01/01/2026\n', '')
+            return aa.Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            ctx.require_boundary()
+        self.assertIn('cannot verify', str(caught.exception))
+
+    def test_an_unreadable_password_state_is_refused(self):
+        ctx = self.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '-l' in argv:
+                return aa.Result(1, '', 'sudo: a password is required')
+            if '--status' in argv:
+                return aa.Result(1, '', 'passwd: permission denied')
+            return aa.Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            ctx.require_boundary()
+        self.assertIn('cannot verify', str(caught.exception))
 
     def test_an_unreadable_listing_refuses_even_when_the_probe_fails(self):
         """P1: a failed `sudo -n true` is NOT evidence that no rule exists.
@@ -3106,13 +3210,20 @@ class RunBoundaryTest(Base):
         self.assertIn('apply', str(caught.exception))
 
     def test_a_correct_account_starts(self):
-        """A clean host: the RULES were read and hold nothing, and the transition
-        the launcher is about to make works."""
+        """A clean host: the IN-TRANSITION listing ran, said so explicitly, and the
+        transition the launcher is about to make works.
+
+        This is the documented developer's case: they hold only
+        `dev ALL=(agent) NOPASSWD: /usr/bin/env`, so `sudo -l -U agent` is NOT
+        available to them — measured — and the listing that matters is the agent's
+        own, read from inside that rule.
+        """
         ctx = self.context()
         ctx.runner.responses = (
-            (('sudo', '--non-interactive', '--list'),
+            (('sudo', '--non-interactive', '--user=agent', '--', '/usr/bin/env', '-i'),
              aa.Result(0, 'User agent is not allowed to run sudo on host.\n', '')),
-            (('sudo', '--non-interactive', '--user=agent', '--', '/usr/bin/env', 'id'), aa.Result(0, '2001\n', '')),
+            (('sudo', '--non-interactive', '--user=agent', '--', '/usr/bin/env', 'id'),
+             aa.Result(0, '2001\n', '')),
         )
         ctx.require_boundary()  # must not raise
 

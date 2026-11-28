@@ -238,28 +238,41 @@ class VMInstallTest(unittest.TestCase):
                          f'{checked.stdout}\n{checked.stderr}')
         self.assertIn('every invariant holds', checked.stdout)
 
-    def test_06b_run_launches_unprivileged_and_refuses_an_uninspectable_policy(self):
-        """The two halves of the P1 fix, on a real host.
+    def test_06b_run_works_for_the_documented_narrow_rule_developer(self):
+        """`run` must work for the caller the CLI documents — not for a sudoer.
 
-        `run` is the entry point every launcher uses, and it is invoked WITHOUT
-        root — so its sudo check cannot rely on a behavioural probe: a
-        command-scoped rule (`agent ALL=(root) NOPASSWD: /usr/bin/bash`) fails
-        `sudo -n true` while still letting the agent become root. The rule LISTING
-        is the only answer that certifies absence, and it is read here because the
-        developer holds the rights `apply` needed.
+        The cloud image's account has `ALL=(ALL) NOPASSWD:ALL`, and that is exactly
+        the wrong fixture for this question: it can inspect anybody's policy, so a
+        `sudo -l -U agent` check passes for it and would look correct. The
+        DOCUMENTED developer holds one rule and nothing else —
 
-        Asserts both directions, because a fix that only refuses would pass a
-        one-sided test while breaking the documented flow:
-          1. a correctly provisioned host launches, unprivileged;
-          2. the same launch REFUSES once an unreviewable policy is planted.
+            dev ALL=(agent) NOPASSWD: /usr/bin/env
+
+        — which `sudoers(5)` does not let them use to list another account's
+        privileges. Measured on such a host: `sudo -n -l -U agent` answers
+        "Sorry, user dev is not allowed to execute 'list' as agent", so a launch
+        that depends on it is unusable for its intended caller. The agent's policy
+        has to be read from INSIDE the transition instead.
+
+        Three directions, because either alone is a half-truth:
+          1. the narrow-rule developer CAN launch the agent;
+          2. a command-scoped NOPASSWD rule is DETECTED and refused;
+          3. the refused launch is not permanent — removing the rule restores it.
         """
         wt = '/srv/agent-work/wt'
+        dev = 'devuser'
 
-        # Self-contained, like test_09: selecting this case alone skips `test_01`'s
-        # install and `test_06`'s provisioning, and the launch has nothing to run.
+        # Self-contained: selecting this case alone skips the install and apply.
         if self.vm.ssh('test', '-x', BIN, check=False).returncode != 0:
             installed = self.install()
             self.assertIn('Installed:', installed.stdout)
+
+        # The developer exists before apply (so apply can name it), but holds NO
+        # sudo rule yet: `apply` writes /etc/sudoers.d/50-agent-account itself and
+        # refuses a file it did not author, which is its own contract.
+        self.vm.ssh('sudo', 'sh', '-c',
+                    f'id {dev} >/dev/null 2>&1 || useradd -m -s /bin/bash {dev}')
+
         if self.vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0:
             for argv in (
                 ('sudo', 'rm', '-rf', '/srv/agent-work'),
@@ -274,36 +287,56 @@ class VMInstallTest(unittest.TestCase):
             applied = self.vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
             self.assertEqual(0, applied.returncode, applied.stdout + applied.stderr)
 
-        # 1. The documented path: the developer runs `run` with no root.
-        launched = self.vm.ssh(BIN, 'run', '--dev', BUILDER, '--', 'id', '-u', check=False)
+        # NOW the documented world: the developer holds exactly the rule this tool
+        # writes for it, and nothing else.
+        self.vm.ssh('sudo', 'sh', '-c', (
+            f'printf "{dev} ALL=(agent) NOPASSWD: /usr/bin/env\\n" > /etc/sudoers.d/50-agent-account; '
+            'chmod 0440 /etc/sudoers.d/50-agent-account; '
+            'visudo -c -f /etc/sudoers.d/50-agent-account'
+        ))
+
+        # The premise: this developer genuinely cannot inspect the agent's policy.
+        cannot_list = self.vm.ssh('sudo', '-u', dev, 'sudo', '-n', '-l', '-U', 'agent', check=False)
+        self.assertNotEqual(0, cannot_list.returncode,
+                            'the fixture developer can list the agent policy, so this case '
+                            'does not test the documented caller at all')
+        self.assertIn('not allowed to execute', cannot_list.stderr)
+
+        def run_as_the_developer(*command):
+            # The documented invocation: the developer, ~no sudo beyond its one rule.
+            return self.vm.ssh('sudo', '-u', dev, BIN, 'run', '--dev', dev, '--', *command,
+                               check=False)
+
+        # 1. The documented path launches.
+        launched = run_as_the_developer('id', '-u')
         self.assertEqual(0, launched.returncode,
-                         'a correctly provisioned host would not launch:\n'
+                         'the documented narrow-rule developer could not launch the agent:\n'
                          + launched.stdout + launched.stderr)
-        agent_uid = self.guest_text('getent', 'passwd', 'agent').split(':')[2]
-        self.assertEqual(agent_uid.strip(), launched.stdout.strip(),
+        agent_uid = self.guest_text('getent', 'passwd', 'agent').split(':')[2].strip()
+        self.assertEqual(agent_uid, launched.stdout.strip(),
                          f'run produced the wrong identity: {launched.stdout!r}')
 
-        # 2. Plant a command-scoped grant and prove the launch is refused. The
-        #    listing is still readable here, so this exercises the POLICY branch;
-        #    the probe branch is covered by the unit test, which can make the
-        #    listing fail while the transition works.
+        # 2. A command-scoped grant is detected — INVISIBLE to `sudo -n true`.
         planted = '/etc/sudoers.d/99-agent-scoped'
         try:
             self.vm.ssh('sudo', 'sh', '-c',
                         f'printf "agent ALL=(root) NOPASSWD: /usr/bin/bash\\n" > {planted} '
                         f'&& chmod 0440 {planted} && visudo -c -f {planted}')
-            refused = self.vm.ssh(BIN, 'run', '--dev', BUILDER, '--', 'id', '-u', check=False)
+            refused = run_as_the_developer('id', '-u')
             self.assertNotEqual(0, refused.returncode,
                                 'run launched an agent holding a command-scoped root rule')
-            self.assertIn('sudo rule', refused.stderr)
+            self.assertIn('/usr/bin/bash', refused.stderr,
+                          f'the refusal did not name the rule: {refused.stderr}')
         finally:
             self.vm.ssh('sudo', 'rm', '-f', planted, check=False)
 
-        # And the host launches again once the grant is gone.
-        again = self.vm.ssh(BIN, 'run', '--dev', BUILDER, '--', 'id', '-u', check=False)
+        # 3. And the refusal was about the rule, not a broken host.
+        again = run_as_the_developer('id', '-u')
         self.assertEqual(0, again.returncode,
                          'the refusal outlived the rule it was about:\n'
                          + again.stdout + again.stderr)
+
+        self.vm.ssh('sudo', 'rm', '-f', '/etc/sudoers.d/50-agent-account', check=False)
 
     def test_07_an_upgrade_replaces_the_tree_and_keeps_it_working(self):
         before = self.guest_text('sudo', 'cat', f'{LIB}/agent-isolation/pyvenv.cfg', check=False)

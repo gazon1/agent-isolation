@@ -216,12 +216,20 @@ look at; `sudo agent-account check` verifies it. Automation should treat `0` as 
 success and `3` as "ask again as root", never as "the boundary holds".
 
 `run` applies the same rule, and refuses to launch when the agent's sudo rights cannot
-be **inspected**. A behavioural probe is not a substitute: against a command-scoped
-grant (`agent ALL=(root) NOPASSWD: /usr/bin/bash`) `sudo -n true` fails while
+be **inspected**. It asks *inside the transition it is about to make*
+(`sudo -u agent … sudo -n -l`), not with `sudo -l -U agent`: `sudoers(5)` restricts
+listing another account's privileges to root and to users who may run anything as root,
+which the documented developer — holding only
+`dev ALL=(agent) NOPASSWD: /usr/bin/env` — does not. Measured on exactly that host:
+`sudo -n -l -U agent` answers "Sorry, user dev is not allowed to execute 'list' as
+agent", so a check built on it made `run` unusable for its intended caller.
+
+A behavioural probe is not a substitute either: against a command-scoped grant
+(`agent ALL=(root) NOPASSWD: /usr/bin/bash`) `sudo -n true` fails while
 `sudo /usr/bin/bash` still succeeds, so "this command is refused" never proves "no rule
-exists". The rule listing is the only answer that certifies absence, and it is readable
-by the developer who ran `apply` — reading another account's rules needs the privilege
-that `apply` itself needed.
+exists". The one ambiguity left is that a password-requiring rule lists exactly like no
+rule at all; the agent's password state separates them, read the same way, and a usable
+password refuses the launch.
 
 There is deliberately **no** option to point the tool at another Ansible, another
 collection directory, or a `PYTHONPATH`. An Ansible collection is Python code, and the

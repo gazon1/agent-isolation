@@ -305,40 +305,84 @@ def require_boundary(cfg: Config, accounts: SystemAccounts, runner: Runner) -> N
     if problem:
         raise AgentAccountError(f"{agent}'s home is not its own: {problem}")
 
-    # The account must not be able to use sudo. The ONLY answer that certifies
-    # that is the RULE LISTING — `sudo -n -l -U agent`, which needs root, so the
-    # caller of `run` usually cannot obtain it.
+    # The account must not be able to use sudo, and the ONLY trustworthy way to ask
+    # that is to read the agent's own policy FROM INSIDE the transition.
     #
-    # A behavioural probe is NOT a substitute for it. Asking "does one specific
-    # command work" answers a narrower question than "does any rule exist", and a
-    # command-scoped grant makes the difference a hole:
+    # Asking the unprivileged developer to inspect the agent (`sudo -l -U agent`)
+    # looked simpler and was WRONG: `sudoers(5)` grants `-U` to root, to holders of
+    # the list privilege, and to users allowed to run any command as root — none of
+    # which the documented developer has. Measured on a host whose developer holds
+    # exactly the rule this tool writes:
     #
-    #     agent ALL=(root) NOPASSWD: /usr/bin/bash
+    #     $ sudo -n -l -U agent
+    #     Sorry, user dev is not allowed to execute 'list' as agent
     #
-    # Measured: `sudo -n true` AS the agent fails against that rule while
-    # `sudo /usr/bin/bash` succeeds — so treating "true failed" as "no rule exists"
-    # let the agent launch with a full root escalation path. An earlier version of
-    # this function did exactly that, and `agent ALL=(ALL) NOPASSWD: ALL` already
-    # defeated it the other way round, by continuing on an unreadable listing.
+    # so that check refused the documented `run` path outright.
     #
-    # So: an unreadable listing is an UNVERIFIED boundary and the launch is
-    # refused. `check` (which runs as root) is where the operator converts that
-    # into a verified answer.
-    listing = runner.capture("sudo", "--non-interactive", "--list", f"--other-user={agent}")
-    if listing.rc != 0:
+    # Inside the transition, `sudo -n -l` asks for the agent's own policy and needs
+    # no privilege beyond the one `run` is about to use anyway. A behavioural probe
+    # (`sudo -n true`) is NOT a substitute: a command-scoped grant
+    # `agent ALL=(root) NOPASSWD: /usr/bin/bash` refuses `true` while granting
+    # `bash`, so "this command failed" never means "no rule exists".
+    #
+    # The one ambiguity left is that a rule requiring a PASSWORD lists exactly like
+    # no rule at all — both answer `rc=1`, "a password is required" (measured). The
+    # agent's password state separates them: this tool locks the agent's password,
+    # and a locked account cannot satisfy a password prompt, so a rule that demands
+    # one is not an escalation path. If the ratio is unreadable, refuse.
+    listing = runner.capture(
+        "sudo", "--non-interactive", f"--user={agent}", "--",
+        SUDO_COMMAND, "-i", "PATH=/usr/local/bin:/usr/bin:/bin", "LC_ALL=C",
+        "/usr/bin/sudo", "-n", "-l",
+    )
+    listed = parse_sudo_rules(listing.out)
+    if listed:
         raise AgentAccountError(
-            f"cannot verify {agent}'s sudo rights without root: "
-            f"run '{SELF_NAME} check' (as root) before launching it"
+            f"{agent} holds a sudo rule — it can leave its account: " + "; ".join(listed)
         )
-    rules = parse_sudo_rules(listing.out)
-    if rules:
-        raise AgentAccountError(
-            f"{agent} holds a sudo rule — it can leave its account: " + "; ".join(rules)
+    if listing.rc == 0:
+        # The listing RAN and printed a policy, so "no rules parsed" has to be an
+        # answer, not a silence: either it says so explicitly, or this parser could
+        # not follow it and the boundary is unknown. Treating unparseable output as
+        # "no rules" is the fail-open this branch exists to prevent.
+        if "may run the following commands" in listing.out:
+            raise AgentAccountError(
+                f"{agent}'s sudo policy lists rules this check could not read: run "
+                f"'{SELF_NAME} check' (as root)"
+            )
+        if "is not allowed to run sudo" not in listing.out:
+            raise AgentAccountError(
+                f"cannot verify {agent}'s sudo rights: the listing is not one this check "
+                f"recognises — run '{SELF_NAME} check' (as root)"
+            )
+    else:
+        # `-n -l` could not list: either no rule at all or a rule requiring a
+        # password (both answer "a password is required", measured). A locked
+        # password makes a password-gated rule unusable, so it is not an escalation
+        # path; a usable one WOULD be, and an unreadable state is unknown.
+        # Read INSIDE the transition: the developer is not allowed to view another
+        # account's password state ("You may not view or modify password information
+        # for agent"), while the agent may read its own. Measured on a host with the
+        # documented narrow rule.
+        status = runner.capture(
+            "sudo", "--non-interactive", f"--user={agent}", "--",
+            SUDO_COMMAND, "-i", "PATH=/usr/local/bin:/usr/bin:/bin", "LC_ALL=C",
+            "passwd", "--status",
         )
+        if status.rc != 0:
+            raise AgentAccountError(
+                f"cannot verify {agent}'s sudo rights: its policy is unreadable and its "
+                f"password state could not be read — run '{SELF_NAME} check' (as root)"
+            )
+        state = parse_password_status(status, agent)
+        if state != "L":
+            raise AgentAccountError(
+                f"cannot verify {agent}'s sudo rights: the policy is unreadable and its "
+                f"password is {state}, so a password-gated rule would be an escalation path "
+                f"— run '{SELF_NAME} check' (as root)"
+            )
 
-    # With the policy inspected, the transition is confirmed to work: the launcher
-    # is about to make this same invocation, and a refusal here would mean the
-    # boundary cannot be exercised at all.
+    # The transition works, which `run` relies on next.
     transition = runner.capture(
         "sudo", "--non-interactive", f"--user={agent}", "--", SUDO_COMMAND, "id", "-u"
     )
