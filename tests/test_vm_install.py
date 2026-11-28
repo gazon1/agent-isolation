@@ -238,6 +238,73 @@ class VMInstallTest(unittest.TestCase):
                          f'{checked.stdout}\n{checked.stderr}')
         self.assertIn('every invariant holds', checked.stdout)
 
+    def test_06b_run_launches_unprivileged_and_refuses_an_uninspectable_policy(self):
+        """The two halves of the P1 fix, on a real host.
+
+        `run` is the entry point every launcher uses, and it is invoked WITHOUT
+        root — so its sudo check cannot rely on a behavioural probe: a
+        command-scoped rule (`agent ALL=(root) NOPASSWD: /usr/bin/bash`) fails
+        `sudo -n true` while still letting the agent become root. The rule LISTING
+        is the only answer that certifies absence, and it is read here because the
+        developer holds the rights `apply` needed.
+
+        Asserts both directions, because a fix that only refuses would pass a
+        one-sided test while breaking the documented flow:
+          1. a correctly provisioned host launches, unprivileged;
+          2. the same launch REFUSES once an unreviewable policy is planted.
+        """
+        wt = '/srv/agent-work/wt'
+
+        # Self-contained, like test_09: selecting this case alone skips `test_01`'s
+        # install and `test_06`'s provisioning, and the launch has nothing to run.
+        if self.vm.ssh('test', '-x', BIN, check=False).returncode != 0:
+            installed = self.install()
+            self.assertIn('Installed:', installed.stdout)
+        if self.vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0:
+            for argv in (
+                ('sudo', 'rm', '-rf', '/srv/agent-work'),
+                ('sudo', 'install', '-d', '-m', '0755', '-o', BUILDER, '-g', BUILDER, '/srv/agent-work'),
+                ('git', 'init', '-q', wt),
+                ('chown', '-R', f'{BUILDER}:{BUILDER}', wt),
+                ('git', '-C', wt, 'config', 'user.email', 'a@b'),
+                ('git', '-C', wt, 'config', 'user.name', 'a'),
+                ('sh', '-c', f'echo x > {wt}/f && git -C {wt} add f && git -C {wt} commit -qm one'),
+            ):
+                self.vm.ssh(*argv)
+            applied = self.vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+            self.assertEqual(0, applied.returncode, applied.stdout + applied.stderr)
+
+        # 1. The documented path: the developer runs `run` with no root.
+        launched = self.vm.ssh(BIN, 'run', '--dev', BUILDER, '--', 'id', '-u', check=False)
+        self.assertEqual(0, launched.returncode,
+                         'a correctly provisioned host would not launch:\n'
+                         + launched.stdout + launched.stderr)
+        agent_uid = self.guest_text('getent', 'passwd', 'agent').split(':')[2]
+        self.assertEqual(agent_uid.strip(), launched.stdout.strip(),
+                         f'run produced the wrong identity: {launched.stdout!r}')
+
+        # 2. Plant a command-scoped grant and prove the launch is refused. The
+        #    listing is still readable here, so this exercises the POLICY branch;
+        #    the probe branch is covered by the unit test, which can make the
+        #    listing fail while the transition works.
+        planted = '/etc/sudoers.d/99-agent-scoped'
+        try:
+            self.vm.ssh('sudo', 'sh', '-c',
+                        f'printf "agent ALL=(root) NOPASSWD: /usr/bin/bash\\n" > {planted} '
+                        f'&& chmod 0440 {planted} && visudo -c -f {planted}')
+            refused = self.vm.ssh(BIN, 'run', '--dev', BUILDER, '--', 'id', '-u', check=False)
+            self.assertNotEqual(0, refused.returncode,
+                                'run launched an agent holding a command-scoped root rule')
+            self.assertIn('sudo rule', refused.stderr)
+        finally:
+            self.vm.ssh('sudo', 'rm', '-f', planted, check=False)
+
+        # And the host launches again once the grant is gone.
+        again = self.vm.ssh(BIN, 'run', '--dev', BUILDER, '--', 'id', '-u', check=False)
+        self.assertEqual(0, again.returncode,
+                         'the refusal outlived the rule it was about:\n'
+                         + again.stdout + again.stderr)
+
     def test_07_an_upgrade_replaces_the_tree_and_keeps_it_working(self):
         before = self.guest_text('sudo', 'cat', f'{LIB}/agent-isolation/pyvenv.cfg', check=False)
         result = self.install()

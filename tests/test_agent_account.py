@@ -2242,6 +2242,43 @@ class CheckTest(Base):
     def _checker(self, ctx):
         return build_checker(ctx)
 
+    def test_a_failed_sudo_probe_does_not_certify_absence_without_the_rules(self):
+        """P1 in `check`: `sudo -n true` answers "can it run THIS", not "does it hold
+        ANY rule". Against a command-scoped grant the probe fails while the agent can
+        still become root, so a failed probe without an inspected policy is UNVERIFIED
+        — never a PASS.
+        """
+        ctx = self.context()
+        checker = self._checker(ctx)
+        checker.transition_ok = True
+        # The rules could not be read, and the probe says "cannot sudo".
+        ctx.runner.responses = ((('sudo',), aa.Result(1, '', 'sudo: a password is required')),)
+        checker.sudo_rules_verified = False
+        _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn('UNVERIFIED', out, out)
+        self.assertNotIn('cannot run sudo', out,
+                         'a failed probe certified the boundary without the policy')
+
+    def test_a_failed_sudo_probe_is_a_pass_when_the_rules_were_read(self):
+        """With the policy inspected and empty, the probe corroborates it."""
+        ctx = self.context()
+        checker = self._checker(ctx)
+        checker.transition_ok = True
+        ctx.runner.responses = ((('sudo',), aa.Result(1, '', 'sudo: a password is required')),)
+        checker.sudo_rules_verified = True
+        _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn('cannot run sudo', out, out)
+
+    def test_the_rules_being_unreadable_marks_the_verdict_unverified(self):
+        """`_sudo_rules` is what sets the flag the probe relies on."""
+        ctx = self.context()
+        ctx.runner.responses = ((('sudo', '--non-interactive', '--list'),
+                                 aa.Result(1, '', 'a password is required')),)
+        checker = self._checker(ctx)
+        _, out, _ = self.quiet(checker._sudo_rules)
+        self.assertIn('UNVERIFIED', out)
+        self.assertFalse(checker.sudo_rules_verified)
+
     def test_an_unprovisioned_host_fails(self):
         ctx = self.context(agent_exists=False)
         checker = self._checker(ctx)
@@ -2988,18 +3025,63 @@ class RunBoundaryTest(Base):
         ctx.runner._exec = sudo
         with self.assertRaises(aa.AgentAccountError) as caught:
             ctx.require_boundary()
-        self.assertIn('CAN run sudo', str(caught.exception))
+        # Either verdict is a refusal; which one depends on whether the policy could
+        # be read. Both stop the launch, which is the property.
+        self.assertRegex(str(caught.exception), r'CAN run sudo|cannot verify')
 
-    def test_clean_agent_with_an_unreadable_listing_starts(self):
-        """"Cannot inspect" must not mean "refuse a host that is fine": the
-        behavioural probe answers instead, and it needs no root."""
+    def test_an_unreadable_listing_refuses_even_when_the_probe_fails(self):
+        """P1: a failed `sudo -n true` is NOT evidence that no rule exists.
+
+        The earlier version of this function read a failed probe as "the agent
+        cannot sudo" whenever the ordinary transition worked. Against a
+        command-scoped grant that inference is wrong, so the launch refuses now and
+        the operator turns it into a verified answer with `check` (as root).
+
+        `run` is documented as needing no root, and this is the cost of that: the
+        developer who can launch the agent is the one who ran `apply`, so their own
+        sudo rights make `-l -U` readable — but a caller WITHOUT them must not be
+        told the boundary is fine.
+        """
         ctx = self.context()
         ctx.runner.responses = (
             (('sudo', '--non-interactive', '--list'), aa.Result(1, '', 'a password is required')),
             (('sudo', '--non-interactive', '--user=agent', '--', '/usr/bin/env', '-i'), aa.Result(1, '', '')),
             (('sudo', '--non-interactive', '--user=agent', '--', '/usr/bin/env', 'id'), aa.Result(0, '2001\n', '')),
         )
-        ctx.require_boundary()  # must not raise
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            ctx.require_boundary()
+        self.assertIn('cannot verify', str(caught.exception))
+        self.assertIn('check', str(caught.exception))
+
+    def test_a_command_scoped_rule_is_not_certified_by_a_failed_true_probe(self):
+        """P1, the exact reported sequence.
+
+        1. `sudo -l -U agent` is unavailable to the caller (not root).
+        2. The agent can run an ordinary command, so the transition works.
+        3. `sudo -n true` AS the agent FAILS.
+        4. A command-scoped rule still permits `sudo /usr/bin/bash`.
+
+        Before the fix this launched the agent with a full root escalation path:
+        the probe answered "can the agent run `true`", and the code read it as
+        "the agent holds no rule at all".
+        """
+        ctx = self.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '--list' in argv:
+                return aa.Result(1, '', 'sudo: a password is required')
+            if argv[-3:] == ['/usr/bin/sudo', '-n', 'true']:
+                # Rule is `/usr/bin/bash` only, so THIS command is refused.
+                return aa.Result(1, '', 'sudo: a password is required')
+            if 'id' in argv:
+                return aa.Result(0, '2001\n', '')  # the ordinary transition works
+            return aa.Result(1, '', '')
+
+        ctx.runner._exec = sudo
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            ctx.require_boundary()
+        self.assertIn('cannot verify', str(caught.exception))
 
     def test_a_broken_transition_refuses_instead_of_assuming_clean(self):
         """Neither question could be answered: the listing failed AND the account is
@@ -3024,11 +3106,12 @@ class RunBoundaryTest(Base):
         self.assertIn('apply', str(caught.exception))
 
     def test_a_correct_account_starts(self):
+        """A clean host: the RULES were read and hold nothing, and the transition
+        the launcher is about to make works."""
         ctx = self.context()
-        # A clean host: the agent cannot sudo, and the transition works.
         ctx.runner.responses = (
-            (('sudo', '--non-interactive', '--list'), aa.Result(1, '', 'a password is required')),
-            (('sudo', '--non-interactive', '--user=agent', '--', '/usr/bin/env', '-i'), aa.Result(1, '', '')),
+            (('sudo', '--non-interactive', '--list'),
+             aa.Result(0, 'User agent is not allowed to run sudo on host.\n', '')),
             (('sudo', '--non-interactive', '--user=agent', '--', '/usr/bin/env', 'id'), aa.Result(0, '2001\n', '')),
         )
         ctx.require_boundary()  # must not raise

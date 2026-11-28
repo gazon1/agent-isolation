@@ -245,7 +245,13 @@ def check(deps: bootstrap.Deps, roots: tuple[Path, ...],
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
 @click.pass_obj
 def run(deps: bootstrap.Deps, command: tuple[str, ...], **identity: object) -> None:
-    """Run COMMAND as the agent (needs no root, gains none): run -- CMD [ARGS...]"""
+    """Run COMMAND as the agent (needs no root, gains none): run -- CMD [ARGS...]
+
+    Refuses to start when the agent's sudo rights cannot be INSPECTED — a
+    command-scoped rule would let it become root while a behavioural probe said
+    otherwise. Reading them needs root, so a caller without it gets a refusal
+    pointing at `check`; the developer who ran `apply` has the rights already.
+    """
     cfg, runner = bootstrap.build_config(deps, roots=(), **identity)
     # The invariant belongs on the verb that EXECUTES, not only on the one that
     # provisions: `run -- id` must not answer uid 0 — and must not start an agent

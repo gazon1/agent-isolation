@@ -215,6 +215,14 @@ reports that as `UNVERIFIED` and exits `3` rather than certifying a boundary it 
 look at; `sudo agent-account check` verifies it. Automation should treat `0` as the only
 success and `3` as "ask again as root", never as "the boundary holds".
 
+`run` applies the same rule, and refuses to launch when the agent's sudo rights cannot
+be **inspected**. A behavioural probe is not a substitute: against a command-scoped
+grant (`agent ALL=(root) NOPASSWD: /usr/bin/bash`) `sudo -n true` fails while
+`sudo /usr/bin/bash` still succeeds, so "this command is refused" never proves "no rule
+exists". The rule listing is the only answer that certifies absence, and it is readable
+by the developer who ran `apply` — reading another account's rules needs the privilege
+that `apply` itself needed.
+
 There is deliberately **no** option to point the tool at another Ansible, another
 collection directory, or a `PYTHONPATH`. An Ansible collection is Python code, and the
 privileged half resolves both from its own installation: `--ansible-collections` (or an

@@ -100,6 +100,10 @@ class Checker:
         # run nothing at all also cannot run `sudo`, and reporting that as a PASS
         # would certify a wall as a door.
         self.transition_ok = False
+        # Set when the sudo RULE LISTING was actually read. A behavioural probe can
+        # only ever answer "this command is authorized", never "no rule exists", so
+        # `cannot run sudo` is a PASS only on top of an inspected policy.
+        self.sudo_rules_verified = False
 
     def run(self) -> int:
         self._account()
@@ -223,6 +227,7 @@ class Checker:
                 f"{agent}'s sudo rights UNVERIFIED (needs root): sudo -n -l -U {agent}"
             )
             return
+        self.sudo_rules_verified = True
         rules = parse_sudo_rules(result.out)
         if rules:
             self.report.fail(f"{agent} holds a sudo rule — it can leave its account: " + "; ".join(rules))
@@ -492,10 +497,21 @@ class Checker:
                 elif entry.is_file():
                     report.ok(f"{agent} cannot read {entry}")
 
+        # A behavioural probe answers "can the agent run THIS command", not "does
+        # the agent hold ANY rule" — against `agent ALL=(root) NOPASSWD:
+        # /usr/bin/bash`, `sudo -n true` fails while `sudo /usr/bin/bash` succeeds.
+        # So a failed probe is only a PASS when the RULE LISTING (which needs root,
+        # and `_sudo_rules` has already reported on it) actually answered; without
+        # that it is a boundary that was not examined.
         if self._as_agent("sudo", "-n", "true").rc == 0:
             report.fail(f"{agent} CAN run sudo — it can leave its account")
-        else:
+        elif self.sudo_rules_verified:
             report.ok(f"{agent} cannot run sudo")
+        else:
+            report.unverified(
+                f"{agent}'s ability to run sudo UNVERIFIED (needs root to read its rules): "
+                f"sudo -n -l -U {agent}"
+            )
         # `docker` is root-equivalent even without sudo.
         if shutil.which("docker"):
             if self._as_agent("docker", "ps").rc == 0:
