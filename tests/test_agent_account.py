@@ -32,6 +32,7 @@ What is pinned here, in the order the suite reads:
 """
 
 import importlib.util
+import inspect
 import io
 import os
 import pathlib
@@ -52,17 +53,74 @@ SEAM = 'agent-dev'
 
 
 def _load():
-    """Import the module under test from the source tree, not the installed copy.
+    """Import the package under test from the source tree, not the installed copy.
 
     This is the whole point of the test suite after extraction: it runs against
     `src/`, so a regression is caught before it is installed root-owned.
-    """
-    import agent_isolation.cli
 
-    return agent_isolation.cli
+    Each name is imported from the module that OWNS it, so a test cannot depend on
+    a re-export that no longer exists. `agent_isolation.cli` holds the Click wiring
+    only; `aa` is this file's namespace for everything else.
+    """
+    import types
+
+    from agent_isolation import (
+        acl,
+        accounts,
+        ansible,
+        bootstrap,
+        check,
+        config,
+        errors,
+        git,
+        launcher,
+        provision,
+        rollback,
+        runner,
+        state,
+    )
+
+    merged = types.SimpleNamespace()
+    # In order, so the LAST owner of a name wins where two modules share one.
+    for module in (errors, config, runner, accounts, ansible, git, acl, state,
+                   provision, check, launcher, rollback, bootstrap):
+        for name in dir(module):
+            if not name.startswith("__"):
+                setattr(merged, name, getattr(module, name))
+    return merged
 
 
 aa = _load()
+
+
+def elevate(deps, cfg, verb):
+    """The elevation, from the module that owns it."""
+    import importlib
+
+    return importlib.import_module('agent_isolation.bootstrap').elevate(deps, cfg, verb)
+
+
+def reexec_command(cfg, verb):
+    import importlib
+
+    return importlib.import_module('agent_isolation.bootstrap').reexec_command(cfg, verb)
+
+
+def resolve_ansible():
+    import importlib
+
+    return importlib.import_module('agent_isolation.bootstrap').resolve_ansible()
+
+
+def module_source(name: str) -> str:
+    """The source of one module, for the tests that pin a shape rather than a value.
+
+    Split out of `cli.py`, so the assertion has to name the module that owns the
+    code: reading `cli.py` for `Ansible`'s cwd would now pass for the wrong reason.
+    """
+    import importlib
+
+    return pathlib.Path(importlib.import_module('agent_isolation.' + name).__file__).read_text(encoding='utf-8')
 
 
 # ---------------------------------------------------------------------------
@@ -255,9 +313,90 @@ def make_context(
         sdk_dir_rel=sdk_dir_rel,
         toolchain_rels=toolchain_rels,
     )
-    ctx = aa.Context(cfg, runner, accounts)
-    ctx.ansible = RecordingAnsible(cfg, runner)
-    return ctx
+    return Host(
+        cfg,
+        runner,
+        accounts,
+        aa.Git(runner, accounts=accounts, agent_user=AGENT),
+        RecordingAnsible(cfg, runner),
+    )
+
+
+class Host:
+    """The host a test built, as the fixture hands it around.
+
+    `Context` used to be this — and it was a Service Locator: every workflow took
+    it and reached for whatever it wanted. Production no longer has one, so each
+    workflow is constructed from the pieces below. This class exists so a test can
+    still name those pieces once; it is TEST-ONLY and holds no lookup method.
+    """
+
+    def __init__(self, cfg, runner, accounts, git, ansible):
+        self.cfg = cfg
+        self.runner = runner
+        self.accounts = accounts
+        self.git = git
+        self.ansible = ansible
+
+    # The predicates the old bag offered, delegated to the functions that own
+    # them. A test asserting on a refusal reads the same way it used to.
+    def agent_home(self):
+        return aa.agent_home(self.cfg, self.accounts)
+
+    def agent_uid(self):
+        return aa.agent_uid(self.cfg, self.accounts)
+
+    def in_group(self, group, member):
+        return aa.in_group(self.accounts, group, member)
+
+    def foreign_members(self):
+        return aa.foreign_members(self.cfg, self.accounts)
+
+    def home_problem(self, home):
+        return aa.home_problem(self.cfg, self.accounts, home)
+
+    def require_own_home(self, home):
+        return aa.require_own_home(self.cfg, self.accounts, home)
+
+    def require_unprivileged_uid(self):
+        return aa.require_unprivileged_uid(self.cfg, self.accounts)
+
+    def require_boundary(self):
+        return aa.require_boundary(self.cfg, self.accounts, self.runner)
+
+
+# The four workflows, built from a Host exactly as bootstrap builds them. Tests
+# name the workflow, not the argument list, so a constructor change is one edit.
+
+
+def build_provisioner(host, store):
+    return aa.Provisioner(host.cfg, host.runner, host.accounts, host.git, host.ansible, store)
+
+
+def build_checker(host):
+    return aa.Checker(host.cfg, host.runner, host.accounts, host.git)
+
+
+def build_rollback(host, store):
+    return aa.Rollback(host.cfg, host.runner, host.accounts, host.ansible, store)
+
+
+def build_launcher(host, environ=None, execvp=None):
+    kwargs = {}
+    if execvp is not None:
+        kwargs['execvp'] = execvp
+    return aa.Launcher(host.cfg, host.accounts, environ or {}, **kwargs)
+
+
+def declared_grants(host):
+    """The declaration `apply` writes, with the host questions resolved as it does."""
+    return aa.calculate_grants(
+        host.cfg,
+        common_dirs={root: host.git.common_dir(root) for root in host.cfg.roots},
+        covered=lambda path, needed, default: aa.mask_covers_grant(
+            host.runner, host.cfg, path, needed, default
+        ),
+    )
 
 
 class Base(unittest.TestCase):
@@ -314,7 +453,7 @@ class AclGrantTest(Base):
 
     def test_the_home_is_granted_traversal_and_never_a_read(self):
         ctx = self.context()
-        grants = [g for g in aa.acl_grants(ctx.cfg, ctx, str(self.agent_home)) if g['path'] == str(self.home)]
+        grants = [g for g in declared_grants(ctx) if g['path'] == str(self.home)]
         self.assertEqual(1, len(grants), 'the home is granted exactly one entry')
         self.assertEqual('--x', grants[0]['permissions'])
         self.assertFalse(grants[0]['recursive'], 'a read-style recursive grant on the home is the whole cost')
@@ -322,7 +461,7 @@ class AclGrantTest(Base):
 
     def test_the_toolchain_and_sdk_carry_a_default_entry_too(self):
         ctx = self.context()
-        grants = aa.acl_grants(ctx.cfg, ctx, str(self.agent_home))
+        grants = declared_grants(ctx)
         for directory in (self.home / 'Android/Sdk', self.home / '.local/share/mise', self.home / '.local/bin'):
             for grant in grants:
                 if grant['path'] != str(directory):
@@ -337,12 +476,12 @@ class AclGrantTest(Base):
 
         shutil.rmtree(self.home / '.local' / 'bin')
         ctx = self.context()
-        grants = aa.acl_grants(ctx.cfg, ctx, str(self.agent_home))
+        grants = declared_grants(ctx)
         self.assertNotIn(str(self.home / '.local/bin'), [g['path'] for g in grants])
 
     def test_the_worktrees_and_their_common_git_dir_are_both_granted(self):
         ctx = self.context(roots=(self.wt,))
-        grants = aa.acl_grants(ctx.cfg, ctx, str(self.agent_home))
+        grants = declared_grants(ctx)
         paths = {g['path'] for g in grants if g['entity'] == SEAM}
         # A writable worktree over a read-only object store is a worktree the agent
         # cannot commit in.
@@ -353,7 +492,7 @@ class AclGrantTest(Base):
         """One task cannot express both: measured, `recursive` + `default` together
         writes the default entry to directories only."""
         ctx = self.context(roots=(self.wt,))
-        grants = [g for g in aa.acl_grants(ctx.cfg, ctx, str(self.agent_home)) if g['path'] == str(self.wt)]
+        grants = [g for g in declared_grants(ctx) if g['path'] == str(self.wt)]
         self.assertEqual([False, True], [g['default'] for g in grants])
         for grant in grants:
             self.assertTrue(grant['recursive'])
@@ -371,12 +510,12 @@ class RefusalTest(Base):
         (inside / '.git').mkdir()
         ctx = self.context(roots=(inside,))
         with self.assertRaises(aa.AgentAccountError) as caught:
-            aa.validate_roots(ctx)
+            aa.validate_roots(ctx.cfg, ctx.git)
         self.assertIn('--allow-in-home', str(caught.exception))
         self.assertIn(str(inside), str(caught.exception))
 
         ctx = self.context(roots=(inside,), allow_in_home=True)
-        _, _, err = self.quiet(aa.validate_roots, ctx)
+        _, _, err = self.quiet(aa.validate_roots, ctx.cfg, ctx.git)
         self.assertIn('warning', err)
         self.assertIn('world-readable', err)
 
@@ -385,19 +524,19 @@ class RefusalTest(Base):
         could not be undone by that snapshot."""
         ctx = self.context(roots=(self.home,), allow_in_home=True)
         with self.assertRaises(aa.AgentAccountError) as caught:
-            aa.validate_roots(ctx)
+            aa.validate_roots(ctx.cfg, ctx.git)
         self.assertIn('traverse-only snapshot cannot undo', str(caught.exception))
 
     def test_a_bare_repository_is_not_a_worktree(self):
         ctx = self.context(roots=(self.wt,), is_worktree=False)
         with self.assertRaises(aa.AgentAccountError) as caught:
-            aa.validate_roots(ctx)
+            aa.validate_roots(ctx.cfg, ctx.git)
         self.assertIn('is not a git worktree', str(caught.exception))
 
     def test_a_missing_root_is_refused_before_anything_is_written(self):
         ctx = self.context(roots=(self.tmp / 'nope',))
         with self.assertRaises(aa.AgentAccountError) as caught:
-            aa.validate_roots(ctx)
+            aa.validate_roots(ctx.cfg, ctx.git)
         self.assertIn('not a directory', str(caught.exception))
 
     def test_an_account_that_is_root_is_refused(self):
@@ -429,7 +568,7 @@ class RefusalTest(Base):
     def test_a_foreign_member_of_the_group_stops_apply(self):
         ctx = self.context(seam_members=(DEV, AGENT, 'mallory'))
         store = aa.StateStore(self.tmp / 'state', dry_run=True)
-        provisioner = aa.Provisioner(ctx, store)
+        provisioner = build_provisioner(ctx, store)
         with self.assertRaises(aa.AgentAccountError) as caught:
             provisioner._record_memberships(
                 ctx.accounts.passwd(AGENT), []
@@ -465,7 +604,7 @@ class RefusalTest(Base):
         (nested / '.git').mkdir()
         ctx = self.context(roots=(self.wt,))
         with self.assertRaises(aa.AgentAccountError) as caught:
-            aa.validate_roots(ctx)
+            aa.validate_roots(ctx.cfg, ctx.git)
         self.assertIn('nested git metadata', str(caught.exception))
 
     def test_nested_git_file_is_rejected(self):
@@ -474,7 +613,7 @@ class RefusalTest(Base):
         (nested / '.git').write_text('gitdir: ../.git/modules/submodule\n', encoding='utf-8')
         ctx = self.context(roots=(self.wt,))
         with self.assertRaises(aa.AgentAccountError) as caught:
-            aa.validate_roots(ctx)
+            aa.validate_roots(ctx.cfg, ctx.git)
         self.assertIn('nested git metadata', str(caught.exception))
 
     def test_linked_worktree_git_pointer_refuses_agent_owned_pointer(self):
@@ -573,7 +712,7 @@ class LinkedWorktreeCheckTest(Base):
         pointer = root / '.git'
         owner = pointer.stat().st_uid
         ctx.accounts.users[AGENT] = aa.PasswdEntry(AGENT, owner, 2001, str(self.agent_home), '/bin/bash')
-        checker = aa.Checker(ctx)
+        checker = build_checker(ctx)
         checker.report = aa.Report()
         _, out, _ = self.quiet(checker._acls)
         self.assertIn('FAIL', out)
@@ -584,7 +723,7 @@ class LinkedWorktreeCheckTest(Base):
         ctx = self._context(root)
         pointer = root / '.git'
         pointer.chmod(0o664)
-        checker = aa.Checker(ctx)
+        checker = build_checker(ctx)
         checker.report = aa.Report()
         _, out, _ = self.quiet(checker._acls)
         self.assertIn('FAIL', out)
@@ -600,7 +739,7 @@ class LinkedWorktreeCheckTest(Base):
             (('getfacl', '--absolute-names', str(pointer)), aa.Result(
                 0, f'# file: {pointer}\n# owner: devel\ngroup::rwx\ngroup:agent-dev:rwx\nother::---\n')),
         )
-        checker = aa.Checker(ctx)
+        checker = build_checker(ctx)
         checker.report = aa.Report()
         _, out, _ = self.quiet(checker._acls)
         self.assertIn('FAIL', out)
@@ -614,7 +753,7 @@ class LinkedWorktreeCheckTest(Base):
             (('getfacl', '--absolute-names', str(pointer)), aa.Result(
                 0, f'# file: {pointer}\n# owner: devel\ngroup::r--\nmask::r--\nother::r--\n')),
         )
-        checker = aa.Checker(ctx)
+        checker = build_checker(ctx)
         checker.report = aa.Report()
         _, out, _ = self.quiet(checker._acls)
         self.assertIn('no write grant', out)
@@ -631,10 +770,10 @@ class LinkedWorktreeCheckTest(Base):
 
         ctx = self._context(root)
         with self.assertRaises(aa.AgentAccountError):
-            aa.validate_roots(ctx)
+            aa.validate_roots(ctx.cfg, ctx.git)
 
         ctx = self._context(root)
-        checker = aa.Checker(ctx)
+        checker = build_checker(ctx)
         checker.report = aa.Report()
         _, out, _ = self.quiet(checker._acls)
         self.assertIn('FAIL', out, 'check certified a redirected git store')
@@ -673,7 +812,7 @@ class JournalTest(Base):
     def test_a_new_account_is_recorded_as_created_before_the_playbook_runs(self):
         ctx = self.context(agent_exists=False, seam_exists=False)
         store = aa.StateStore(self.tmp / 'state')
-        provisioner = aa.Provisioner(ctx, store)
+        provisioner = build_provisioner(ctx, store)
         self.quiet(provisioner.apply)
 
         saved = aa.State.from_json(store.path.read_text())
@@ -686,7 +825,7 @@ class JournalTest(Base):
     def test_an_existing_account_is_adopted_not_owned(self):
         ctx = self.context()
         store = aa.StateStore(self.tmp / 'state')
-        provisioner = aa.Provisioner(ctx, store)
+        provisioner = build_provisioner(ctx, store)
         self.quiet(provisioner.apply)
 
         saved = aa.State.from_json(store.path.read_text())
@@ -695,13 +834,13 @@ class JournalTest(Base):
     def test_a_preexisting_group_is_adopted_and_an_absent_one_is_created(self):
         ctx = self.context(seam_exists=False)
         store = aa.StateStore(self.tmp / 'state')
-        self.quiet(aa.Provisioner(ctx, store).apply)
+        self.quiet(build_provisioner(ctx, store).apply)
         saved = aa.State.from_json(store.path.read_text())
         self.assertEqual('created', saved.owned['group'])
 
         ctx = self.context(seam_exists=True)
         store = aa.StateStore(self.tmp / 'other-state')
-        self.quiet(aa.Provisioner(ctx, store).apply)
+        self.quiet(build_provisioner(ctx, store).apply)
         saved = aa.State.from_json(store.path.read_text())
         self.assertEqual('adopted', saved.owned['group'])
 
@@ -722,7 +861,7 @@ class JournalTest(Base):
     def test_a_membership_that_existed_before_is_recorded(self):
         ctx = self.context()
         store = aa.StateStore(self.tmp / 'state')
-        self.quiet(aa.Provisioner(ctx, store).apply)
+        self.quiet(build_provisioner(ctx, store).apply)
         saved = aa.State.from_json(store.path.read_text())
         self.assertTrue(saved.was_member(DEV, SEAM), 'devel was already a member')
         self.assertFalse(saved.was_member(AGENT, SEAM) and False)
@@ -732,7 +871,7 @@ class JournalTest(Base):
         # The agent's PRIMARY gid is docker's gid: invisible in the member list.
         ctx.accounts.users[AGENT] = aa.PasswdEntry(AGENT, 2001, 969, str(self.agent_home), '/bin/bash')
         store = aa.StateStore(self.tmp / 'state')
-        provisioner = aa.Provisioner(ctx, store)
+        provisioner = build_provisioner(ctx, store)
         removed = provisioner._record_account(ctx.accounts.passwd(AGENT))
         primary = [r for r in removed if r.primary]
         self.assertEqual(['docker'], [r.group for r in primary])
@@ -741,7 +880,7 @@ class JournalTest(Base):
         ctx = self.context()
         ctx.runner.responses = ((('passwd', '--status'), aa.Result(0, 'agent P 01/01/2026\n', '')),)
         store = aa.StateStore(self.tmp / 'state')
-        provisioner = aa.Provisioner(ctx, store)
+        provisioner = build_provisioner(ctx, store)
         self.quiet(provisioner.apply)
         saved = aa.State.from_json(store.path.read_text())
         self.assertEqual('P', saved.passwd)
@@ -762,7 +901,7 @@ class PasswordStateTest(Base):
 
     def _updates(self, ctx):
         store = aa.StateStore(self.tmp / 'state')
-        provisioner = aa.Provisioner(ctx, store)
+        provisioner = build_provisioner(ctx, store)
         return provisioner._record_memberships(ctx.accounts.passwd(AGENT), [])
 
     def _locked(self, ctx) -> bool:
@@ -809,7 +948,7 @@ class PasswordStateTest(Base):
                     (('passwd', '--status'), aa.Result(0, f'agent {code} 01/01/2026\n', '')),
                 )
                 store = aa.StateStore(self.tmp / f'state-{index}')
-                self.quiet(aa.Provisioner(ctx, store).apply)
+                self.quiet(build_provisioner(ctx, store).apply)
                 saved = aa.State.from_json(store.path.read_text())
                 self.assertEqual(code, saved.passwd)
 
@@ -818,7 +957,7 @@ class PasswordStateTest(Base):
         ctx.runner.responses = ((('passwd', '--status'), aa.Result(1, '', 'passwd: permission denied')),)
         store = aa.StateStore(self.tmp / 'state')
         with self.assertRaises(aa.AgentAccountError):
-            self.quiet(aa.Provisioner(ctx, store).apply)
+            self.quiet(build_provisioner(ctx, store).apply)
         self.assertEqual([], ctx.ansible.calls, 'the playbook ran before the state was known')
         self.assertFalse((self.tmp / 'sudoers').exists())
 
@@ -836,7 +975,7 @@ class PasswordRollbackTest(Base):
         ctx.runner.responses = ((('passwd', '--status'), aa.Result(0, f'agent {current} 01/01/2026\n', '')),)
         store = aa.StateStore(self.tmp / 'state')
         store.save(aa.State(owned={'user': 'adopted', 'group': 'adopted'}, passwd=baseline))
-        rollback = aa.Rollback(ctx, store)
+        rollback = build_rollback(ctx, store)
         _, out, err = self.quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
         return ctx.ansible.variables['agent_user_updates'], out + err
 
@@ -889,7 +1028,7 @@ class MembershipTest(Base):
 
     def _updates(self, ctx):
         store = aa.StateStore(self.tmp / 'state')
-        provisioner = aa.Provisioner(ctx, store)
+        provisioner = build_provisioner(ctx, store)
         return provisioner._record_memberships(ctx.accounts.passwd(AGENT), [])
 
     def test_the_developer_is_appended_never_replaced(self):
@@ -927,7 +1066,7 @@ class PlaybookVariablesTest(Base):
     def test_apply_declares_the_private_directories_and_no_privileged_group(self):
         ctx = self.context()
         store = aa.StateStore(self.tmp / 'state')
-        self.quiet(aa.Provisioner(ctx, store).apply)
+        self.quiet(build_provisioner(ctx, store).apply)
 
         variables = ctx.ansible.variables
         self.assertEqual('present', variables['agent_account_state'])
@@ -942,7 +1081,7 @@ class PlaybookVariablesTest(Base):
     def test_a_dry_run_asks_the_playbook_for_check_mode(self):
         ctx = self.context(dry_run=True)
         store = aa.StateStore(self.tmp / 'state', dry_run=True)
-        self.quiet(aa.Provisioner(ctx, store).apply)
+        self.quiet(build_provisioner(ctx, store).apply)
         self.assertTrue(ctx.ansible.calls[-1]['check'], '--dry-run is --check --diff')
         # Reads are how the plan is computed; only WRITES are forbidden.
         writes = [
@@ -955,7 +1094,7 @@ class PlaybookVariablesTest(Base):
     def test_a_dry_run_writes_no_state_and_no_snapshot(self):
         ctx = self.context(dry_run=True)
         store = aa.StateStore(self.tmp / 'state', dry_run=True)
-        _, out, _ = self.quiet(aa.Provisioner(ctx, store).apply)
+        _, out, _ = self.quiet(build_provisioner(ctx, store).apply)
         self.assertFalse(store.path.exists())
         self.assertIn('would snapshot', out)
         self.assertIn('plan only', out)
@@ -963,7 +1102,7 @@ class PlaybookVariablesTest(Base):
     def test_apply_runs_identity_phase_before_acl_grants(self):
         ctx = self.context()
         store = aa.StateStore(self.tmp / 'state')
-        self.quiet(aa.Provisioner(ctx, store).apply)
+        self.quiet(build_provisioner(ctx, store).apply)
         self.assertEqual(2, len(ctx.ansible.calls))
         self.assertEqual([], ctx.ansible.calls[0]['variables']['agent_acl_grants'])
         self.assertTrue(ctx.ansible.calls[1]['variables']['agent_acl_grants'])
@@ -1088,7 +1227,7 @@ class AdoptedHomeTest(Base):
             (('sudo', '--non-interactive', '--user=agent'), aa.Result(1, '', '')),
         )
         store = aa.StateStore(self.tmp / 'state')
-        self.quiet(aa.Provisioner(ctx, store).apply)
+        self.quiet(build_provisioner(ctx, store).apply)
         self.assertTrue(ctx.ansible.calls, 'the playbook ran for a fresh account')
 
     def test_an_adopted_home_in_a_system_path_refuses_before_any_write(self):
@@ -1096,7 +1235,7 @@ class AdoptedHomeTest(Base):
         ctx = self.context(agent_home='/var/lib/agent-account')
         store = aa.StateStore(self.tmp / 'state')
         with self.assertRaises(aa.AgentAccountError) as caught:
-            self.quiet(aa.Provisioner(ctx, store).apply)
+            self.quiet(build_provisioner(ctx, store).apply)
         self.assertIn('system path', str(caught.exception))
         self.assertEqual([], ctx.ansible.calls)
         self.assertFalse((self.tmp / 'sudoers').exists())
@@ -1191,7 +1330,7 @@ class SudoPreflightTest(Base):
             with self.subTest(label):
                 ctx = self.context()
                 ctx.runner.responses = ((('sudo', '--non-interactive', '--list'), self._listing(rules)),)
-                provisioner = aa.Provisioner(ctx, aa.StateStore(self.tmp / 'state'))
+                provisioner = build_provisioner(ctx, aa.StateStore(self.tmp / 'state'))
                 with self.assertRaises(aa.AgentAccountError) as caught:
                     provisioner.audit_sudo(preflight=True)
                 self.assertIn('sudo rule', str(caught.exception))
@@ -1202,7 +1341,7 @@ class SudoPreflightTest(Base):
         ctx.runner.responses = (
             (('sudo', '--non-interactive', '--list'), self._listing('    (ALL) ALL')),
         )
-        provisioner = aa.Provisioner(ctx, aa.StateStore(self.tmp / 'state'))
+        provisioner = build_provisioner(ctx, aa.StateStore(self.tmp / 'state'))
         with self.assertRaises(aa.AgentAccountError):
             provisioner.audit_sudo(preflight=True)
 
@@ -1218,7 +1357,7 @@ class SudoPreflightTest(Base):
             return aa.Result(1, '', '')
 
         ctx.runner._exec = exec_
-        provisioner = aa.Provisioner(ctx, aa.StateStore(self.tmp / 'state'))
+        provisioner = build_provisioner(ctx, aa.StateStore(self.tmp / 'state'))
         with self.assertRaises(aa.AgentAccountError) as caught:
             provisioner.audit_sudo(preflight=True)
         self.assertIn('CAN run sudo', str(caught.exception))
@@ -1230,7 +1369,7 @@ class SudoPreflightTest(Base):
             (('sudo', '--non-interactive', '--list'), aa.Result(1, '', 'sudo: a password is required')),
             (('sudo', '--non-interactive', '--user=agent'), aa.Result(1, '', '')),
         )
-        provisioner = aa.Provisioner(ctx, aa.StateStore(self.tmp / 'state'))
+        provisioner = build_provisioner(ctx, aa.StateStore(self.tmp / 'state'))
         with self.assertRaises(aa.AgentAccountError) as caught:
             provisioner.audit_sudo(preflight=True)
         self.assertIn('cannot be verified', str(caught.exception))
@@ -1243,7 +1382,7 @@ class SudoPreflightTest(Base):
             (('sudo', '--non-interactive', '--list'), aa.Result(1, '', 'sudo: a password is required')),
             (('sudo', '--non-interactive', '--user=agent'), aa.Result(1, '', '')),
         )
-        provisioner = aa.Provisioner(ctx, aa.StateStore(self.tmp / 'state'))
+        provisioner = build_provisioner(ctx, aa.StateStore(self.tmp / 'state'))
         _, _, err = self.quiet(provisioner.audit_sudo)
         self.assertIn('unverified', err)
 
@@ -1259,14 +1398,14 @@ class SudoPreflightTest(Base):
             (('sudo', '--non-interactive', '--list'), aa.Result(1, '', 'sudo: unknown user agent')),
             (('sudo', '--non-interactive', '--user=agent'), aa.Result(1, '', '')),
         )
-        provisioner = aa.Provisioner(ctx, aa.StateStore(self.tmp / 'state'))
+        provisioner = build_provisioner(ctx, aa.StateStore(self.tmp / 'state'))
         provisioner.audit_sudo(preflight=True, account_expected=True)
 
     def test_a_missing_account_without_account_expected_is_not_audited(self):
         """A fresh host has no account yet; there is nothing to ask about, and asking
         would refuse every first install."""
         ctx = self.context(agent_exists=False)
-        provisioner = aa.Provisioner(ctx, aa.StateStore(self.tmp / 'state'))
+        provisioner = build_provisioner(ctx, aa.StateStore(self.tmp / 'state'))
         provisioner.audit_sudo(preflight=True)
         asked = [argv for argv in ctx.runner.executed if argv and argv[0] == 'sudo']
         self.assertEqual([], asked, 'a fresh host was probed for sudo')
@@ -1281,7 +1420,7 @@ class SudoPreflightTest(Base):
             (('sudo', '--non-interactive', '--list'), aa.Result(0, 'User agent is not allowed to run sudo\n', '')),
         )
         store = aa.StateStore(self.tmp / 'state')
-        self.quiet(aa.Provisioner(ctx, store).apply)
+        self.quiet(build_provisioner(ctx, store).apply)
         self.assertEqual(2, len(ctx.ansible.calls))
         self.assertEqual([], ctx.ansible.calls[0]['variables']['agent_acl_grants'],
                          'phase 1 must grant nothing')
@@ -1295,7 +1434,7 @@ class SudoPreflightTest(Base):
         )
         store = aa.StateStore(self.tmp / 'state')
         with self.assertRaises(aa.AgentAccountError):
-            self.quiet(aa.Provisioner(ctx, store).apply)
+            self.quiet(build_provisioner(ctx, store).apply)
         self.assertEqual([], ctx.ansible.calls, 'no playbook ran, so no grant was written')
         writes = [
             argv for argv in ctx.runner.executed
@@ -1312,7 +1451,7 @@ class SudoPreflightTest(Base):
         )
         store = aa.StateStore(self.tmp / 'state')
         with self.assertRaises(aa.AgentAccountError):
-            self.quiet(aa.Provisioner(ctx, store).apply)
+            self.quiet(build_provisioner(ctx, store).apply)
         self.assertFalse((self.tmp / 'sudoers').exists(), 'the sudoers rule was written before the audit')
 
 
@@ -1344,7 +1483,7 @@ class GetfaclFailureTest(Base):
                 ctx = self._mask_ctx()
                 ctx.runner.responses = ((('getfacl',), result),)
                 with self.assertRaises(aa.AgentAccountError) as caught:
-                    aa.acl_grants(ctx.cfg, ctx, str(self.agent_home))
+                    declared_grants(ctx)
                 self.assertIn('refusing to compute mask changes', str(caught.exception))
 
     def test_the_snapshot_refuses_every_failure(self):
@@ -1356,7 +1495,7 @@ class GetfaclFailureTest(Base):
                 ctx.runner.responses = ((('getfacl',), result),)
                 store = aa.StateStore(self.tmp / 'state')
                 with self.assertRaises(aa.AgentAccountError) as caught:
-                    self.quiet(aa.Provisioner(ctx, store).apply)
+                    self.quiet(build_provisioner(ctx, store).apply)
                 self.assertIn('could not snapshot', str(caught.exception))
 
     def test_check_reports_every_failure_as_a_failure(self):
@@ -1365,7 +1504,7 @@ class GetfaclFailureTest(Base):
             with self.subTest(label):
                 ctx = self.context(roots=(self.wt,))
                 ctx.runner.responses = ((('getfacl',), result),)
-                checker = aa.Checker(ctx)
+                checker = build_checker(ctx)
                 checker.report = aa.Report()
                 _, out, _ = self.quiet(checker._acls)
                 self.assertIn('FAIL', out)
@@ -1379,7 +1518,7 @@ class GetfaclFailureTest(Base):
             (('getfacl', '--absolute-names', str(self.wt)),
              aa.Result(0, f'# file: {self.wt}\nuser::rwx\ngroup::r-x\nother::---\n')),
         )
-        checker = aa.Checker(ctx)
+        checker = build_checker(ctx)
         checker.report = aa.Report()
         _, out, _ = self.quiet(checker._acls)
         self.assertNotIn('cannot read ACLs', out)
@@ -1394,7 +1533,7 @@ class GetfaclFailureTest(Base):
                           f'\n# file: {self.wt}/sub\nuser::rwx\ngroup::r-x\nother::---\n')),
         )
         store = aa.StateStore(self.tmp / 'state')
-        self.quiet(aa.Provisioner(ctx, store).apply)
+        self.quiet(build_provisioner(ctx, store).apply)
         self.assertTrue(store.path.exists(), 'the apply recorded its snapshot')
 
 
@@ -1412,7 +1551,7 @@ class SudoersTest(Base):
         link = self.tmp / 'sudoers-link'
         link.symlink_to(target)
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': link})
-        provisioner = aa.Provisioner(ctx, aa.StateStore(self.tmp / 'state'))
+        provisioner = build_provisioner(ctx, aa.StateStore(self.tmp / 'state'))
         with self.assertRaises(aa.AgentAccountError) as caught:
             provisioner._install_sudoers()
         self.assertIn('symlink', str(caught.exception))
@@ -1423,7 +1562,7 @@ class SudoersTest(Base):
         link = self.tmp / 'sudoers-dangling'
         link.symlink_to(self.tmp / 'missing')
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': link})
-        provisioner = aa.Provisioner(ctx, aa.StateStore(self.tmp / 'state'))
+        provisioner = build_provisioner(ctx, aa.StateStore(self.tmp / 'state'))
         with self.assertRaises(aa.AgentAccountError) as caught:
             provisioner._install_sudoers()
         self.assertIn('symlink', str(caught.exception))
@@ -1434,13 +1573,13 @@ class SudoersTest(Base):
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': path})
         ctx.ansible.cfg = ctx.cfg
         store = aa.StateStore(self.tmp / 'state')
-        return ctx, aa.Provisioner(ctx, store)
+        return ctx, build_provisioner(ctx, store)
 
     def test_a_file_this_script_did_not_write_is_refused(self):
         ctx = self.context()
         path = self._sudoers('devel ALL=(ALL) NOPASSWD: ALL\n')
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': path})
-        provisioner = aa.Provisioner(ctx, aa.StateStore(self.tmp / 'state'))
+        provisioner = build_provisioner(ctx, aa.StateStore(self.tmp / 'state'))
         with self.assertRaises(aa.AgentAccountError) as caught:
             provisioner._install_sudoers()
         self.assertIn('this script did not write', str(caught.exception))
@@ -1453,7 +1592,7 @@ class SudoersTest(Base):
         link = self.tmp / 'sudoers-link'
         link.symlink_to(target)
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': link})
-        provisioner = aa.Provisioner(ctx, aa.StateStore(self.tmp / 'state'))
+        provisioner = build_provisioner(ctx, aa.StateStore(self.tmp / 'state'))
         with self.assertRaises(aa.AgentAccountError) as caught:
             provisioner._install_sudoers()
         self.assertIn('symlink', str(caught.exception))
@@ -1466,7 +1605,7 @@ class SudoersTest(Base):
         path = self._sudoers(rule + '\n')
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': path})
         store = aa.StateStore(self.tmp / 'state')
-        provisioner = aa.Provisioner(ctx, store)
+        provisioner = build_provisioner(ctx, store)
         path.chmod(0o440)
         try:
             provisioner._install_sudoers()
@@ -1480,7 +1619,7 @@ class SudoersTest(Base):
         path = self.tmp / 'sudoers-new'
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': path})
         store = aa.StateStore(self.tmp / 'state')
-        provisioner = aa.Provisioner(ctx, store)
+        provisioner = build_provisioner(ctx, store)
         provisioner._install_sudoers()
         saved = aa.State.from_json(store.path.read_text())
         self.assertEqual('created', saved.owned['sudoers'])
@@ -1491,7 +1630,7 @@ class SudoersTest(Base):
         path = self.tmp / 'sudoers-bad'
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': path})
         ctx.runner.responses = ((('visudo',), aa.Result(1, '', 'syntax error')),)
-        provisioner = aa.Provisioner(ctx, aa.StateStore(self.tmp / 'state'))
+        provisioner = build_provisioner(ctx, aa.StateStore(self.tmp / 'state'))
         with self.assertRaises(aa.AgentAccountError) as caught:
             provisioner._install_sudoers()
         self.assertIn('does not parse', str(caught.exception))
@@ -1505,7 +1644,7 @@ class SudoersTest(Base):
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': path})
         squatter = self.tmp / 'sudoers.tmp'
         squatter.write_text('someone else\n', encoding='utf-8')
-        provisioner = aa.Provisioner(ctx, aa.StateStore(self.tmp / 'state'))
+        provisioner = build_provisioner(ctx, aa.StateStore(self.tmp / 'state'))
         provisioner._install_sudoers()
         self.assertTrue(squatter.exists(), 'the script must not delete a file it did not create')
         self.assertEqual('someone else\n', squatter.read_text(encoding='utf-8'))
@@ -1516,7 +1655,7 @@ class SudoersTest(Base):
         path = self.tmp / 'sudoers'
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': path})
         before = set(self.tmp.glob('sudoers.*.tmp'))
-        provisioner = aa.Provisioner(ctx, aa.StateStore(self.tmp / 'state'))
+        provisioner = build_provisioner(ctx, aa.StateStore(self.tmp / 'state'))
         provisioner._install_sudoers()
         after = set(self.tmp.glob('sudoers.*.tmp'))
         self.assertEqual(before, after, 'the temporary file is renamed into place, not left behind')
@@ -1527,7 +1666,7 @@ class SudoersTest(Base):
         path.write_text(ctx.cfg.sudoers_rule + '\n', encoding='utf-8')
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': path})
         ctx.runner.responses = ((('visudo',), aa.Result(1, '', 'syntax error')),)
-        provisioner = aa.Provisioner(ctx, aa.StateStore(self.tmp / 'state'))
+        provisioner = build_provisioner(ctx, aa.StateStore(self.tmp / 'state'))
         with self.assertRaises(aa.AgentAccountError):
             provisioner._install_sudoers()
         self.assertEqual(ctx.cfg.sudoers_rule, path.read_text(encoding='utf-8').strip(),
@@ -1553,7 +1692,7 @@ class SnapshotTest(Base):
         ctx = self.context(roots=(self.wt,))
         ctx.runner.responses = ((('getfacl',), aa.Result(0, '# file: /x\nuser::rwx\n', '')),)
         store = aa.StateStore(self.tmp / 'state')
-        provisioner = aa.Provisioner(ctx, store)
+        provisioner = build_provisioner(ctx, store)
         self.quiet(provisioner.apply)
 
         saved = aa.State.from_json(store.path.read_text())
@@ -1571,12 +1710,12 @@ class SnapshotTest(Base):
         ctx = self.context(roots=(self.wt,))
         ctx.runner.responses = ((('getfacl',), aa.Result(0, '# file: /x\nuser::rwx\n', '')),)
         store = aa.StateStore(self.tmp / 'state')
-        self.quiet(aa.Provisioner(ctx, store).apply)
+        self.quiet(build_provisioner(ctx, store).apply)
         first = aa.State.from_json(store.path.read_text()).targets[str(self.wt)].dump
 
         ctx2 = self.context(roots=(self.wt,))
         ctx2.runner.responses = ((('getfacl',), aa.Result(0, '# file: /x\nuser::rwx:changed\n', '')),)
-        self.quiet(aa.Provisioner(ctx2, store).apply)
+        self.quiet(build_provisioner(ctx2, store).apply)
         self.assertEqual(first, aa.State.from_json(store.path.read_text()).targets[str(self.wt)].dump)
 
     def test_a_node_record_is_upgraded_to_a_tree(self):
@@ -1584,7 +1723,7 @@ class SnapshotTest(Base):
         ctx = self.context()
         ctx.runner.responses = ((('getfacl',), aa.Result(0, '# file: /x\nuser::rwx\n', '')),)
         store = aa.StateStore(self.tmp / 'state')
-        provisioner = aa.Provisioner(ctx, store)
+        provisioner = build_provisioner(ctx, store)
         provisioner._snapshot(self.wt, 'node')
         _, _, err = self.quiet(provisioner._snapshot, self.wt, 'tree')
         self.assertIn('upgraded to tree', err)
@@ -1595,7 +1734,7 @@ class SnapshotTest(Base):
         ctx.runner.responses = ((('getfacl',), aa.Result(1, '', 'not permitted')),)
         store = aa.StateStore(self.tmp / 'state')
         with self.assertRaises(aa.AgentAccountError) as caught:
-            self.quiet(aa.Provisioner(ctx, store).apply)
+            self.quiet(build_provisioner(ctx, store).apply)
         self.assertIn('could not snapshot', str(caught.exception))
 
     def test_a_partial_or_unexpected_getfacl_output_stops_the_run(self):
@@ -1603,7 +1742,7 @@ class SnapshotTest(Base):
         ctx.runner.responses = ((('getfacl',), aa.Result(0, 'garbage\n', '')),)
         store = aa.StateStore(self.tmp / 'state')
         with self.assertRaises(aa.AgentAccountError) as caught:
-            self.quiet(aa.Provisioner(ctx, store).apply)
+            self.quiet(build_provisioner(ctx, store).apply)
         self.assertIn('could not snapshot', str(caught.exception))
 
 
@@ -1628,7 +1767,7 @@ class AclParsingTest(unittest.TestCase):
         ctx = make_context(dev_home=home, agent_home=str(tmp / 'agent'), sdk_dir_rel='Android/Sdk', toolchain_rels=(), roots=())
         ctx.runner.responses = ((('getfacl',), aa.Result(1, '', 'permission denied')),)
         with self.assertRaises(aa.AgentAccountError) as caught:
-            aa.acl_grants(ctx.cfg, ctx, str(tmp / 'agent'))
+            declared_grants(ctx)
         self.assertIn('cannot read ACLs', str(caught.exception))
 
     def test_acl_grants_fail_closed_on_unexpected_output(self):
@@ -1639,7 +1778,7 @@ class AclParsingTest(unittest.TestCase):
         ctx = make_context(dev_home=home, agent_home=str(tmp / 'agent'), sdk_dir_rel='Android/Sdk', toolchain_rels=(), roots=())
         ctx.runner.responses = ((('getfacl',), aa.Result(0, 'garbage', '')),)
         with self.assertRaises(aa.AgentAccountError) as caught:
-            aa.acl_grants(ctx.cfg, ctx, str(tmp / 'agent'))
+            declared_grants(ctx)
         self.assertIn('unexpected output', str(caught.exception))
 
     def test_an_effective_qualifier_is_read(self):
@@ -1756,7 +1895,7 @@ class StateStoreTest(unittest.TestCase):
 
 class CheckTest(Base):
     def _checker(self, ctx):
-        return aa.Checker(ctx)
+        return build_checker(ctx)
 
     def test_an_unprovisioned_host_fails(self):
         ctx = self.context(agent_exists=False)
@@ -2002,7 +2141,7 @@ class CheckTest(Base):
         """
         def as_agent(*argv):
             if tuple(argv) == ('id', '-u'):
-                return aa.Result(0, f'{checker.ctx.agent_uid()}\n', '')
+                return aa.Result(0, f'{aa.agent_uid(checker.cfg, checker.accounts)}\n', '')
             return aa.Result(1, '', '')
         checker._as_agent = as_agent
         checker.agent_can = lambda path, bits: True
@@ -2184,7 +2323,7 @@ class ElevateTest(Base):
         ctx = self.context()
         deps = self._deps(FileNotFoundError(errno.ENOENT, 'No such file or directory', 'sudo'))
         with self.assertRaises(aa.AgentAccountError) as caught:
-            aa.elevate(deps, ctx.cfg, 'apply')
+            elevate(deps, ctx.cfg, 'apply')
         self.assertIn('cannot elevate to root', str(caught.exception))
         self.assertIn('sudo', str(caught.exception))
 
@@ -2194,7 +2333,7 @@ class ElevateTest(Base):
         ctx = self.context()
         deps = self._deps(OSError(errno.EPERM, 'Operation not permitted'))
         with self.assertRaises(aa.AgentAccountError) as caught:
-            aa.elevate(deps, ctx.cfg, 'apply')
+            elevate(deps, ctx.cfg, 'apply')
         self.assertIn('cannot elevate to root', str(caught.exception))
 
     def test_root_and_a_dry_run_do_not_elevate(self):
@@ -2203,12 +2342,12 @@ class ElevateTest(Base):
         deps = aa.Deps()
         deps.geteuid = lambda: 0
         deps.execvp = lambda name, argv: calls.append(argv)
-        aa.elevate(deps, ctx.cfg, 'apply')
+        elevate(deps, ctx.cfg, 'apply')
         self.assertEqual([], calls, 'already root: nothing to elevate')
 
         dry = self.context(dry_run=True)
         deps.geteuid = lambda: 1000
-        aa.elevate(deps, dry.cfg, 'apply')
+        elevate(deps, dry.cfg, 'apply')
         self.assertEqual([], calls, 'a plan needs no root')
 
     def test_the_elevated_command_carries_no_caller_import_path(self):
@@ -2216,7 +2355,7 @@ class ElevateTest(Base):
         root imports. The installed venv carries its own dependencies, so the hole
         is closed rather than moved."""
         ctx = self.context()
-        command = aa.reexec_command(ctx.cfg, 'apply')
+        command = reexec_command(ctx.cfg, 'apply')
         self.assertNotIn('--site-packages', command)
         self.assertFalse(hasattr(ctx.cfg, 'site_packages'), 'the setting is gone, not just unused')
 
@@ -2227,10 +2366,13 @@ class ElevateTest(Base):
         tampering with a source tree after install cannot change what runs as root.
         """
         ctx = self.context()
-        command = aa.reexec_command(ctx.cfg, 'apply')
+        command = reexec_command(ctx.cfg, 'apply')
         self.assertIn('-m', command)
         self.assertIn('agent_isolation', command, 'the package, not a path into a checkout')
-        self.assertNotIn(str(aa.__file__), command, 'this file is not named by path')
+        self.assertFalse(
+            [arg for arg in command if arg.endswith('.py')],
+            'no module is named by file path, only by `-m`',
+        )
 
     def test_a_decoy_package_in_the_working_directory_cannot_be_imported(self):
         """The real attack: run the privileged command from a hostile directory.
@@ -2248,7 +2390,7 @@ class ElevateTest(Base):
         import tempfile
 
         ctx = self.context()
-        command = aa.reexec_command(ctx.cfg, 'apply')
+        command = reexec_command(ctx.cfg, 'apply')
         self.assertIn('-I', command, 'isolated mode keeps the cwd off sys.path')
         self.assertNotIn('-E', command, '-E alone is the hole this test is about')
 
@@ -2282,7 +2424,7 @@ class ElevateTest(Base):
         import subprocess as sp
 
         ctx = self.context()
-        command = aa.reexec_command(ctx.cfg, 'apply')
+        command = reexec_command(ctx.cfg, 'apply')
         interpreter = command[command.index('--') + 1]
         probe = sp.run([interpreter, '-I', '-c', 'import agent_isolation'], capture_output=True, text=True, check=False)
         if probe.returncode != 0:
@@ -2297,7 +2439,7 @@ class ElevateTest(Base):
         that was a root execution primitive (a collection directory is Python code),
         so the privileged half now resolves both from its own installation."""
         ctx = self.context()
-        command = aa.reexec_command(ctx.cfg, 'apply')
+        command = reexec_command(ctx.cfg, 'apply')
         self.assertNotIn('--ansible-playbook', command)
         self.assertNotIn('--ansible-collections', command)
         # `-I`, which IMPLIES `-E`: PYTHON* variables are ignored either way, but
@@ -2332,7 +2474,7 @@ class ToolchainDefaultTest(Base):
     def test_a_missing_toolchain_default_entry_fails_the_check(self):
         ctx = self.context()
         ctx.runner.responses = ((('getfacl',), aa.Result(0, self._acl(default=False))),)
-        checker = aa.Checker(ctx)
+        checker = build_checker(ctx)
         checker.report = aa.Report()
         _, out, _ = self.quiet(checker._acls)
         self.assertIn("no 'default:user:agent:r-x'", out)
@@ -2353,7 +2495,7 @@ class ToolchainDefaultTest(Base):
                 return aa.Result(0, found['text'], '')
 
             ctx.runner._exec = getfacl
-            checker = aa.Checker(ctx)
+            checker = build_checker(ctx)
             checker.report = aa.Report()
             _, out, _ = self.quiet(checker._acls)
             self.assertIn('FAIL', out, missing)
@@ -2362,7 +2504,7 @@ class ToolchainDefaultTest(Base):
     def test_both_entries_present_passes(self):
         ctx = self.context()
         ctx.runner.responses = ((('getfacl',), aa.Result(0, self._acl(default=True))),)
-        checker = aa.Checker(ctx)
+        checker = build_checker(ctx)
         checker.report = aa.Report()
         _, out, _ = self.quiet(checker._acls)
         self.assertIn("PASS", out)
@@ -2374,7 +2516,7 @@ class ToolchainDefaultTest(Base):
         They were two branches once, and the toolchain checking only its access
         entry was the bug. `read_dirs` is the single answer both verbs use.
         """
-        source = pathlib.Path(aa.__file__).read_text(encoding='utf-8')
+        source = module_source('check')
         loops = [l for l in source.splitlines() if 'for directory in cfg.read_dirs' in l]
         self.assertTrue(loops, 'one loop over the read-only directories')
         self.assertNotIn('check_grant(cfg.sdk_dir', source, 'the SDK is not a special case any more')
@@ -2414,7 +2556,7 @@ class RunPathTest(Base):
         # The single-binary layout is recognised BY the binary being there.
         (version / 'heavy').write_text('#!/bin/sh\n', encoding='utf-8')
         ctx = self.context()
-        argv = aa.Launcher(ctx, {}).command(('true',))
+        argv = build_launcher(ctx).command(('true',))
         path = [a for a in argv if a.startswith('PATH=')][0]
         self.assertIn('mise/shims', path, 'a shim that DOES work in the agent env still resolves')
         self.assertLess(path.index('mise/installs'), path.index('mise/shims'), 'real tree first')
@@ -2431,7 +2573,7 @@ class HeavySlotsTest(Base):
 
     def test_the_agent_gets_its_own_slot_directory(self):
         ctx = self.context()
-        argv = aa.Launcher(ctx, {}).command(('true',))
+        argv = build_launcher(ctx).command(('true',))
         heavy = [a for a in argv if a.startswith('HEAVY_DIR=')]
         self.assertEqual(1, len(heavy), 'heavy would fall back to /tmp/heavy, which is not ours')
         self.assertIn(str(self.agent_home), heavy[0], 'inside the agent home, so it can write it')
@@ -2556,7 +2698,7 @@ class SharedGitStoreTest(Base):
     """
 
     def _grants(self, ctx):
-        return aa.acl_grants(ctx.cfg, ctx, str(self.agent_home))
+        return declared_grants(ctx)
 
     def test_the_common_git_dir_itself_is_never_writable(self):
         """THE fix for the lock-file + rename escalation.
@@ -2583,7 +2725,7 @@ class SharedGitStoreTest(Base):
         under `worktrees/` does not. Measured live: `apply` exited 0 on a linked
         worktree and `check` then failed "no 'default:group:agent-dev:r-x'".
         """
-        source = pathlib.Path(aa.__file__).read_text(encoding='utf-8')
+        source = module_source('check')
         # The check asks for read-only on the common dir...
         self.assertIn('read = AclSpec("group", group, "r-x")', source)
         # ...and no longer asks for write there.
@@ -2626,7 +2768,7 @@ class SharedGitStoreTest(Base):
         ctx.runner._exec = exec_with_real_git
         ctx.git = aa.Git(ctx.runner, accounts=ctx.accounts, agent_user=AGENT)
         grants = [
-            g for g in aa.acl_grants(ctx.cfg, ctx, str(self.agent_home))
+            g for g in declared_grants(ctx)
             if g['path'] == str(admin) and not g['recursive'] and g.get('permissions') == 'r-x'
         ]
         self.assertEqual(1, len(grants))
@@ -2671,7 +2813,7 @@ class SharedGitStoreTest(Base):
         ctx = self.context(roots=(self.wt,))
         text = 'user::rw-\ngroup:agent-dev:rwx\nmask::rwx\nother::r--\n'
         ctx.runner.responses = ((('getfacl',), aa.Result(0, text)),)
-        checker = aa.Checker(ctx)
+        checker = build_checker(ctx)
         checker.report = aa.Report()
         _, out, _ = self.quiet(checker._acls)
         self.assertIn('can WRITE it', out)
@@ -2681,7 +2823,7 @@ class SharedGitStoreTest(Base):
         ctx = self.context(roots=(self.wt,))
         text = 'user::rw-\ngroup::r--\nmask::r--\nother::r--\n'
         ctx.runner.responses = ((('getfacl',), aa.Result(0, text)),)
-        checker = aa.Checker(ctx)
+        checker = build_checker(ctx)
         checker.report = aa.Report()
         _, out, _ = self.quiet(checker._acls)
         self.assertIn('no write grant', out)
@@ -2698,7 +2840,7 @@ class ToolchainTraverseTest(Base):
 
     def test_every_intermediate_directory_gets_a_traverse_grant(self):
         ctx = self.context()
-        grants = aa.acl_grants(ctx.cfg, ctx, str(self.agent_home))
+        grants = declared_grants(ctx)
         # `$HOME` is granted separately; the intermediate is `.local`.
         intermediate = [g for g in grants if g['path'] == str(self.home / '.local')]
         self.assertEqual(1, len(intermediate), 'the 0700 parent needs its own entry')
@@ -2716,7 +2858,7 @@ class ToolchainTraverseTest(Base):
         ctx = self.context()
         ctx.runner.responses = ((('getfacl',), aa.Result(0, 'user::rwx\nother::---\n')),)
         store = aa.StateStore(self.tmp / 'state')
-        self.quiet(aa.Provisioner(ctx, store).apply)
+        self.quiet(build_provisioner(ctx, store).apply)
         saved = aa.State.from_json(store.path.read_text())
         self.assertIn(str(self.home / '.local'), saved.targets)
         self.assertEqual('node', saved.targets[str(self.home / '.local')].kind)
@@ -2724,7 +2866,7 @@ class ToolchainTraverseTest(Base):
     def test_check_asks_for_the_intermediate_traverse(self):
         ctx = self.context()
         ctx.runner.responses = ((('getfacl',), aa.Result(0, 'user::rwx\nother::---\n')),)
-        checker = aa.Checker(ctx)
+        checker = build_checker(ctx)
         checker.report = aa.Report()
         _, out, _ = self.quiet(checker._acls)
         self.assertIn(f"{self.home}/.local: no 'user:agent:--x'", out)
@@ -2746,7 +2888,7 @@ class MaskPreservationTest(Base):
             'default:user::rwx\ndefault:group:agent-dev:rwx\ndefault:mask::rwx\ndefault:other::---\n'
         )
         ctx.runner.responses = ((('getfacl',), aa.Result(0, covering)),)
-        grants = [g for g in aa.acl_grants(ctx.cfg, ctx, str(self.agent_home)) if g['path'] == str(self.wt)]
+        grants = [g for g in declared_grants(ctx) if g['path'] == str(self.wt)]
         self.assertEqual(2, len(grants), 'access + default')
         for grant in grants:
             self.assertTrue(grant.get('preserve_mask'), f"mask already covers rwX: {grant}")
@@ -2756,7 +2898,7 @@ class MaskPreservationTest(Base):
         ctx = self.context(roots=(self.wt,))
         access_only = 'user::rwx\ngroup:agent-dev:rwx\nmask::rwx\nother::---\n'
         ctx.runner.responses = ((('getfacl',), aa.Result(0, access_only)),)
-        grants = [g for g in aa.acl_grants(ctx.cfg, ctx, str(self.agent_home)) if g['path'] == str(self.wt)]
+        grants = [g for g in declared_grants(ctx) if g['path'] == str(self.wt)]
         by_default = {g['default']: g for g in grants}
         self.assertTrue(by_default[False].get('preserve_mask'), 'the access mask covers it')
         self.assertFalse(by_default[True].get('preserve_mask'), 'there is no DEFAULT mask yet')
@@ -2771,7 +2913,7 @@ class MaskPreservationTest(Base):
         ctx = self.context(roots=(self.wt,))
         narrow = 'user::rwx\ngroup:agent-dev:rwx\nmask::r--\nother::---\n'
         ctx.runner.responses = ((('getfacl',), aa.Result(0, narrow)),)
-        grants = [g for g in aa.acl_grants(ctx.cfg, ctx, str(self.agent_home)) if g['path'] == str(self.wt)]
+        grants = [g for g in declared_grants(ctx) if g['path'] == str(self.wt)]
         for grant in grants:
             self.assertFalse(grant.get('preserve_mask'), f"mask is too narrow, must grow: {grant}")
 
@@ -2787,7 +2929,7 @@ class MaskPreservationTest(Base):
         owning_group = 'user::rw-\ngroup::rwx\t#effective:r--\nmask::r--\nother::r--\n'
         ctx.runner.responses = ((('getfacl',), aa.Result(0, owning_group)),)
         with self.assertRaises(aa.AgentAccountError) as caught:
-            aa.acl_grants(ctx.cfg, ctx, str(self.agent_home))
+            declared_grants(ctx)
         message = str(caught.exception)
         self.assertIn('widen permissions nobody asked about', message)
         self.assertIn('group::rwx', message)
@@ -2812,7 +2954,7 @@ class MaskPreservationTest(Base):
         )
         ctx.runner.responses = ((('getfacl',), aa.Result(0, default_owning_group)),)
         with self.assertRaises(aa.AgentAccountError) as caught:
-            aa.acl_grants(ctx.cfg, ctx, str(self.agent_home))
+            declared_grants(ctx)
         message = str(caught.exception)
         self.assertIn('widen permissions nobody asked about', message)
         self.assertIn('default:group::rwx', message, 'the DEFAULT face must be the one named')
@@ -2828,7 +2970,7 @@ class MaskPreservationTest(Base):
         )
         ctx.runner.responses = ((('getfacl',), aa.Result(0, default_named)),)
         with self.assertRaises(aa.AgentAccountError) as caught:
-            aa.acl_grants(ctx.cfg, ctx, str(self.agent_home))
+            declared_grants(ctx)
         self.assertIn('default:user:nobody', str(caught.exception))
 
     def test_the_default_face_alone_does_not_refuse_a_clean_access_face(self):
@@ -2840,7 +2982,7 @@ class MaskPreservationTest(Base):
             'default:user::rwx\ndefault:group::r-x\ndefault:mask::r-x\ndefault:other::---\n'
         )
         ctx.runner.responses = ((('getfacl',), aa.Result(0, clean_both)),)
-        aa.acl_grants(ctx.cfg, ctx, str(self.agent_home))  # must not raise
+        declared_grants(ctx)  # must not raise
 
     def test_the_X_bit_is_resolved_before_the_union(self):
         """`X` is not a bit: it means execute-on-a-directory, read-on-a-file. Compared
@@ -2864,7 +3006,7 @@ class MaskPreservationTest(Base):
         outside = 'user::rwx\ngroup::r--\nmask::r--\nother::rwx\n'
         ctx.runner.responses = ((('getfacl',), aa.Result(0, outside)),)
         # Must NOT raise: nothing here can widen.
-        aa.acl_grants(ctx.cfg, ctx, str(self.agent_home))
+        declared_grants(ctx)
 
     def test_a_growth_that_would_widen_an_unrelated_entry_is_refused(self):
         """Measured: `user:nobody:rwx #effective:r--` under `mask::r--` became fully
@@ -2877,7 +3019,7 @@ class MaskPreservationTest(Base):
         )
         ctx.runner.responses = ((('getfacl',), aa.Result(0, colliding)),)
         with self.assertRaises(aa.AgentAccountError) as caught:
-            aa.acl_grants(ctx.cfg, ctx, str(self.agent_home))
+            declared_grants(ctx)
         message = str(caught.exception)
         self.assertIn('widen permissions nobody asked about', message)
         self.assertIn('nobody', message)
@@ -2885,7 +3027,7 @@ class MaskPreservationTest(Base):
     def test_no_mask_at_all_lets_it_be_created(self):
         ctx = self.context(roots=(self.wt,))
         ctx.runner.responses = ((('getfacl',), aa.Result(0, 'user::rwx\ngroup::r-x\nother::r-x\n')),)
-        grants = [g for g in aa.acl_grants(ctx.cfg, ctx, str(self.agent_home)) if g['path'] == str(self.wt)]
+        grants = [g for g in declared_grants(ctx) if g['path'] == str(self.wt)]
         for grant in grants:
             self.assertFalse(grant.get('preserve_mask'))
 
@@ -2927,9 +3069,9 @@ class JournalBaselineTest(Base):
         """End to end: the journal file keeps the baseline across two applies."""
         ctx = self.context()
         store = aa.StateStore(self.tmp / 'state')
-        self.quiet(aa.Provisioner(ctx, store).apply)
+        self.quiet(build_provisioner(ctx, store).apply)
         first = aa.State.from_json(store.path.read_text())
-        self.quiet(aa.Provisioner(ctx, store).apply)
+        self.quiet(build_provisioner(ctx, store).apply)
         second = aa.State.from_json(store.path.read_text())
         self.assertEqual(first.passwd, second.passwd)
         self.assertEqual(first.observed_members, second.observed_members)
@@ -2939,7 +3081,7 @@ class JournalBaselineTest(Base):
 class RunTest(Base):
     def test_the_command_is_handed_over_with_a_built_environment(self):
         ctx = self.context()
-        launcher = aa.Launcher(ctx, {'TERM': 'xterm', 'AGENT_TEST_SECRET': 'do-not-leak'})
+        launcher = build_launcher(ctx, {'TERM': 'xterm', 'AGENT_TEST_SECRET': 'do-not-leak'})
         command = launcher.command(('id', '-un'))
 
         self.assertEqual('sudo', command[0])
@@ -2952,7 +3094,7 @@ class RunTest(Base):
 
     def test_the_agent_gets_its_own_gradle_home(self):
         ctx = self.context()
-        launcher = aa.Launcher(ctx, {})
+        launcher = build_launcher(ctx)
         argv = launcher.command(('true',))
         # Whole assignments: `HOME=/x/home` CONTAINS `HOME=/x`, so a substring test
         # would pass or fail for the wrong reason.
@@ -2963,14 +3105,14 @@ class RunTest(Base):
     def test_the_launcher_execs_rather_than_shelling_out(self):
         ctx = self.context()
         calls = []
-        launcher = aa.Launcher(ctx, {}, execvp=lambda name, argv: calls.append((name, argv)))
+        launcher = build_launcher(ctx, execvp=lambda name, argv: calls.append((name, argv)))
         launcher.run(('id',))
         self.assertEqual('sudo', calls[0][0])
 
     def test_an_empty_command_is_refused(self):
         ctx = self.context()
         with self.assertRaises(aa.AgentAccountError) as caught:
-            aa.Launcher(ctx, {}).command(())
+            build_launcher(ctx).command(())
         self.assertIn('run needs a command', str(caught.exception))
 
     def _launcher_raising(self, raising):
@@ -2979,7 +3121,7 @@ class RunTest(Base):
         def execvp(name, argv):
             raise raising
 
-        return aa.Launcher(ctx, {}, execvp=execvp)
+        return build_launcher(ctx, execvp=execvp)
 
     def test_a_missing_sudo_is_a_refusal_and_not_a_traceback(self):
         """`execvp` only returns by raising, so a failed hand-over is an OSError.
@@ -3037,7 +3179,7 @@ class RunTest(Base):
             calls.append((name, argv))
             raise SystemExit(0)  # what a real successful execvp does, in effect
 
-        launcher = aa.Launcher(ctx, {}, execvp=execvp)
+        launcher = build_launcher(ctx, execvp=execvp)
         with self.assertRaises(SystemExit):
             launcher.run(('id', '-un'))
         self.assertEqual(1, len(calls))
@@ -3057,14 +3199,14 @@ class RollbackTest(Base):
     def test_nothing_to_roll_back_without_a_record(self):
         ctx = self.context()
         store = aa.StateStore(self.tmp / 'state')
-        _, out, _ = self.quiet(aa.Rollback(ctx, store).run)
+        _, out, _ = self.quiet(build_rollback(ctx, store).run)
         self.assertIn('nothing to roll back', out)
 
     def test_an_adopted_account_is_kept(self):
         ctx = self.context()
         store = aa.StateStore(self.tmp / 'state')
         store.save(aa.State(owned={'user': 'adopted', 'group': 'adopted'}))
-        rollback = aa.Rollback(ctx, store)
+        rollback = build_rollback(ctx, store)
         _, _, err = self.quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
         self.assertIn('this script adopted it rather than created it', err)
         self.assertFalse(ctx.ansible.variables['agent_remove_user'])
@@ -3073,7 +3215,7 @@ class RollbackTest(Base):
         ctx = self.context()
         store = aa.StateStore(self.tmp / 'state')
         store.save(aa.State(owned={'user': 'created', 'group': 'created'}))
-        rollback = aa.Rollback(ctx, store)
+        rollback = build_rollback(ctx, store)
         self.quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
         self.assertTrue(ctx.ansible.variables['agent_remove_user'])
         self.assertTrue(ctx.ansible.variables['agent_remove_group'])
@@ -3084,7 +3226,7 @@ class RollbackTest(Base):
         state = aa.State(owned={'user': 'adopted', 'group': 'adopted'})
         state.record_removed_group('docker', 969, False)
         store.save(state)
-        rollback = aa.Rollback(ctx, store)
+        rollback = build_rollback(ctx, store)
         ctx.accounts.groups['docker'] = aa.GroupEntry('docker', 969, ())
         self.quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
         updates = ctx.ansible.variables['agent_user_updates']
@@ -3108,7 +3250,7 @@ class RollbackTest(Base):
         store.save(state)
         ctx.accounts.groups['docker'] = aa.GroupEntry('docker', 969, ())
         ctx.accounts.groups['kvm'] = aa.GroupEntry('kvm', 36, ())
-        rollback = aa.Rollback(ctx, store)
+        rollback = build_rollback(ctx, store)
         self.quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
 
         updates = ctx.ansible.variables['agent_user_updates']
@@ -3125,7 +3267,7 @@ class RollbackTest(Base):
         state.record_removed_group('wheel', 10, False)
         store.save(state)
         ctx.accounts.groups['wheel'] = aa.GroupEntry('wheel', 10, ())
-        rollback = aa.Rollback(ctx, store)
+        rollback = build_rollback(ctx, store)
         _, out, _ = self.quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
         self.assertIn('returning agent to wheel', out)
 
@@ -3134,7 +3276,7 @@ class RollbackTest(Base):
         ctx.runner.responses = ((('passwd', '--status'), aa.Result(0, 'agent L 01/01/2026\n', '')),)
         store = aa.StateStore(self.tmp / 'state')
         store.save(aa.State(owned={'user': 'adopted', 'group': 'adopted'}, passwd='P'))
-        rollback = aa.Rollback(ctx, store)
+        rollback = build_rollback(ctx, store)
         _, out, _ = self.quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
         self.assertIn('unlocking', out)
         self.assertTrue(any(u.get('password_lock') is False for u in ctx.ansible.variables['agent_user_updates']))
@@ -3143,7 +3285,7 @@ class RollbackTest(Base):
         ctx = self.context(roots=(self.wt,))
         store = aa.StateStore(self.tmp / 'state')
         store.save(aa.State(owned={'user': 'adopted'}))
-        rollback = aa.Rollback(ctx, store)
+        rollback = build_rollback(ctx, store)
         _, _, err = self.quiet(rollback.run)
         self.assertIn('never provisioned it', err)
 
@@ -3153,7 +3295,7 @@ class RollbackTest(Base):
         state = aa.State(owned={'user': 'adopted'})
         state.targets[str(self.tmp / 'gone')] = aa.TargetRecord(kind='tree', dump=None)
         store.save(state)
-        _, _, err = self.quiet(aa.Rollback(ctx, store).run)
+        _, _, err = self.quiet(build_rollback(ctx, store).run)
         self.assertIn('no longer exists', err)
 
     def test_a_node_snapshot_is_never_scrubbed(self):
@@ -3161,7 +3303,7 @@ class RollbackTest(Base):
         every child — including files that had the seam before this script ran."""
         ctx = self.context()
         store = aa.StateStore(self.tmp / 'state')
-        rollback = aa.Rollback(ctx, store)
+        rollback = build_rollback(ctx, store)
         rollback._scrub(str(self.wt), aa.TargetRecord(kind='node', dump='x.acl'))
         self.assertEqual([], ctx.runner.executed, 'a node record must not scrub anything')
 
@@ -3173,7 +3315,7 @@ class RollbackTest(Base):
         new = self.wt / 'new'
         new.write_text('y', encoding='utf-8')
         name = store.write_dump(str(self.wt), f'# file: {self.wt}\n# file: {covered}\n')
-        rollback = aa.Rollback(ctx, store)
+        rollback = build_rollback(ctx, store)
         self.quiet(rollback._scrub, str(self.wt), aa.TargetRecord(kind='tree', dump=name))
         scrubbed = ' '.join(ctx.runner.commands())
         self.assertIn(str(new), scrubbed)
@@ -3185,7 +3327,7 @@ class RollbackTest(Base):
         name = store.write_dump(str(self.wt), f'# file: {self.wt}\n')
         (self.wt / 'gone').write_text('x', encoding='utf-8')
         ctx.runner.responses = ((('setfacl',), aa.Result(1, '', 'No such file or directory')),)
-        rollback = aa.Rollback(ctx, store)
+        rollback = build_rollback(ctx, store)
         # tolerate=True means a non-zero rc does not abort the rollback.
         self.quiet(rollback._scrub, str(self.wt), aa.TargetRecord(kind='tree', dump=name))
 
@@ -3310,7 +3452,7 @@ class AnsibleIsolationTest(unittest.TestCase):
 
     def test_the_playbook_does_not_inherit_the_calling_directory(self):
         """`./ansible.cfg` is found from the cwd, so the cwd must be controlled."""
-        source = pathlib.Path(aa.__file__).read_text(encoding='utf-8')
+        source = module_source('ansible')
         self.assertIn('cwd=env["ANSIBLE_LOCAL_TEMP"]', source,
                       'the playbook runs in a controlled directory')
 
@@ -3576,7 +3718,7 @@ class AnsibleResolutionTest(unittest.TestCase):
         saved = aa.sys.prefix
         try:
             aa.sys.prefix = str(prefix or self.venv)
-            return aa.resolve_ansible()
+            return resolve_ansible()
         finally:
             aa.sys.prefix = saved
 
@@ -3601,12 +3743,14 @@ class AnsibleResolutionTest(unittest.TestCase):
 
     def test_there_is_no_way_to_name_a_playbook_or_collections(self):
         """Pinned by shape: the parameters themselves must not come back."""
-        source = pathlib.Path(aa.__file__).read_text(encoding='utf-8')
+        source = module_source('bootstrap')
         self.assertIn('def resolve_ansible() -> tuple[Path, str]:', source)
+        # The export the playbook needs lives in the module that runs it.
+        self.assertIn('env["ANSIBLE_COLLECTIONS_PATH"] = self.cfg.ansible_collections_path',
+                      module_source('ansible'))
         self.assertNotIn('os.environ.get("ANSIBLE_COLLECTIONS_PATH"', source,
                          'the environment must never supply the path')
-        self.assertIn('env["ANSIBLE_COLLECTIONS_PATH"] = self.cfg.ansible_collections_path', source,
-                      'the installation path is still EXPORTED to the playbook')
+
         # The names survive in the docstring explaining WHY they are gone; what must
         # not survive is any code that declares or forwards them.
         self.assertNotIn('click.option(\n            "--ansible-playbook"', source)
@@ -3625,7 +3769,7 @@ class AnsibleResolutionTest(unittest.TestCase):
         try:
             aa.sys.prefix = str(bare)
             with self.assertRaises(aa.AgentAccountError) as caught:
-                aa.resolve_ansible()
+                resolve_ansible()
         finally:
             aa.sys.prefix = saved
         self.assertIn('reinstall the tool', str(caught.exception))
@@ -3635,7 +3779,7 @@ class AnsibleResolutionTest(unittest.TestCase):
         try:
             aa.sys.prefix = str(self.root / 'absent')
             with self.assertRaises(aa.AgentAccountError) as caught:
-                aa.resolve_ansible()
+                resolve_ansible()
         finally:
             aa.sys.prefix = saved
         self.assertIn('ansible-playbook', str(caught.exception))
@@ -3708,6 +3852,84 @@ class PlaybookShapeTest(unittest.TestCase):
         host under --check the ACL task has to be skipped, not attempted."""
         self.assertIn('ansible_check_mode and not (agent_user_exists', self.text)
         self.assertIn('ansible_check_mode and not (agent_group_exists', self.text)
+
+
+# ---------------------------------------------------------------------------
+# the module boundaries
+# ---------------------------------------------------------------------------
+
+
+class ArchitectureTest(unittest.TestCase):
+    """The split is a claim about dependencies, so the claim is checked.
+
+    The direction contracts themselves live in `pyproject.toml` and are enforced by
+    `lint-imports`, which walks every import and catches a cycle. These pin the
+    three things a reader of the layout would otherwise have to verify by hand.
+    """
+
+    def test_the_cli_is_wiring_and_nothing_else(self):
+        """It declares commands, asks bootstrap for a service, and translates
+        refusals. A CLI file that grows past this is where application logic went."""
+        source = module_source('cli')
+        # The docstring explains WHY; the imports and calls are what the claim is
+        # about, so the check reads those and not the prose.
+        code = source.split('"""', 2)[2]
+        self.assertLess(len(source.splitlines()), 300, 'the CLI stays a thin layer')
+        self.assertIn('class Refusal(click.ClickException)', code, 'the one Click error type')
+        self.assertIn('bootstrap.', code, 'the service comes from the composition root')
+        # No application implementation: no subprocess, no state file, no ACL entry.
+        for absent in ('subprocess', 'setfacl', 'useradd', 'json.dump', 'os.replace'):
+            self.assertNotIn(absent, code, f'{absent} belongs below the CLI')
+
+    def test_no_production_module_imports_the_cli(self):
+        """Checked structurally, so a new module cannot opt out by being unlisted."""
+        for path in sorted((REPO_ROOT / 'src' / 'agent_isolation').glob('*.py')):
+            if path.stem in ('cli', '__init__', '__main__'):
+                continue
+            source = path.read_text(encoding='utf-8')
+            self.assertNotIn('from .cli', source, f'{path.name} must not import the CLI')
+            self.assertNotIn('import agent_isolation.cli', source, f'{path.name} must not import the CLI')
+
+    def test_only_the_cli_knows_about_click(self):
+        for path in sorted((REPO_ROOT / 'src' / 'agent_isolation').glob('*.py')):
+            if path.stem in ('cli', '__init__', '__main__'):
+                continue
+            source = path.read_text(encoding='utf-8')
+            self.assertNotIn('import click', source, f'{path.name} must not import Click')
+
+    def test_no_module_is_a_dumping_ground(self):
+        """`utils.py` and `models.py` are what a split looks like when it has no
+        boundaries: everything ends up there and nothing can be said about it."""
+        names = {path.stem for path in (REPO_ROOT / 'src' / 'agent_isolation').glob('*.py')}
+        for generic in ('utils', 'models', 'helpers', 'common', 'base', 'context', 'di'):
+            self.assertNotIn(generic, names, f'{generic}.py is not a cohesive boundary')
+
+    def test_the_acl_calculation_is_a_pure_function_of_its_arguments(self):
+        """The policy must be testable without a host, so it takes the two answers
+        it cannot compute — the common git dirs and the mask question — as inputs."""
+        signature = inspect.signature(aa.calculate_grants)
+        self.assertEqual(('cfg',), tuple(signature.parameters)[:1])
+        self.assertIn('common_dirs', signature.parameters)
+        self.assertIn('covered', signature.parameters)
+        self.assertEqual(
+            inspect.Parameter.KEYWORD_ONLY, signature.parameters['common_dirs'].kind,
+            'the host answers are keyword-only, so a caller cannot pass them positionally',
+        )
+
+    def test_the_privileged_half_is_composed_from_nothing_it_receives(self):
+        """The re-exec command carries settings, never objects: a container or a
+        service passed across sudo would be a component chosen by the caller."""
+        cfg = aa.Config(
+            dev_name=DEV, dev_home=pathlib.Path('/home/devel'),
+            agent_user=AGENT, agent_group=SEAM,
+            ansible_playbook=pathlib.Path('/usr/bin/ansible-playbook'),
+        )
+        command = reexec_command(cfg, 'apply')
+        self.assertTrue(all(isinstance(part, str) for part in command),
+                        'every argument is a string, so nothing object-shaped travels')
+        self.assertIn('-I', command, 'the module is imported isolated, not from a cwd')
+        self.assertNotIn('--container', command)
+        self.assertNotIn('--service', command)
 
 
 if __name__ == '__main__':

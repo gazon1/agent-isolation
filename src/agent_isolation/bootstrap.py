@@ -1,0 +1,215 @@
+"""Process composition: the trusted environment, and the object graph.
+
+The ONE place that knows which concrete dependency each verb gets. The privileged
+half re-executes the installed module (`-I -m agent_isolation`), so it builds its own
+graph here from the same factories and NOTHING crosses the sudo boundary.
+
+Explicit factories, not a container: the graph is ten objects deep and every one is
+constructed once per process. A DI framework would restate these constructors in
+provider declarations and still could not express the one lifecycle that matters —
+`StateStore.lock()`, which the verb must hold across several steps.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from .accounts import SystemAccounts
+from .ansible import Ansible
+from .check import Checker
+from .config import DEFAULT_STATE_DIR, DEFAULT_SUDOERS_PATH, Config
+from .errors import AgentAccountError, describe_validation_error
+from .git import Git
+from .launcher import Launcher
+from .provision import Provisioner
+from .rollback import Rollback
+from .runner import Runner
+from .state import StateStore
+
+
+@dataclass
+class Deps:
+    """The host, as the commands see it. Tests hand in fakes through `obj=`."""
+
+    accounts: SystemAccounts = field(default_factory=SystemAccounts)
+    runner_factory: Callable[[bool], Runner] = Runner
+    execvp: Callable[[str, list[str]], object] = os.execvp
+    geteuid: Callable[[], int] = os.geteuid
+    state_dir: Path = DEFAULT_STATE_DIR
+    sudoers_path: Path = DEFAULT_SUDOERS_PATH
+    #: The test seam: a fake declares nothing to Ansible and records the variables
+    #: a real run would have handed the playbook.
+    ansible_factory: Callable[[Config, Runner], Ansible] = Ansible
+
+
+def resolve_dev(accounts: SystemAccounts, requested: str | None) -> tuple[str, Path]:
+    """The interactive developer. Under sudo it is the caller (`SUDO_USER`); neither
+    may be root, because a root-owned home is not the home this provision means."""
+    name = requested or os.environ.get("SUDO_USER") or accounts.current_user()
+    if name == "root":
+        raise AgentAccountError("name the developer: --dev <user>")
+    entry = accounts.passwd(name)
+    if entry is None or not entry.home:
+        raise AgentAccountError(f"no such user: {name}")
+    return name, Path(entry.home)
+
+
+def trusted_bin(name: str) -> Path:
+    """A binary from THIS installation, never from the caller's PATH.
+
+    `uv tool install` puts `ansible-playbook` beside the interpreter that runs this
+    file, so both halves of the `sudo` transition execute root-owned code. A PATH
+    lookup would resolve to whatever the caller's shell happens to hold — the hole
+    issue #5 closes.
+
+    `sys.prefix`, NOT `Path(sys.executable).resolve().parent`: the venv's `python`
+    is a symlink to the base interpreter, so resolving it walks OUT of the venv and
+    looks for `ansible-playbook` beside CPython — measured as "is missing — the
+    installation is incomplete" on a correctly installed tool.
+    """
+    candidate = Path(sys.prefix) / "bin" / name
+    if not candidate.is_file():
+        raise AgentAccountError(f"{candidate} is missing — the installation is incomplete; reinstall the tool")
+    return candidate
+
+
+def resolve_ansible() -> tuple[Path, str]:
+    """Where Ansible and its collections are. Both come from the INSTALLATION.
+
+    There is no `--ansible-playbook`, no `--ansible-collections` and no
+    `ANSIBLE_COLLECTIONS_PATH` here, and that is the fix rather than an omission
+    (issue #5). Measured: `ANSIBLE_COLLECTIONS_PATH=/tmp/evil
+    agent-account apply` reached root as `--ansible-collections /tmp/evil`, because
+    the value travelled from the unprivileged caller through the re-execution.
+
+    That is arbitrary code execution as root: Ansible collections carry Python
+    modules and plugins, so a collection directory under a writable path is a root
+    execution primitive. Ansible's own docs are explicit that the path is resolved
+    from the config placement, and `--version` reports the path under the CALLER's
+    HOME — which is also why the root half could not resolve `ansible.posix` at all
+    before the installation's own directory was used.
+
+    A consumer that needs a different Ansible installs it here.
+    """
+    found = trusted_bin("ansible-playbook")
+    collections = Path(sys.prefix).parent / "collections"
+    if not (collections / "ansible_collections").is_dir():
+        raise AgentAccountError(
+            f"{collections}/ansible_collections is missing — the installation is incomplete; "
+            "reinstall the tool (install.sh installs ansible.posix there)"
+        )
+    return found, str(collections)
+
+
+def reexec_command(cfg: Config, verb: str) -> list[str]:
+    """The root half re-executes the INSTALLED module, so `apply` needs one password
+    prompt and the plan cannot drift from what runs. The interpreter is NAMED, not
+    found: sudo's secure_path has no developer-installed interpreters. Every setting
+    is passed explicitly, because sudo drops the environment.
+
+    `-I` (isolated), not `-E`. `-E` only ignores PYTHON* variables: it leaves the
+    CURRENT DIRECTORY in `sys.path`, so `python -E -m agent_isolation` run from a
+    directory containing an `agent_isolation/` package imports THAT one. Measured
+    from a scratch directory holding a decoy package: `-E` printed the decoy's
+    output, `-I` ignored it. `-I` also implies `-E`, and it drops the user site
+    while keeping the interpreter's own venv — which is where `uv tool install`
+    puts `click`/`pydantic`/`ansible-core`, so the installed dependencies still
+    import. Both the interpreter and the module are the installed ones, so the
+    root half runs root-owned code and the caller's tree is never executed
+    (issue #5)."""
+    argv = [
+        "sudo", "--", sys.executable, "-I", "-m", "agent_isolation", verb,
+        "--dev", cfg.dev_name,
+        "--agent-user", cfg.agent_user,
+        "--agent-group", cfg.agent_group,
+    ]  # fmt: skip
+    if cfg.sdk_dir_rel:
+        argv += ["--sdk-dir", cfg.sdk_dir_rel]
+    for rel in cfg.toolchain_rels:
+        argv += ["--toolchain", rel]
+    if cfg.allow_in_home:
+        argv.append("--allow-in-home")
+    return argv + ["--", *map(str, cfg.roots)]
+
+
+def build_config(
+    deps: Deps,
+    *,
+    dev: str | None,
+    agent_user: str,
+    agent_group: str,
+    sdk_dir_rel: str | None,
+    toolchain_rels: Sequence[str],
+    roots: Sequence[Path],
+    dry_run: bool = False,
+    allow_in_home: bool = False,
+) -> tuple[Config, Runner]:
+    """The validated configuration, and the runner built for its dry-run mode.
+
+    Both come from here because both are process state: every verb needs exactly
+    this pair, and nothing below needs to know how the environment was resolved.
+    """
+    name, home = resolve_dev(deps.accounts, dev)
+    playbook, collections = resolve_ansible()
+    try:
+        cfg = Config(
+            agent_user=agent_user,
+            agent_group=agent_group,
+            sdk_dir_rel=sdk_dir_rel or None,
+            toolchain_rels=tuple(toolchain_rels),
+            state_dir=deps.state_dir,
+            sudoers_path=deps.sudoers_path,
+            dev_name=name,
+            dev_home=home,
+            roots=tuple(roots),
+            dry_run=dry_run,
+            allow_in_home=allow_in_home,
+            ansible_playbook=playbook,
+            ansible_collections_path=collections,
+        )
+    except ValidationError as error:
+        raise AgentAccountError(describe_validation_error(error)) from error
+    return cfg, deps.runner_factory(cfg.dry_run)
+
+
+def git(deps: Deps, cfg: Config, runner: Runner) -> Git:
+    return Git(runner, accounts=deps.accounts, agent_user=cfg.agent_user)
+
+
+def provisioner(deps: Deps, cfg: Config, runner: Runner, store: StateStore) -> Provisioner:
+    return Provisioner(cfg, runner, deps.accounts, git(deps, cfg, runner), deps.ansible_factory(cfg, runner), store)
+
+
+def checker(deps: Deps, cfg: Config, runner: Runner) -> Checker:
+    return Checker(cfg, runner, deps.accounts, git(deps, cfg, runner))
+
+
+def launcher(deps: Deps, cfg: Config, environ: Mapping[str, str]) -> Launcher:
+    return Launcher(cfg, deps.accounts, environ, deps.execvp)
+
+
+def rollback(deps: Deps, cfg: Config, runner: Runner, store: StateStore) -> Rollback:
+    return Rollback(cfg, runner, deps.accounts, deps.ansible_factory(cfg, runner), store)
+
+def elevate(deps: Deps, cfg: Config, verb: str) -> None:
+    """Re-execute the installed module through sudo, when the verb needs root.
+
+    `execvp` only returns by RAISING, so an OSError here is the whole surface of "the
+    transition never started": 127 not on PATH, 126 not executable, EPERM. It is an
+    application refusal (exit 2), not a failed invariant. A sudo that RUNS and then
+    fails is not this case — this process IS sudo, and its own exit code is the
+    honest answer.
+    """
+    if cfg.dry_run or deps.geteuid() == 0:
+        return
+    command = reexec_command(cfg, verb)
+    try:
+        deps.execvp(command[0], command)
+    except OSError as error:
+        raise AgentAccountError(f"cannot elevate to root ({error.strerror or error}): {' '.join(command)}") from None

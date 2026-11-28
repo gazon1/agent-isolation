@@ -1,0 +1,303 @@
+"""What this script CREATED, and the journal that records it AT ONCE.
+
+Ansible makes the host match a declaration; it cannot know that an `agent` account
+predated this tool and therefore must survive `rollback`. That difference — created
+vs adopted — is this module, and so is the ACL snapshot that is the only thing able
+to restore a tree.
+
+One json file, replaced atomically under an flock, plus one `getfacl` dump per
+target: no delimiter, escaping or line format to get wrong. The `state` and
+`targets` files the fish version wrote are still read.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import os
+import re
+import shutil
+import tempfile
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+
+from .config import _absolute_utf8, require_storable
+from .errors import AgentAccountError, describe_validation_error
+
+# ---------------------------------------------------------------------------
+# state — what this script CREATED, as opposed to what it reconciled
+# ---------------------------------------------------------------------------
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class RemovedGroup(_Model):
+    """A privileged group taken from a pre-existing agent, so rollback can give it back.
+
+    It records HOW the group was held: a supplementary membership is restored by
+    appending to the group list, but an account whose PRIMARY gid was `docker`
+    has to come back with `docker` as its primary group.
+    """
+
+    group: str
+    gid: int | None
+    primary: bool
+
+
+class TargetRecord(_Model):
+    kind: Literal["node", "tree"]  # "node": the path alone | "tree": everything under it
+    dump: str | None  # file name under acl/, the `getfacl` output from BEFORE apply
+
+
+class State(_Model):
+    version: Literal[1] = 1
+    # user | group | own-group | sudoers -> created | adopted
+    owned: dict[Literal["user", "group", "own-group", "sudoers"], Literal["created", "adopted"]] = {}
+    # "subject:group" -> was the subject a member BEFORE the first apply
+    observed_members: dict[str, bool] = {}
+    passwd: str | None = None  # `passwd -S` state before the first lock: P | L | NP
+    removed_groups: list[RemovedGroup] = []
+    targets: dict[str, TargetRecord] = {}
+
+    @field_validator("targets")
+    @classmethod
+    def _targets_are_absolute_and_storable(cls, targets: dict[str, TargetRecord]) -> dict[str, TargetRecord]:
+        for key in targets:
+            _absolute_utf8(Path(key))
+        return targets
+
+    # "created" is sticky and everything else is first-write-wins: a second apply
+    # over an account this script made sees it as "already there", and recording
+    # that would make rollback keep what it created.
+    def record_owned(self, key: str, how: str) -> None:
+        if how == "created":
+            self.owned[key] = "created"
+        else:
+            self.owned.setdefault(key, how)
+
+    def owns(self, key: str) -> bool:
+        return self.owned.get(key) == "created"
+
+    def observe_member(self, subject: str, group: str, is_member: bool) -> None:
+        self.observed_members.setdefault(f"{subject}:{group}", is_member)
+
+    def was_member(self, subject: str, group: str) -> bool:
+        return self.observed_members.get(f"{subject}:{group}", False)
+
+    def record_passwd(self, code: str) -> None:
+        if self.passwd is None:
+            self.passwd = code
+
+    def record_removed_group(self, group: str, gid: int | None, primary: bool) -> None:
+        if not any(r.group == group and r.primary == primary for r in self.removed_groups):
+            self.removed_groups.append(RemovedGroup(group=group, gid=gid, primary=primary))
+
+    def to_json(self) -> str:
+        return self.model_dump_json(indent=2) + "\n"
+
+    @classmethod
+    def from_json(cls, text: str) -> State:
+        try:
+            return cls.model_validate_json(text)
+        except ValidationError as error:
+            raise AgentAccountError(
+                f"the state file is not one this script understands: {describe_validation_error(error)}"
+            ) from None
+
+
+def unescape_var(text: str) -> str:
+    """Undo fish's `string escape --style=var` (alnum kept, `_` -> `__`, else `_HH_`)."""
+    out = bytearray()
+    i = 0
+    while i < len(text):
+        if text[i] != "_":
+            out += text[i].encode("utf-8", "surrogateescape")
+            i += 1
+        elif text.startswith("__", i):
+            out += b"_"
+            i += 2
+        else:
+            hexed = re.match(r"_([0-9A-Fa-f]{2})_", text[i:])
+            if hexed:
+                out.append(int(hexed.group(1), 16))
+                i += len(hexed.group(0))
+            else:
+                out += b"_"
+                i += 1
+    return os.fsdecode(bytes(out))
+
+
+def atomic_write(path: Path, text: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
+
+
+class StateStore:
+    """`state.json` plus one ACL dump per target, under /var/lib/agent-account.
+
+    The dumps are separate files, not json strings: the Android SDK alone is tens
+    of thousands of paths, and every record would otherwise rewrite all of them.
+    A dump is the tool's own inverse — `setfacl --restore` puts it back — and is
+    named by the sha256 of its path, so no path (`;`, `=`, a newline) can break it.
+    """
+
+    def __init__(self, directory: Path, dry_run: bool = False):
+        self.directory = Path(directory)
+        self.dry_run = dry_run
+
+    @property
+    def path(self) -> Path:
+        return self.directory / "state.json"
+
+    @property
+    def acl_dir(self) -> Path:
+        return self.directory / "acl"
+
+    def exists(self) -> bool:
+        return self.path.exists() or (self.directory / "state").exists() or (self.directory / "targets").exists()
+
+    def load(self) -> State:
+        if self.path.exists():
+            return State.from_json(self.path.read_text(encoding="utf-8"))
+        if self.exists():
+            return self._load_legacy()
+        return State()
+
+    def save(self, state: State) -> None:
+        if self.dry_run:
+            return
+        self.directory.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.directory, 0o755)
+        atomic_write(self.path, state.to_json())
+
+    @staticmethod
+    def dump_name(target: str) -> str:
+        return hashlib.sha256(os.fsencode(target)).hexdigest() + ".acl"
+
+    def write_dump(self, target: str, text: str) -> str:
+        name = self.dump_name(target)
+        self.acl_dir.mkdir(parents=True, exist_ok=True)
+        # 0755 on the directory, 0600 on the dumps: `rollback --dry-run` runs
+        # unprivileged and has to `stat` them to know whether a target has one.
+        os.chmod(self.acl_dir, 0o755)
+        atomic_write(self.acl_dir / name, text, mode=0o600)
+        return name
+
+    def dump_exists(self, name: str) -> bool:
+        return (self.acl_dir / name).exists()
+
+    def read_dump(self, name: str) -> str:
+        return (self.acl_dir / name).read_text(encoding="utf-8", errors="surrogateescape")
+
+    @contextlib.contextmanager
+    def lock(self) -> Iterator[None]:
+        """One apply/rollback at a time: two interleaved runs would each snapshot
+        the other's half-written grants as "the host's own configuration"."""
+        if self.dry_run:
+            yield
+            return
+        self.directory.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.directory / "lock", os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise AgentAccountError("another apply/rollback is running (lock held)") from None
+            yield
+        finally:
+            os.close(fd)
+
+    def destroy(self) -> None:
+        """Remove everything this store wrote. Nothing else in the directory."""
+
+        def remove() -> None:
+            for name in ("state.json", "state", "targets", "lock"):
+                (self.directory / name).unlink(missing_ok=True)
+            shutil.rmtree(self.acl_dir, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                self.directory.rmdir()
+
+        if self.dry_run:
+            print(f"# rm --force --recursive {self.directory}/{{state.json,state,targets,lock,acl}}")
+        else:
+            remove()
+
+    def _load_legacy(self) -> State:
+        """Read what the fish version wrote (`state`, `targets`, `acl/<escaped>.acl`)."""
+        state = State()
+        legacy_state = self.directory / "state"
+        if legacy_state.exists():
+            for line in legacy_state.read_text(encoding="utf-8", errors="surrogateescape").split("\n"):
+                f = line.split("\t")
+                key = f[0]
+                if key in ("user", "group", "own-group", "sudoers") and len(f) >= 2:
+                    state.record_owned(key, f[1])
+                elif key == "member" and len(f) >= 3:
+                    state.observe_member(f[1], f[2], True)
+                elif key in ("removed-group", "removed-primary-group") and len(f) >= 3:
+                    gid = int(f[2]) if f[2].isdigit() else None
+                    state.record_removed_group(f[1], gid, key == "removed-primary-group")
+                elif key == "passwd" and len(f) >= 2:
+                    state.record_passwd(f[1])
+        legacy_targets = self.directory / "targets"
+        if legacy_targets.exists():
+            for line in legacy_targets.read_text(encoding="utf-8", errors="surrogateescape").split("\n"):
+                f = line.split("\t")
+                if not f[0]:
+                    continue
+                kind = f[1] if len(f) > 1 and f[1] in ("node", "tree") else "tree"  # no kind: predates it
+                name = f"{f[0]}.acl"
+                path = unescape_var(f[0])
+                require_storable(path)
+                state.targets[path] = TargetRecord(kind=kind, dump=name if self.dump_exists(name) else None)
+        return state
+
+
+class Journal:
+    """State mutations that are persisted AT ONCE.
+
+    The record is written before the write it describes: a `useradd` that
+    succeeded followed by a record that failed to write leaves an account with
+    nothing that says it is this script's, and rollback removes nothing.
+    """
+
+    def __init__(self, store: StateStore, state: State):
+        self.store = store
+        self.state = state
+
+    def owned(self, key: str, how: str) -> None:
+        self.state.record_owned(key, how)
+        self.store.save(self.state)
+
+    def observe_member(self, subject: str, group: str, is_member: bool) -> None:
+        self.state.observe_member(subject, group, is_member)
+        self.store.save(self.state)
+
+    def passwd(self, code: str) -> None:
+        self.state.record_passwd(code)
+        self.store.save(self.state)
+
+    def removed_group(self, group: str, gid: int | None, primary: bool) -> None:
+        self.state.record_removed_group(group, gid, primary)
+        self.store.save(self.state)
+
+    def target(self, path: str, kind: str, dump: str) -> None:
+        self.state.targets[path] = TargetRecord(kind=kind, dump=dump)
+        self.store.save(self.state)

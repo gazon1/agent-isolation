@@ -300,7 +300,20 @@ the previous tree working, and `--uninstall` removes code without touching the a
 
 ```
 src/agent_isolation/
-  cli.py                      all of the imperative half, and the CLI
+  cli.py            the Click commands, and the only place an exit code is chosen
+  bootstrap.py      process composition: trusted environment, privilege re-exec, the graph
+  config.py         Config and the validated path/name types
+  errors.py         AgentAccountError and describe_validation_error; no Click
+  runner.py         Result and Runner: subprocess execution, and --dry-run
+  accounts.py       passwd/group records and the boundary predicates
+  git.py            Git operations, worktree validation and refusal
+  ansible.py        playbook invocation and the trusted temp/config environment
+  acl.py            ACL parsing, mask policy and the grant calculation
+  state.py          State, the atomic store, its lock, and the Journal
+  provision.py      apply
+  check.py          check, and the three-outcome Report
+  launcher.py       run
+  rollback.py       rollback
   ansible/agent-account.yml   the declarative half: group, account, home, ACLs
   ansible/requirements.yml    the pinned collection
 tests/test_agent_account.py   the suite
@@ -310,6 +323,17 @@ tests/test_vm_install.py      install.sh end to end on a booted VM (opt-in, auth
 tests/vm_harness.py           the cloud-init/KVM harness that suite uses
 install.sh                    the root-owned install
 ```
+
+Dependencies point one way: `cli` → `bootstrap` → the four workflows → the
+infrastructure leaves (`acl`, `state`, `git`, `ansible`) → `accounts` → `config`,
+`runner` → `errors`. `pyproject.toml` states that as Import Linter contracts and
+`uv run lint-imports` fails when an arrow points backwards, so a workflow cannot
+quietly reach for the CLI and nothing below the composition root can import Click.
+The graph is built in `bootstrap.py` with plain factories: ten objects, constructed
+once per process, with the `StateStore` lock held by the verb that needs it rather
+than owned by a container. A Dishka spike was run and recorded as a no-go — it
+resolved the graph, but the provider declarations only restated constructors and
+it could not express the lock's lifetime.
 
 The split is deliberate: Ansible makes the host match a declaration, and knows nothing
 about *which* resources may be removed, which targets need a snapshot first, who wrote the

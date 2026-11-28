@@ -380,6 +380,10 @@ class DependencyLockTest(unittest.TestCase):
         export_segment = self.text.split('"$UV" export', 1)[1].split('> "$REQUIREMENTS"', 1)[0]
         self.assertNotIn('--no-hashes', export_segment)
         self.assertIn('--frozen', export_segment)
+        # The dev group holds the architecture checks. Exporting it would install a
+        # linter into the root-owned runtime venv the elevated half re-executes.
+        self.assertIn('--no-dev', export_segment,
+                      'the elevated half must not receive the dev dependencies')
         install = self.text.index('"$UV" pip install \\\n    --python "$LIB/agent-isolation/bin/python" \\\n    --require-hashes')
         segment = self.text[install:install + 300]
         self.assertIn('--require-hashes', segment)

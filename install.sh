@@ -347,8 +347,10 @@ PYEOF
 # Exported by the BUILDING user from the checkout, then read by root as data.
 # The file contains pinned versions and hashes, not executable code.
 REQUIREMENTS="$WORK/requirements-hashed.txt"
+# `--no-dev`: the lock's dev group holds the architecture checks (import-linter,
+# ruff). They are for the checkout, never for the root-owned runtime venv.
 if ! runuser -u "$BUILD_USER" -- "$UV" export \
-        --project "$SOURCE" --format requirements-txt --frozen --no-emit-project \
+        --project "$SOURCE" --format requirements-txt --frozen --no-emit-project --no-dev \
         > "$REQUIREMENTS" 2>/dev/null; then
     echo "install.sh: cannot export the dependency lock; refusing to resolve freely" >&2
     exit 1

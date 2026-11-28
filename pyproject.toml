@@ -36,3 +36,140 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agent_isolation"]
+
+[dependency-groups]
+# Architecture checks. Not runtime dependencies: the installed tool never imports
+# them, and `install.sh` exports the lock with `--no-emit-project`, so adding them
+# here cannot change what the elevated half resolves.
+dev = [
+  "import-linter>=2.0,<3",
+  "ruff>=0.6",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+# Correctness and import hygiene. `PTH` is deliberately NOT selected: rewriting the
+# `os.*` calls this code relies on (`os.replace` across a directory fd, `os.fchmod`
+# on a descriptor) is a behavior-bearing change, not a refactor, and this pass is
+# meant to move code without changing what it does.
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "RET", "RUF"]
+ignore = [
+    # This code catches `BaseException` around a subprocess so temp files are
+    # cleaned up before it re-raises — the handler is the point.
+    "BLE001",
+    # The nested `if` carries the comment that explains the condition.
+    "SIM102",
+    # Existing long lines are Click help text and measured-refusal messages.
+    "E501",
+    # `argv + [...]` reads clearer than a splat for the re-exec command, and the
+    # two-branch `owner_ok` has the reason written on it.
+    "RUF005",
+    "SIM108",
+]
+
+[tool.importlinter]
+root_package = "agent_isolation"
+# `click` is an external package and one contract forbids it, so the check has to
+# look outside the root package to see it.
+include_external_packages = true
+
+# DIRECTION, not a picture. Each contract fails the build when an arrow points
+# backwards, so an import that would make a workflow depend on the CLI cannot land.
+[[tool.importlinter.contracts]]
+name = "no cycles"
+type = "layers"
+# Bottom row is imported by the row above it, and never the other way round.
+layers = [
+    "agent_isolation.cli",
+    "agent_isolation.bootstrap",
+    "agent_isolation.provision | agent_isolation.check | agent_isolation.launcher | agent_isolation.rollback",
+    "agent_isolation.git | agent_isolation.ansible | agent_isolation.acl | agent_isolation.state",
+    "agent_isolation.accounts",
+    "agent_isolation.config | agent_isolation.runner",
+    "agent_isolation.errors",
+]
+
+[[tool.importlinter.contracts]]
+name = "only the CLI frames refusals as Click errors"
+type = "forbidden"
+source_modules = [
+    "agent_isolation.acl",
+    "agent_isolation.accounts",
+    "agent_isolation.ansible",
+    "agent_isolation.bootstrap",
+    "agent_isolation.check",
+    "agent_isolation.config",
+    "agent_isolation.errors",
+    "agent_isolation.git",
+    "agent_isolation.launcher",
+    "agent_isolation.provision",
+    "agent_isolation.rollback",
+    "agent_isolation.runner",
+    "agent_isolation.state",
+]
+forbidden_modules = ["click"]
+
+[[tool.importlinter.contracts]]
+name = "nothing below the CLI reaches back into it"
+type = "forbidden"
+source_modules = [
+    "agent_isolation.acl",
+    "agent_isolation.accounts",
+    "agent_isolation.ansible",
+    "agent_isolation.check",
+    "agent_isolation.config",
+    "agent_isolation.errors",
+    "agent_isolation.git",
+    "agent_isolation.launcher",
+    "agent_isolation.provision",
+    "agent_isolation.rollback",
+    "agent_isolation.runner",
+    "agent_isolation.state",
+]
+forbidden_modules = ["agent_isolation.cli", "agent_isolation.bootstrap"]
+
+[[tool.importlinter.contracts]]
+name = "the infrastructure leaves do not depend on the application"
+type = "forbidden"
+source_modules = [
+    "agent_isolation.acl",
+    "agent_isolation.accounts",
+    "agent_isolation.ansible",
+    "agent_isolation.config",
+    "agent_isolation.errors",
+    "agent_isolation.git",
+    "agent_isolation.runner",
+    "agent_isolation.state",
+]
+forbidden_modules = [
+    "agent_isolation.bootstrap",
+    "agent_isolation.check",
+    "agent_isolation.launcher",
+    "agent_isolation.provision",
+    "agent_isolation.rollback",
+]
+
+[[tool.importlinter.contracts]]
+name = "an ACL policy knows nothing about the host it is applied to"
+type = "forbidden"
+source_modules = ["agent_isolation.acl"]
+forbidden_modules = [
+    "agent_isolation.accounts",
+    "agent_isolation.ansible",
+    "agent_isolation.check",
+    "agent_isolation.git",
+]
+
+[[tool.importlinter.contracts]]
+name = "persisted state does not know which workflow reads it"
+type = "forbidden"
+source_modules = ["agent_isolation.state"]
+forbidden_modules = [
+    "agent_isolation.check",
+    "agent_isolation.launcher",
+    "agent_isolation.provision",
+    "agent_isolation.rollback",
+]
