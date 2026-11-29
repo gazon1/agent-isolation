@@ -502,6 +502,15 @@ def resolve(
         # (`group:agent-dev:rwX`), so the agent would lose the write the
         # operator authorized. The plan may not narrow a grant either, so the
         # overlap is a refusal that names both sides.
+        #
+        # The refusal also closes a race. The ACL is applied BY PATHNAME, so a
+        # directory the agent may write could be swapped for a symlink between
+        # the resolution and the write. A read-only path inside the project is
+        # granted only while the project is NOT an authorized root — which is
+        # what this refusal says — and then nothing inside the project is
+        # writable by the agent, so there is nobody who could swap it. The last
+        # component cannot be swapped either: the ACL is applied physically, so
+        # a symlink there is refused, not followed.
         granted = {_canonical(authorized) for authorized in authorized_roots}
         for path in read_only:
             for other in granted:

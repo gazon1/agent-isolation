@@ -177,6 +177,16 @@ knows the path of is still reachable if the ACL allows it. An empty executable l
 not a deny-all either: it means the resolved plan carries no executables — the manifest
 named no capability that has any — and the system `PATH` stays as it was.
 
+**The ACL layer never follows a symlink.** The grant is applied by pathname, so the
+question is what could change that path between the resolution and the write. Two
+answers, and both are closed. The ACL is applied *physically* (`setfacl --physical`),
+so a symlink at the granted path is refused rather than followed — measured, not
+assumed. And a read-only path **inside** the project can only be granted while the
+project is *not* one of the operator's authorized roots — that overlap is a refusal —
+so nothing inside the project is writable by the agent, and there is nobody who could
+swap a directory there. The plan hands the ACL layer the canonical path anyway, never
+the spelling the manifest used.
+
 **The roots on the command line are the operator's grant, not the manifest's.** `apply
 ROOT…` writes the agent's write access to those roots, and it does so whether or not a
 manifest exists — the operator names them, and the operator is the one who runs the

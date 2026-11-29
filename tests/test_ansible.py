@@ -294,6 +294,15 @@ class TestPlaybookShape:
         assert 'recursive: "{{ item.recursive' in PLAYBOOK, PLAYBOOK
         assert 'default: "{{ item.default' in PLAYBOOK, PLAYBOOK
 
+    def test_the_acl_task_never_follows_a_symlink(self):
+        """The grant is applied by pathname, so `follow: true` would let a
+        symlink put there after the plan was resolved carry the grant out of
+        the project. `follow: false` is `--physical`, which refuses a symlink
+        instead of following it."""
+        task = PLAYBOOK.split('- name: Apply the declared ACL grants', 1)[1].split('- name:', 1)[0]
+        assert 'follow: false' in task, task
+        assert '--logical' not in PLAYBOOK, PLAYBOOK
+
     def test_both_directions_are_the_same_resource_set(self):
         """`present` and `absent` are the same tasks, so what apply creates and what
         rollback removes cannot drift apart."""

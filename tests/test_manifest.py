@@ -400,6 +400,16 @@ resources:
             resolve_project(root, policy_path)
         assert 'not a directory' in str(caught.value), str(caught.value)
 
+    def test_the_granted_path_is_the_canonical_one(self, tmp_path):
+        """The ACL layer applies a pathname, so the plan hands it the resolved
+        path and not the spelling the manifest used."""
+        policy = 'version: 1\nresources:\n  vendor:\n    paths:\n      - path: vendor\n        mode: read-only\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [vendor]\n', policy=policy)
+        (root / 'real').mkdir()
+        (root / 'vendor').symlink_to(root / 'real')
+        plan = resolve_project(root, policy_path)
+        assert plan.read_only_paths == (root / 'real',), plan.read_only_paths
+
     def test_the_same_documents_produce_the_same_plan(self, tmp_path):
         """Two runs over one pair of documents must agree byte for byte, or
         `apply` and `run` can grant different things."""

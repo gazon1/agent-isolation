@@ -1,6 +1,8 @@
 """What `apply` declares as an ACL, and how the mask is computed."""
 
+import os
 import shutil
+import subprocess
 
 import pytest
 
@@ -339,3 +341,28 @@ class TestToolchainTraverse:
         checker.report = Report()
         _, out, _ = quiet(checker._acls)
         assert f"{tree.home}/.local: no 'user:agent:--x'" in out, out
+
+
+class TestTheGrantedPath:
+    """The grant is applied BY PATHNAME, so what the path is matters."""
+
+    def test_a_symlink_at_the_granted_path_is_refused_and_not_followed(self, tmp_path):
+        """`setfacl --physical` refuses a symlink instead of following it, so a
+        directory swapped for one after the plan was resolved gets no grant at
+        all. Measured here, because the whole boundary rests on it."""
+        if shutil.which('setfacl') is None:
+            pytest.skip('setfacl is not installed')
+        plain = tmp_path / 'plain'
+        plain.mkdir()
+        if subprocess.run(['setfacl', '-m', f'u:{os.getuid()}:r-x', str(plain)], capture_output=True).returncode:
+            pytest.skip('this filesystem does not carry ACLs')
+        target = tmp_path / 'target'
+        target.mkdir()
+        link = tmp_path / 'link'
+        link.symlink_to(target)
+        done = subprocess.run(
+            ['setfacl', '--physical', '-m', f'u:{os.getuid()}:r-x', str(link)], capture_output=True, text=True
+        )
+        assert done.returncode != 0, done.stdout
+        granted = subprocess.run(['getfacl', '-p', str(target)], capture_output=True, text=True).stdout
+        assert f'user:{os.getuid()}' not in granted, granted
