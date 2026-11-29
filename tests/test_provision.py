@@ -784,6 +784,90 @@ class TestSharedRefusal:
         assert "must not be traversable" in message, message
         assert SEAM in message, message
 
+    def test_a_home_owned_by_the_agent_is_refused(self, tree, quiet, monkeypatch):
+        """A home the AGENT owns is a home the agent walks into.
+
+        The owner of a directory traverses it with the owner bit, whatever the
+        mode says about the world and the group — and the agent may re-chmod
+        its own directory. No ACL entry is involved, so the scan for one cannot
+        see it: the OWNER is the question this ask is about.
+
+        The home's owner is the one thing faked here: every directory a test
+        may create belongs to the user running the tests, and giving that uid
+        to the agent would make the SHARED tree agent-owned too — a refusal of
+        its own, which would hide this one.
+        """
+        ctx, store = self._provision(tree)
+        agent = ctx.accounts.passwd(AGENT)
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            status = real_stat(path, *args, **kwargs)
+            if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(tree.home):
+                return os.stat_result(
+                    (
+                        status.st_mode,
+                        status.st_ino,
+                        status.st_dev,
+                        status.st_nlink,
+                        agent.uid,
+                        status.st_gid,
+                        status.st_size,
+                        status.st_atime,
+                        status.st_mtime,
+                        status.st_ctime,
+                    )
+                )
+            return status
+
+        monkeypatch.setattr(os, 'stat', fake_stat)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert "must not be traversable" in message, message
+        assert f"is owned by {AGENT}" in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_directory_link_out_of_the_shared_tree_is_refused(self, tree, quiet):
+        """A link to a directory OUTSIDE the granted trees reaches a tree the
+        agent was never granted.
+
+        The recursive grant covers the tree it was applied to and nothing else,
+        so such a target carries no grant of ours: the agent cannot traverse
+        it, and the toolchain behind the link is unusable — while `apply`
+        reported success. The audit followed the link (a writable file under
+        the target would otherwise escape the audit), and the grant does not:
+        the two have to agree, and this is where they are made to.
+        """
+        outside = tree.tmp / 'outside'
+        (outside / 'bin').mkdir(parents=True)
+        (outside / 'bin' / 'tool').write_text('#!/bin/sh\n', encoding='utf-8')
+        link = tree.shared / 'mise' / 'bin' / 'current'
+        link.symlink_to(outside)
+        ctx, store = self._provision(tree)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not reach outside the shared resources' in message, message
+        assert str(link) in message, message
+        assert str(outside) in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_directory_link_inside_the_shared_tree_is_allowed(self, tree, quiet):
+        """A link to a directory the recursive grant already reaches is not a
+        problem: the refusal is about links that LEAVE the granted trees.
+
+        A `current` pointer to a version inside the shared root is exactly the
+        layout the shared root is meant for, and refusing it would make the
+        root unusable for its own purpose.
+        """
+        link = tree.shared / 'mise' / 'bin' / 'current'
+        link.symlink_to(tree.shared / 'Android')
+        ctx, store = self._provision(tree)
+        ctx.runner.responses = ((('getfacl',), Result(0, 'user::rwx\nother::---\n')),)
+        quiet(build_provisioner(ctx, store).apply)
+        assert ctx.ansible.calls, 'the host was provisioned'
+
 
 class TestSudoers:
     def _sudoers(self,tree,  text=None):

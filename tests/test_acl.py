@@ -443,6 +443,46 @@ class TestHomeReadGrant:
         assert acl.home_read_grant(entries, AGENT, ()) == ['default:other::r--']
 
 
+class TestUngrantedLinks:
+    """A directory link that LEAVES the granted trees reaches a tree the agent
+    was never granted — and cannot traverse either, because no grant of ours
+    reaches the target.
+    """
+
+    def _link(self, path, target, mode=0o40755):
+        return acl.PathFacts(
+            path=path, uid=0, gid=0, mode=mode, group_name='root', entries=(), target=target
+        )
+
+    def test_a_link_to_a_directory_outside_the_granted_trees_is_named(self):
+        facts = [self._link('/shared/mise/bin/current', '/srv/toolchains/current')]
+        links = acl.ungranted_directory_links(facts, ['/shared/mise'])
+        assert [(link.path, link.target) for link in links] == [
+            ('/shared/mise/bin/current', '/srv/toolchains/current')
+        ]
+
+    def test_a_link_to_a_directory_inside_the_granted_trees_is_not_named(self):
+        """The recursive grant reaches the target itself."""
+        facts = [self._link('/shared/mise/bin/current', '/shared/mise/versions/1')]
+        assert acl.ungranted_directory_links(facts, ['/shared/mise']) == []
+
+    def test_a_link_to_a_directory_that_holds_a_granted_tree_is_not_named(self):
+        """The target is an ancestor of a granted tree, so it is on the way down
+        to it: the link is a path to a toolchain the agent HAS."""
+        facts = [self._link('/shared/mise/bin/current', '/shared')]
+        assert acl.ungranted_directory_links(facts, ['/shared/mise']) == []
+
+    def test_a_link_to_a_file_is_not_named(self):
+        """A single file is not a tree the agent has to walk into."""
+        facts = [self._link('/shared/mise/bin/tool', '/usr/bin/tool', mode=0o100755)]
+        assert acl.ungranted_directory_links(facts, ['/shared/mise']) == []
+
+    def test_a_link_outside_the_granted_trees_is_not_named(self):
+        """A link inside an EXTERNAL target is not a link of the granted tree."""
+        facts = [self._link('/srv/toolchains/current', '/srv/other')]
+        assert acl.ungranted_directory_links(facts, ['/shared/mise']) == []
+
+
 class TestMaskPreservation:
     """Finding: `setfacl --modify` recalculates the mask, which can ESCALATE entries
     nobody asked about.

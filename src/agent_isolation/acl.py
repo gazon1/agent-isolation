@@ -919,6 +919,58 @@ def symlink_targets(facts: Sequence[PathFacts]) -> list[SymlinkTarget]:
     return [SymlinkTarget(fact.path, fact.target) for fact in facts if fact.target is not None]
 
 
+class UngrantedLink(NamedTuple):
+    """A directory symlink inside a granted tree whose target is outside it.
+
+    `path` is the link itself, `target` the directory the kernel follows it to.
+    """
+
+    path: str
+    target: str
+
+
+def ungranted_directory_links(
+    facts: Sequence[PathFacts],
+    granted: Sequence[str],
+) -> list[UngrantedLink]:
+    """The directory symlinks inside a granted tree that reach outside it.
+
+    The recursive grant on a shared resource covers the tree it was applied to
+    and NOTHING else: a symlink inside that tree which points at a directory
+    OUTSIDE it hands the agent a tree it was never granted — and the agent
+    cannot even traverse it, because the target and its ancestors carry no
+    grant of ours. So `apply` reported success for a toolchain the agent
+    cannot use through the link.
+
+    The audit follows those links (it walks the target's tree, or a writable
+    file under it would escape the audit), and the grant does not: the two
+    have to agree, and this is where they are made to.
+
+    A link to a FILE is not this question: a single file is not a tree the
+    agent has to walk into, and the usability probe asks the kernel about the
+    file itself. A link whose target lies inside a granted tree is covered by
+    the recursive grant, and a link whose target HOLDS one is a path to it —
+    the target is an ancestor of that tree, so the traverse grant on the way
+    down reaches it too.
+    """
+    links: list[UngrantedLink] = []
+    for fact in facts:
+        if fact.target is None or not stat.S_ISDIR(fact.mode):
+            continue
+        if not any(_inside(fact.path, root) for root in granted):
+            # A link inside an EXTERNAL target, not inside the granted tree.
+            continue
+        if any(_inside(fact.target, root) for root in granted):
+            # The recursive grant reaches it.
+            continue
+        if any(_inside(root, fact.target) for root in granted):
+            # It HOLDS a granted tree: the link is a path to a toolchain the
+            # agent has, and the target is on the way down to it.
+            continue
+        links.append(UngrantedLink(fact.path, fact.target))
+    return links
+
+
 def find_entry(entries: Sequence[AclEntry], spec: AclSpec) -> AclEntry | None:
     for entry in entries:
         if (entry.tag, entry.qualifier, entry.default) == (spec.tag, spec.qualifier, spec.default):
@@ -1102,6 +1154,12 @@ def calculate_grants(
     # Traverse the intermediate directories on the way to a shared resource — a
     # leaf grant is unreachable through an ancestor that cannot be traversed.
     # `--x` only: it opens the path without a listing.
+    #
+    # The grant is UNCONDITIONAL, even where the mode bits already let the
+    # agent through: the contract is that the agent reaches the toolchain
+    # through a named entry of OURS, not through whatever the host's mode says
+    # today — a host that tightens `/opt` later does not silently lose its
+    # toolchain, and `check` asks for the entry rather than for the mode.
     #
     # `preserve_mask` here too: without it `setfacl --modify` RECALCULATES the
     # mask, and a mask that grows to cover our `--x` hands an unrelated named

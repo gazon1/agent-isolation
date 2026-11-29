@@ -34,6 +34,7 @@ from .acl import (
     path_facts,
     symlink_targets,
     system_user_name,
+    ungranted_directory_links,
     writable_paths,
 )
 from .config import Config, is_inside_home
@@ -476,6 +477,24 @@ class Checker:
             )
         else:
             report.ok(f"{cfg.dev_home} carries no grant for {agent}, access or default")
+        # A home the AGENT owns is a home the agent walks into with the
+        # OWNER's traverse bit, whatever the mode says about the world and the
+        # group — and it can re-chmod its own directory. No ACL entry is
+        # needed for that, so the scan above cannot see it.
+        agent_account = self.accounts.passwd(agent)
+        try:
+            home_status = cfg.dev_home.stat()
+        except OSError:
+            home_status = None
+        if (
+            agent_account is not None
+            and home_status is not None
+            and home_status.st_uid == agent_account.uid
+        ):
+            report.fail(
+                f"{cfg.dev_home} is owned by {agent} (uid {agent_account.uid}) — the agent is the owner "
+                "of the developer's home, so it traverses it with the owner bit and can re-chmod it"
+            )
         # What a NEW file in the home inherits, not a scan for named `r` entries:
         # the named-only predicate was measured to pass a home carrying
         # `default:other::r--`, which makes every file created there mode 644
@@ -534,6 +553,7 @@ class Checker:
         # already there, so a world-writable file INSIDE the toolchain stays
         # writable — and the root of the toolchain cannot see it. The toolchain
         # the agent is given is the host's, all the way down.
+        granted = [str(cfg.grant_target(directory)) for directory in cfg.shared_dirs]
         for directory in cfg.shared_dirs:
             if not directory.is_dir():
                 continue
@@ -595,6 +615,18 @@ class Checker:
                         f"({cfg.dev_home}) — the grant on a shared resource is recursive and the kernel "
                         f"follows the link, so {agent} would reach the home's files through the toolchain"
                     )
+            # A directory symlink that LEAVES the granted trees: the recursive
+            # grant covers the tree it was applied to and nothing else, so the
+            # target is a tree the agent was never granted — and cannot traverse
+            # either, because no grant of ours reaches it.
+            for link in ungranted_directory_links(facts, granted):
+                if is_inside_home(link.target, cfg.dev_home):
+                    continue
+                report.fail(
+                    f"{link.path} is a symlink to {link.target}, which is outside every shared resource "
+                    f"the agent is granted — the recursive grant covers the tree it is applied to, so "
+                    f"{agent} reaches a tree it was never granted (and cannot traverse it either)"
+                )
 
         # The paths the agent is given access to, but NOT the roots of the trees
         # audited above: the shared root and the directories on the way to it.

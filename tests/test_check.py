@@ -321,6 +321,70 @@ class TestCheck:
         assert 'is a symlink to' in out, out
         assert str(tree.home) in out, out
 
+    def test_a_directory_link_out_of_the_shared_tree_is_reported(self, tree, quiet):
+        """A link to a directory OUTSIDE the granted trees reaches a tree the
+        agent was never granted.
+
+        The recursive grant covers the tree it was applied to and nothing else,
+        so the target of such a link carries no grant of ours: the agent
+        cannot traverse it, and the toolchain behind the link is unusable —
+        while `apply` reported success. `check` has to name it.
+        """
+        outside = tree.tmp / 'outside'
+        (outside / 'bin').mkdir(parents=True)
+        (outside / 'bin' / 'tool').write_text('#!/bin/sh\n', encoding='utf-8')
+        link = tree.shared / 'mise' / 'bin' / 'current'
+        link.symlink_to(outside)
+        ctx = tree.context()
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert 'outside every shared resource' in out, out
+        assert str(link) in out, out
+        assert str(outside) in out, out
+
+    def test_a_home_owned_by_the_agent_is_reported(self, tree, quiet, monkeypatch):
+        """A home the AGENT owns is a home the agent walks into.
+
+        The owner of a directory traverses it with the owner bit, whatever the
+        mode says about the world and the group — and the agent may re-chmod
+        its own directory. No ACL entry is involved, so the scan for one
+        cannot see it: the OWNER is the question.
+
+        The home's owner is the one thing faked here: every directory a test
+        may create belongs to the user running the tests, and giving that uid
+        to the agent would make the SHARED tree agent-owned too — a failure of
+        its own, which would hide this one.
+        """
+        ctx = tree.context()
+        agent = ctx.accounts.passwd(AGENT)
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            status = real_stat(path, *args, **kwargs)
+            if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(tree.home):
+                return os.stat_result(
+                    (
+                        status.st_mode,
+                        status.st_ino,
+                        status.st_dev,
+                        status.st_nlink,
+                        agent.uid,
+                        status.st_gid,
+                        status.st_size,
+                        status.st_atime,
+                        status.st_mtime,
+                        status.st_ctime,
+                    )
+                )
+            return status
+
+        monkeypatch.setattr(os, 'stat', fake_stat)
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert f'is owned by {AGENT}' in out, out
+
     def test_a_default_other_read_grant_on_the_home_is_reported(self, tree, quiet):
         """Review finding: the named-entry scan passed `default:other::r--`.
 

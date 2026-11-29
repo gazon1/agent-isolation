@@ -39,6 +39,7 @@ from .acl import (
     path_facts,
     symlink_targets,
     system_user_name,
+    ungranted_directory_links,
     writable_paths,
     write_grants,
 )
@@ -123,12 +124,6 @@ class Provisioner:
                 raise AgentAccountError(
                     f"optional shared path is not a directory: {directory} — a toolchain has to be a directory"
                 )
-        # The developer's home is the boundary this whole change is about: the
-        # old grant on it is removed below, and that only closes the home when
-        # the home is closed for everybody else too. A world-traversable home
-        # leaves the agent the ordinary traverse permission, so it is refused
-        # here, BEFORE the first write.
-        self._refuse_traversable_home()
         # The shared toolchain belongs to the HOST: the agent reads it and runs it,
         # and never writes it. A shared path the agent can write is a path it can
         # replace the toolchain in — and the read-only ACL on the toolchain does
@@ -136,7 +131,19 @@ class Provisioner:
         # `apply` never changes the shared root's ownership or mode (that is the
         # host's business), so the only honest answer to a path the agent can
         # write is to refuse and name it — BEFORE the first write.
+        #
+        # The shared tree is weighed FIRST: a toolchain the agent can replace is
+        # the more urgent of the two refusals, and the agent's OWN uid is what
+        # both questions are asked about — a host whose agent owns the developer's
+        # home would otherwise be reported as a home problem while the writable
+        # toolchain underneath it went unnamed.
         self._refuse_writable_shared()
+        # The developer's home is the boundary this whole change is about: the
+        # old grant on it is removed below, and that only closes the home when
+        # the home is closed for everybody else too. A world-traversable home
+        # leaves the agent the ordinary traverse permission, so it is refused
+        # here, BEFORE the first write.
+        self._refuse_traversable_home()
         # Every refusal and every record happens BEFORE the playbook runs, so a
         # refused host is untouched and rollback has a record to work from.
         removed = self._record_account(account)
@@ -223,6 +230,11 @@ class Provisioner:
         cannot be the way in afterwards. What stays is what the MODE and the
         other named entries grant — and those are the host's business, not this
         tool's, so they are named and refused rather than silently fixed.
+
+        The OWNERSHIP counts too: a home the agent owns is a home the agent
+        walks into with the OWNER's traverse bit, whatever the mode says about
+        the world and the group — and it can re-chmod its own directory if the
+        mode says no.
         """
         cfg = self.cfg
         agent_groups = self._agent_groups()
@@ -232,7 +244,13 @@ class Provisioner:
             return
         mode = status.st_mode
         reason: str | None = None
-        if mode & 0o001:
+        agent = self.accounts.passwd(cfg.agent_user)
+        if agent is not None and status.st_uid == agent.uid:
+            reason = (
+                f"is owned by {cfg.agent_user} (uid {agent.uid}), so the agent is its owner and "
+                f"traverses it with the owner bit (mode {mode & 0o777:04o})"
+            )
+        elif mode & 0o001:
             reason = f"is world-traversable (mode {mode & 0o777:04o})"
         elif mode & 0o010:
             owner = self.accounts.group_by_gid(status.st_gid)
@@ -334,6 +352,8 @@ class Provisioner:
         # writable — and a writable toolchain file is a toolchain the agent can
         # replace, however careful the root of that toolchain is.
         home_problems: list[str] = []
+        ungranted: list[str] = []
+        granted = [str(cfg.grant_target(directory)) for directory in cfg.shared_dirs]
         for directory in cfg.shared_dirs:
             if not directory.is_dir():
                 continue
@@ -355,6 +375,17 @@ class Provisioner:
                         f"{link.path} (under {target}) is a symlink to {link.target}, which is inside the "
                         f"developer's home ({cfg.dev_home})"
                     )
+            # A directory symlink that leaves the granted trees: the recursive
+            # grant covers the tree it was applied to and nothing else, so the
+            # target is a tree the agent was never granted — and cannot
+            # traverse either, because no grant of ours reaches it.
+            for link in ungranted_directory_links(facts, granted):
+                if is_inside_home(link.target, cfg.dev_home):
+                    continue
+                ungranted.append(
+                    f"{link.path} (under {target}) is a symlink to {link.target}, which is outside "
+                    "every shared resource this apply grants"
+                )
         if problems:
             raise AgentAccountError(
                 "the shared toolchain must not be writable by the agent: "
@@ -369,6 +400,15 @@ class Provisioner:
                 + " — the grant on a shared resource is recursive and the kernel follows a symlink, "
                 f"so a link into the home would hand {cfg.agent_user} the home's files; remove the "
                 "link or move the resource out of the way of the home"
+            )
+        if ungranted:
+            raise AgentAccountError(
+                "a shared resource must not reach outside the shared resources: "
+                + "; ".join(ungranted)
+                + " — the grant on a shared resource is recursive and covers that tree only, so a "
+                f"directory link to anywhere else gives {cfg.agent_user} a tree it was never granted "
+                f"(and cannot traverse it either); move the target under {cfg.shared_root} or point "
+                "the configuration at it"
             )
 
     def _shared_tree_facts(self, target: Path) -> list[PathFacts]:

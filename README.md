@@ -129,7 +129,11 @@ everything under that directory, so the tree under it is audited too — a writa
 below the target would otherwise escape the audit while the agent reaches it through
 the link. A symlink that points **into the developer's home** is refused outright: the
 grant on a shared resource is recursive and the kernel follows the link, so the agent
-would reach the home's files through the toolchain.
+would reach the home's files through the toolchain. A symlink to a **directory outside
+the granted trees** is refused as well: the recursive grant covers the tree it was
+applied to and nothing else, so the target carries no grant of ours — the agent cannot
+traverse it and the toolchain behind the link is unusable, while `apply` reported
+success. Move such a target under the shared root, or point the configuration at it.
 
 The ACL of a path is read from the **kernel's own xattr** (`system.posix_acl_access`,
 and `system.posix_acl_default` for a directory): one syscall per path, no subprocess,
@@ -173,7 +177,9 @@ still lets the agent walk in and open every world-readable file under it. A `070
 home keeps the agent out. A `0750` home keeps it out only while the agent is **not** a
 member of the home's owning group: `apply` preserves the agent's existing
 non-privileged supplementary groups — and puts the agent in the seam group itself, so a
-home owned by that group is refused as well. `apply` does not `chmod` somebody else's
+home owned by that group is refused as well. A home **owned by the agent** is refused
+too: its owner traverses it with the owner bit whatever the mode says, and may re-chmod
+its own directory. `apply` does not `chmod` somebody else's
 home: it names the path and the mode and stops. `check` asks the kernel as the agent
 and fails when the home can be traversed anyway.
 
