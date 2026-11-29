@@ -212,14 +212,15 @@ def _config():
 
 def _grants(cfg) -> list[dict[str, object]]:
     """The grants `apply` writes, computed by the production code."""
-    from agent_isolation.acl import calculate_grants, mask_covers_grant
-    from agent_isolation.runner import Runner
+    from agent_isolation.acl import AclReader, calculate_grants, mask_covers_grant
 
-    runner = Runner()
+    acls = AclReader()
     return calculate_grants(
         cfg,
         common_dirs={},
-        covered=lambda path, needed, default: mask_covers_grant(runner, cfg, path, needed, default),
+        covered=lambda path, needed, default: mask_covers_grant(
+            acls.entries, cfg, path, needed, default
+        ),
     )
 
 

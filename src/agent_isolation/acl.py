@@ -1,25 +1,33 @@
-"""ACL entries as data: parsing, policy, and the grants `apply` writes.
+"""ACL entries as data: reading them, the policy, and the grants `apply` writes.
 
-`getfacl` output is parsed here rather than grepped. Grant CALCULATION is a pure
-function of the configuration; the one question it cannot answer alone — "does this
-path's mask already cover the grant" — is asked by `mask_covers_grant` and handed in
-as a callable, so the policy is testable without a host and `apply` and `check` read
-the same answer.
+The ACL of a path is read from the kernel's own `system.posix_acl_access`
+xattr: one syscall per path, no subprocess, and nothing to parse of somebody
+else's formatting. Grant CALCULATION is a pure function of the configuration;
+the one question it cannot answer alone — "does this path's mask already cover
+the grant" — is asked by `mask_covers_grant` and handed in as a callable, so
+the policy is testable without a host and `apply` and `check` read the same
+answer.
+
+`getfacl` is still run for one thing only: the SNAPSHOT of the ACLs before
+`apply` writes. That text is what `setfacl --restore` reads back, so it has to
+stay exactly as `getfacl` prints it.
 """
 
 from __future__ import annotations
 
+import errno
 import grp
 import os
+import pwd
 import re
 import stat
+import struct
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Config
 from .errors import AgentAccountError
-from .runner import Runner
 
 _ENTRY_RE = re.compile(
     r"^(?P<default>default:)?(?P<tag>user|group|mask|other):(?P<qual>[^:]*):"
@@ -53,6 +61,167 @@ class AclEntry:
 
     def __str__(self) -> str:
         return f"{'default:' if self.default else ''}{self.tag}:{self.qualifier}:{self.perms}"
+
+
+#: Where the kernel keeps a POSIX ACL.
+ACL_ACCESS_XATTR = "system.posix_acl_access"
+ACL_DEFAULT_XATTR = "system.posix_acl_default"
+
+_ACL_XATTR_VERSION = 2
+_ACL_USER_OBJ = 0x01
+_ACL_USER = 0x02
+_ACL_GROUP_OBJ = 0x04
+_ACL_GROUP = 0x08
+_ACL_MASK = 0x10
+_ACL_OTHER = 0x20
+_ACL_UNDEFINED_ID = 0xFFFFFFFF
+
+
+def system_user_name(uid: int) -> str:
+    """The name of a uid, or the number itself when no account carries it.
+
+    The same answer `getfacl` gives: an id that is in no passwd database is
+    printed as the number, and a policy that compares it with a name then says
+    no — which is the honest answer.
+    """
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def system_group_name(gid: int) -> str:
+    """The name of a gid, or the number itself when no group carries it."""
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return str(gid)
+
+
+def _perms(bits: int) -> str:
+    """The three permission bits, the way `getfacl` prints them."""
+    return "".join(bit if bits & mask else "-" for bit, mask in (("r", 0o4), ("w", 0o2), ("x", 0o1)))
+
+
+def _base_entries(mode: int) -> list[AclEntry]:
+    """The ACL of a path with NO extended ACL: the three entries the mode says.
+
+    Such a path has no `system.posix_acl_access` xattr at all — the kernel
+    reports ENODATA — and `getfacl` prints exactly these three lines for it.
+    """
+    return [
+        AclEntry("user", "", _perms((mode >> 6) & 0o7)),
+        AclEntry("group", "", _perms((mode >> 3) & 0o7)),
+        AclEntry("other", "", _perms(mode & 0o7)),
+    ]
+
+
+class AclReader:
+    """The ACLs of paths, read from the host.
+
+    The source is the kernel's own xattr — one syscall per path. `getfacl` is
+    not needed to answer the question, and a `getfacl --recursive` dump is not
+    needed to answer it for a whole tree either: reading the xattr of each path
+    is both quicker and simpler than parsing a dump of somebody else's
+    formatting, and it cannot be fooled by a path the dump escaped.
+
+    A directory may also carry a DEFAULT ACL, which says what a NEW file under
+    it would carry — read from `system.posix_acl_default`, and only for
+    directories.
+
+    The names are resolved by the caller: the agent's own uid is mapped to the
+    agent's name even when the account is not in the passwd database yet, so a
+    grant to it is recognised as a grant to it.
+    """
+
+    def __init__(
+        self,
+        user_name: Callable[[int], str] = system_user_name,
+        group_name: Callable[[int], str] = system_group_name,
+    ):
+        self.user_name = user_name
+        self.group_name = group_name
+
+    def entries(self, path: str) -> tuple[AclEntry, ...]:
+        """The ACCESS and DEFAULT entries of one path.
+
+        A path whose ACL cannot be read is a REFUSAL, not an empty ACL: the
+        mode bits do not say whether a named entry hands the agent write, and
+        "not read" is not "clean".
+        """
+        try:
+            status = os.stat(path)
+        except OSError as error:
+            raise AgentAccountError(
+                f"{path}: cannot read ACLs ({error.strerror}); refusing to guess whether the agent "
+                "can write it"
+            ) from error
+        access = self._xattr(path, ACL_ACCESS_XATTR)
+        entries = list(_base_entries(status.st_mode)) if access is None else self._entries(access, False)
+        if stat.S_ISDIR(status.st_mode):
+            default = self._xattr(path, ACL_DEFAULT_XATTR)
+            if default is not None:
+                entries.extend(self._entries(default, True))
+        return tuple(entries)
+
+    def _xattr(self, path: str, name: str) -> bytes | None:
+        """The raw xattr, or None when the path simply has no extended ACL."""
+        try:
+            return os.getxattr(path, name)
+        except OSError as error:
+            if error.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+                return None
+            raise AgentAccountError(
+                f"{path}: cannot read ACLs ({error.strerror}); refusing to guess whether the agent "
+                "can write it"
+            ) from error
+
+    def _entries(self, data: bytes, default: bool) -> list[AclEntry]:
+        """The entries of one xattr, in the order `getfacl` prints them.
+
+        The xattr holds the version, then one eight-byte record per entry: the
+        tag, the permission bits and the id the tag names. The id is the uid
+        for a named user, the gid for a named group, and undefined for the
+        owner, the owning group, the mask and other.
+
+        The MASK caps the group class: a named entry and the owning group's
+        entry are what it limits, and the effective permissions are the ones
+        that count. `getfacl` prints the capped ones as `#effective:`.
+        """
+        version = int.from_bytes(data[:4], "little")
+        if version != _ACL_XATTR_VERSION:
+            raise AgentAccountError(
+                f"unsupported ACL version {version}; refusing to guess what the ACL of this path allows"
+            )
+        raw: list[tuple[str, str, str]] = []
+        mask: str | None = None
+        for offset in range(4, len(data) - 7, 8):
+            tag, bits, ident = struct.unpack_from("<HHI", data, offset)
+            perms = _perms(bits)
+            if tag == _ACL_USER_OBJ:
+                raw.append(("user", "", perms))
+            elif tag == _ACL_USER:
+                raw.append(("user", self.user_name(ident), perms))
+            elif tag == _ACL_GROUP_OBJ:
+                raw.append(("group", "", perms))
+            elif tag == _ACL_GROUP:
+                raw.append(("group", self.group_name(ident), perms))
+            elif tag == _ACL_MASK:
+                mask = perms
+                raw.append(("mask", "", perms))
+            elif tag == _ACL_OTHER:
+                raw.append(("other", "", perms))
+        entries: list[AclEntry] = []
+        for tag, qualifier, perms in raw:
+            effective = None
+            if mask is not None and (tag == "group" or (tag == "user" and qualifier)):
+                capped = "".join(bit if bit in perms and bit in mask else "-" for bit in "rwx")
+                if capped != perms:
+                    effective = capped
+            entries.append(
+                AclEntry(tag=tag, qualifier=qualifier, perms=perms, effective=effective, default=default)
+            )
+        return entries
 
 
 def home_read_grant(
@@ -266,66 +435,6 @@ def parse_getfacl(text: str) -> list[AclEntry]:
 
 
 @dataclass(frozen=True)
-class AclPath:
-    """One path of a `getfacl --recursive` dump: its owner, its group, its entries."""
-
-    path: str
-    owner: str
-    group: str
-    entries: tuple[AclEntry, ...]
-
-
-def parse_getfacl_tree(text: str) -> list[AclPath]:
-    """Every path of a `getfacl --recursive` dump.
-
-    ONE dump instead of one `getfacl` per file: a shared toolchain holds
-    thousands of files, and a subprocess each would take minutes.
-
-    The owner and the owning group are read from the dump's own header lines,
-    because the entries alone do not say who owns the path — and the answer to
-    "may the agent write here" depends on exactly that.
-    """
-    paths: list[AclPath] = []
-    path: str | None = None
-    owner = ""
-    group = ""
-    entries: list[AclEntry] = []
-
-    def flush() -> None:
-        if path is not None:
-            paths.append(AclPath(path=path, owner=owner, group=group, entries=tuple(entries)))
-
-    for line in text.split("\n"):
-        stripped = line.strip()
-        if stripped.startswith("# file:"):
-            flush()
-            path = stripped[len("# file:") :].strip()
-            owner = ""
-            group = ""
-            entries = []
-            continue
-        if stripped.startswith("# owner:"):
-            owner = stripped[len("# owner:") :].strip()
-            continue
-        if stripped.startswith("# group:"):
-            group = stripped[len("# group:") :].strip()
-            continue
-        match = _ENTRY_RE.match(stripped)
-        if match:
-            entries.append(
-                AclEntry(
-                    tag=match["tag"],
-                    qualifier=match["qual"],
-                    perms=match["perms"],
-                    effective=match["eff"],
-                    default=bool(match["default"]),
-                )
-            )
-    flush()
-    return paths
-
-
-@dataclass(frozen=True)
 class PathFacts:
     """What the host says about ONE path, for the write question.
 
@@ -408,46 +517,39 @@ def write_reason(
 
 def path_facts(
     root: Path,
-    dump: str,
     group_name: Callable[[int], str],
-    acl_of: Callable[[str], Sequence[AclEntry]] | None = None,
-    dump_of: Callable[[str], str] | None = None,
+    acl_of: Callable[[str], Sequence[AclEntry]],
 ) -> list[PathFacts]:
     """Every path UNDER `root`, with the facts the write question needs.
 
     The mode and the ownership come from `stat` — one call per path, no
-    process. The named ACL entries come from ONE `getfacl --recursive` dump: a
-    subprocess per file would take minutes on a real toolchain tree, and the
-    dump is the same answer `apply` already takes for its snapshot.
+    process. The named ACL entries come from the same xattr read, one syscall
+    per path: a subprocess per file would take minutes on a real toolchain
+    tree, and a `getfacl --recursive` dump would have to be parsed to say the
+    same thing.
 
     A SYMLINK is weighed by its TARGET, and the two sources have to agree on
-    that or the answer is a mixture of two different paths. The dump is
-    `--physical`: it says NOTHING about a link (measured — `getfacl` prints no
-    block for one), while `stat` follows a link to its target. Reading the mode
-    from the target and the entries from the link described the target with
-    the LINK's ACL, which missed the very grant that lets the agent write
-    through the link (`user:agent:rw-` on the target).
-
-    So a link is resolved: the target's mode, owner and ACL entries are the
-    facts, and the target is named in `PathFacts.target`. The link's own mode
-    (`0777`) is never used — on Linux a link is written THROUGH its target.
-    A target outside the dumped tree is read with `acl_of`; without it, a
-    target whose ACL cannot be read is a REFUSAL, not a clean path.
+    that or the answer is a mixture of two different paths. The mode follows
+    the link (`stat` follows one), so the entries have to follow it too: the
+    link's own mode (`0777`) is never used — on Linux a link is written
+    THROUGH its target — and neither are the link's own entries. The target's
+    mode, owner and entries are the facts, and the target is named in
+    `PathFacts.target`.
 
     A link to a DIRECTORY reaches everything under that directory, so the tree
     under it is audited too: the walk does not descend into a link, and a
     writable file under the target would otherwise escape the audit while the
     agent reaches it through the link. A target INSIDE the tree needs no extra
     work — the walk already visited it under its real path. A target OUTSIDE is
-    walked and dumped on its own (`dump_of`), within a budget: a link to `/`
-    would otherwise turn `apply` into a scan of the whole filesystem, and past
-    the budget the answer is a REFUSAL, not a guess.
+    walked on its own, within a budget: a link to `/` would otherwise turn
+    `apply` into a scan of the whole filesystem, and past the budget the
+    answer is a REFUSAL, not a guess.
     """
     root_real = os.path.realpath(root)
     facts: list[PathFacts] = []
     scanned: set[str] = {root_real}
 
-    def scan(directory: str, entries_by_path: Mapping[str, Sequence[AclEntry]]) -> None:
+    def scan(directory: str) -> None:
         for path, dirfd, name in walk_below(directory):
             try:
                 # Through the descriptor of the directory the walk listed, not
@@ -458,7 +560,6 @@ def path_facts(
             except OSError:
                 continue
             target: str | None = None
-            entries = entries_by_path.get(str(path), ())
             if stat.S_ISLNK(status.st_mode):
                 target = os.path.realpath(path)
                 try:
@@ -466,15 +567,15 @@ def path_facts(
                 except OSError:
                     # A DANGLING link: there is nothing to write through.
                     continue
-                if target in entries_by_path:
-                    entries = entries_by_path[target]
-                elif acl_of is not None:
-                    entries = tuple(acl_of(target))
-                else:
-                    raise AgentAccountError(
-                        f"{path}: cannot read the ACLs of its target {target}; refusing to guess whether "
-                        "the agent can write through it"
-                    )
+            try:
+                entries = tuple(acl_of(target if target is not None else str(path)))
+            except AgentAccountError:
+                # A path that is GONE is not a path the agent can write: there is
+                # nothing left to weigh. A path that is still there and cannot
+                # be read is a REFUSAL — the reader decides that, not this loop.
+                if not os.path.lexists(target if target is not None else str(path)):
+                    continue
+                raise
             facts.append(
                 PathFacts(
                     path=str(path),
@@ -482,7 +583,7 @@ def path_facts(
                     gid=status.st_gid,
                     mode=status.st_mode,
                     group_name=group_name(status.st_gid),
-                    entries=tuple(entries),
+                    entries=entries,
                     target=target,
                 )
             )
@@ -498,15 +599,9 @@ def path_facts(
                     f"{path}: the directory it points at ({target}) holds more than {SCAN_BUDGET} paths; "
                     "refusing to audit a shared toolchain that reaches that far"
                 )
-            if dump_of is None:
-                raise AgentAccountError(
-                    f"{path}: the ACLs of {target} cannot be read; refusing to guess whether the agent "
-                    "can write inside it"
-                )
-            sub = {entry.path: entry.entries for entry in parse_getfacl_tree(dump_of(target))}
-            scan(target, sub)
+            scan(target)
 
-    scan(str(root), {entry.path: entry.entries for entry in parse_getfacl_tree(dump)})
+    scan(str(root))
     return facts
 
 
@@ -643,7 +738,13 @@ def walk_below(root: str) -> Iterator[tuple[str, int, str]]:
             yield os.path.join(dirpath, name), dirfd, name
 
 
-def mask_covers_grant(runner: Runner, cfg: Config, path: Path, needed: str, default: bool) -> bool:
+def mask_covers_grant(
+    acl_of: Callable[[str], Sequence[AclEntry]],
+    cfg: Config,
+    path: Path,
+    needed: str,
+    default: bool,
+) -> bool:
     """Can our grant be added WITHOUT growing the mask over someone else's bits?
 
     Two answers, and the second one can be a refusal rather than a boolean:
@@ -654,16 +755,7 @@ def mask_covers_grant(runner: Runner, cfg: Config, path: Path, needed: str, defa
     provisioning detail; the snapshot would restore it, but only at rollback, and
     the expansion lasts for the whole time the agent works.
     """
-    facl = runner.capture("getfacl", "--absolute-names", str(path))
-    if facl.rc != 0:
-        detail = (facl.err or facl.out).strip() or f"exit {facl.rc}"
-        raise AgentAccountError(
-            f"{path}: cannot read ACLs with getfacl ({detail}); refusing to compute mask changes"
-        )
-    parsed = parse_getfacl(facl.out)
-    if facl.out.strip() and not parsed and "# file:" not in facl.out:
-        raise AgentAccountError(f"{path}: getfacl returned unexpected output; refusing to compute mask changes")
-    entries = [e for e in parsed if e.default == default]
+    entries = [e for e in acl_of(str(path)) if e.default == default]
     if mask_covers(entries, needed, path.is_dir(), default=default):
         return True
     # BOTH of this tool's identities are exempt in ONE call: a path grants the

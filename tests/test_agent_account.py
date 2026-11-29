@@ -371,16 +371,40 @@ class Host:
         return aa.require_boundary(self.cfg, self.accounts, self.runner)
 
 
+class FakeAclReader:
+    """The ACLs of a path, as the fake host answers them.
+
+    The production reader asks the KERNEL for the ACL, in the xattr the kernel
+    keeps it in. A test cannot make the kernel hold an ACL for a fake agent, so
+    the fake asks the same `getfacl` the runner would have answered, and parses
+    the answer the way the reader parses the xattr.
+    """
+
+    def __init__(self, runner):
+        self.runner = runner
+
+    def entries(self, path):
+        result = self.runner.capture("getfacl", "--absolute-names", path)
+        if result.rc != 0:
+            detail = (result.err or result.out).strip() or f"exit {result.rc}"
+            raise aa.AgentAccountError(f"{path}: cannot read ACLs ({detail})")
+        return tuple(aa.parse_getfacl(result.out))
+
+
 # The four workflows, built from a Host exactly as bootstrap builds them. Tests
 # name the workflow, not the argument list, so a constructor change is one edit.
 
 
 def build_provisioner(host, store):
-    return aa.Provisioner(host.cfg, host.runner, host.accounts, host.git, host.ansible, store)
+    provisioner = aa.Provisioner(host.cfg, host.runner, host.accounts, host.git, host.ansible, store)
+    provisioner.acls = FakeAclReader(host.runner)
+    return provisioner
 
 
 def build_checker(host):
-    return aa.Checker(host.cfg, host.runner, host.accounts, host.git)
+    checker = aa.Checker(host.cfg, host.runner, host.accounts, host.git)
+    checker.acls = FakeAclReader(host.runner)
+    return checker
 
 
 def build_rollback(host, store):
@@ -400,7 +424,7 @@ def declared_grants(host):
         host.cfg,
         common_dirs={root: host.git.common_dir(root) for root in host.cfg.roots},
         covered=lambda path, needed, default: aa.mask_covers_grant(
-            host.runner, host.cfg, path, needed, default
+            FakeAclReader(host.runner).entries, host.cfg, path, needed, default
         ),
     )
 
@@ -807,14 +831,14 @@ class RefusalTest(Base):
         """
         ctx = self.context(roots=(self.wt,))
         ctx.runner.responses = (
-            (('getfacl', '--absolute-names', '--physical', '--recursive'),
+            (('getfacl', '--absolute-names'),
              aa.Result(1, '', 'getfacl: cannot open directory')),
         )
         store = aa.StateStore(self.tmp / 'state')
         with self.assertRaises(aa.AgentAccountError) as caught:
             self.quiet(build_provisioner(ctx, store).apply)
         message = str(caught.exception)
-        self.assertIn('cannot read the ACLs', message)
+        self.assertIn('cannot read ACLs', message)
         self.assertEqual([], ctx.ansible.calls, 'a refused host was not provisioned')
 
     def test_a_symlink_in_the_toolchain_to_a_writable_target_is_refused(self):
@@ -1873,20 +1897,23 @@ class SudoPreflightTest(Base):
 
 
 class GetfaclFailureTest(Base):
-    """Every `getfacl` call site fails CLOSED.
+    """Every ACL read fails CLOSED.
 
-    There are three, and each once treated "no answer" as "no entry": the mask
-    computation in `acl_grants`, the snapshot that rollback restores from, and the
-    `check` reader. A missing binary, a permission error and output in an
-    unexpected shape are all the same question — did we read the ACL — and the only
-    safe answer to "no" is to stop. Certifying a host from output that could not be
-    parsed is how a missing grant reads as a pass.
+    There are three readers, and each once treated "no answer" as "no entry":
+    the mask computation in `acl_grants`, the `check` reader, and the snapshot
+    that rollback restores from. A missing binary and a permission error are the
+    same question — did we read the ACL — and the only safe answer to "no" is to
+    stop. Certifying a host from output that could not be parsed is how a
+    missing grant reads as a pass.
+
+    The SNAPSHOT is the one reader that still asks `getfacl`: its text is what
+    `setfacl --restore` reads back, so it has to stay exactly as `getfacl`
+    prints it — and an output in an unexpected shape is a refusal there.
     """
 
     FAILURES = {
         'missing binary': aa.Result(127, '', 'getfacl: command not found'),
         'permission denied': aa.Result(1, '', 'getfacl: Permission denied'),
-        'unexpected output': aa.Result(0, 'garbage, not an ACL\n', ''),
     }
 
     def _mask_ctx(self):
@@ -1901,7 +1928,7 @@ class GetfaclFailureTest(Base):
                 ctx.runner.responses = ((('getfacl',), result),)
                 with self.assertRaises(aa.AgentAccountError) as caught:
                     declared_grants(ctx)
-                self.assertIn('refusing to compute mask changes', str(caught.exception))
+                self.assertIn('cannot read ACLs', str(caught.exception))
 
     def test_the_snapshot_refuses_every_failure(self):
         """A snapshot that could not be read cannot be restored from, and a partial
@@ -1911,7 +1938,11 @@ class GetfaclFailureTest(Base):
         read earlier — that read is a refusal of its own — so a host with one
         would never reach the snapshot.
         """
-        for label, result in self.FAILURES.items():
+        snapshot_failures = dict(
+            self.FAILURES,
+            **{'unexpected output': aa.Result(0, 'garbage, not an ACL\n', '')},
+        )
+        for label, result in snapshot_failures.items():
             with self.subTest(label):
                 ctx = self.context(roots=(self.wt,), sdk_dir_spec=None, toolchain_specs=())
                 ctx.runner.responses = ((('getfacl',), result),)
@@ -2447,19 +2478,64 @@ class AclParsingTest(unittest.TestCase):
             declared_grants(ctx)
         self.assertIn('cannot read ACLs', str(caught.exception))
 
-    def test_acl_grants_fail_closed_on_unexpected_output(self):
+    def test_the_acl_reader_refuses_an_acl_it_cannot_parse(self):
+        """The ACL comes out of the kernel's xattr, so there is no "unexpected
+        output" to be confused by — but there IS a format the reader does not
+        know, and guessing what it allows would be worse than stopping."""
         tmp = pathlib.Path(tempfile.mkdtemp(prefix='aa-acl-'))
         self.addCleanup(shutil.rmtree, tmp, True)
-        home = tmp / 'home'
-        home.mkdir()
-        shared = tmp / 'shared'
-        (shared / 'Android/Sdk').mkdir(parents=True)
-        ctx = make_context(dev_home=home, agent_home=str(tmp / 'agent'), shared_root=shared,
-                           sdk_dir_spec='Android/Sdk', toolchain_specs=(), roots=())
-        ctx.runner.responses = ((('getfacl',), aa.Result(0, 'garbage', '')),)
-        with self.assertRaises(aa.AgentAccountError) as caught:
-            declared_grants(ctx)
-        self.assertIn('unexpected output', str(caught.exception))
+        path = tmp / 'file'
+        path.write_text('data\n', encoding='utf-8')
+        reader = aa.AclReader()
+        with (
+            mock.patch.object(aa.os, 'getxattr', return_value=b'\x09\x00\x00\x00'),
+            self.assertRaises(aa.AgentAccountError) as caught,
+        ):
+            reader.entries(str(path))
+        self.assertIn('unsupported ACL version', str(caught.exception))
+
+    def test_the_acl_reader_reads_the_xattr_the_kernel_keeps(self):
+        """The reader is the whole point of the change: the ACL comes from the
+        kernel's own xattr, in the format the kernel keeps it in."""
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix='aa-acl-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / 'file'
+        path.write_text('data\n', encoding='utf-8')
+        # No extended ACL: the kernel has no xattr for it, and the ACL is the
+        # three entries the mode says.
+        entries = aa.AclReader().entries(str(path))
+        self.assertEqual(
+            [('user', '', 'rw-'), ('group', '', 'r--'), ('other', '', 'r--')],
+            [(e.tag, e.qualifier, e.perms) for e in entries],
+        )
+
+    def test_a_named_entry_and_the_mask_that_caps_it_are_read(self):
+        """A named entry is what hands the agent rights the mode does not show,
+        and the mask is what takes them away again — both come out of the
+        xattr."""
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix='aa-acl-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / 'file'
+        path.write_text('data\n', encoding='utf-8')
+        subprocess.run(['setfacl', '-m', 'u:2001:rwx', '-m', 'm::r-x', str(path)], check=True)
+        entries = aa.AclReader(user_name=lambda uid: 'agent').entries(str(path))
+        named = [e for e in entries if e.named]
+        self.assertEqual(1, len(named))
+        self.assertEqual(('user', 'agent', 'rwx', 'r-x'),
+                         (named[0].tag, named[0].qualifier, named[0].perms, named[0].effective))
+
+    def test_a_default_acl_is_read_for_a_directory(self):
+        """A default entry says what a NEW file under the directory would carry,
+        so it is a different question from the access ACL."""
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix='aa-acl-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / 'dir'
+        path.mkdir()
+        subprocess.run(['setfacl', '-d', '-m', 'u:2001:r-x', str(path)], check=True)
+        entries = aa.AclReader(user_name=lambda uid: 'agent').entries(str(path))
+        defaults = [e for e in entries if e.default and e.named]
+        self.assertEqual(1, len(defaults))
+        self.assertEqual(('user', 'agent', 'r-x'), (defaults[0].tag, defaults[0].qualifier, defaults[0].perms))
 
     def test_an_effective_qualifier_is_read(self):
         entries = aa.parse_getfacl('group:agent-dev:rwx\t#effective:r-x\n')
@@ -2833,7 +2909,7 @@ class CheckTest(Base):
         files — so the answer is UNVERIFIED, never a pass."""
         ctx = self.context()
         ctx.runner.responses = (
-            (('getfacl', '--absolute-names', '--physical', '--recursive'),
+            (('getfacl', '--absolute-names'),
              aa.Result(1, '', 'getfacl: cannot open')),
         )
         checker = self._checker(ctx)
@@ -3056,6 +3132,7 @@ class CheckTest(Base):
         ctx = self.context(**kwargs)
         base = ctx.runner._exec
         home = str(self.home)
+        shared_root = str(self.shared)
         leaves = {str(self.shared / 'Android/Sdk'), str(self.shared / 'mise'), str(self.shared / 'bin')}
 
         def body_for(path: str) -> str:
@@ -3074,6 +3151,11 @@ class CheckTest(Base):
                     f'user::rwx\nuser:{AGENT}:r-x\ndefault:user:{AGENT}:r-x\n'
                     'group::r-x\nmask::r-x\nother::---\n'
                 )
+            if path == shared_root or path.startswith(shared_root + os.sep):
+                # The shared tree the agent only traverses: it belongs to the
+                # host, so the seam does NOT write it. A write grant here would
+                # be the boundary failure the tree audit exists to catch.
+                return f'user::rwx\nuser:{AGENT}:--x\ngroup::r-x\nmask::r-x\nother::---\n'
             # Everything else in the tree: the traverse grant on the
             # intermediates, and the recursive worktree/store grant.
             return (

@@ -107,6 +107,13 @@ the link. A symlink that points **into the developer's home** is refused outrigh
 grant on a shared resource is recursive and the kernel follows the link, so the agent
 would reach the home's files through the toolchain.
 
+The ACL of a path is read from the **kernel's own xattr** (`system.posix_acl_access`,
+and `system.posix_acl_default` for a directory): one syscall per path, no subprocess,
+and no `getfacl --recursive` dump to parse. A path with no extended ACL has no such
+xattr at all — its ACL is then the three entries the mode already says. `getfacl` is
+still run for one thing only: the snapshot of the ACLs before `apply` writes, because
+that text is what `setfacl --restore` reads back at rollback.
+
 A shared resource may not be a directory that **contains** the developer's home.
 The grant on a toolchain is recursive, so `--toolchain /` would hand the agent `rX`
 over the whole filesystem, the home's readable dotfiles included — and the removal
@@ -453,7 +460,7 @@ src/agent_isolation/
   accounts.py       passwd/group records and the boundary predicates
   git.py            Git operations, worktree validation and refusal
   ansible.py        playbook invocation and the trusted temp/config environment
-  acl.py            ACL parsing, mask policy and the grant calculation
+  acl.py            ACL reading (from the kernel's xattr), mask policy and the grant calculation
   state.py          State, the atomic store, its lock, and the Journal
   provision.py      apply
   check.py          check, and the three-outcome Report

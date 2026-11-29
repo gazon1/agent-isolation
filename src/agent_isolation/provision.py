@@ -28,12 +28,14 @@ from .accounts import (
 )
 from .acl import (
     AclEntry,
+    AclReader,
     PathFacts,
     calculate_grants,
     mask_covers_grant,
     parse_getfacl,
     path_facts,
     symlink_targets,
+    system_user_name,
     writable_paths,
     write_grants,
 )
@@ -66,6 +68,15 @@ class Provisioner:
         self.store = store
         self.state = store.load()
         self.journal = Journal(store, self.state)
+        # The ACLs are read from the kernel's own xattr. The agent's uid is
+        # mapped to the agent's name even when the account is not in the passwd
+        # database yet, so a grant to it is recognised as a grant to it.
+        agent = accounts.passwd(cfg.agent_user)
+        agent_uid = agent.uid if agent is not None else None
+        self.acls = AclReader(
+            user_name=lambda uid: cfg.agent_user if uid == agent_uid else system_user_name(uid),
+            group_name=self._group_name,
+        )
 
     def apply(self) -> None:
         cfg = self.cfg
@@ -331,49 +342,17 @@ class Provisioner:
         an unreadable tree is a toolchain whose permissions were never
         examined — the same question `mask_covers_grant` refuses to guess.
         """
-        result = self.runner.capture(
-            "getfacl", "--absolute-names", "--physical", "--recursive", str(target)
-        )
-        if result.rc != 0:
-            detail = (result.err or result.out).strip() or f"exit {result.rc}"
-            raise AgentAccountError(
-                f"{target}: cannot read the ACLs with getfacl ({detail}); refusing to provision a "
-                "shared toolchain whose permissions cannot be examined"
-            )
-        return path_facts(target, result.out, self._group_name, self._acl_of, self._dump_of)
+        return path_facts(target, self._group_name, self._acl_of)
 
     def _acl_of(self, path: str) -> tuple[AclEntry, ...]:
         """The ACL entries of ONE path, read from the host.
 
-        Used for the TARGET of a symlink: it usually lies outside the dumped
-        tree, and its entries are the ones that decide whether the agent can
-        write THROUGH the link.
+        The source is the kernel's own xattr — one syscall, no subprocess. It
+        is asked for every path of the audited tree, and for the TARGET of a
+        symlink, which usually lies outside that tree and whose entries are the
+        ones that decide whether the agent can write THROUGH the link.
         """
-        result = self.runner.capture("getfacl", "--absolute-names", path)
-        if result.rc != 0:
-            detail = (result.err or result.out).strip() or f"exit {result.rc}"
-            raise AgentAccountError(
-                f"{path}: cannot read the ACLs with getfacl ({detail}); refusing to provision a "
-                "shared toolchain whose permissions cannot be examined"
-            )
-        return tuple(parse_getfacl(result.out))
-
-    def _dump_of(self, path: str) -> str:
-        """The recursive ACL dump of a directory the tree reaches through a symlink.
-
-        The agent reaches everything under such a target, so the audit has to
-        read everything under it as well.
-        """
-        result = self.runner.capture(
-            "getfacl", "--absolute-names", "--physical", "--recursive", path
-        )
-        if result.rc != 0:
-            detail = (result.err or result.out).strip() or f"exit {result.rc}"
-            raise AgentAccountError(
-                f"{path}: cannot read the ACLs with getfacl ({detail}); refusing to provision a "
-                "shared toolchain whose permissions cannot be examined"
-            )
-        return result.out
+        return self.acls.entries(path)
 
     def _group_name(self, gid: int) -> str:
         """The name of the group with this gid — the gid itself when unknown."""
@@ -381,15 +360,15 @@ class Provisioner:
         return owner.name if owner is not None else str(gid)
 
     def _acl_entries(self, path: Path) -> list[AclEntry]:
-        """The directory's OWN ACL entries, as `getfacl` prints them.
+        """The directory's OWN ACL entries.
 
         Read from the host, because the mode bits do not tell the whole story:
         a named entry hands the agent write access whatever the mode says.
         """
-        result = self.runner.capture("getfacl", "--absolute-names", "--physical", str(path))
-        if result.rc != 0:
+        try:
+            return list(self.acls.entries(str(path)))
+        except AgentAccountError:
             return []
-        return parse_getfacl(result.out)
 
     def _grants(self) -> list[dict[str, object]]:
         """The declaration, with the two host questions this verb can answer.
@@ -401,7 +380,7 @@ class Provisioner:
             self.cfg,
             common_dirs={root: self.git.common_dir(root) for root in self.cfg.roots},
             covered=lambda path, needed, default: mask_covers_grant(
-                self.runner, self.cfg, path, needed, default
+                self._acl_of, self.cfg, path, needed, default
             ),
         )
 

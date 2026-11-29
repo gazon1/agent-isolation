@@ -23,15 +23,16 @@ from .accounts import (
 )
 from .acl import (
     AclEntry,
+    AclReader,
     AclSpec,
     PathFacts,
     bits_cover,
     find_entry,
     home_read_grant,
     owner_group_of,
-    parse_getfacl,
     path_facts,
     symlink_targets,
+    system_user_name,
     writable_paths,
 )
 from .config import Config, is_inside_home
@@ -170,6 +171,16 @@ class Checker:
         self.accounts = accounts
         self.git = git
         self.report = Report()
+        # The ACLs are read from the kernel's own xattr — one syscall per path,
+        # no subprocess. The agent's uid is mapped to the agent's name even when
+        # the account is not in the passwd database, so a grant to it is
+        # recognised as a grant to it.
+        agent = accounts.passwd(cfg.agent_user)
+        agent_uid = agent.uid if agent is not None else None
+        self.acls = AclReader(
+            user_name=lambda uid: cfg.agent_user if uid == agent_uid else system_user_name(uid),
+            group_name=self._group_name,
+        )
         # Set by the first probe that shows the transition itself works. Every "the
         # agent could NOT do X" verdict is meaningless without it: an agent that can
         # run nothing at all also cannot run `sudo`, and reporting that as a PASS
@@ -321,19 +332,22 @@ class Checker:
     # -- ACLs ---------------------------------------------------------------
 
     def read_acl(self, path: Path) -> list[AclEntry]:
-        result = self.runner.capture("getfacl", "--absolute-names", str(path))
-        if result.rc != 0:
-            detail = (result.err or result.out).strip() or f"exit {result.rc}"
-            raise AgentAccountError(f"{path}: cannot read ACLs with getfacl ({detail})")
-        # Output that is neither entries nor `# file:` headers is not an empty ACL:
-        # it is an answer we could not read, and calling it "no entry" reported a
-        # FAIL for the wrong reason on a host where `getfacl` misbehaved.
-        entries = parse_getfacl(result.out)
-        if result.out.strip() and not entries and "# file:" not in result.out:
-            raise AgentAccountError(
-                f"{path}: cannot read ACLs with getfacl (unexpected output)"
-            )
-        return entries
+        """The ACL of one path, read from the kernel's own xattr.
+
+        A path whose ACL cannot be read is an answer this check does not have:
+        the mode bits do not say whether a named entry hands the agent write, so
+        the caller is told rather than handed an empty ACL.
+        """
+        return list(self.acls.entries(str(path)))
+
+    def _group_name(self, gid: int) -> str:
+        """The name of the group with this gid — the gid itself when unknown."""
+        owner = self.accounts.group_by_gid(gid)
+        return owner.name if owner is not None else str(gid)
+
+    def _acl_of(self, path: str) -> tuple[AclEntry, ...]:
+        """The entries of ONE path — the target of a symlink, usually."""
+        return self.acls.entries(path)
 
     def check_grant(
         self,
@@ -590,34 +604,8 @@ class Checker:
         The second value is the reason the answer could not be given — a tree
         whose ACL could not be read is not a tree without writable files.
         """
-        result = self.runner.capture(
-            "getfacl", "--absolute-names", "--physical", "--recursive", str(target)
-        )
-        if result.rc != 0:
-            return [], (result.err or result.out).strip() or f"exit {result.rc}"
-
-        def group_name(gid: int) -> str:
-            owner = self.accounts.group_by_gid(gid)
-            return owner.name if owner is not None else str(gid)
-
-        def acl_of(path: str) -> tuple[AclEntry, ...]:
-            """The entries of ONE path — the target of a symlink, usually."""
-            one = self.runner.capture("getfacl", "--absolute-names", path)
-            if one.rc != 0:
-                raise AgentAccountError((one.err or one.out).strip() or f"exit {one.rc}")
-            return tuple(parse_getfacl(one.out))
-
-        def dump_of(path: str) -> str:
-            """The recursive dump of a directory the tree reaches through a symlink."""
-            one = self.runner.capture(
-                "getfacl", "--absolute-names", "--physical", "--recursive", path
-            )
-            if one.rc != 0:
-                raise AgentAccountError((one.err or one.out).strip() or f"exit {one.rc}")
-            return one.out
-
         try:
-            return path_facts(target, result.out, group_name, acl_of, dump_of), None
+            return path_facts(target, self._group_name, self._acl_of), None
         except AgentAccountError as error:
             return [], str(error)
 
