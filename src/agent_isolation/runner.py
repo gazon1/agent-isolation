@@ -1,0 +1,164 @@
+"""Subprocess execution: the only way this tool changes the host.
+
+`Result` and `Runner` know nothing about provisioning. The environment is built,
+never inherited, and `--dry-run` lives here so every verb gets it from one place.
+"""
+
+from __future__ import annotations
+
+import os
+import shlex
+import stat
+import subprocess
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from .errors import AgentAccountError
+
+
+@dataclass(frozen=True)
+class Result:
+    rc: int
+    out: str = ""
+    err: str = ""
+
+
+TRUSTED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+TRUSTED_TMP_PARENT = Path("/var/lib/agent-isolation")
+
+
+def trusted_tmp_parent() -> Path:
+    """Trusted parent for privileged temporary files.
+
+    Inherited TMPDIR may be writable by the caller (or be in a non-sticky world-
+    writable directory), which makes temp file names replaceable. Privileged
+    config/vars/staging must live under a trusted 0700 parent. The default
+    /var/lib/agent-isolation must be root-owned; an explicit
+    AGENT_ISOLATION_TRUSTED_TMP override must be owned by the current euid (used
+    by tests/runs in isolated environments). Non-root runs without an override
+    use a user-owned 0700 directory under XDG_RUNTIME_DIR or the system temp dir.
+    """
+    override = os.environ.get("AGENT_ISOLATION_TRUSTED_TMP")
+    if override:
+        parent = Path(override)
+    elif os.geteuid() == 0:
+        parent = TRUSTED_TMP_PARENT
+    else:
+        base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+        parent = Path(base) / "agent-isolation"
+    try:
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as error:
+        raise AgentAccountError(f"cannot create trusted temp parent {parent}: {error}") from error
+    try:
+        st = os.lstat(parent)
+    except OSError as error:
+        raise AgentAccountError(f"cannot stat trusted temp parent {parent}: {error}") from error
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise AgentAccountError(f"trusted temp parent {parent} is not a directory")
+    if override or os.geteuid() != 0:
+        owner_ok = st.st_uid == os.geteuid()
+    else:
+        owner_ok = st.st_uid == 0
+    if not owner_ok:
+        owner = f"uid {os.geteuid()}" if (override or os.geteuid() != 0) else "root"
+        raise AgentAccountError(f"trusted temp parent {parent} is owned by uid {st.st_uid}, not {owner}")
+    # WRITE is the risk, not traverse. `install.sh` creates this parent 0711 on
+    # purpose: the unprivileged build must reach the staging directory it owns
+    # inside it, and a 0700 parent makes that impossible (measured on Fedora 43).
+    # Traverse alone exposes nothing — the staging directories and this tool's own
+    # ansible temp dir are 0700, so a stranger can name a path but not list, enter
+    # or alter what is there. The same rule `assert_trusted` applies.
+    if st.st_mode & 0o022:
+        raise AgentAccountError(f"trusted temp parent {parent} is group/world writable")
+    return parent
+
+
+def _safe_subprocess_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """A minimal environment for privileged or security-sensitive subprocesses.
+
+    The caller's environment is untrusted: PATH/PYTHON*/UV*/GIT*/ANSIBLE*/TMPDIR
+    can redirect binary, module, or temp-file resolution. We keep a small
+    allowlist and set fixed PATH/locale. For root, TMPDIR is forced to a trusted
+    root-owned parent; for non-root, inherited TMPDIR is dropped and the system
+    default temp directory is used.
+    """
+    base = dict(os.environ if environ is None else environ)
+    allowed = {"HOME", "LANG", "LC_CTYPE", "LC_MESSAGES", "LOGNAME", "SHELL", "TERM", "TZ", "USER"}
+    env: dict[str, str] = {}
+    for key, value in base.items():
+        if key in allowed and not key.startswith(("ANSIBLE_", "GIT_", "PYTHON", "UV_")):
+            env[key] = value
+    env["PATH"] = TRUSTED_PATH
+    lang = env.get("LANG", "")
+    if not lang.upper().endswith(("UTF-8", "UTF8")):
+        lang = "C.UTF-8"
+    env["LANG"] = lang
+    env["LC_ALL"] = "C"
+    if os.geteuid() == 0 or os.environ.get("AGENT_ISOLATION_TRUSTED_TMP"):
+        env["TMPDIR"] = str(trusted_tmp_parent())
+    else:
+        env["TMPDIR"] = tempfile.gettempdir()
+    return env
+
+
+class Runner:
+    """The only way this script changes the host, and the owner of --dry-run.
+
+    `run` changes state: under --dry-run it prints the command and does nothing,
+    otherwise it executes it and FAILS when it fails. `capture` only reads and
+    always executes, dry-run or not (the plan has to be computed from the host).
+    `do` is `run` for steps that are not a command (removing the state files).
+    """
+
+    def __init__(self, dry_run: bool = False, environ: Mapping[str, str] | None = None):
+        self.dry_run = dry_run
+        self.env = _safe_subprocess_env(environ)
+
+    # the single seam a test replaces
+    def _exec(self, argv: Sequence[str], input_text: str | None, capture: bool) -> Result:
+        data = None if input_text is None else input_text.encode("utf-8", "surrogateescape")
+        try:
+            proc = subprocess.run(
+                list(argv),
+                input=data,
+                env=self.env,
+                stdout=subprocess.PIPE if (capture or data is not None) else None,
+                stderr=subprocess.PIPE if (capture or data is not None) else None,
+                check=False,
+            )
+        except FileNotFoundError:
+            return Result(127, "", f"{argv[0]}: command not found")
+        # Decode with surrogateescape: a path byte that is not valid UTF-8 must not
+        # be dropped from `getfacl`'s output on the way to a snapshot.
+        return Result(
+            proc.returncode,
+            proc.stdout.decode("utf-8", "surrogateescape") if proc.stdout is not None else "",
+            proc.stderr.decode("utf-8", "surrogateescape") if proc.stderr is not None else "",
+        )
+
+    def plan(self, line: str) -> None:
+        """A line of the plan: printed under --dry-run, silent otherwise."""
+        if self.dry_run:
+            print(line)
+
+    def run(self, *argv: str, tolerate: bool = False) -> None:
+        # `tolerate` is the explicit opt-in for a step whose failure is expected
+        # and harmless. It is never silent: the step is still printed under --dry-run.
+        if self.dry_run:
+            print(shlex.join(argv))
+            return
+        result = self._exec(argv, None, capture=False)
+        if result.rc != 0 and not tolerate:
+            raise AgentAccountError(f"step failed ({result.rc}): {shlex.join(argv)}")
+
+    def capture(self, *argv: str, input_text: str | None = None) -> Result:
+        return self._exec(argv, input_text, capture=True)
+
+    def do(self, label: str, fn: Callable[[], None]) -> None:
+        if self.dry_run:
+            print(f"# {label}")
+        else:
+            fn()

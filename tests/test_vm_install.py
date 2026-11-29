@@ -30,6 +30,7 @@ import pathlib
 import shlex
 import subprocess
 import sys
+import time
 import unittest
 
 TESTS_DIR = pathlib.Path(__file__).resolve().parent
@@ -237,6 +238,106 @@ class VMInstallTest(unittest.TestCase):
                          f'{checked.stdout}\n{checked.stderr}')
         self.assertIn('every invariant holds', checked.stdout)
 
+    def test_06b_run_works_for_the_documented_narrow_rule_developer(self):
+        """`run` must work for the caller the CLI documents — not for a sudoer.
+
+        The cloud image's account has `ALL=(ALL) NOPASSWD:ALL`, and that is exactly
+        the wrong fixture for this question: it can inspect anybody's policy, so a
+        `sudo -l -U agent` check passes for it and would look correct. The
+        DOCUMENTED developer holds one rule and nothing else —
+
+            dev ALL=(agent) NOPASSWD: /usr/bin/env
+
+        — which `sudoers(5)` does not let them use to list another account's
+        privileges. Measured on such a host: `sudo -n -l -U agent` answers
+        "Sorry, user dev is not allowed to execute 'list' as agent", so a launch
+        that depends on it is unusable for its intended caller. The agent's policy
+        has to be read from INSIDE the transition instead.
+
+        Three directions, because either alone is a half-truth:
+          1. the narrow-rule developer CAN launch the agent;
+          2. a command-scoped NOPASSWD rule is DETECTED and refused;
+          3. the refused launch is not permanent — removing the rule restores it.
+        """
+        wt = '/srv/agent-work/wt'
+        dev = 'devuser'
+
+        # Self-contained: selecting this case alone skips the install and apply.
+        if self.vm.ssh('test', '-x', BIN, check=False).returncode != 0:
+            installed = self.install()
+            self.assertIn('Installed:', installed.stdout)
+
+        # The developer exists before apply (so apply can name it), but holds NO
+        # sudo rule yet: `apply` writes /etc/sudoers.d/50-agent-account itself and
+        # refuses a file it did not author, which is its own contract.
+        self.vm.ssh('sudo', 'sh', '-c',
+                    f'id {dev} >/dev/null 2>&1 || useradd -m -s /bin/bash {dev}')
+
+        if self.vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0:
+            for argv in (
+                ('sudo', 'rm', '-rf', '/srv/agent-work'),
+                ('sudo', 'install', '-d', '-m', '0755', '-o', BUILDER, '-g', BUILDER, '/srv/agent-work'),
+                ('git', 'init', '-q', wt),
+                ('chown', '-R', f'{BUILDER}:{BUILDER}', wt),
+                ('git', '-C', wt, 'config', 'user.email', 'a@b'),
+                ('git', '-C', wt, 'config', 'user.name', 'a'),
+                ('sh', '-c', f'echo x > {wt}/f && git -C {wt} add f && git -C {wt} commit -qm one'),
+            ):
+                self.vm.ssh(*argv)
+            applied = self.vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+            self.assertEqual(0, applied.returncode, applied.stdout + applied.stderr)
+
+        # NOW the documented world: the developer holds exactly the rule this tool
+        # writes for it, and nothing else.
+        self.vm.ssh('sudo', 'sh', '-c', (
+            f'printf "{dev} ALL=(agent) NOPASSWD: /usr/bin/env\\n" > /etc/sudoers.d/50-agent-account; '
+            'chmod 0440 /etc/sudoers.d/50-agent-account; '
+            'visudo -c -f /etc/sudoers.d/50-agent-account'
+        ))
+
+        # The premise: this developer genuinely cannot inspect the agent's policy.
+        cannot_list = self.vm.ssh('sudo', '-u', dev, 'sudo', '-n', '-l', '-U', 'agent', check=False)
+        self.assertNotEqual(0, cannot_list.returncode,
+                            'the fixture developer can list the agent policy, so this case '
+                            'does not test the documented caller at all')
+        self.assertIn('not allowed to execute', cannot_list.stderr)
+
+        def run_as_the_developer(*command):
+            # The documented invocation: the developer, ~no sudo beyond its one rule.
+            return self.vm.ssh('sudo', '-u', dev, BIN, 'run', '--dev', dev, '--', *command,
+                               check=False)
+
+        # 1. The documented path launches.
+        launched = run_as_the_developer('id', '-u')
+        self.assertEqual(0, launched.returncode,
+                         'the documented narrow-rule developer could not launch the agent:\n'
+                         + launched.stdout + launched.stderr)
+        agent_uid = self.guest_text('getent', 'passwd', 'agent').split(':')[2].strip()
+        self.assertEqual(agent_uid, launched.stdout.strip(),
+                         f'run produced the wrong identity: {launched.stdout!r}')
+
+        # 2. A command-scoped grant is detected — INVISIBLE to `sudo -n true`.
+        planted = '/etc/sudoers.d/99-agent-scoped'
+        try:
+            self.vm.ssh('sudo', 'sh', '-c',
+                        f'printf "agent ALL=(root) NOPASSWD: /usr/bin/bash\\n" > {planted} '
+                        f'&& chmod 0440 {planted} && visudo -c -f {planted}')
+            refused = run_as_the_developer('id', '-u')
+            self.assertNotEqual(0, refused.returncode,
+                                'run launched an agent holding a command-scoped root rule')
+            self.assertIn('/usr/bin/bash', refused.stderr,
+                          f'the refusal did not name the rule: {refused.stderr}')
+        finally:
+            self.vm.ssh('sudo', 'rm', '-f', planted, check=False)
+
+        # 3. And the refusal was about the rule, not a broken host.
+        again = run_as_the_developer('id', '-u')
+        self.assertEqual(0, again.returncode,
+                         'the refusal outlived the rule it was about:\n'
+                         + again.stdout + again.stderr)
+
+        self.vm.ssh('sudo', 'rm', '-f', '/etc/sudoers.d/50-agent-account', check=False)
+
     def test_07_an_upgrade_replaces_the_tree_and_keeps_it_working(self):
         before = self.guest_text('sudo', 'cat', f'{LIB}/agent-isolation/pyvenv.cfg', check=False)
         result = self.install()
@@ -271,7 +372,169 @@ class VMInstallTest(unittest.TestCase):
         self.assertIn('previous', self.guest_text('sudo', 'cat', marker))
         self.assertIn('agent-account', self.guest_text(BIN, '--help'))
 
-    def test_09_uninstall_removes_code_and_leaves_the_account(self):
+    def test_09_a_sigkill_during_apply_leaves_a_journal_rollback_can_use(self):
+        """`kill -9` mid-provisioning: the one interruption no `finally` can see.
+
+        The in-process tests can fail the playbook at a seam, and the process then
+        unwinds normally — buffers flush, temp files come back, the lock is closed
+        by code. A SIGKILL does none of that, and it is the failure an operator
+        actually causes (Ctrl-C twice, a dropped ssh, an OOM kill, a crash).
+
+        What must survive is the ONLY thing rollback restores from: the journal. So
+        this asserts that after a hard kill the state file still parses through the
+        application's own loader, still names what was created, and that `rollback`
+        can act on it and undo a half-made account.
+
+        The kill is aimed DEEP: the poll waits for the journal AND for the playbook
+        to have created the account, so the interruption lands after real system
+        change. Killing on the first journal write would only prove the first few
+        lines run.
+
+        The run is started in its own transient unit and killed through the CGROUP.
+        Killing a pid is not enough and was measured to be unreliable here:
+        `sudo` interposes its own process, so the pid the shell backgrounds is not
+        the one running the tool, and the real work is spread across the python
+        process and `ansible-playbook`. A `pkill -f` on the command line is worse
+        still — it matched the shell that issued it and SIGKILLed the test itself.
+        `systemctl kill` on the unit's cgroup takes the whole tree, deterministically.
+        """
+        wt = '/srv/agent-work/wt'
+        state = '/var/lib/agent-account/state.json'
+        unit = 'aa-kill-apply'
+
+        # Self-contained: in a full run `test_01` installed and `test_06` provisioned,
+        # but this case must also pass when selected alone (`-k test_09`), and the
+        # kill is meaningless without something to kill.
+        if self.vm.ssh('test', '-x', BIN, check=False).returncode != 0:
+            installed = self.install()
+            self.assertIn('Installed:', installed.stdout)
+        for argv in (
+            # Root-owned since `test_06` made it with `sudo install -d`.
+            ('sudo', 'rm', '-rf', '/srv/agent-work'),
+            ('sudo', 'install', '-d', '-m', '0755', '-o', BUILDER, '-g', BUILDER, '/srv/agent-work'),
+            ('git', 'init', '-q', wt),
+            ('chown', '-R', f'{BUILDER}:{BUILDER}', wt),
+            ('git', '-C', wt, 'config', 'user.email', 'a@b'),
+            ('git', '-C', wt, 'config', 'user.name', 'a'),
+            ('sh', '-c', f'echo x > {wt}/f && git -C {wt} add f && git -C {wt} commit -qm one'),
+        ):
+            self.vm.ssh(*argv)
+
+        # Start from an empty journal: in a full run `test_06` provisioned this host,
+        # and its records would make "recovered from the journal" mean nothing — the
+        # journal would be the earlier, successful one.
+        cleared = self.vm.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        self.assertEqual(0, cleared.returncode, cleared.stdout + cleared.stderr)
+        self.assertNotEqual(0, self.vm.ssh('test', '-e', state, check=False).returncode,
+                            'rollback left a journal behind, so the kill would be tested '
+                            'against stale records')
+        self.assertNotEqual(0, self.vm.ssh('getent', 'passwd', 'agent', check=False).returncode,
+                            'rollback left the account behind, so the kill would land on '
+                            'a host that was already provisioned')
+
+        def restore_the_host():
+            """Leave the host provisioned, whatever happened here.
+
+            `test_10` observes that `--uninstall` keeps the account, which is only
+            meaningful if the account exists when it runs.
+            """
+            self.vm.ssh('sudo', 'systemctl', 'kill', '--signal=KILL', unit, check=False)
+            self.vm.ssh('sudo', 'systemctl', 'reset-failed', unit, check=False)
+            if self.vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0:
+                self.vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+
+        self.addCleanup(restore_the_host)
+
+        # A transient unit of its own, so the kill takes the whole tree: the CLI, the
+        # re-executed root half, and the `ansible-playbook` it is driving.
+        self.vm.ssh('sudo', 'systemctl', 'reset-failed', unit, check=False)
+        self.vm.ssh('sudo', 'systemd-run', '--unit', unit, '--collect', '--quiet',
+                    BIN, 'apply', '--dev', BUILDER, wt)
+
+        # Wait for real system change, not for the first line: a journal AND the
+        # account. Both, or the interruption is not mid-provisioning.
+        #
+        # The verdict is the EXIT CODE, not a printed word: `NEVER-REACHED` contains
+        # `REACHED`, and a substring assertion on it passed while the poll had in fact
+        # timed out — measured, and it let a run with no journal at all reach the kill
+        # and fail later with the misleading "unit not loaded".
+        script = f'''
+i=0
+while [ "$i" -lt 2400 ]; do
+    if [ -s {state} ] && getent passwd agent >/dev/null 2>&1; then
+        exit 0
+    fi
+    sleep 0.05
+    i=$((i+1))
+done
+exit 3
+'''
+        waited = self.vm.ssh('sh', '-c', script, check=False, timeout=900)
+        self.assertEqual(
+            0, waited.returncode,
+            'apply never reached the account-creation phase, so the kill tested '
+            'nothing (journal present: '
+            f'{self.vm.ssh("test", "-s", state, check=False).returncode == 0}, '
+            'account present: '
+            f'{self.vm.ssh("getent", "passwd", "agent", check=False).returncode == 0}):\n'
+            + waited.stdout + waited.stderr)
+
+        killed = self.vm.ssh('sudo', 'systemctl', 'kill', '--signal=KILL', unit, check=False)
+        self.assertEqual(0, killed.returncode, f'could not kill the unit: {killed.stderr}')
+
+        # Let the kernel finish reaping, then confirm the run really stopped.
+        deadline = 60
+        while deadline:
+            if self.vm.ssh('systemctl', 'is-active', '--quiet', unit, check=False).returncode != 0:
+                break
+            time.sleep(1)
+            deadline -= 1
+        self.assertNotEqual(0, self.vm.ssh('systemctl', 'is-active', '--quiet', unit, check=False).returncode,
+                            'the killed unit is still running, so nothing was interrupted')
+
+        # Sanity: `apply` did not reach its final line. The journal existing and the
+        # account existing only says it got past the identity phase.
+        finished = self.vm.ssh('sudo', 'journalctl', '-u', unit, '--no-pager', check=False)
+        self.assertNotIn('=== done;', finished.stdout)
+
+        # THE ASSERTION THIS TEST EXISTS FOR: the journal survived a SIGKILL and is
+        # still loadable by the code that will read it.
+        probe = (
+            'from agent_isolation.state import StateStore; '
+            's = StateStore("/var/lib/agent-account").load(); '
+            'print("user=" + str(s.owned.get("user"))); '
+            'print("sudoers=" + str(s.owns("sudoers"))); '
+            'print("targets=" + str(len(s.targets)))'
+        )
+        journal = self.guest_text('sudo', f'{LIB}/agent-isolation/bin/python', '-I', '-c', probe)
+        self.assertIn('user=created', journal,
+                      'the journal lost the account record across the kill: ' + journal)
+        self.assertIn('sudoers=True', journal,
+                      'the journal lost the sudoers record across the kill: ' + journal)
+        self.assertNotIn('targets=0', journal,
+                         'the journal lost its snapshots across the kill: ' + journal)
+
+        # RECOVERY: rollback acts on that journal and undoes the half-made account.
+        rolled = self.vm.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        self.assertEqual(0, rolled.returncode,
+                         'rollback could not recover from the killed apply:\n'
+                         + rolled.stdout + rolled.stderr)
+        self.assertIn('rolled back', rolled.stdout)
+        self.assertNotEqual(
+            0, self.vm.ssh('getent', 'passwd', 'agent', check=False).returncode,
+            'rollback left the half-created account behind')
+        self.assertNotEqual(
+            0, self.vm.ssh('test', '-e', state, check=False).returncode,
+            'rollback left the journal behind')
+
+        # And the host is not wedged: a clean apply still works afterwards.
+        final = self.vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        self.assertEqual(0, final.returncode, final.stdout + final.stderr)
+        self.assertEqual(
+            0, self.vm.ssh('getent', 'passwd', 'agent', check=False).returncode,
+            'the host could not be re-provisioned after the kill')
+
+    def test_10_uninstall_removes_code_and_leaves_the_account(self):
         """The account, its ACLs and its journal belong to `agent-account`, not to
         the installer: `--uninstall` removes code only."""
         result = self.install('--uninstall')

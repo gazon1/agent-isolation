@@ -1,0 +1,534 @@
+"""`check`: every acceptance criterion as a verdict. Needs no root.
+
+Three outcomes, not two — a check that could not answer is not a check that passed,
+which is why `Report` has UNVERIFIED and the exit code distinguishes it.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+from pathlib import Path
+
+from .accounts import (
+    PRIVILEGED_GROUPS,
+    SUDO_COMMAND,
+    SystemAccounts,
+    agent_home,
+    agent_uid,
+    classify_sudo_listing,
+    foreign_members,
+    home_problem,
+    in_group,
+)
+from .acl import (
+    AclEntry,
+    AclSpec,
+    bits_cover,
+    find_entry,
+    home_read_grant,
+    owner_group_of,
+    parse_getfacl,
+)
+from .config import Config
+from .errors import SELF_NAME, AgentAccountError
+from .git import Git
+from .runner import Result, Runner
+
+
+class Report:
+    """Three outcomes, not two. The THIRD one is why this is not a bool.
+
+    A check that could not answer is not a check that passed. Collapsing "unknown"
+    into "PASS" certifies an unverified security boundary, and collapsing it into
+    "FAIL" reports a correctly provisioned host as broken. They are different facts
+    and they get different exit codes.
+
+    Only the SECURITY-BOUNDARY verdicts use UNVERIFIED. A note about the developer's
+    group membership, or about behaviour probes that could not run because the
+    transition is broken, describes the RUN rather than an unchecked boundary — and
+    in the transition case a FAIL already reports the real problem.
+    """
+
+    def __init__(self) -> None:
+        self.verdicts: list[tuple[str, str]] = []
+
+    def _add(self, level: str, message: str) -> None:
+        self.verdicts.append((level, message))
+        print(f"{level} {message}")
+
+    def ok(self, message: str) -> None:
+        self._add("PASS", message)
+
+    def fail(self, message: str) -> None:
+        self._add("FAIL", message)
+
+    def note(self, message: str) -> None:
+        self._add("NOTE", message)
+
+    def unverified(self, message: str) -> None:
+        self._add("UNVERIFIED", message)
+
+    @property
+    def failures(self) -> list[str]:
+        return [m for level, m in self.verdicts if level == "FAIL"]
+
+    @property
+    def failed(self) -> bool:
+        return bool(self.failures)
+
+    @property
+    def unverified_checks(self) -> list[str]:
+        return [m for level, m in self.verdicts if level == "UNVERIFIED"]
+
+    def count(self, level: str) -> int:
+        return sum(1 for name, _ in self.verdicts if name == level)
+
+
+class Checker:
+    """`check`. Reads the host and prints verdicts; changes nothing, so it needs no
+    git store to write to — only the same worktree predicate `apply` used."""
+
+    def __init__(self, cfg: Config, runner: Runner, accounts: SystemAccounts, git: Git):
+        self.cfg = cfg
+        self.runner = runner
+        self.accounts = accounts
+        self.git = git
+        self.report = Report()
+        # Set by the first probe that shows the transition itself works. Every "the
+        # agent could NOT do X" verdict is meaningless without it: an agent that can
+        # run nothing at all also cannot run `sudo`, and reporting that as a PASS
+        # would certify a wall as a door.
+        self.transition_ok = False
+        # Set when the sudo RULE LISTING was actually read. A behavioural probe can
+        # only ever answer "this command is authorized", never "no rule exists", so
+        # `cannot run sudo` is a PASS only on top of an inspected policy.
+        self.sudo_rules_verified = False
+
+    def run(self) -> int:
+        self._account()
+        self._privileged_groups()
+        self._seam()
+        self._sudo_rules()
+        self._acls()
+        self._transition()
+        # And now ask the KERNEL, not `getfacl`: access(2) also weighs SELinux, the
+        # modes of every parent directory and the mount options.
+        self._behaviour_probes()
+        return self._verdict()
+
+    def _verdict(self) -> int:
+        """The exit code, and a summary that says which kind of answer this is.
+
+        Checked before "every invariant holds", because a run with an unexamined
+        boundary must not print that sentence. 3 is deliberately not 1: a caller
+        needs to tell "the boundary is broken" from "the boundary was not examined",
+        and automation that treats 0 as "verified" must not see it here.
+        """
+        report = self.report
+        passes = report.count("PASS")
+        unverified = len(report.unverified_checks)
+        if report.failed:
+            print(
+                f"=== {len(report.failures)} invariant(s) DO NOT hold "
+                f"({passes} passed, {unverified} unverified) ==="
+            )
+            return 1
+        if unverified:
+            print(
+                f"=== {unverified} check(s) could NOT be verified "
+                f"({passes} passed) — the boundary is not certified ==="
+            )
+            for message in report.unverified_checks:
+                print(f"    unverified: {message}")
+            print(f"=== re-run as root to verify them: sudo -n {SELF_NAME} check ... ===")
+            return 3
+        print(f"=== every invariant holds ({passes} checks) ===")
+        return 0
+
+    # -- identities ---------------------------------------------------------
+
+    def _account(self) -> None:
+        cfg, report = self.cfg, self.report
+        account = self.accounts.passwd(cfg.agent_user)
+        if account is None:
+            report.fail(f"no {cfg.agent_user} account — run '{SELF_NAME} apply'")
+            return
+        dev = self.accounts.passwd(cfg.dev_name)
+        if account.uid == 0:
+            report.fail(f"{cfg.agent_user} has uid 0 — that is root")
+        elif dev is not None and account.uid == dev.uid:
+            report.fail(f"{cfg.agent_user} has the developer's uid {account.uid}")
+        else:
+            report.ok(f"{cfg.agent_user} is a distinct unprivileged uid ({account.uid})")
+        if account.shell.endswith(("/nologin", "/false")):
+            report.fail(f"{cfg.agent_user} cannot run a shell")
+        else:
+            report.ok(f"{cfg.agent_user} has a shell")
+        problem = home_problem(self.cfg, self.accounts, account.home)
+        if problem:
+            report.fail(f"{cfg.agent_user}'s home: {problem}")
+        else:
+            report.ok(f"{cfg.agent_user}'s home is its own ({account.home})")
+
+    def _privileged_groups(self) -> None:
+        for group in PRIVILEGED_GROUPS:
+            if in_group(self.accounts, group, self.cfg.agent_user):
+                self.report.fail(f"{self.cfg.agent_user} is in {group} (root-equivalent or device-owning)")
+            else:
+                self.report.ok(f"{self.cfg.agent_user} is not in {group}")
+
+    def _seam(self) -> None:
+        cfg, report, accounts = self.cfg, self.report, self.accounts
+        agent_in = in_group(accounts, cfg.agent_group, cfg.agent_user)
+        dev_in = in_group(accounts, cfg.agent_group, cfg.dev_name)
+        if agent_in and dev_in:
+            report.ok(f"both identities are in {cfg.agent_group}")
+        elif agent_in:
+            # A FAIL, not a note. The documented invariant is that the collaboration
+            # group holds the developer AND the agent; when the developer is missing,
+            # the agent is in a group nobody else belongs to, so the worktree grants
+            # reach no collaborator at all — the seam does not exist.
+            #
+            # This is read from NSS (`groups_of`), not from the running session, so
+            # it is a fact about the host rather than a stale login: a developer who
+            # really was added shows up here immediately. The earlier NOTE claimed
+            # otherwise ("group membership applies on next login") and `_verdict`
+            # ignored NOTE, so `check` could print "every invariant holds" and exit 0
+            # for a host whose seam was half-formed.
+            report.fail(
+                f"{cfg.agent_group} does not hold {cfg.dev_name} — the collaboration seam "
+                f"needs both identities; run '{SELF_NAME} apply' to add them"
+            )
+        else:
+            report.fail(f"{cfg.agent_group} does not hold {cfg.agent_user}")
+        # Only the documented two: a third member holds the same recursive write
+        # access to every authorized worktree and to the clone's git store.
+        foreign = foreign_members(cfg, accounts)
+        if foreign:
+            report.fail(
+                f"{cfg.agent_group} also holds {', '.join(foreign)} — "
+                f"it is documented as {cfg.dev_name} and {cfg.agent_user} only"
+            )
+        elif agent_in or dev_in:
+            report.ok(f"{cfg.agent_group} holds only {cfg.dev_name} and {cfg.agent_user}")
+
+    def _sudo_rules(self) -> None:
+        agent = self.cfg.agent_user
+        result = self.runner.capture("sudo", "--non-interactive", "--list", f"--other-user={agent}")
+        if result.rc != 0:
+            # Reading another user's rules needs root. This is a SECURITY boundary
+            # that was not examined, so it is UNVERIFIED — not a NOTE and never a
+            # PASS. Measured consequence of the old NOTE: an unprivileged `check` on
+            # a host where `agent` had acquired `ALL=(ALL) NOPASSWD: ALL` printed
+            # "every invariant holds" and exited 0, so automation read a successful
+            # exit code as a verified boundary.
+            self.report.unverified(
+                f"{agent}'s sudo rights UNVERIFIED (needs root): sudo -n -l -U {agent}"
+            )
+            return
+        # `rc == 0` is not an answer by itself: the TEXT has to be understood before
+        # it certifies anything. An empty or unrecognised successful answer used to
+        # report PASS, which is a boundary this run never examined.
+        rules, understood = classify_sudo_listing(result.out)
+        if rules:
+            self.report.fail(f"{agent} holds a sudo rule — it can leave its account: " + "; ".join(rules))
+            return
+        if not understood:
+            self.report.unverified(
+                f"{agent}'s sudo rights UNVERIFIED: the listing is not one this check "
+                f"recognises — run as root and inspect `sudo -n -l -U {agent}` by hand"
+            )
+            return
+        self.sudo_rules_verified = True
+        self.report.ok(f"{agent} holds no sudo rule")
+
+    # -- ACLs ---------------------------------------------------------------
+
+    def read_acl(self, path: Path) -> list[AclEntry]:
+        result = self.runner.capture("getfacl", "--absolute-names", str(path))
+        if result.rc != 0:
+            detail = (result.err or result.out).strip() or f"exit {result.rc}"
+            raise AgentAccountError(f"{path}: cannot read ACLs with getfacl ({detail})")
+        # Output that is neither entries nor `# file:` headers is not an empty ACL:
+        # it is an answer we could not read, and calling it "no entry" reported a
+        # FAIL for the wrong reason on a host where `getfacl` misbehaved.
+        entries = parse_getfacl(result.out)
+        if result.out.strip() and not entries and "# file:" not in result.out:
+            raise AgentAccountError(
+                f"{path}: cannot read ACLs with getfacl (unexpected output)"
+            )
+        return entries
+
+    def check_grant(
+        self,
+        target: Path,
+        grant: AclSpec,
+        default_grant: AclSpec | None = None,
+        writer: str = "the next write",
+    ) -> None:
+        report = self.report
+        if not target.exists():
+            report.fail(f"missing path: {target}")
+            return
+        try:
+            entries = self.read_acl(target)
+        except AgentAccountError as error:
+            report.fail(str(error))
+            return
+        is_dir = target.is_dir()
+        # The entry has to be EFFECTIVE, not merely present: the ACL mask constrains
+        # every named entry. A `group:agent-dev:rwx` under `mask::r-x` is a read-only
+        # worktree.
+        entry = find_entry(entries, grant)
+        if entry is None:
+            report.fail(f"{target}: no '{grant}' — the agent cannot reach it")
+        elif bits_cover(entry.effective_perms, grant.perms, is_dir):
+            report.ok(f"{target}: {grant}")
+        else:
+            report.fail(
+                f"{target}: '{grant}' is present but the ACL mask limits it to '{entry.effective_perms}' "
+                f"— a '{grant.perms}' operation would fail"
+            )
+        if default_grant is None:
+            return
+        entry = find_entry(entries, default_grant)
+        if entry is None:
+            report.fail(f"{target}: no '{default_grant}' — a file {writer} writes lands unreachable")
+        elif bits_cover(entry.effective_perms, default_grant.perms, is_dir):
+            report.ok(f"{target}: {default_grant}")
+        else:
+            report.fail(
+                f"{target}: '{default_grant}' is limited to '{entry.effective_perms}' "
+                f"— a file {writer} writes lands unreachable"
+            )
+
+    def check_denied(self, target: Path, grant: AclSpec) -> None:
+        """The entry must be ABSENT, access and default.
+
+        `config` picks `core.hooksPath` and every other setting for later git
+        invocations, and `hooks/` holds programs git runs as the DEVELOPER. A grant
+        on either is the privilege path back across the boundary this account exists
+        to create.
+        """
+        if not target.exists():
+            return
+        try:
+            entries = self.read_acl(target)
+        except AgentAccountError as error:
+            self.report.fail(str(error))
+            return
+        live = [
+            str(entry)
+            for entry in entries
+            if (entry.tag, entry.qualifier) == (grant.tag, grant.qualifier) and "w" in entry.perms
+        ]
+        if live:
+            self.report.fail(
+                f"{target}: '{grant.tag}:{grant.qualifier}' can WRITE it ({', '.join(live)}) — "
+                "an agent that writes it can run code as the developer"
+            )
+        else:
+            self.report.ok(f"{target}: no write grant for '{grant.tag}:{grant.qualifier}'")
+
+    def _acls(self) -> None:
+        cfg, report = self.cfg, self.report
+        agent, group = cfg.agent_user, cfg.agent_group
+        self.check_grant(cfg.dev_home, AclSpec("user", agent, "--x"))
+        # What a NEW file in the home inherits, not a scan for named `r` entries:
+        # the named-only predicate was measured to pass a home carrying
+        # `default:other::r--`, which makes every file created there mode 644
+        # through the traverse grant. See `home_read_grant`.
+        try:
+            home_entries = self.read_acl(cfg.dev_home)
+        except AgentAccountError as error:
+            report.fail(str(error))
+            home_entries = []
+        read_grants = home_read_grant(
+            home_entries,
+            agent,
+            self.accounts.groups_of(agent),
+            owner_group=owner_group_of(cfg.dev_home),
+        )
+        if read_grants:
+            report.fail(
+                f"{cfg.dev_home} lets {agent} read files created in it; the home is meant to stay "
+                "closed (the traverse grant only opens the path): " + "; ".join(read_grants)
+            )
+        else:
+            report.ok(f"{cfg.dev_home} carries no read grant, access or default")
+
+        read = AclSpec("user", agent, "r-x")
+        for parent in cfg.toolchain_parents:
+            if parent.is_dir():
+                # The traverse grant on an intermediate directory; without it the
+                # leaf is unreachable and only the kernel probe notices.
+                self.check_grant(parent, AclSpec("user", agent, "--x"))
+        for directory in cfg.read_dirs:
+            if directory.is_dir():
+                # The DEFAULT entry too: `apply` writes it, and a host whose default
+                # was removed still passes an access-only check while every file the
+                # toolchain installs next is unreachable.
+                self.check_grant(directory, read, read.as_default(), "read-only tool")
+
+        # A writable worktree over a read-only object store is a worktree an agent
+        # cannot commit in, so the common git dir is checked too.
+        write = AclSpec("group", group, "rwx")
+        for root in cfg.roots:
+            # The same predicate `apply` uses: a bare repo answers
+            # `--git-common-dir` with "." and used to pass here.
+            if not self.git.is_worktree(root):
+                report.fail(f"{root} is not a git worktree")
+                continue
+            try:
+                common = self.git.common_dir(root)
+            except AgentAccountError as error:
+                report.fail(str(error))
+                continue
+            self.check_grant(root, write, write.as_default(), "git")
+            # `.git` itself is `r-x`, NOT `rwx`: write on the directory is what lets
+            # a fresh `config.lock` be renamed over `config`. `apply` has always
+            # written it that way; `check` asking for `rwx` failed every correctly
+            # provisioned host — measured on the first live apply.
+            #
+            # The DEFAULT entry is asked for only where `apply` writes one: a plain
+            # worktree keeps its index at `.git/index`, a linked one under
+            # `worktrees/` (already granted). Same predicate as `calculate_grants`, so a
+            # correct host cannot fail `check` — measured on the live run.
+            read = AclSpec("group", group, "r-x")
+            self_contained_index = common == Path(os.path.realpath(root)) / ".git"
+            self.check_grant(
+                common, read, read.as_default() if self_contained_index else None, "git"
+            )
+            # ...while the directories git actually writes must be writable.
+            for writable in ("objects", "refs", "logs", "worktrees"):
+                directory = common / writable
+                if directory.is_dir():
+                    self.check_grant(directory, write, write.as_default(), "git")
+            # And the two paths that must NOT be writable there. A plan that denies
+            # them and a check that never looks would certify the escalation.
+            self.check_denied(common / "config", AclSpec("group", group, "rwX"))
+            self.check_denied(common / "hooks", AclSpec("group", group, "rwX"))
+            dot_git = Path(os.path.realpath(root)) / ".git"
+            if dot_git.is_file() and not dot_git.is_symlink():
+                self.check_denied(dot_git, AclSpec("group", group, "rwX"))
+                self.check_denied(dot_git, AclSpec("user", agent, "rwX"))
+                try:
+                    st = os.lstat(dot_git)
+                except OSError as error:
+                    report.fail(f"{dot_git}: cannot stat linked worktree pointer: {error}")
+                    continue
+                if st.st_mode & 0o022:
+                    report.fail(f"{dot_git}: linked worktree pointer is group/world writable")
+                else:
+                    report.ok(f"{dot_git}: linked worktree pointer is not group/world writable")
+                agent_entry = self.accounts.passwd(agent)
+                if agent_entry is not None and st.st_uid == agent_entry.uid:
+                    report.fail(f"{dot_git}: linked worktree pointer is owned by {agent}")
+                else:
+                    report.ok(f"{dot_git}: linked worktree pointer is not owned by {agent}")
+
+    # -- behaviour ----------------------------------------------------------
+
+    def _as_agent(self, *argv: str) -> Result:
+        cfg = self.cfg
+        return self.runner.capture(
+            "sudo", "--non-interactive", f"--user={cfg.agent_user}", "--",
+            SUDO_COMMAND, "-i", f"HOME={agent_home(self.cfg, self.accounts)}", "PATH=/usr/local/bin:/usr/bin:/bin", *argv,
+        )
+
+    def agent_can(self, path: Path, bits: str) -> bool:
+        """Ask `access(2)` — through `test` as the agent — one bit at a time.
+
+        `test -r` alone passes on a mode-0644 directory that cannot be entered at
+        all, so READ and TRAVERSE are separate questions.
+        """
+        return all(self._as_agent("test", f"-{bit}", str(path)).rc == 0 for bit in bits)
+
+    def _transition(self) -> None:
+        agent = self.cfg.agent_user
+        result = self._as_agent("id", "-u")
+        if result.rc != 0:
+            self.report.fail(f"cannot run a command as {agent} — the sudoers rule is missing or wrong")
+            return
+        ran_as = result.out.strip()
+        if ran_as == str(agent_uid(self.cfg, self.accounts)):
+            self.report.ok(f"a command runs as {agent} (uid {ran_as})")
+            self.transition_ok = True
+        else:
+            self.report.fail(f"a command ran as uid {ran_as}, not {agent}")
+
+    def _behaviour_probes(self) -> None:
+        cfg, report = self.cfg, self.report
+        agent = cfg.agent_user
+        if not self.transition_ok:
+            report.note("behavioural permissions unverified: the transition itself does not work yet")
+            return
+
+        for path in cfg.read_dirs:
+            if not path.exists():
+                continue
+            if self.agent_can(path, "rx"):
+                report.ok(f"{agent} can read and traverse {path} (kernel, not ACL text)")
+            else:
+                report.fail(
+                    f"{agent} cannot read or traverse {path} — the ACL is present but the kernel refuses "
+                    "(SELinux, a parent directory's mode, or a mount option)"
+                )
+        for root in cfg.roots:
+            if not root.is_dir():
+                continue
+            if self.agent_can(root, "wx"):
+                report.ok(f"{agent} can write and traverse {root} (kernel, not ACL text)")
+            else:
+                report.fail(f"{agent} cannot write or traverse {root} — the grant is present but the kernel refuses")
+
+        # What the traverse grant on `$HOME` means for a secret directory: `test -r`
+        # on the DIRECTORY answers "can it list this", so traversal is checked
+        # separately and every file inside is probed on its own. A mode-0711 `.ssh`
+        # answers `test -r` with 0 while a 0644 `id_rsa` inside is readable — the
+        # probe has to catch that, not the listing.
+        for secret in (cfg.dev_home / ".ssh", cfg.dev_home / ".gnupg"):
+            if not secret.exists():
+                continue
+            if self.agent_can(secret, "r"):
+                report.fail(f"{agent} CAN list {secret} — the boundary does not hold")
+            else:
+                report.ok(f"{agent} cannot list {secret}")
+            if self.agent_can(secret, "x"):
+                report.fail(f"{agent} CAN traverse {secret} — a world-readable file inside it is then reachable")
+            else:
+                report.ok(f"{agent} cannot traverse {secret}")
+            for name in sorted(os.listdir(secret)) if os.access(secret, os.R_OK) else []:
+                entry = secret / name
+                if entry.is_file() and self.agent_can(entry, "r"):
+                    report.fail(f"{agent} CAN read {entry} — the boundary does not hold")
+                elif entry.is_file():
+                    report.ok(f"{agent} cannot read {entry}")
+
+        # A behavioural probe answers "can the agent run THIS command", not "does
+        # the agent hold ANY rule" — against `agent ALL=(root) NOPASSWD:
+        # /usr/bin/bash`, `sudo -n true` fails while `sudo /usr/bin/bash` succeeds.
+        # So a failed probe is only a PASS when the RULE LISTING (which needs root,
+        # and `_sudo_rules` has already reported on it) actually answered; without
+        # that it is a boundary that was not examined.
+        if self._as_agent("sudo", "-n", "true").rc == 0:
+            report.fail(f"{agent} CAN run sudo — it can leave its account")
+        elif self.sudo_rules_verified:
+            report.ok(f"{agent} cannot run sudo")
+        else:
+            report.unverified(
+                f"{agent}'s ability to run sudo UNVERIFIED (needs root to read its rules): "
+                f"sudo -n -l -U {agent}"
+            )
+        # `docker` is root-equivalent even without sudo.
+        if shutil.which("docker"):
+            if self._as_agent("docker", "ps").rc == 0:
+                report.fail(f"{agent} CAN talk to the docker daemon — that is root equivalent")
+            else:
+                report.ok(f"{agent} cannot use docker")
+        if Path("/dev/kvm").exists():
+            if self._as_agent("test", "-w", "/dev/kvm").rc == 0:
+                report.fail(f"{agent} CAN write /dev/kvm — the emulator boundary is open")
+            else:
+                report.ok(f"{agent} cannot write /dev/kvm")

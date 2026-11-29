@@ -1,0 +1,526 @@
+"""ACL entries as data: parsing, policy, and the grants `apply` writes.
+
+`getfacl` output is parsed here rather than grepped. Grant CALCULATION is a pure
+function of the configuration; the one question it cannot answer alone — "does this
+path's mask already cover the grant" — is asked by `mask_covers_grant` and handed in
+as a callable, so the policy is testable without a host and `apply` and `check` read
+the same answer.
+"""
+
+from __future__ import annotations
+
+import grp
+import os
+import re
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from .config import Config
+from .errors import AgentAccountError
+from .runner import Runner
+
+_ENTRY_RE = re.compile(
+    r"^(?P<default>default:)?(?P<tag>user|group|mask|other):(?P<qual>[^:]*):"
+    r"(?P<perms>[r-][w-][x-])(?:\s+#effective:(?P<eff>[r-][w-][x-]))?\s*$"
+)
+
+
+@dataclass(frozen=True)
+class AclEntry:
+    tag: str  # user | group | mask | other
+    qualifier: str  # "" for the owner, owning group, mask and other
+    perms: str  # "r-x"
+    effective: str | None = None  # None: the mask does not limit the entry
+    default: bool = False
+
+    @property
+    def named(self) -> bool:
+        return self.tag in ("user", "group") and self.qualifier != ""
+
+    @property
+    def effective_perms(self) -> str:
+        return self.effective or self.perms
+
+    def __str__(self) -> str:
+        return f"{'default:' if self.default else ''}{self.tag}:{self.qualifier}:{self.perms}"
+
+
+def home_read_grant(
+    entries: Sequence[AclEntry],
+    agent: str,
+    agent_groups: Sequence[str] = (),
+    owner_group: str | None = None,
+) -> list[str]:
+    """Every entry by which `agent` would READ a file newly created in the home.
+
+    The home is deliberately traversable (`user:agent:--x`), so the question is not
+    "is there a named entry with an `r`" — that predicate was measured to pass a home
+    carrying `default:other::r--`, and that entry is a real read grant:
+
+        $ setfacl -d -m o::r .        # then, with umask 077, a new file
+        mode=644                       # instead of 600
+
+    In other words the default entry OVERRIDES the creator's umask, and everything
+    under the home is then reachable through the traverse grant. The same holds for
+    an unnamed entry reached by ownership or group (`user::r--`, `group::r--`,
+    `default:group::r--` when `agent` is in the owning group).
+
+    So the answer is computed the way the kernel computes it for a new file: which
+    entries apply to `agent`, and do they carry an `r`.
+
+    `owner_group` is the name of the group that OWNS the path. It is not optional in
+    spirit: `group::r--` applies to whichever group owns the directory, so passing
+    the agent's own group list here would report a grant the agent does not have.
+
+    The MASK is deliberately not applied. An ACL mask caps NAMED entries only;
+    `other` is never masked (measured: `o::r--` with `umask 077` yields a 0600 file
+    while `mask::r--` leaves a 0644 — the mask is not the mechanism), so a read
+    grant through `other` is real whatever the mask says.
+    """
+    grants: list[str] = []
+    for entry in entries:
+        if entry.tag == "other":
+            reaches = True
+        elif entry.tag == "group" and entry.qualifier == "":
+            # The OWNING group: it reaches the agent only if the agent is IN it.
+            reaches = owner_group is not None and owner_group in set(agent_groups)
+        elif entry.tag == "user" and entry.qualifier == "":
+            # The unnamed user entry is the file OWNER — the developer, never the
+            # agent, which owns nothing in this home.
+            reaches = False
+        elif entry.tag == "group":
+            # A NAMED group entry (`group:agent-dev:`) reaches the agent as a member.
+            reaches = entry.qualifier in set(agent_groups)
+        elif entry.tag == "user":
+            reaches = entry.qualifier == agent
+        else:
+            reaches = False
+        if reaches and "r" in entry.perms:
+            grants.append(str(entry))
+    return grants
+
+
+def unrelated_would_widen(
+    entries: Sequence[AclEntry],
+    our_entities: Sequence[str],
+    needed: str,
+    is_dir: bool,
+    default: bool = False,
+) -> list[str]:
+    """Which EXISTING entries would gain effective permissions if the mask grew.
+
+    Growing the mask is what `setfacl --modify` does when our grant does not fit, and
+    the mask caps the group class — so growing it for us can hand somebody else rights
+    nobody intended. Measured: `user:nobody:rwx #effective:r--` under `mask::r--`
+    became fully effective `rwx` the moment an unrelated entry was added.
+
+    Covered by the mask, and therefore checked here:
+      - NAMED user and group entries (`user:alice:`, `group:devs:`);
+      - the OWNING GROUP (`group::`) — a review caught it being skipped, because
+        `AclEntry.named` is false for it. Verified on the kernel: `group::rwx
+        #effective:r--` under `mask::r--` became fully effective `rwx` when an
+        unrelated entry was added, exactly like a named one.
+
+    NOT covered, and deliberately not reported: `user::` (the OWNER) and `other::`.
+    Both sit outside the mask — measured: `user::rwx` under `mask::r--` stays `rwx`,
+    and `other::rwx` under `mask::r--` stays `rwx`. Reporting them would refuse
+    provisioning for an expansion that cannot happen.
+
+    The comparison is against the mask this grant WOULD produce, not against `needed`:
+    `setfacl --modify` raises the mask to cover the union of the existing mask and the
+    bits it adds. Using `needed` alone would report a widening for bits the new mask
+    never grants.
+    """
+    mask = find_entry(entries, AclSpec("mask", "", "rwx", default=default))
+    if mask is None:
+        # No mask: every entry's own bits are already effective, so a mask appearing
+        # later cannot widen anything — it can only cap.
+        return []
+    old_ceiling = mask.perms
+    # `X` is not a bit: it means "execute on a directory, read on a regular file", so
+    # it has to be resolved to `x`/`-` BEFORE the union. Left as the letter, `'x' in
+    # "rX"` is False and the execute bit silently vanished from the calculation —
+    # measured, and a hole of the same shape as the one this function was written for.
+    wanted = "".join(
+        bit if (bit in needed or (bit == "x" and "X" in needed and is_dir) or (bit == "r" and "X" in needed and not is_dir))
+        else "-"
+        for bit in "rwx"
+    )
+    # What `setfacl --modify` will raise the mask to: the union of what it covers now
+    # and the bits our grant needs.
+    new_ceiling = "".join(bit if (bit in old_ceiling or bit in wanted) else "-" for bit in "rwx")
+    widened: list[str] = []
+    entities = set(our_entities)
+    for entry in entries:
+        if entry.tag == "mask":
+            continue
+        # Our own two identities are the point of the grant, not third parties.
+        if entry.qualifier and entry.qualifier in entities:
+            continue
+        # `user::` (owner) and `other::` are outside the mask.
+        if entry.tag in ("user", "other") and entry.qualifier == "":
+            continue
+        before = entry.effective_perms
+        after = "".join(bit if (bit in entry.perms and bit in new_ceiling) else "-" for bit in "rwx")
+        if after != before:
+            widened.append(f"{entry} ({before} -> {after})")
+    return widened
+
+
+def mask_covers(entries: Sequence[AclEntry], needed: str, is_dir: bool, default: bool = False) -> bool:
+    """Is our grant already inside the path's ACL mask?
+
+    When it is, `setfacl --no-mask` adds the entry and leaves the mask alone, so no
+    unrelated named entry changes effective permissions. When it is not (or there is
+    no mask at all), the mask has to grow and `--no-mask` would instead cap our own
+    entry to the group bits — measured: `user:agent:rw- #effective:r--`.
+
+    An entry with no mask is reported by `getfacl` with no `mask::` line; the owning
+    group's bits are then the effective ceiling for the group class.
+    """
+    found = find_entry(entries, AclSpec("mask", "", "rwx", default=default))
+    ceiling = found.perms if found is not None else None
+    if ceiling is None:
+        return False
+    return bits_cover(ceiling, needed, is_dir)
+
+
+def owner_group_of(path: Path) -> str | None:
+    """The owning group's name, so `group::` entries can be weighed at all."""
+    try:
+        return grp.getgrgid(path.stat().st_gid).gr_name
+    except (OSError, KeyError):
+        return None
+
+
+@dataclass(frozen=True)
+class AclSpec:
+    """A grant the check looks for, written the way `getfacl` prints it."""
+
+    tag: str
+    qualifier: str
+    perms: str
+    default: bool = False
+
+    def as_default(self) -> AclSpec:
+        return AclSpec(self.tag, self.qualifier, self.perms, True)
+
+    def __str__(self) -> str:
+        return f"{'default:' if self.default else ''}{self.tag}:{self.qualifier}:{self.perms}"
+
+
+def parse_getfacl(text: str) -> list[AclEntry]:
+    entries = []
+    for line in text.split("\n"):
+        match = _ENTRY_RE.match(line.strip("\r"))
+        if match:
+            entries.append(
+                AclEntry(
+                    tag=match["tag"],
+                    qualifier=match["qual"],
+                    perms=match["perms"],
+                    effective=match["eff"],
+                    default=bool(match["default"]),
+                )
+            )
+    return entries
+
+
+def find_entry(entries: Sequence[AclEntry], spec: AclSpec) -> AclEntry | None:
+    for entry in entries:
+        if (entry.tag, entry.qualifier, entry.default) == (spec.tag, spec.qualifier, spec.default):
+            return entry
+    return None
+
+
+def bits_cover(granted: str, needed: str, is_dir: bool) -> bool:
+    """Does `granted` (the EFFECTIVE bits) survive `needed`?
+
+    `X` is NOT "read or execute". It is chmod's "execute if a DIRECTORY, read if
+    a regular file", and which one it means has to be asked of the target:
+    treating it as "either bit" told a directory with effective `rw-` that it
+    satisfied `rwX`, and a directory without execute cannot be traversed at all.
+    """
+    for bit in needed:
+        if bit in "rwx":
+            if bit not in granted:
+                return False
+        elif bit == "X":
+            if ("x" if is_dir else "r") not in granted:
+                return False
+    return True
+
+
+def getfacl_unescape(text: str) -> str:
+    """The inverse of getfacl's path quoting: `\\012` is a newline, `\\\\` a backslash."""
+    raw = text.encode("utf-8", "surrogateescape")
+    out = bytearray()
+    i = 0
+    while i < len(raw):
+        if raw[i] == 0x5C:
+            if raw[i + 1 : i + 2] == b"\\":
+                out.append(0x5C)
+                i += 2
+                continue
+            octal = re.match(rb"[0-7]{3}", raw[i + 1 : i + 4])
+            if octal and int(octal.group(), 8) < 256:
+                out.append(int(octal.group(), 8))
+                i += 4
+                continue
+        out.append(raw[i])
+        i += 1
+    return os.fsdecode(bytes(out))
+
+
+def dump_paths(dump: str) -> set[str]:
+    """Every path a `getfacl --recursive` dump names, as the real path."""
+    return {getfacl_unescape(line[len("# file: ") :]) for line in dump.split("\n") if line.startswith("# file: ")}
+
+
+def walk_below(root: str) -> Iterator[str]:
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in dirnames + filenames:
+            yield os.path.join(dirpath, name)
+
+
+def mask_covers_grant(runner: Runner, cfg: Config, path: Path, needed: str, default: bool) -> bool:
+    """Can our grant be added WITHOUT growing the mask over someone else's bits?
+
+    Two answers, and the second one can be a refusal rather than a boolean:
+    `--no-mask` is safe only when the mask already covers us. When it does not,
+    growing it is the only way to make our own grant effective — but if that
+    growth would widen an UNRELATED entry's effective permissions, provisioning
+    stops with that entry named. Silently rewriting somebody's ACL is not a
+    provisioning detail; the snapshot would restore it, but only at rollback, and
+    the expansion lasts for the whole time the agent works.
+    """
+    facl = runner.capture("getfacl", "--absolute-names", str(path))
+    if facl.rc != 0:
+        detail = (facl.err or facl.out).strip() or f"exit {facl.rc}"
+        raise AgentAccountError(
+            f"{path}: cannot read ACLs with getfacl ({detail}); refusing to compute mask changes"
+        )
+    parsed = parse_getfacl(facl.out)
+    if facl.out.strip() and not parsed and "# file:" not in facl.out:
+        raise AgentAccountError(f"{path}: getfacl returned unexpected output; refusing to compute mask changes")
+    entries = [e for e in parsed if e.default == default]
+    if mask_covers(entries, needed, path.is_dir(), default=default):
+        return True
+    # BOTH of this tool's identities are exempt in ONE call: a path grants the
+    # agent user or the seam group, and capping "the other one" protects nobody.
+    widened = unrelated_would_widen(
+        entries, (cfg.agent_user, cfg.agent_group), needed, path.is_dir(), default=default
+    )
+    if widened:
+        raise AgentAccountError(
+            f"{path}: granting {needed} needs a wider ACL mask"
+            f"{' (default)' if default else ''}, and that would widen permissions nobody asked about: "
+            + "; ".join(widened)
+            + ". Narrow those entries by hand, or drop this path from the authorization"
+        )
+    return False
+
+
+def calculate_grants(
+    cfg: Config,
+    *,
+    common_dirs: Mapping[Path, Path],
+    covered: Callable[[Path, str, bool], bool],
+    state: str = "present",
+) -> list[dict[str, object]]:
+    """Every ACL this tool writes, as declared entries.
+
+    The home is ONE entry: `--x` and nothing else. A read grant there would open
+    every world-readable dotfile, so it is written down as the single bit it is
+    rather than derived from a role.
+
+    The SDK, the toolchain and the worktrees are TWO entries each — the access
+    entry and the default entry — because `recursive` and `default` cannot be one
+    declaration (see the playbook's note). Measured: the pair produces exactly what
+    `setfacl --recursive --modify … --modify default:…` produces.
+
+    `preserve_mask` is asked per target, because `setfacl --modify` RECALCULATES the
+    mask and that escalates entries nobody asked about — measured on one file: an
+    unrelated `user:nobody:rwx` capped to `#effective:r--` by `mask::r--` became
+    fully effective the moment a group entry was added. Where a mask already covers
+    our grant, it is left alone.
+    """
+    grants: list[dict[str, object]] = [
+        {
+            "path": str(cfg.dev_home),
+            "entity": cfg.agent_user,
+            "etype": "user",
+            "permissions": "--x",
+            "recursive": False,
+            "default": False,
+            "state": state,
+        }
+    ]
+    # Traverse the intermediate directories (`$HOME/.local`) — a leaf grant is
+    # unreachable through a 0700 ancestor. `--x` only: it opens the path without a
+    # listing, exactly like the grant on `$HOME`.
+    for parent in cfg.toolchain_parents:
+        if not parent.is_dir():
+            continue
+        grants.append(
+            {
+                "path": str(parent),
+                "entity": cfg.agent_user,
+                "etype": "user",
+                "permissions": "--x",
+                "recursive": False,
+                "default": False,
+                "state": state,
+            }
+        )
+    for directory in cfg.read_dirs:
+        if not directory.is_dir():
+            continue
+        for default in (False, True):
+            grants.append(
+                {
+                    "path": str(directory),
+                    "entity": cfg.agent_user,
+                    "etype": "user",
+                    "permissions": "rX",
+                    "recursive": True,
+                    "default": default,
+                    "preserve_mask": covered(directory, "rX", default),
+                    "state": state,
+                }
+            )
+    for root in cfg.roots:
+        # Where git keeps this worktree's index decides whether `.git/` needs a
+        # default entry: `.git/index` for a plain worktree, `.git/worktrees/<name>/`
+        # (already granted recursively) for a linked one. ONE predicate, read by
+        # `apply` and `check` alike.
+        common = common_dirs[root]
+        self_contained_index = common == Path(os.path.realpath(root)) / ".git"
+        # The WORKTREE only. The common git dir is NOT granted here — it is handled
+        # below, per subdirectory, because a recursive grant on `.git` itself lets
+        # the agent rename a fresh `.git/config.lock` over `config` (POSIX rename
+        # needs write on the DIRECTORY, not on the target).
+        for default in (False, True):
+            grants.append(
+                {
+                    "path": str(root),
+                    "entity": cfg.agent_group,
+                    "etype": "group",
+                    "permissions": "rwX",
+                    "recursive": True,
+                    "default": default,
+                    "preserve_mask": covered(root, "rwX", default),
+                    "state": state,
+                }
+            )
+        # The shared git store: the agent gets EXACTLY the subdirectories git writes
+        # to, and NOT the `.git` directory itself.
+        #
+        # The earlier model — grant `rwX` recursively and then remove the entry from
+        # `config` and `hooks` — does not hold, and a live probe broke it in one
+        # command. `git config --local` writes `config.lock` IN `.git/` and RENAMES
+        # it over `config`; POSIX rename needs write on the DIRECTORY, not on the
+        # target, so the removed entry protected only the old inode. Measured: after
+        # `git config --local core.hooksPath /tmp/evil` as another uid, `.git/config`
+        # was owned by that uid, carried the inherited `user:<uid>:rwx` entry, and the
+        # hook directory it named then ran as the developer. There is no post-hoc
+        # `setfacl` that closes this: the write and the rename happen inside one git
+        # command, before anything of ours runs again.
+        #
+        # So `.git/` itself is `r-x` for the seam (no write => no create, no rename),
+        # and the four directories git genuinely writes are granted recursively:
+        # `objects` (blobs, trees, commits), `refs` (branch tips), `logs` (reflogs)
+        # and `worktrees` (the per-worktree HEAD/index/refs a linked worktree needs).
+        # Measured on a linked worktree as a different uid: `git status`, `git diff`,
+        # `git add`, `git commit`, `git branch` and `git checkout -b` ALL still work,
+        # while `git config --local` answers "could not lock config file … Permission
+        # denied". `git` reports `Unable to create '.git/packed-refs.lock'` and
+        # carries on — the packed form is git's own optimisation, and refs are
+        # written per-branch under `refs/`.
+        #
+        # The denial of `config` and `hooks` stays as well: belt and braces, so a
+        # host that already carries them writable is repaired.
+        for writable in ("objects", "refs", "logs", "worktrees"):
+            directory = common / writable
+            if not directory.is_dir():
+                continue
+            for default in (False, True):
+                grants.append(
+                    {
+                        "path": str(directory),
+                        "entity": cfg.agent_group,
+                        "etype": "group",
+                        "permissions": "rwX",
+                        "recursive": True,
+                        "default": default,
+                        "preserve_mask": covered(directory, "rwX", default),
+                        "state": state,
+                    }
+                )
+        # `.git/` itself: traverse and read, never write. This is what makes the
+        # rename-over-config impossible, and it must come AFTER the recursive grants
+        # above so it is not undone by them.
+        #
+        # `default` is the ROOT's shape, not a constant: for a plain worktree the
+        # index lives at `.git/index`, so a default entry is what lets the agent
+        # write an index the developer creates. For a LINKED worktree the index is
+        # at `.git/worktrees/<name>/index` — inside the directory granted
+        # recursively above — so a default entry here is unnecessary and was the
+        # reason `apply` and `check` disagreed (measured: `apply` exited 0, `check`
+        # then failed "no 'default:group:agent-dev:r-x'"). `check` derives the same
+        # answer from the same predicate, so the two cannot drift.
+        grants.append(
+            {
+                "path": str(common),
+                "entity": cfg.agent_group,
+                "etype": "group",
+                "permissions": "r-x",
+                "recursive": False,
+                "default": self_contained_index,
+                "state": state,
+            }
+        )
+        # Linked worktree .git pointer file lives in the authorized root and would be
+        # writable via the root recursive rwX grant. Deny group ACL entries on it and
+        # force the pointer to be root-owned and not group/world writable.
+        dot_git = Path(os.path.realpath(root)) / ".git"
+        if dot_git.is_file() and not dot_git.is_symlink():
+            for default in (False, True):
+                grants.append(
+                    {
+                        "path": str(dot_git),
+                        "entity": cfg.agent_group,
+                        "etype": "group",
+                        "default": default,
+                        "recursive": False,
+                        "state": "absent",
+                    }
+                )
+            grants.append(
+                {
+                    "path": str(dot_git),
+                    "entity": cfg.agent_user,
+                    "etype": "user",
+                    "default": False,
+                    "recursive": False,
+                    "state": "absent",
+                }
+            )
+        # And the two paths that must carry no grant at all, access or default: a host
+        # that already has them writable is repaired here, and `check` fails on them.
+        for denied in (common / "config", common / "hooks"):
+            if not denied.exists():
+                continue
+            for default in (False, True):
+                grants.append(
+                    {
+                        "path": str(denied),
+                        "entity": cfg.agent_group,
+                        "etype": "group",
+                        "default": default,
+                        "recursive": True,
+                        "state": "absent",
+                    }
+                )
+    return grants

@@ -101,7 +101,7 @@ What runs as which identity:
 | Step | Runs as | Purpose |
 |---|---|---|
 | `uv build --wheel` | invoking user (`$SUDO_USER`) | build wheel from checkout without root build hooks |
-| `uv export --frozen --format requirements-txt` | invoking user (`$SUDO_USER`) | export the committed lock as hashed requirements (artifact hashes included) |
+| `uv export --frozen --format requirements-txt --no-emit-project --no-dev` | invoking user (`$SUDO_USER`) | export the committed lock as hashed requirements (artifact hashes included). `--no-dev` keeps the development-only tools — `ruff`, `import-linter` — out of the **root-owned** runtime venv, which the elevated half re-executes |
 | Path/trust checks, staging, `uv venv`, `uv pip install --require-hashes --no-deps --no-build`, symlink, `chown`/`chmod`, install rollback | root | trusted filesystem and package placement into the install prefix; dependency artifacts are verified against lock hashes |
 | `ansible-galaxy collection install` | invoking user (`$SUDO_USER`) | install collections without executing artifact code as root |
 | Post-install `python -I -c ...` / `ansible-playbook --version` checks | invoking user (`$SUDO_USER`) | verify installed artifact without executing it as root |
@@ -215,6 +215,22 @@ reports that as `UNVERIFIED` and exits `3` rather than certifying a boundary it 
 look at; `sudo agent-account check` verifies it. Automation should treat `0` as the only
 success and `3` as "ask again as root", never as "the boundary holds".
 
+`run` applies the same rule, and refuses to launch when the agent's sudo rights cannot
+be **inspected**. It asks *inside the transition it is about to make*
+(`sudo -u agent … sudo -n -l`), not with `sudo -l -U agent`: `sudoers(5)` restricts
+listing another account's privileges to root and to users who may run anything as root,
+which the documented developer — holding only
+`dev ALL=(agent) NOPASSWD: /usr/bin/env` — does not. Measured on exactly that host:
+`sudo -n -l -U agent` answers "Sorry, user dev is not allowed to execute 'list' as
+agent", so a check built on it made `run` unusable for its intended caller.
+
+A behavioural probe is not a substitute either: against a command-scoped grant
+(`agent ALL=(root) NOPASSWD: /usr/bin/bash`) `sudo -n true` fails while
+`sudo /usr/bin/bash` still succeeds, so "this command is refused" never proves "no rule
+exists". The one ambiguity left is that a password-requiring rule lists exactly like no
+rule at all; the agent's password state separates them, read the same way, and a usable
+password refuses the launch.
+
 There is deliberately **no** option to point the tool at another Ansible, another
 collection directory, or a `PYTHONPATH`. An Ansible collection is Python code, and the
 privileged half resolves both from its own installation: `--ansible-collections` (or an
@@ -300,7 +316,20 @@ the previous tree working, and `--uninstall` removes code without touching the a
 
 ```
 src/agent_isolation/
-  cli.py                      all of the imperative half, and the CLI
+  cli.py            the Click commands, and the only place an exit code is chosen
+  bootstrap.py      process composition: trusted environment, privilege re-exec, the graph
+  config.py         Config and the validated path/name types
+  errors.py         AgentAccountError and describe_validation_error; no Click
+  runner.py         Result and Runner: subprocess execution, and --dry-run
+  accounts.py       passwd/group records and the boundary predicates
+  git.py            Git operations, worktree validation and refusal
+  ansible.py        playbook invocation and the trusted temp/config environment
+  acl.py            ACL parsing, mask policy and the grant calculation
+  state.py          State, the atomic store, its lock, and the Journal
+  provision.py      apply
+  check.py          check, and the three-outcome Report
+  launcher.py       run
+  rollback.py       rollback
   ansible/agent-account.yml   the declarative half: group, account, home, ACLs
   ansible/requirements.yml    the pinned collection
 tests/test_agent_account.py   the suite
@@ -310,6 +339,24 @@ tests/test_vm_install.py      install.sh end to end on a booted VM (opt-in, auth
 tests/vm_harness.py           the cloud-init/KVM harness that suite uses
 install.sh                    the root-owned install
 ```
+
+Dependencies point one way: `cli` → `bootstrap` → the four workflows → the
+infrastructure leaves (`acl`, `state`, `git`, `ansible`) → `accounts` → `config`,
+`runner` → `errors`. `pyproject.toml` states that as Import Linter contracts and
+`uv run lint-imports` fails when an arrow points backwards, so a workflow cannot
+quietly reach for the CLI and nothing below the composition root can import Click.
+The graph is built in `bootstrap.py` with plain factories: seven objects for
+`apply` (`Config`, `Runner`, `SystemAccounts`, `Git`, `Ansible`, `StateStore`,
+`Provisioner`), constructed once per process, with the `StateStore` lock held by
+the verb that needs it rather than owned by a container.
+
+Dishka was spiked and rejected. Its providers resolved the graph, but they only
+restated the constructors `bootstrap.py` already writes, and it cannot express the
+one lifecycle that matters here — the lock has to be held by the VERB across
+several steps, not owned by a scope. A container would have added a `Provider`
+class per dependency and a `Deps`-shaped object back for tests, which is what
+`Deps` already is. Revisit only if a scope or resource lifecycle appears that
+explicit factories genuinely cannot express.
 
 The split is deliberate: Ansible makes the host match a declaration, and knows nothing
 about *which* resources may be removed, which targets need a snapshot first, who wrote the
