@@ -4,8 +4,9 @@ The ONE place that knows which concrete dependency each verb gets. The privilege
 half re-executes the installed module (`-I -m agent_isolation`), so it builds its own
 graph here from the same factories and NOTHING crosses the sudo boundary.
 
-Explicit factories, not a container: the graph is ten objects deep and every one is
-constructed once per process. A DI framework would restate these constructors in
+Explicit factories, not a container: `apply` needs SEVEN objects (`Config`,
+`Runner`, `SystemAccounts`, `Git`, `Ansible`, `StateStore`, `Provisioner`) and every
+one is constructed once per process. A DI framework would restate these constructors in
 provider declarations and still could not express the one lifecycle that matters —
 `StateStore.lock()`, which the verb must hold across several steps.
 """
