@@ -52,6 +52,10 @@ AGENT_GID = 1
 DRIVER_FLAG = "--driver"
 
 
+class Unsupported(Exception):
+    """The host cannot run the kernel scenario at all — a skip, not a failure."""
+
+
 # -- the driver: the scenario, executed inside the namespace --------------------
 
 
@@ -63,7 +67,9 @@ def _mount_tmpfs() -> None:
     anywhere; here the test owns only what it created, so the tree is placed on
     a tmpfs mounted over `/tmp` — the whole chain is then ours.
     """
-    subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/tmp"], check=True)
+    result = subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/tmp"], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise Unsupported(f"a tmpfs cannot be mounted inside the namespace: {result.stderr.strip()}")
 
 
 def _build_tree() -> None:
@@ -167,7 +173,10 @@ def _apply(grants: list[dict[str, object]]) -> list[str]:
         argv = _setfacl(grant)
         result = subprocess.run(argv, capture_output=True, text=True)
         if result.returncode != 0:
-            raise AssertionError(f"{' '.join(argv)} failed: {result.stderr.strip()}")
+            detail = result.stderr.strip()
+            if "not supported" in detail or "not implemented" in detail:
+                raise Unsupported(f"this filesystem carries no POSIX ACLs: {detail}")
+            raise AssertionError(f"{' '.join(argv)} failed: {detail}")
         applied.append(" ".join(argv))
     return applied
 
@@ -212,12 +221,19 @@ def _run_tool() -> str:
 
 def _driver() -> int:
     """The scenario, start to finish, inside the namespace."""
-    _mount_tmpfs()
-    _build_tree()
-    before = _probes()
-    applied = _apply(_grants())
-    after = _probes()
-    print(json.dumps({"before": before, "after": after, "tool_output": _run_tool(), "grants": applied}))
+    try:
+        _mount_tmpfs()
+        _build_tree()
+        before = _probes()
+        applied = _apply(_grants())
+        after = _probes()
+        tool_output = _run_tool()
+    except Unsupported as reason:
+        # The host cannot run the scenario at all. That is a SKIP, not a failure —
+        # but it is reported, so a run cannot look like a verified boundary.
+        print(json.dumps({"unsupported": str(reason)}))
+        return 0
+    print(json.dumps({"before": before, "after": after, "tool_output": tool_output, "grants": applied}))
     return 0
 
 
@@ -237,6 +253,23 @@ def _subid_range(path: pathlib.Path, user: str) -> tuple[int, int] | None:
     return None
 
 
+def _id_map() -> tuple[tuple[int, int], tuple[int, int]] | str:
+    """The `(uid, gid)` ranges the agent may use, or why there are none.
+
+    Root maps any id it likes. An unprivileged user needs a subordinate range,
+    which the host grants in `/etc/subuid`; without one there is no second uid
+    to be the agent.
+    """
+    if os.getuid() == 0:
+        return (1, 65536), (1, 65536)
+    name = pwd.getpwuid(os.getuid()).pw_name
+    subuid = _subid_range(pathlib.Path("/etc/subuid"), name)
+    subgid = _subid_range(pathlib.Path("/etc/subgid"), name)
+    if subuid is None or subgid is None:
+        return f"{name} has no subordinate id range in /etc/subuid; the agent cannot be a second uid"
+    return subuid, subgid
+
+
 class KernelAclTest(unittest.TestCase):
     """What the kernel says after the grants `apply` writes."""
 
@@ -244,11 +277,10 @@ class KernelAclTest(unittest.TestCase):
         for tool in ("unshare", "setfacl", "getfacl", "setpriv", "mount"):
             if shutil.which(tool) is None:
                 self.skipTest(f"{tool} is missing; the kernel boundary cannot be exercised")
-        name = pwd.getpwuid(os.getuid()).pw_name
-        subuid = _subid_range(pathlib.Path("/etc/subuid"), name)
-        subgid = _subid_range(pathlib.Path("/etc/subgid"), name)
-        if subuid is None or subgid is None:
-            self.skipTest(f"{name} has no subordinate id range in /etc/subuid; the agent cannot be a second uid")
+        id_map = _id_map()
+        if isinstance(id_map, str):
+            self.skipTest(id_map)
+        subuid, subgid = id_map
         namespace = [
             "unshare",
             "--user",
@@ -274,6 +306,8 @@ class KernelAclTest(unittest.TestCase):
         )
         self.assertEqual(0, result.returncode, result.stderr)
         report = json.loads(result.stdout.strip().splitlines()[-1])
+        if "unsupported" in report:
+            self.skipTest(report["unsupported"])
 
         before = report["before"]
         # The scenario has to start from a host that really WAS open, or the
