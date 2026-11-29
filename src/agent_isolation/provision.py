@@ -26,7 +26,7 @@ from .accounts import (
     parse_sudo_rules,
     require_own_home,
 )
-from .acl import calculate_grants, mask_covers_grant, parse_getfacl
+from .acl import AclEntry, calculate_grants, mask_covers_grant, parse_getfacl, write_grants
 from .ansible import Ansible
 from .config import SUDO_COMMAND, Config, require_storable
 from .errors import SELF_NAME, AgentAccountError, eprint
@@ -154,20 +154,29 @@ class Provisioner:
     def _refuse_writable_shared(self) -> None:
         """A shared path the agent can write is refused, before the first write.
 
-        Two ways to get there, and both are the HOST's mistake rather than ours:
+        Four ways to get there, and all of them are the HOST's mistake rather
+        than ours:
 
         * the path is WORLD-WRITABLE, so the agent may put a file of its own in
           it. A sticky directory (`/tmp`) is exempt: there, only the owner of an
           entry may rename it, so the agent cannot replace somebody else's
           toolchain.
+        * the path is GROUP-WRITABLE and the agent is in the owning group. The
+          agent keeps its non-privileged supplementary groups, so a shared root
+          of `root:developers 0775` hands the agent the directory. The seam
+          group counts too: `apply` puts the agent IN it, so a root the seam
+          group owns and can write is writable by the agent after the apply.
         * the path is OWNED BY THE AGENT, so the agent may write it as its owner.
+        * a NAMED ACL entry gives the agent (or one of its groups) write —
+          `user:agent:rw-` does it whatever the mode says.
 
-        The mode and the owner are read from the host, not from the ACL text:
-        an ACL grant cannot take a write bit away, so this is the only place the
-        answer can come from.
+        The mode, the owner and the ACL are read from the host, not from the ACL
+        text this tool writes: an ACL grant cannot take a write bit away, so
+        this is the only place the answer can come from.
         """
         cfg = self.cfg
         agent = self.accounts.passwd(cfg.agent_user)
+        agent_groups = sorted({*self.accounts.groups_of(cfg.agent_user), cfg.agent_group})
         problems: list[str] = []
         for path in cfg.shared_paths:
             try:
@@ -175,10 +184,26 @@ class Provisioner:
             except OSError:
                 continue
             mode = status.st_mode
-            if mode & 0o002 and not mode & 0o1000:
-                problems.append(f"{path} is world-writable (mode {mode & 0o777:04o})")
             if agent is not None and status.st_uid == agent.uid:
                 problems.append(f"{path} is owned by {cfg.agent_user}")
+                continue
+            if mode & 0o1000:
+                # A sticky directory: an entry there may only be removed or
+                # renamed by the owner of THAT entry, so the agent cannot
+                # replace the host's toolchain whatever the write bits say.
+                continue
+            if mode & 0o002:
+                problems.append(f"{path} is world-writable (mode {mode & 0o777:04o})")
+            if mode & 0o020:
+                owner = self.accounts.group_by_gid(status.st_gid)
+                name = owner.name if owner is not None else str(status.st_gid)
+                if name in agent_groups:
+                    problems.append(
+                        f"{path} is group-writable by {name} (mode {mode & 0o777:04o}), "
+                        f"and {cfg.agent_user} is in that group"
+                    )
+            for entry in write_grants(self._acl_entries(path), cfg.agent_user, agent_groups):
+                problems.append(f"{path} has an ACL entry that lets {cfg.agent_user} write: {entry}")
         if problems:
             raise AgentAccountError(
                 "the shared toolchain must not be writable by the agent: "
@@ -186,6 +211,17 @@ class Provisioner:
                 + " — the shared root belongs to the host (root:root 0755): the agent reads and "
                 "executes the toolchain, and never writes it"
             )
+
+    def _acl_entries(self, path: Path) -> list[AclEntry]:
+        """The directory's OWN ACL entries, as `getfacl` prints them.
+
+        Read from the host, because the mode bits do not tell the whole story:
+        a named entry hands the agent write access whatever the mode says.
+        """
+        result = self.runner.capture("getfacl", "--absolute-names", "--physical", str(path))
+        if result.rc != 0:
+            return []
+        return parse_getfacl(result.out)
 
     def _grants(self) -> list[dict[str, object]]:
         """The declaration, with the two host questions this verb can answer.

@@ -194,6 +194,35 @@ def owner_group_of(path: Path) -> str | None:
         return None
 
 
+def write_grants(entries: Sequence[AclEntry], agent: str, agent_groups: Sequence[str]) -> list[str]:
+    """The entries by which `agent` could WRITE into the directory.
+
+    A named entry hands the agent the directory whatever the mode bits say, so
+    the mode is not the whole answer: `user:agent:rw-` on a `root:root 0755`
+    directory is a directory the agent can write in.
+
+    Only the ACCESS entries count — a `default:` entry says what a NEW file
+    would carry, not what the agent may write into the directory itself. And
+    the EFFECTIVE permissions are the ones that count: a named entry capped by
+    `mask::r--` grants nothing, and `getfacl` prints the cap as `#effective:`.
+
+    The names come in as plain values, so this stays a policy question and not
+    a host question: it never looks up an account of its own.
+    """
+    grants: list[str] = []
+    for entry in entries:
+        if entry.default:
+            continue
+        if not (
+            (entry.tag == "user" and entry.qualifier == agent)
+            or (entry.tag == "group" and entry.qualifier in agent_groups)
+        ):
+            continue
+        if "w" in entry.effective_perms:
+            grants.append(str(entry))
+    return grants
+
+
 @dataclass(frozen=True)
 class AclSpec:
     """A grant the check looks for, written the way `getfacl` prints it."""

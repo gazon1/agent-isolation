@@ -145,12 +145,23 @@ class Config(BaseModel):
         grants are derived from the path as written and would put a traverse
         grant on the home itself. Measured: `/home/dev/shared-tools` ->
         `/opt/shared-tools` was accepted, and the home was then granted `--x`.
+
+        The OTHER direction is refused too: a resource that CONTAINS the home.
+        The grant on a shared resource is recursive, so `--toolchain /` handed
+        the agent `rX` over the whole filesystem, the home included — and the
+        home-removal grants, which run first, could not take it back.
         """
         for directory in self.shared_dirs:
             if is_inside_home(directory, self.dev_home):
                 raise ValueError(
                     f"{directory} is inside the developer's home; the home is not traversable by the agent, "
                     f"so a resource there is unreachable — move it under {self.shared_root} or bind-mount it there"
+                )
+            if contains_home(directory, self.dev_home):
+                raise ValueError(
+                    f"{directory} contains the developer's home ({self.dev_home}); the grant on a shared "
+                    f"resource is RECURSIVE, so it would hand the agent every file under the home — "
+                    f"name the toolchain itself, not a directory that holds it"
                 )
         return self
 
@@ -304,3 +315,21 @@ def is_inside_home(path: str | Path, home: Path) -> bool:
     homes = (Path(os.path.normpath(str(home))), _resolved(home))
     forms = (Path(os.path.normpath(str(path))), _resolved(Path(path)))
     return any(is_within(str(form), str(base)) for form in forms for base in homes)
+
+
+def contains_home(directory: str | Path, home: Path) -> bool:
+    """Whether a path CONTAINS the home — as written OR resolved.
+
+    The other direction of `is_inside_home`, and the more dangerous one. A
+    resource INSIDE the home is merely unreachable; a resource that HOLDS the
+    home is reachable — and the grant on a shared resource is RECURSIVE, so
+    `--toolchain /` hands the agent `rX` over the whole filesystem, the
+    developer's home and its readable dotfiles included. The home-removal
+    grants do not help: they run first, and the recursive grant puts the
+    access back.
+
+    So the containment is refused in the configuration, before the first write.
+    """
+    homes = (Path(os.path.normpath(str(home))), _resolved(home))
+    forms = (Path(os.path.normpath(str(directory))), _resolved(Path(directory)))
+    return any(is_within(str(base), str(form)) for form in forms for base in homes)

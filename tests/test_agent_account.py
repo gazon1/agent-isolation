@@ -657,6 +657,71 @@ class RefusalTest(Base):
         self.quiet(build_provisioner(ctx, store).apply)
         self.assertEqual(2, len(ctx.ansible.calls), 'the host was provisioned')
 
+    def test_a_group_writable_shared_root_the_agent_is_in_is_refused(self):
+        """A shared root of `root:developers 0775` hands the agent the directory.
+
+        The agent keeps its non-privileged supplementary groups, so the group
+        bit is a real write bit for it — and a writable toolchain is a replaced
+        toolchain. `apply` cannot fix the mode (that is the host's business), so
+        it refuses and names it.
+        """
+        self.shared.chmod(0o775)
+        ctx = self.context(roots=(self.wt,))
+        self._own_the_shared_root_as(ctx, 'devs', AGENT)
+        store = aa.StateStore(self.tmp / 'state')
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            self.quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.exception)
+        self.assertIn('must not be writable by the agent', message)
+        self.assertIn('group-writable', message)
+        self.assertEqual([], ctx.ansible.calls, 'a refused host was not provisioned')
+
+    def test_a_group_writable_shared_root_the_agent_is_not_in_is_not_refused(self):
+        """The same mode, a group the agent is not in: the group bit is nobody's
+        write bit, and refusing it would refuse every shared root on a host
+        that has one."""
+        self.shared.chmod(0o775)
+        ctx = self.context(roots=(self.wt,))
+        self._own_the_shared_root_as(ctx, 'devs', DEV)
+        ctx.runner.responses = (
+            (('sudo', '--non-interactive', '--list'), aa.Result(0, 'User agent is not allowed to run sudo\n', '')),
+        )
+        store = aa.StateStore(self.tmp / 'state')
+        self.quiet(build_provisioner(ctx, store).apply)
+        self.assertEqual(2, len(ctx.ansible.calls), 'the host was provisioned')
+
+    def test_a_named_acl_entry_that_gives_the_agent_write_is_refused(self):
+        """The mode is not the whole answer: `user:agent:rw-` hands the agent
+        the directory whatever the bits say, and an ACL grant cannot take a
+        write bit away."""
+        ctx = self.context(roots=(self.wt,))
+        ctx.runner.responses = (
+            (('getfacl',), aa.Result(
+                0,
+                f'user::rwx\ngroup::r-x\nuser:{AGENT}:rw-\nmask::rwx\nother::r-x\n',
+                '',
+            )),
+        )
+        store = aa.StateStore(self.tmp / 'state')
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            self.quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.exception)
+        self.assertIn('must not be writable by the agent', message)
+        self.assertIn(f'user:{AGENT}:rw-', message)
+
+    def _own_the_shared_root_as(self, ctx, group, member):
+        """The fake group database learns the REAL gid of the shared root.
+
+        The directory belongs to the account running the tests, so its gid is
+        the host's — and the fake groups have their own gids. The colliding
+        one is dropped, so `group_by_gid` answers with the group named here.
+        """
+        gid = self.shared.stat().st_gid
+        for name, entry in list(ctx.accounts.groups.items()):
+            if entry.gid == gid:
+                del ctx.accounts.groups[name]
+        ctx.accounts.groups[group] = aa.GroupEntry(group, gid, (member,))
+
     def test_an_account_that_is_root_is_refused(self):
         ctx = self.context()
         ctx.accounts.users[AGENT] = aa.PasswdEntry(AGENT, 0, 0, '/home/agent', '/bin/bash')
@@ -4747,6 +4812,37 @@ class ConfigTest(unittest.TestCase):
             aa.Config(dev_name=DEV, dev_home=pathlib.Path('/home/x'),
                       sdk_dir_spec='/home/x/.local/share/mise')
         self.assertIn("inside the developer's home", str(caught.exception))
+
+    def test_a_shared_path_that_CONTAINS_the_developer_home_is_refused(self):
+        """The other direction, and the dangerous one: the resource HOLDS the home.
+
+        The grant on a shared resource is RECURSIVE, so `--toolchain /` handed
+        the agent `rX` over the whole filesystem — the developer's home and its
+        readable dotfiles included. The removal of the old home grant could not
+        take it back: it runs first, and the recursive grant puts the access
+        back. So a resource that contains the home is refused in the
+        configuration, before the first write.
+        """
+        with self.assertRaises(Exception) as caught:
+            aa.Config(dev_name=DEV, dev_home=pathlib.Path('/home/x'),
+                      toolchain_specs=('/',))
+        self.assertIn("contains the developer's home", str(caught.exception))
+
+    def test_a_shared_path_that_contains_the_home_through_a_symlink_is_refused(self):
+        """The RESOLVED form counts too: a link outside the home that points at
+        a directory HOLDING it is the same recursive grant."""
+        with tempfile.TemporaryDirectory(prefix='aa-symlink-') as td:
+            root = pathlib.Path(td)
+            home = root / 'home'
+            home.mkdir()
+            outside = root / 'outside'
+            outside.mkdir()
+            (outside / 'link').symlink_to(root)
+            with self.assertRaises(Exception) as caught:
+                aa.Config(dev_name=DEV, dev_home=home,
+                          shared_root=root / 'shared',
+                          toolchain_specs=(str(outside / 'link'),))
+            self.assertIn("contains the developer's home", str(caught.exception))
 
     def test_a_symlink_inside_the_home_is_refused(self):
         """The bypass a review found: a symlink INSIDE the home pointing outside it.

@@ -84,11 +84,19 @@ The shared root and the toolchains under it must not be **writable by the agent*
 A writable toolchain is a replaced toolchain: the agent can put its own binary
 where the host's one is expected, and that binary then runs with the developer's
 credentials. So `apply` refuses before the first write when a shared path is
-world-writable without the sticky bit, or belongs to the agent, and `check` asks
-the kernel whether the agent can write to each shared path and fails when it can.
-A world-writable directory **with** the sticky bit (mode `1777`, like `/tmp`) is
-exempt: the agent cannot rename or remove what it does not own there. `apply` never
-changes the shared root's ownership or mode — that is the host's to fix.
+world-writable without the sticky bit, is group-writable and the agent is in the
+owning group, belongs to the agent, or carries a named ACL entry (`user:agent:rw-`)
+that gives the agent write; and `check` asks the kernel whether the agent can write
+to each shared path and fails when it can. A world-writable directory **with** the
+sticky bit (mode `1777`, like `/tmp`) is exempt: the agent cannot rename or remove
+what it does not own there. `apply` never changes the shared root's ownership or
+mode — that is the host's to fix.
+
+A shared resource may not be a directory that **contains** the developer's home.
+The grant on a toolchain is recursive, so `--toolchain /` would hand the agent `rX`
+over the whole filesystem, the home's readable dotfiles included — and the removal
+of the old home grant could not take it back. Name the toolchain itself, not a
+directory that holds it.
 
 `check` proves the toolchain is usable, not merely granted: it asks the kernel for the
 permission bits **and starts one of the toolchain's binaries** as the agent. A file can
