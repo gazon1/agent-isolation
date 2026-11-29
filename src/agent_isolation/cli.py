@@ -314,7 +314,7 @@ def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, **
     # that acquired `docker` since `apply` ran.
     require_unprivileged_uid(cfg, deps.accounts)
     require_boundary(cfg, deps.accounts, runner)
-    bootstrap.launcher(deps, cfg, os.environ, plan).run(command)
+    bootstrap.launcher(deps, cfg, os.environ, plan, runner).run(command)
 
 
 @cli.command()

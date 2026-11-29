@@ -208,12 +208,19 @@ def build_rollback(host, store):
     return Rollback(host.cfg, host.runner, host.accounts, host.ansible, store)
 
 
-def build_launcher(host, environ=None, execvp=None, plan=None):
+def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None):
     kwargs = {}
     if execvp is not None:
         kwargs['execvp'] = execvp
     if plan is not None:
         kwargs['plan'] = plan
+    # The Git the namespace asks for the worktree's boundary, the same one the
+    # ACL layer asks.
+    kwargs['git'] = host.git
+    # The launcher refuses a hand-over it cannot isolate. The tests that are
+    # about something else need a host that HAS bubblewrap, so the refusal is
+    # answered here; the tests that are about the refusal pass the real check.
+    kwargs['isolation'] = isolation if isolation is not None else (lambda: '')
     return Launcher(host.cfg, host.accounts, environ or {}, **kwargs)
 
 

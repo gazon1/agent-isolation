@@ -29,6 +29,9 @@ The agent cannot write Git config or hooks: `.git/config` and `.git/hooks` are e
 denied, and the grant is on the common Git directory (which a linked worktree does not
 carry) so commits still work.
 
+`run` creates **nothing** on the host for the filesystem view: that view is a mount
+namespace, private to the launched process — see [Filesystem visibility](#filesystem-visibility).
+
 An **adopted** account whose `passwd --status` reads `P` (usable password) or `NP` (no
 password at all) is locked by `apply`; `NP` matters because a PAM stack with `nullok`
 accepts it as a login. `L` is left alone. A status that cannot be read is a refusal, not
@@ -282,11 +285,15 @@ $ agent-account run --project ~/work/wt1 -- sh -c 'id -u; ps -o user= -p $$'
 ```
 
 There is no shell in the middle and no second process to lose the identity: `sudo`
-becomes `/usr/bin/env -i …`, which becomes the command. So the real and effective uid of
-the launched process — **and of every descendant it starts** — is the agent's uid, with
-the agent's supplementary groups, and the environment is the one the launcher built and
-not the developer's. `env -i` is what makes that last part true: a secret in the
-developer's shell cannot reach a descendant that the agent started.
+becomes `/usr/bin/env -i …`, which becomes `bubblewrap`, which becomes the command. So the
+real and effective uid of the launched process — **and of every descendant it starts** — is
+the agent's uid, with the agent's supplementary groups, and the environment is the one the
+launcher built and not the developer's. `env -i` is what makes that last part true: a
+secret in the developer's shell cannot reach a descendant that the agent started.
+
+The command runs inside a **mount namespace** in which the developer's home is empty and
+only the approved resources exist — see [Filesystem visibility](#filesystem-visibility). A
+launch that cannot be isolated is refused, never downgraded.
 
 A descendant cannot climb out of that either: the agent holds no sudo rule at all, so
 `run` refuses to start when the agent's sudo rights cannot be **inspected**
@@ -303,9 +310,93 @@ A descendant cannot climb out of that either: the agent holds no sudo rule at al
 | cleanup | nothing to clean up: no state file, no lock, no daemon. `run` holds no lock and writes nothing |
 | restart | the **caller** owns the restart. The tool never respawns anything: a supervisor that wants a restart policy runs `agent-account run` again |
 
+## Filesystem visibility
+
+The ACL layer decides what the agent may **access**. It does not decide what the agent may
+**see**, and the difference is not academic: the developer's home is granted `--x` — path
+access, never a listing — so a mode-0644 dotfile in it is still *openable* by the agent
+today. `run` therefore builds a **mount namespace** for the agent: a view of the filesystem
+in which the developer's home is empty and only the approved resources exist.
+
+| What the agent sees | How |
+|---|---|
+| the whole host filesystem, **read-only** | `--ro-bind / /` |
+| a private `/tmp` | `--tmpfs /tmp` |
+| the developer's home, **empty** | `--tmpfs <dev home>` |
+| the SDK and the toolchains, **read-only** | `--ro-bind` of every approved read-only path |
+| the project tree, **read-write** | `--bind` of every path the plan grants for writing |
+| the Git common directory, **read-only** | `--ro-bind` — the same `r-x` the ACL layer grants it |
+| `objects`, `refs`, `logs`, `worktrees` | `--bind` — the four directories git genuinely writes |
+| `config` and `hooks` | `--ro-bind` — writing `config` picks `core.hooksPath` |
+| the agent's own home, **read-write** | `--bind` |
+| `/dev`, and the devices the plan names | `--dev /dev`, `--dev-bind` |
+
+The mounts come from the **resolved plan** and the operator's own configuration. A project
+manifest cannot reach them: it may only *name* things (see `policy.py`), and the schema
+forbids every key it does not define — a manifest carrying `bwrap_args`, `paths` or
+`systemd_properties` is a refusal, not a default.
+
+The Git boundary is the one the ACL layer already draws, so the two cannot disagree about
+where git may write. Measured on this host with the tool's own grants applied to a plain
+worktree: the agent may write the worktree and `objects/`, and may create **nothing** in
+`.git/` itself — `git config --local`, and the `index.lock` git writes beside it, fail
+there under the ACLs exactly as they fail under the mounts.
+
+Git's own ownership guard is handled in the environment the launcher builds
+(`GIT_CONFIG_COUNT` / `safe.directory`), because inside the namespace the agent owns
+nothing and the developer's worktree is the developer's: measured on Fedora 44 / git
+2.56, git answered "detected dubious ownership" for the agent in the developer's tree.
+
+### The mechanism: Bubblewrap
+
+**Decision: GO with Bubblewrap**, run by the agent itself inside the `sudo` transition `run`
+already performs.
+
+| Mechanism | Verdict | Why |
+|---|---|---|
+| **Bubblewrap** | **GO** | no root, no setuid, no new privileged surface: it builds a user namespace and a mount namespace of its own. The sudoers rule stays the one it is (`/usr/bin/env`, any arguments), so there is no new root-owned helper and no new sudo rule |
+| systemd `ProtectHome=` / `InaccessiblePaths=` / `BindReadOnlyPaths=` / `ReadWritePaths=` | NO-GO | the contract fits well, but these are **unit properties**: reaching them means a transient unit in the **system** manager, which means root, which means a new root-owned helper and a new sudo rule for the developer. The agent has no login session, so there is no user manager to ask either |
+| Anthropic `sandbox-runtime` (SRT) | NO-GO | it is a **policy owner of its own** — allow/deny lists plus an HTTP proxy for the network — on a pinned Node runtime: the host would have to install and maintain it, and it would duplicate the plan this tool already resolves. Its network proxy is a *feature* for an Anthropic-hosted agent and a **dependency** for anything else: an application that does not speak the proxy is not filtered by it |
+
+The SRT spike was **not** executed as the agent uid on a disposable Linux host, so that
+NO-GO is a judgement about the shape of the three mechanisms, not a benchmark. Bubblewrap
+was measured, on this host, on bubblewrap 0.12: the source of a bind is resolved in the
+**original** root (so an approved resource under the developer's home is still found after
+the tmpfs went over it), and a mount made later covers one made earlier — which is why the
+private `/tmp` and the empty home are mounted **before** the binds that live under them.
+
+### Prerequisites, and the refusal when they are missing
+
+`run` **refuses** (exit code `2`) when the namespace cannot be built. There is no flag that
+turns the isolation off and no path that launches the agent without it: a launch that
+silently skipped enforcement would report a success it did not deliver.
+
+| Requirement | Refusal |
+|---|---|
+| `/usr/bin/bwrap` is executable | `filesystem isolation is not available: /usr/bin/bwrap is missing or not executable — install the bubblewrap package` |
+| unprivileged user namespaces are allowed (`/proc/sys/user/max_user_namespaces` is not `0`) | `filesystem isolation is not available: unprivileged user namespaces are disabled on this host` |
+
+`run` reports the mechanism before the hand-over:
+
+```console
+$ agent-account run --project ~/work/wt1 -- sh -c 'id -u'
+agent-account: filesystem isolation: bubblewrap (mount namespace: the developer's home is hidden, the approved trees are bound)
+2001
+```
+
+### What the namespace is NOT
+
+| Limit | What it means |
+|---|---|
+| **the agent uid is shared** | the namespace is per *launch*, so two agents are two namespaces — but the ACL layer does **not** isolate two processes of the agent uid **from each other**. A second process of that uid can read what the first wrote wherever the ACLs allow it. The dedicated uid is the isolation from the *developer*; it was never isolation between agents |
+| **Unix sockets and inherited descriptors** | a mount namespace touches neither. A socket inside an approved tree is still reachable, and a descriptor the developer held open is still open — `sudo` closes what it does not need (everything above stderr), but a socket passed *in* by the caller is not closed by the namespace |
+| **the network is not isolated** | this is a filesystem view. Nothing here filters traffic, and an application that expects to be filtered by a proxy is not filtered by it |
+| **`/proc` is the host's** | the developer's process list is visible, exactly as it was before. The namespace hides *files*, not processes |
+| **it is a visibility mechanism, not a privilege boundary** | inside the namespace the agent is exactly as powerful as its uid allows. The ACL layer remains the authority on what it may *access*; the namespace only removes what it may *see* |
+
 ## Install
 
-Prerequisites: a Linux host with ACL support, `sudo`, and [`uv`](https://docs.astral.sh/uv/).
+Prerequisites: a Linux host with ACL support, `sudo`, [`bubblewrap`](https://github.com/containers/bubblewrap) (`/usr/bin/bwrap`, for the filesystem view `run` builds), and [`uv`](https://docs.astral.sh/uv/).
 
 ```console
 $ sudo ./install.sh
@@ -457,6 +548,10 @@ which the documented developer — holding only
 `dev ALL=(agent) NOPASSWD: /usr/bin/env` — does not. Measured on exactly that host:
 `sudo -n -l -U agent` answers "Sorry, user dev is not allowed to execute 'list' as
 agent", so a check built on it made `run` unusable for its intended caller.
+
+`run` also refuses to launch when the **filesystem view** cannot be built — no
+`bubblewrap`, or unprivileged user namespaces disabled on the host. There is no option to
+skip it: an unisolated launch that reports success is the failure this refuses to make.
 
 A behavioural probe is not a substitute either: against a command-scoped grant
 (`agent ALL=(root) NOPASSWD: /usr/bin/bash`) `sudo -n true` fails while
