@@ -17,6 +17,11 @@ jobs:
         # integration tests bind-mount a shim over the system binary — so the
         # runner needs uv installed system-wide, like `dnf install uv` does.
         run: sudo install -m 0755 "$(command -v uv)" /usr/bin/uv
+      - name: Install bubblewrap
+        # `run` builds a mount namespace with it, and the tests that exercise
+        # the real boundary need it: the launcher refuses a launch it cannot
+        # isolate, so a runner without it cannot run the agent at all.
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - name: Install the project and its dev dependencies
         run: uv sync --locked --group dev
       - name: Run the linter

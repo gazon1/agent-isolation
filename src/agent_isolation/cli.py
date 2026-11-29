@@ -291,10 +291,14 @@ def plan(deps: bootstrap.Deps, project: Path) -> None:
 
 @cli.command(context_settings={"ignore_unknown_options": True, "allow_interspersed_args": False})
 @agent_options
+@click.option(
+    "--allow-in-home", is_flag=True,
+    help="Accept a worktree inside the developer's home (opens its world-readable dotfiles to the agent).",
+)  # fmt: skip
 @project_option()
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
 @click.pass_obj
-def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, **identity: object) -> None:
+def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, allow_in_home: bool, **identity: object) -> None:
     """Run COMMAND as the agent (needs no root, gains none): run -- CMD [ARGS...]
 
     Refuses to start when the agent's sudo rights cannot be INSPECTED — a
@@ -304,17 +308,22 @@ def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, **
 
     With `--project`, the agent's PATH and environment come from the resolved
     plan, so the manifest decides what the launched process may run.
+
+    `--allow-in-home` is the same opt-in `apply` demands for a root inside the
+    developer's home: without it the ACL layer refuses that root, and the
+    namespace refuses to bind it writable — the launch says so.
     """
     plan = bootstrap.project_plan(deps, project, None)
     cfg, runner = bootstrap.build_config(
-        deps, roots=(), needs_ansible=False, project=project, plan=plan, **identity
+        deps, roots=(), needs_ansible=False, allow_in_home=allow_in_home,
+        project=project, plan=plan, **identity
     )
     # The invariant belongs on the verb that EXECUTES, not only on the one that
     # provisions: `run -- id` must not answer uid 0 — and must not start an agent
     # that acquired `docker` since `apply` ran.
     require_unprivileged_uid(cfg, deps.accounts)
     require_boundary(cfg, deps.accounts, runner)
-    bootstrap.launcher(deps, cfg, os.environ, plan).run(command)
+    bootstrap.launcher(deps, cfg, os.environ, plan, runner).run(command)
 
 
 @cli.command()

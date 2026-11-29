@@ -41,6 +41,7 @@ def make_context(
     seam_members=(DEV, AGENT),
     agent_groups=(),
     roots=(),
+    project=None,
     dry_run=False,
     allow_in_home=False,
     is_worktree=True,
@@ -99,6 +100,7 @@ def make_context(
         agent_user=AGENT,
         agent_group=SEAM,
         roots=tuple(roots),
+        project=project,
         dry_run=dry_run,
         allow_in_home=allow_in_home,
         state_dir=pathlib.Path(state_dir),
@@ -208,12 +210,20 @@ def build_rollback(host, store):
     return Rollback(host.cfg, host.runner, host.accounts, host.ansible, store)
 
 
-def build_launcher(host, environ=None, execvp=None, plan=None):
+def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, git=None):
     kwargs = {}
     if execvp is not None:
         kwargs['execvp'] = execvp
     if plan is not None:
         kwargs['plan'] = plan
+    # The Git the namespace asks for the worktree's boundary, the same one the
+    # ACL layer asks. A test that needs a REAL repository hands in a real
+    # `Git` instead of the fake one.
+    kwargs['git'] = git if git is not None else host.git
+    # The launcher refuses a hand-over it cannot isolate. The tests that are
+    # about something else need a host that HAS bubblewrap, so the refusal is
+    # answered here; the tests that are about the refusal pass the real check.
+    kwargs['isolation'] = isolation if isolation is not None else (lambda: '')
     return Launcher(host.cfg, host.accounts, environ or {}, **kwargs)
 
 

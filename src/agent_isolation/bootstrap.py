@@ -248,8 +248,27 @@ def checker(deps: Deps, cfg: Config, runner: Runner) -> Checker:
     return Checker(cfg, runner, deps.accounts, git(deps, cfg, runner))
 
 
-def launcher(deps: Deps, cfg: Config, environ: Mapping[str, str], plan: ExecutionPlan | None = None) -> Launcher:
-    return Launcher(cfg, deps.accounts, environ, deps.execvp, plan)
+def launcher(
+    deps: Deps,
+    cfg: Config,
+    environ: Mapping[str, str],
+    plan: ExecutionPlan | None = None,
+    runner: Runner | None = None,
+) -> Launcher:
+    """The launcher, with the `Git` it needs to find a worktree's boundary.
+
+    The namespace mirrors the Git boundary the ACL layer granted, so it has to
+    ask the same question the same way: `Git.common_dir`, never a path the
+    caller supplied.
+    """
+    return Launcher(
+        cfg,
+        deps.accounts,
+        environ,
+        deps.execvp,
+        plan,
+        git(deps, cfg, runner if runner is not None else deps.runner_factory(cfg.dry_run)),
+    )
 
 
 def rollback(deps: Deps, cfg: Config, runner: Runner, store: StateStore) -> Rollback:
