@@ -78,7 +78,9 @@ stops and names the path, and `check` fails. A toolchain declared with
 `--optional-toolchain` may be absent — its absence is reported and skipped, and an
 absent optional toolchain grants **nothing at all**: not even the `--x` on the
 directories on the way to it. A path that does not exist must not open the ancestors
-it does not belong to.
+it does not belong to. An optional toolchain that **is** there is a toolchain like any
+other: `check` asks the kernel whether the agent can really use it, and only its
+absence is optional.
 
 The shared root and the toolchains under it must not be **writable by the agent**.
 A writable toolchain is a replaced toolchain: the agent can put its own binary
@@ -101,7 +103,9 @@ A **default** ACL entry counts as well, because it says what the files created i
 directory will carry: `default:group:agent-dev:rwx` on the shared root makes every
 toolchain file the host installs there writable by the agent, while the tree reads as
 read-only until those files exist. `apply` refuses such a shared path, and `check`
-fails on it.
+fails on it. The sticky bit does not cover it: a sticky directory protects its
+**entries** — nobody may rename or remove what it does not own — and says nothing
+about the contents of a file created in it.
 
 A **symlink inside** the toolchain is weighed by its **target**: the agent writes
 through the link, so the target's mode, owner and ACL are the facts that count. A
