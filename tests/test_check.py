@@ -720,6 +720,25 @@ class TestCheck:
         absent = tree.shared / 'private' / 'absent'
         assert not [pair for pair in asked if str(pair[0]).startswith(str(absent))], asked
 
+    def test_a_present_optional_toolchain_without_an_executable_is_a_failure(self, tree, quiet):
+        """Only the ABSENCE of an optional toolchain is optional.
+
+        A present one is granted, audited and expected to work: a toolchain
+        with nothing to run in it is a broken toolchain. A NOTE would not reach
+        the verdict, so `check` would certify a resource that cannot do its
+        job — the very thing the optional declaration does not say.
+        """
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('bin',))
+        optional = tree.shared / 'bin'
+        (optional / 'bin' / 'tool').unlink()  # only a data file is left in it
+        checker = self._checker(ctx)
+        checker.agent_can = lambda path, bits: True
+        checker.transition_ok = True
+        checker.report = Report()
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'FAIL' in out, out
+        assert f'no executable file was found under {optional}' in out, out
+
     def test_a_secret_directory_is_probed_for_listing_and_traversal_separately(self, tree, quiet):
         """A mode-0711 `.ssh` answers `test -r` with 0 while a 0644 key inside is
         readable; listing and traversal are different questions."""

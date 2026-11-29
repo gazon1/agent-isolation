@@ -773,7 +773,6 @@ class Checker:
         for directory in (*cfg.read_dirs, *present_optional):
             if not directory.is_dir():
                 continue
-            optional = directory in present_optional
             binary, runtime, whole_tree = sample_shared_files(directory)
             if binary is None:
                 # The probe found NOTHING to run. Skipping the two checks below
@@ -781,11 +780,12 @@ class Checker:
                 # check that could not answer must not pass. Measured on a shared
                 # directory holding only data files: the ACL half said PASS and
                 # nothing had been executed.
-                if optional:
-                    # The resource is OPTIONAL: it may hold no executable at all.
-                    # Nothing is proved broken, so nothing is failed.
-                    report.note(f"no executable file was found under the optional toolchain {directory}")
-                    continue
+                #
+                # An OPTIONAL resource that is PRESENT is not exempt: only its
+                # ABSENCE is optional. It is granted, it is audited, and a
+                # toolchain with nothing to run in it is a broken toolchain —
+                # certifying it would report success for a resource that cannot
+                # do its job.
                 if whole_tree:
                     report.fail(
                         f"no executable file was found under {directory} — the toolchain is granted, "

@@ -221,7 +221,7 @@ class Provisioner:
             if name in agent_groups:
                 reason = f"is traversable by the group {name} (mode {mode & 0o777:04o}), and {cfg.agent_user} is in it"
         if reason is None:
-            for entry in self._acl_entries(cfg.dev_home):
+            for entry in self._acl_entries(cfg.dev_home, f"{cfg.agent_user} may traverse it"):
                 if entry.default:
                     continue
                 if (
@@ -276,7 +276,7 @@ class Provisioner:
             if agent is not None and status.st_uid == agent.uid:
                 problems.append(f"{path} is owned by {cfg.agent_user}")
                 continue
-            entries = self._acl_entries(path)
+            entries = self._acl_entries(path, f"{cfg.agent_user} may write it")
             # A DEFAULT entry hands write to the files created in this directory
             # NEXT: the toolchain the host installs in the shared root would be
             # writable by the agent, while the tree reads as read-only now.
@@ -375,16 +375,25 @@ class Provisioner:
         owner = self.accounts.group_by_gid(gid)
         return owner.name if owner is not None else str(gid)
 
-    def _acl_entries(self, path: Path) -> list[AclEntry]:
-        """The directory's OWN ACL entries.
+    def _acl_entries(self, path: Path, question: str) -> list[AclEntry]:
+        """The directory's OWN ACL entries — or a REFUSAL.
 
         Read from the host, because the mode bits do not tell the whole story:
         a named entry hands the agent write access whatever the mode says.
+
+        An ACL that cannot be read is NOT an empty ACL. The mode bits do not
+        say whether a named entry hands the agent traversal or write, and
+        "not read" is not "clean" — so an unreadable ACL stops the apply
+        instead of passing it: the preflights below weigh these entries to
+        decide whether the agent may reach the home or write the toolchain,
+        and a guess there is a boundary that does not hold.
         """
         try:
             return list(self.acls.entries(str(path)))
-        except AgentAccountError:
-            return []
+        except AgentAccountError as error:
+            raise AgentAccountError(
+                f"{path}: its ACL cannot be read ({error}), so whether {question} is unverified"
+            ) from error
 
     def _grants(self) -> list[dict[str, object]]:
         """The declaration, with the two host questions this verb can answer.

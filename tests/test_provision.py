@@ -238,7 +238,10 @@ class TestGetfaclFailure:
         would never reach the snapshot.
         """
         ctx = tree.context(roots=(tree.wt,), sdk_dir_spec=None, toolchain_specs=())
-        ctx.runner.responses = ((('getfacl',), result),)
+        # ONLY the snapshot's own `getfacl` fails: the reader asks with a
+        # different argument list, and a reader that fails is a refusal of its
+        # own (see the two preflight refusals above).
+        ctx.runner.responses = ((('getfacl', '--absolute-names', '--physical'), result),)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
             quiet(build_provisioner(ctx, store).apply)
@@ -280,6 +283,53 @@ class TestGetfaclFailure:
         store = StateStore(tree.tmp / 'state')
         quiet(build_provisioner(ctx, store).apply)
         assert store.path.exists(), 'the apply recorded its snapshot'
+
+    def _unreadable_only_at(self, ctx, path):
+        """Make exactly ONE path's ACL unreadable; every other path answers."""
+        base = ctx.runner._exec
+
+        def exec_(argv, input_text, capture):
+            argv = list(argv)
+            if argv[:1] == ['getfacl'] and len(argv) > 2 and argv[2] == str(path):
+                return Result(1, '', 'getfacl: cannot open directory')
+            return base(argv, input_text, capture)
+
+        ctx.runner._exec = exec_
+
+    def test_the_home_preflight_refuses_an_unreadable_acl(self, tree, quiet):
+        """An ACL that could not be read is not an ACL with nothing in it.
+
+        The home's mode does not tell whether a named entry hands a group of
+        the agent traversal, and the apply removes only the agent's OWN entry:
+        a home whose ACL cannot be read may carry a grant that survives the
+        apply, and the agent would walk into it. So the preflight refuses
+        instead of reading "not read" as "clean".
+        """
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        self._unreadable_only_at(ctx, tree.home)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'cannot read ACLs' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_the_shared_preflight_refuses_an_unreadable_acl(self, tree, quiet):
+        """The same question about the shared root, and the same answer.
+
+        The shared root is where the host installs the toolchain, so an
+        unreadable ACL there is an unknown boundary: the write grant the
+        preflight weighs may be there, and the preflight runs before the
+        first write.
+        """
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        self._unreadable_only_at(ctx, tree.shared)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'cannot read ACLs' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
 
 def _own_as(ctx, group, member, directory):
@@ -878,7 +928,8 @@ class TestSnapshot:
         # No shared toolchain: the tree of a shared resource is read earlier, and
         # that read is a refusal of its own — the snapshot has to be reached.
         ctx = tree.context(roots=(tree.wt,), sdk_dir_spec=None, toolchain_specs=())
-        ctx.runner.responses = ((('getfacl',), Result(1, '', 'not permitted')),)
+        ctx.runner.responses = ((('getfacl', '--absolute-names', '--physical'),
+                                 Result(1, '', 'not permitted')),)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
             quiet(build_provisioner(ctx, store).apply)
@@ -886,7 +937,8 @@ class TestSnapshot:
 
     def test_a_partial_or_unexpected_getfacl_output_stops_the_run(self, tree, quiet):
         ctx = tree.context(roots=(tree.wt,), sdk_dir_spec=None, toolchain_specs=())
-        ctx.runner.responses = ((('getfacl',), Result(0, 'garbage\n', '')),)
+        ctx.runner.responses = ((('getfacl', '--absolute-names', '--physical'),
+                                 Result(0, 'garbage\n', '')),)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
             quiet(build_provisioner(ctx, store).apply)
