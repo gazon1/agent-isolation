@@ -40,7 +40,6 @@ def make_context(
     seam_exists=True,
     seam_members=(DEV, AGENT),
     agent_groups=(),
-    dev_groups_supplementary=(),
     roots=(),
     dry_run=False,
     allow_in_home=False,

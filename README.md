@@ -300,6 +300,16 @@ Both suites are order-independent: every case establishes the state it needs —
 installed tree, a provisioned host — instead of inheriting it from the case before, so a
 case can be selected on its own and means the same thing.
 
+Neither suite runs in ordinary CI — CI has neither docker nor KVM — so they are also not
+run automatically before a release. That makes them easy to forget, and a green CI run
+says nothing about the privileged paths they cover. Before a release, run both by hand
+and treat a failure in either as blocking:
+
+```console
+$ AGENT_ISOLATION_CONTAINER_TEST=1 pytest tests/test_container_install.py -v   # ~17 min
+$ AGENT_ISOLATION_VM_TEST=1        pytest tests/test_vm_install.py -v          # ~10 min
+```
+
 It is opt-in and skips without that variable, so the ordinary suite stays fast and
 offline. It needs `/dev/kvm`, `qemu-system-x86_64`, `genisoimage` and `ssh`, and downloads
 the Cloud image once into `~/.cache/isolation-vm/` (about 600 MB, digest-verified). Each
