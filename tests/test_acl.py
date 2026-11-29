@@ -421,6 +421,28 @@ class TestDefaultWriteGrants:
         assert acl.default_write_grants(entries, AGENT, ()) == []
 
 
+class TestHomeReadGrant:
+    """A read grant is the EFFECTIVE permission, not the written one.
+
+    The mask caps the group class — the owning group's entry included — so an
+    entry the mask reduces to `---` grants nothing, and reporting it as a
+    grant fails a boundary the kernel already holds.
+    """
+
+    def test_the_masked_owning_group_entry_is_not_a_read_grant(self):
+        entries = parse_getfacl('default:group::r--\t#effective:---\ndefault:mask::---\n')
+        assert acl.home_read_grant(entries, AGENT, ('devs',), 'devs') == []
+
+    def test_the_owning_group_entry_reaches_the_agent_when_the_mask_leaves_read(self):
+        entries = parse_getfacl('default:group::r--\ndefault:mask::r--\n')
+        assert acl.home_read_grant(entries, AGENT, ('devs',), 'devs') == ['default:group::r--']
+
+    def test_other_is_never_masked(self):
+        """The mask does not cap `other`, so a read through it is real."""
+        entries = parse_getfacl('default:other::r--\ndefault:mask::---\n')
+        assert acl.home_read_grant(entries, AGENT, ()) == ['default:other::r--']
+
+
 class TestMaskPreservation:
     """Finding: `setfacl --modify` recalculates the mask, which can ESCALATE entries
     nobody asked about.

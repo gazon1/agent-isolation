@@ -312,6 +312,16 @@ def _can(bit: str, path: pathlib.Path) -> bool:
     return _as_agent("test", f"-{bit}", str(path)).returncode == 0
 
 
+def _can_open(path: pathlib.Path) -> bool:
+    """May the agent OPEN this file? The kernel decides.
+
+    The read of a home file is OPENED, not probed with `test -r`: the question
+    the boundary has to answer is whether the file can be read, and a
+    permission bit is not a read.
+    """
+    return _as_agent("cat", str(path)).returncode == 0
+
+
 def _other_effective() -> dict[str, bool]:
     """The effective permissions of the unrelated entry, as the kernel gives them."""
     return {
@@ -416,7 +426,7 @@ def _probes(
         "traverse_home": _can("x", HOME),
         # EVERY representative file in the home, not one of them: a grant that
         # closes one dotfile and leaves the others open is not a closed home.
-        "read_home_files": {name: _can("r", HOME / name) for name in HOME_PROBE_FILES},
+        "read_home_files": {name: _can_open(HOME / name) for name in HOME_PROBE_FILES},
         "list_shared_root": _can("r", SHARED),
         "execute_tool": _can("x", binary),
         "read_runtime_file": _can("r", runtime),

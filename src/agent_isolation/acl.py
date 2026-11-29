@@ -363,10 +363,12 @@ def home_read_grant(
     spirit: `group::r--` applies to whichever group owns the directory, so passing
     the agent's own group list here would report a grant the agent does not have.
 
-    The MASK is deliberately not applied. An ACL mask caps NAMED entries only;
-    `other` is never masked (measured: `o::r--` with `umask 077` yields a 0600 file
-    while `mask::r--` leaves a 0644 — the mask is not the mechanism), so a read
-    grant through `other` is real whatever the mask says.
+    The MASK caps the group class: the OWNING group's entry and the NAMED entries
+    are what it limits, and the capped permissions are the ones the kernel grants.
+    `other` and the owner are never masked (measured: `o::r--` with `umask 077`
+    yields a 0600 file while `mask::r--` leaves a 0644 — the mask is not the
+    mechanism), so a read grant through `other` is real whatever the mask says,
+    and a read grant through a CAPPED group entry is not.
     """
     grants: list[str] = []
     for entry in entries:
@@ -386,7 +388,7 @@ def home_read_grant(
             reaches = entry.qualifier == agent
         else:
             reaches = False
-        if reaches and "r" in entry.perms:
+        if reaches and "r" in entry.effective_perms:
             grants.append(str(entry))
     return grants
 

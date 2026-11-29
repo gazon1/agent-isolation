@@ -516,9 +516,16 @@ class Checker:
             # toolchain lives on its target, and that is the object to ask about.
             self.check_grant(cfg.grant_target(directory), read, read.as_default(), "read-only tool")
         for directory in cfg.optional_toolchain_dirs:
-            if not directory.is_dir():
+            if not directory.exists():
                 # OPTIONAL: absent on purpose, so its absence is not a failure.
                 report.ok(f"optional shared path is absent, as declared: {directory}")
+                continue
+            if not directory.is_dir():
+                # Present, but NOT a directory: a malformed declaration, not an
+                # absent one — reported as absent, the mistake stays hidden.
+                report.fail(
+                    f"optional shared path is not a directory: {directory} — a toolchain has to be a directory"
+                )
                 continue
             self.check_grant(cfg.grant_target(directory), read, read.as_default(), "read-only tool")
 

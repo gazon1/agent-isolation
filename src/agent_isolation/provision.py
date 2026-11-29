@@ -114,8 +114,15 @@ class Provisioner:
                 "(move it there, or bind-mount it there), not in the developer's home"
             )
         for directory in cfg.optional_toolchain_dirs:
-            if not directory.is_dir():
+            if not directory.exists():
                 print(f"note: optional shared path is absent, as declared: {directory}")
+            elif not directory.is_dir():
+                # Present, but NOT a directory: a malformed declaration. An
+                # optional resource may be ABSENT; it may not be something else,
+                # and skipping it silently would hide the mistake.
+                raise AgentAccountError(
+                    f"optional shared path is not a directory: {directory} — a toolchain has to be a directory"
+                )
         # The developer's home is the boundary this whole change is about: the
         # old grant on it is removed below, and that only closes the home when
         # the home is closed for everybody else too. A world-traversable home

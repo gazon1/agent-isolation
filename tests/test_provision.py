@@ -1337,6 +1337,21 @@ class TestSharedRoot:
         assert 'required shared path is missing' in str(caught.value)
         assert ctx.ansible.calls == [], 'the playbook never ran'
 
+    def test_apply_refuses_an_optional_toolchain_that_is_not_a_directory(self, tree, quiet):
+        """OPTIONAL means "may be absent" — not "may be anything".
+
+        A regular file at the declared path is a misconfiguration, and skipping
+        it silently would hide it behind a successful `apply`.
+        """
+        (tree.shared / 'private').mkdir()
+        (tree.shared / 'private' / 'tool').write_text('not a toolchain\n', encoding='utf-8')
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/tool',))
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        assert 'optional shared path is not a directory' in str(caught.value)
+        assert ctx.ansible.calls == [], 'the playbook never ran'
+
     def test_the_shared_root_is_granted_traversal_and_nothing_more(self, tree):
         """The container is the HOST's: the agent traverses it and never writes it.
 

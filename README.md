@@ -83,7 +83,8 @@ absent optional toolchain grants **nothing at all**: not even the `--x` on the
 directories on the way to it. A path that does not exist must not open the ancestors
 it does not belong to. An optional toolchain that **is** there is a toolchain like any
 other: `check` asks the kernel whether the agent can really use it, and only its
-absence is optional.
+absence is optional. "Absent" means absent: a path that is there but is **not a
+directory** is a malformed declaration, so `apply` refuses it and `check` fails on it.
 
 The shared root and the toolchains under it must not be **writable by the agent**.
 A writable toolchain is a replaced toolchain: the agent can put its own binary

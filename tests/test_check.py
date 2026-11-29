@@ -1426,3 +1426,26 @@ class TestClosedHome:
         _, out, _ = quiet(checker._acls)
         assert 'required shared path is missing' in out, out
         assert str(tree.shared / 'mise') in out, out
+
+    def test_an_optional_toolchain_that_is_a_file_is_a_failure(self, tree, quiet):
+        """OPTIONAL means "may be absent" — not "may be anything".
+
+        A regular file at the declared path is a misconfiguration. Reported as
+        absent, it hides behind a PASS — and the agent never gets the toolchain
+        the operator named.
+        """
+        (tree.shared / 'private').mkdir()
+        (tree.shared / 'private' / 'tool').write_text('not a toolchain\n', encoding='utf-8')
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/tool',))
+        checker = self._checker(tree, ctx)
+        _, out, _ = quiet(checker._acls)
+        assert 'optional shared path is not a directory' in out, out
+        assert str(tree.shared / 'private' / 'tool') in out, out
+
+    def test_an_absent_optional_toolchain_is_still_absent(self, tree, quiet):
+        """The absence is the whole point of the optional declaration."""
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/absent',))
+        checker = self._checker(tree, ctx)
+        _, out, _ = quiet(checker._acls)
+        assert 'optional shared path is absent, as declared' in out, out
+        assert 'not a directory' not in out, out
