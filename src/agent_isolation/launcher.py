@@ -17,8 +17,10 @@ def bin_dirs(cfg: Config) -> str:
     `run` deliberately drops. The install tree needs nothing but the filesystem,
     which is what the ACL grants.
 
-    Derived from `cfg.toolchain_dirs`, so a host with no configured toolchain gets
-    the system PATH and nothing else — nothing here knows what mise is.
+    Derived from `cfg.toolchain_dirs` — the SHARED toolchains, under the host's
+    shared root and not in the developer's home (issue #9) — so a host with no
+    configured toolchain gets the system PATH and nothing else. Nothing here
+    knows what mise is.
     """
     dirs: list[str] = []
     for directory in cfg.toolchain_dirs:

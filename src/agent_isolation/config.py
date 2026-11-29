@@ -6,6 +6,7 @@ this module has to ask whether a root is absolute or a name is a system name.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Annotated
 
@@ -24,6 +25,11 @@ from .errors import AgentAccountError
 SUDO_COMMAND = "/usr/bin/env"
 DEFAULT_STATE_DIR = Path("/var/lib/agent-account")
 DEFAULT_SUDOERS_PATH = Path("/etc/sudoers.d/50-agent-account")
+#: Where the shared toolchains live. The developer's home is NOT traversable by the
+#: agent any more (issue #9), so a toolchain the agent needs has to be reachable by
+#: another path: a directory the host owns, outside the home, holding the toolchain
+#: itself or a read-only view of it.
+DEFAULT_SHARED_ROOT = Path("/opt/agent-toolchains")
 
 
 def _require_utf8(text: str) -> str:
@@ -44,10 +50,18 @@ def _absolute_utf8(path: Path) -> Path:
     return path
 
 
-def _relative(rel: str) -> str:
-    if rel.startswith("/") or ".." in Path(rel).parts:
-        raise ValueError(f"must be relative to the developer's home and stay inside it: {rel}")
-    return rel
+def _shared_path(spec: str) -> str:
+    """A shared resource: an absolute path, or one relative to the shared root.
+
+    `..` is refused in BOTH forms. A relative path is resolved against the shared
+    root, and an absolute one names a host directory the operator has already
+    chosen; neither may be allowed to walk out of what was named.
+    """
+    if not spec or spec.strip() != spec:
+        raise ValueError(f"not a path: {spec!r}")
+    if ".." in Path(spec).parts:
+        raise ValueError(f"must not walk out of the shared root: {spec}")
+    return spec
 
 
 def require_storable(path: str) -> None:
@@ -60,7 +74,7 @@ def require_storable(path: str) -> None:
 
 SystemName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")]
 AbsolutePath = Annotated[Path, AfterValidator(_absolute_utf8)]
-RelativePath = Annotated[str, AfterValidator(_relative)]
+SharedPath = Annotated[str, AfterValidator(_shared_path)]
 
 
 class Config(BaseModel):
@@ -71,17 +85,26 @@ class Config(BaseModel):
     agent_user: SystemName = "agent"
     agent_group: SystemName = "agent-dev"
     # Nothing host-specific is assumed. A consumer that has a vendored SDK or
-    # toolchain names it (`--sdk-dir Android/Sdk --toolchain .local/share/mise`);
-    # an unset one is skipped, not guessed.
-    sdk_dir_rel: RelativePath | None = None
-    toolchain_rels: tuple[RelativePath, ...] = ()
+    # toolchain names it (`--sdk-dir Android/Sdk --toolchain mise`); an unset one is
+    # skipped, not guessed.
+    #
+    # The paths are NOT relative to the developer's home any more: the home carries
+    # no grant for the agent at all (issue #9), so a resource under it would be
+    # unreachable. A relative path is resolved against the SHARED ROOT — the
+    # host-managed directory the toolchain was moved into, or bind-mounted into.
+    shared_root: AbsolutePath = DEFAULT_SHARED_ROOT
+    sdk_dir_spec: SharedPath | None = None
+    toolchain_specs: tuple[SharedPath, ...] = ()
+    #: Shared resources whose absence is not an error. Everything else is REQUIRED:
+    #: a missing required toolchain used to be skipped silently, which left a host
+    #: that looked provisioned and an agent that could not run its toolchain.
+    optional_toolchain_specs: tuple[SharedPath, ...] = ()
     state_dir: AbsolutePath = DEFAULT_STATE_DIR
     sudoers_path: AbsolutePath = DEFAULT_SUDOERS_PATH
     dev_name: SystemName
     dev_home: AbsolutePath
     roots: tuple[AbsolutePath, ...] = ()
     dry_run: bool = False
-    allow_in_home: bool = False
     ansible_playbook: AbsolutePath = Path("/usr/bin/ansible-playbook")
     ansible_collections_path: str = ""
 
@@ -95,17 +118,42 @@ class Config(BaseModel):
             raise ValueError(f"the agent cannot be the developer ({self.dev_name}) — it is the same identity")
         return self
 
+    @model_validator(mode="after")
+    def _shared_resources_are_outside_the_home(self) -> Config:
+        """A shared resource under the developer's home is unreachable.
+
+        The home carries no grant for the agent, so a path inside it cannot be
+        read — the tool would be granting an ACL on a directory the agent can
+        never reach. Refused here rather than discovered by a failing check.
+        """
+        home = os.path.realpath(self.dev_home)
+        for directory in self.shared_dirs:
+            if is_within(os.path.realpath(directory), home):
+                raise ValueError(
+                    f"{directory} is inside the developer's home; the home is not traversable by the agent, "
+                    f"so a resource there is unreachable — move it under {self.shared_root} or bind-mount it there"
+                )
+        return self
+
     @property
     def sudoers_rule(self) -> str:
         return f"{self.dev_name} ALL=({self.agent_user}) NOPASSWD: {SUDO_COMMAND}"
 
+    def _shared(self, spec: str) -> Path:
+        path = Path(spec)
+        return path if path.is_absolute() else self.shared_root / path
+
     @property
     def sdk_dir(self) -> Path | None:
-        return self.dev_home / self.sdk_dir_rel if self.sdk_dir_rel else None
+        return self._shared(self.sdk_dir_spec) if self.sdk_dir_spec else None
 
     @property
     def toolchain_dirs(self) -> tuple[Path, ...]:
-        return tuple(self.dev_home / rel for rel in self.toolchain_rels)
+        return tuple(self._shared(spec) for spec in self.toolchain_specs)
+
+    @property
+    def optional_toolchain_dirs(self) -> tuple[Path, ...]:
+        return tuple(self._shared(spec) for spec in self.optional_toolchain_specs)
 
     @property
     def read_dirs(self) -> tuple[Path, ...]:
@@ -117,24 +165,42 @@ class Config(BaseModel):
         return (*configured, *self.toolchain_dirs)
 
     @property
+    def shared_dirs(self) -> tuple[Path, ...]:
+        """Every shared resource, required and optional."""
+        return (*self.read_dirs, *self.optional_toolchain_dirs)
+
+    @property
+    def missing_required(self) -> tuple[Path, ...]:
+        """The REQUIRED shared resources that are not there.
+
+        A missing one is an error, not a skipped line: the host asked for a
+        toolchain the agent needs, and a silent skip left the agent without it
+        while `apply` reported success.
+        """
+        return tuple(directory for directory in self.read_dirs if not directory.is_dir())
+
+    @property
     def toolchain_parents(self) -> tuple[Path, ...]:
-        """The intermediate directories between `$HOME` and a toolchain path.
+        """The intermediate directories between a shared resource and the root.
 
-        A grant on the leaf is not enough when an ancestor is 0700: measured on this
-        host, `.local` is 0700 with no ACL, so `agent` could not traverse into
-        `.local/bin` however richly that directory itself was granted —
-        `test -x /home/max/.local` answered 1 and the toolchain was unreachable while
-        `check`'s ACL half said PASS. The kernel half is what caught it, which is the
-        whole reason `check` asks the kernel as well.
+        A grant on the leaf is not enough when an ancestor cannot be traversed:
+        measured on this host, `.local` was 0700 with no ACL, so `agent` could not
+        reach `.local/bin` however richly that directory itself was granted. The
+        kernel half of `check` is what caught it, which is the whole reason
+        `check` asks the kernel as well.
 
-        `$HOME` itself is excluded: it is granted `--x` deliberately and is nobody's
-        parent here.
+        These are the EXPLICITLY APPROVED intermediates: each one is on the way
+        to a resource the operator named, and each gets `--x` only — the path is
+        opened, never listed. The filesystem root is excluded: it is everybody's
+        ancestor and granting on it would be the broad grant this design exists
+        to remove.
         """
         parents: list[Path] = []
-        for directory in self.toolchain_dirs:
+        for directory in self.shared_dirs:
             for parent in directory.parents:
-                if parent == self.dev_home or len(parent.parts) <= len(self.dev_home.parts):
-                    break
+                if parent == parent.parent:
+                    # The filesystem root itself.
+                    continue
                 if parent not in parents:
                     parents.append(parent)
         return tuple(parents)

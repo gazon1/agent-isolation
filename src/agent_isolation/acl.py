@@ -331,9 +331,17 @@ def calculate_grants(
 ) -> list[dict[str, object]]:
     """Every ACL this tool writes, as declared entries.
 
-    The home is ONE entry: `--x` and nothing else. A read grant there would open
-    every world-readable dotfile, so it is written down as the single bit it is
-    rather than derived from a role.
+    The developer's home carries NO grant for the agent — not even a traverse bit.
+    A traverse grant there opened every world-readable file under it (`.gitconfig`,
+    `.envrc`, the mode-0644 dotfiles) to an agent that had no business reading them,
+    and it was the ONE broad grant this design used to have. So the home is not
+    granted; it is explicitly UN-granted, so a host provisioned by an older version
+    is repaired rather than left with the old entry. The home is snapshotted before
+    that removal, so `rollback` restores the ACL the host had.
+
+    A shared toolchain is reached through the host-managed shared root, never
+    through the developer's home: the leaf gets `rX` and each explicitly approved
+    intermediate directory gets `--x` — the path is opened, never listed.
 
     The SDK, the toolchain and the worktrees are TWO entries each — the access
     entry and the default entry — because `recursive` and `default` cannot be one
@@ -346,20 +354,33 @@ def calculate_grants(
     fully effective the moment a group entry was added. Where a mask already covers
     our grant, it is left alone.
     """
-    grants: list[dict[str, object]] = [
-        {
-            "path": str(cfg.dev_home),
-            "entity": cfg.agent_user,
-            "etype": "user",
-            "permissions": "--x",
-            "recursive": False,
-            "default": False,
-            "state": state,
-        }
-    ]
-    # Traverse the intermediate directories (`$HOME/.local`) — a leaf grant is
-    # unreachable through a 0700 ancestor. `--x` only: it opens the path without a
-    # listing, exactly like the grant on `$HOME`.
+    missing = cfg.missing_required
+    if missing:
+        raise AgentAccountError(
+            "required shared path is missing: "
+            + ", ".join(str(directory) for directory in missing)
+            + f" — a toolchain the agent needs has to live under {cfg.shared_root} "
+            "(move it there, or bind-mount it there), not in the developer's home"
+        )
+    grants: list[dict[str, object]] = []
+    # The developer's home: no grant at all, and the agent's OLD entry removed.
+    # `state: absent` is a repair, not a grant: a host provisioned by an earlier
+    # version carries `user:agent:--x` there, and leaving it would keep the broad
+    # access this change removes.
+    for default in (False, True):
+        grants.append(
+            {
+                "path": str(cfg.dev_home),
+                "entity": cfg.agent_user,
+                "etype": "user",
+                "recursive": False,
+                "default": default,
+                "state": "absent",
+            }
+        )
+    # Traverse the intermediate directories on the way to a shared resource — a
+    # leaf grant is unreachable through an ancestor that cannot be traversed.
+    # `--x` only: it opens the path without a listing.
     for parent in cfg.toolchain_parents:
         if not parent.is_dir():
             continue
@@ -374,8 +395,10 @@ def calculate_grants(
                 "state": state,
             }
         )
-    for directory in cfg.read_dirs:
+    for directory in cfg.shared_dirs:
         if not directory.is_dir():
+            # An OPTIONAL resource that is not there. A required one was already
+            # refused above, so this is never a silent skip of something needed.
             continue
         for default in (False, True):
             grants.append(

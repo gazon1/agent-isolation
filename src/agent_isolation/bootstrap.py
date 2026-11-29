@@ -129,13 +129,14 @@ def reexec_command(cfg: Config, verb: str) -> list[str]:
         "--dev", cfg.dev_name,
         "--agent-user", cfg.agent_user,
         "--agent-group", cfg.agent_group,
+        "--toolchain-root", str(cfg.shared_root),
     ]  # fmt: skip
-    if cfg.sdk_dir_rel:
-        argv += ["--sdk-dir", cfg.sdk_dir_rel]
-    for rel in cfg.toolchain_rels:
-        argv += ["--toolchain", rel]
-    if cfg.allow_in_home:
-        argv.append("--allow-in-home")
+    if cfg.sdk_dir_spec:
+        argv += ["--sdk-dir", cfg.sdk_dir_spec]
+    for spec in cfg.toolchain_specs:
+        argv += ["--toolchain", spec]
+    for spec in cfg.optional_toolchain_specs:
+        argv += ["--optional-toolchain", spec]
     return argv + ["--", *map(str, cfg.roots)]
 
 
@@ -145,11 +146,12 @@ def build_config(
     dev: str | None,
     agent_user: str,
     agent_group: str,
-    sdk_dir_rel: str | None,
-    toolchain_rels: Sequence[str],
+    toolchain_root: str,
+    sdk_dir_spec: str | None,
+    toolchain_specs: Sequence[str],
+    optional_toolchain_specs: Sequence[str],
     roots: Sequence[Path],
     dry_run: bool = False,
-    allow_in_home: bool = False,
     needs_ansible: bool = True,
 ) -> tuple[Config, Runner]:
     """The validated configuration, and the runner built for its dry-run mode.
@@ -166,15 +168,16 @@ def build_config(
         cfg = Config(
             agent_user=agent_user,
             agent_group=agent_group,
-            sdk_dir_rel=sdk_dir_rel or None,
-            toolchain_rels=tuple(toolchain_rels),
+            shared_root=Path(toolchain_root),
+            sdk_dir_spec=sdk_dir_spec or None,
+            toolchain_specs=tuple(toolchain_specs),
+            optional_toolchain_specs=tuple(optional_toolchain_specs),
             state_dir=deps.state_dir,
             sudoers_path=deps.sudoers_path,
             dev_name=name,
             dev_home=home,
             roots=tuple(roots),
             dry_run=dry_run,
-            allow_in_home=allow_in_home,
             ansible_playbook=playbook,
             ansible_collections_path=collections,
         )

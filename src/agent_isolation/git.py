@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .accounts import SystemAccounts
 from .config import Config, is_within
-from .errors import AgentAccountError, eprint
+from .errors import AgentAccountError
 from .runner import Runner
 
 
@@ -171,25 +171,21 @@ class Git:
 
 
 def in_home_guard(cfg: Config, root: Path) -> None:
-    """A worktree inside the developer's home needs the traverse grant, which is the
-    one cost this design avoids — so it has to be asked for, not discovered later."""
+    """A worktree inside the developer's home cannot be reached, and that is the point.
+
+    The home carries NO grant for the agent, so there is no path to a worktree
+    under it. It used to be offered as `--allow-in-home`, at the price of the
+    traverse grant that opened every world-readable file in the home to the agent;
+    that grant is gone (issue #9), so the option is gone with it — and a worktree
+    the agent cannot reach is not a worktree worth authorizing.
+    """
     resolved, home = os.path.realpath(root), os.path.realpath(cfg.dev_home)
     if not is_within(resolved, home):
         return
-    # `$HOME` ITSELF is refused even WITH the opt-in. `apply` snapshots `$HOME` as a
-    # single NODE (the `--x` grant is not recursive); a recursive grant over the same
-    # path could not be undone by that snapshot. A directory cannot be both the
-    # non-recursive seam and a recursive root.
-    if resolved == home:
-        raise AgentAccountError(
-            f"{resolved} is the developer's home; authorizing it as a worktree root would also grant it "
-            "recursively, which the traverse-only snapshot cannot undo — pass a worktree inside it instead"
-        )
-    if cfg.allow_in_home:
-        eprint(f"warning: authorized worktree inside the developer home: {resolved}")
-        eprint(f"         it relies on the traverse grant, which opens {home}'s world-readable files")
-        return
-    raise AgentAccountError(f"{resolved} is inside {home}; pass --allow-in-home to accept the traverse grant")
+    raise AgentAccountError(
+        f"{resolved} is inside {home}; the developer's home is not traversable by the agent, "
+        "so a worktree there cannot be reached — authorize a worktree outside the home"
+    )
 
 
 def validate_roots(cfg: Config, git: Git) -> None:

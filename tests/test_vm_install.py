@@ -220,8 +220,8 @@ class VMInstallTest(unittest.TestCase):
         wt = '/srv/agent-work/wt'
         for argv in (
             ('rm', '-rf', '/srv/agent-work'),
-            # Outside the developer's home on purpose: a root inside $HOME needs
-            # `--allow-in-home`, a separate deliberate opt-in this case is not about.
+            # Outside the developer's home on purpose: the home is closed to the
+            # agent (issue #9), so a worktree there could not be reached at all.
             ('sudo', 'install', '-d', '-m', '0755', '-o', BUILDER, '-g', BUILDER, '/srv/agent-work'),
             ('git', 'init', '-q', wt),
             ('chown', '-R', f'{BUILDER}:{BUILDER}', wt),

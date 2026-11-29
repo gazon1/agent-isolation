@@ -240,6 +240,7 @@ class FakeDeps:
 def make_context(
     *,
     dev_home,
+    shared_root=None,
     agent_home='/home/agent',
     agent_exists=True,
     seam_exists=True,
@@ -248,20 +249,24 @@ def make_context(
     dev_groups_supplementary=(),
     roots=(),
     dry_run=False,
-    allow_in_home=False,
     is_worktree=True,
     common_dir=None,
     playbook='/usr/bin/ansible-playbook',
     state_dir='/var/lib/agent-account',
     sudoers_path='/etc/sudoers.d/50-agent-account',
-    sdk_dir_rel='Android/Sdk',
-    toolchain_rels=('.local/share/mise', '.local/bin'),
+    sdk_dir_spec='Android/Sdk',
+    toolchain_specs=('mise', 'bin'),
+    optional_toolchain_specs=(),
 ):
     """A `Context` wired to fakes. This is the fixture every test builds on.
 
     The SDK and the toolchain are named HERE because the tool assumes neither:
     they are `--sdk-dir`/`--toolchain` flags, and an unset one is skipped. A test
-    that wants a host without them passes `sdk_dir_rel=None, toolchain_rels=()`.
+    that wants a host without them passes `sdk_dir_spec=None, toolchain_specs=()`.
+
+    The paths are relative to the SHARED ROOT, not to the developer's home: the
+    home is closed to the agent (issue #9), so a toolchain there would be
+    unreachable. `shared_root` is where they actually live.
     """
     users = {
         DEV: aa.PasswdEntry(DEV, 1000, 1000, str(dev_home), '/bin/bash'),
@@ -302,16 +307,17 @@ def make_context(
     cfg = aa.Config(
         dev_name=DEV,
         dev_home=dev_home,
+        shared_root=pathlib.Path(shared_root) if shared_root else pathlib.Path('/opt/agent-toolchains'),
         agent_user=AGENT,
         agent_group=SEAM,
         roots=tuple(roots),
         dry_run=dry_run,
-        allow_in_home=allow_in_home,
         state_dir=pathlib.Path(state_dir),
         sudoers_path=pathlib.Path(sudoers_path),
         ansible_playbook=pathlib.Path(playbook),
-        sdk_dir_rel=sdk_dir_rel,
-        toolchain_rels=toolchain_rels,
+        sdk_dir_spec=sdk_dir_spec,
+        toolchain_specs=tuple(toolchain_specs),
+        optional_toolchain_specs=tuple(optional_toolchain_specs),
     )
     return Host(
         cfg,
@@ -409,10 +415,22 @@ class Base(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='agent-account-'))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home = self.tmp / 'home'
+        self.home.mkdir(mode=0o700)
         self.agent_home = self.tmp / 'agent'
         self.agent_home.mkdir(mode=0o700, parents=True)
-        for rel in ('Android/Sdk', '.local/share/mise', '.local/bin'):
-            (self.home / rel).mkdir(parents=True)
+        # The SHARED ROOT: where the toolchains live, now that the developer's
+        # home is closed to the agent (issue #9). It is a host-owned directory
+        # outside the home, and it is where a toolchain is moved into (or
+        # bind-mounted into).
+        self.shared = self.tmp / 'shared'
+        for rel in ('Android/Sdk', 'mise', 'bin'):
+            (self.shared / rel).mkdir(parents=True)
+        # A representative WORLD-READABLE file in the developer's home. The agent
+        # must not be able to open it: that is the evidence the boundary holds,
+        # and a denied directory listing is not.
+        dotfile = self.home / '.gitconfig'
+        dotfile.write_text('[user]\n\tname = devel\n', encoding='utf-8')
+        dotfile.chmod(0o644)
         self.wt = self.tmp / 'wt'
         self.wt.mkdir()
         self.common = self.tmp / 'wt' / '.git'
@@ -426,6 +444,7 @@ class Base(unittest.TestCase):
 
     def context(self, **kwargs):
         kwargs.setdefault('dev_home', self.home)
+        kwargs.setdefault('shared_root', self.shared)
         kwargs.setdefault('agent_home', str(self.agent_home))
         kwargs.setdefault('agent_exists', self.agent_exists)
         kwargs.setdefault('common_dir', self.common)
@@ -451,18 +470,26 @@ class Base(unittest.TestCase):
 class AclGrantTest(Base):
     """`acl_grants` is the one answer to "what does apply write"."""
 
-    def test_the_home_is_granted_traversal_and_never_a_read(self):
+    def test_the_home_carries_no_grant_at_all(self):
+        """Issue #9: the developer's home is CLOSED to the agent.
+
+        Not even a traverse bit: `--x` on the home opened every world-readable
+        file under it (`.gitconfig`, `.envrc`). So the home gets no grant — and
+        the agent's OLD entry is explicitly removed, so a host provisioned by an
+        earlier version is repaired instead of keeping the broad access.
+        """
         ctx = self.context()
         grants = [g for g in declared_grants(ctx) if g['path'] == str(self.home)]
-        self.assertEqual(1, len(grants), 'the home is granted exactly one entry')
-        self.assertEqual('--x', grants[0]['permissions'])
-        self.assertFalse(grants[0]['recursive'], 'a read-style recursive grant on the home is the whole cost')
-        self.assertFalse(grants[0]['default'])
+        self.assertTrue(grants, 'the old entry is removed explicitly')
+        for grant in grants:
+            self.assertEqual('absent', grant['state'], 'no grant is written on the home')
+            self.assertEqual(AGENT, grant['entity'])
+            self.assertFalse(grant.get('permissions'), 'the home gets no permissions at all')
 
     def test_the_toolchain_and_sdk_carry_a_default_entry_too(self):
         ctx = self.context()
         grants = declared_grants(ctx)
-        for directory in (self.home / 'Android/Sdk', self.home / '.local/share/mise', self.home / '.local/bin'):
+        for directory in (self.shared / 'Android/Sdk', self.shared / 'mise', self.shared / 'bin'):
             for grant in grants:
                 if grant['path'] != str(directory):
                     continue
@@ -471,13 +498,34 @@ class AclGrantTest(Base):
             defaults = [g for g in grants if g['path'] == str(directory) and g['default']]
             self.assertEqual(1, len(defaults), f'{directory} needs a default entry for what it writes next')
 
-    def test_an_absent_toolchain_directory_is_skipped_not_granted(self):
+    def test_a_missing_required_toolchain_is_refused_clearly(self):
+        """A toolchain the agent needs but cannot reach is a broken host.
+
+        It used to be skipped silently: `apply` reported success and the agent
+        could not run its toolchain. Now it is an error that names the path AND
+        the place it has to live.
+        """
         import shutil
 
-        shutil.rmtree(self.home / '.local' / 'bin')
+        shutil.rmtree(self.shared / 'mise')
         ctx = self.context()
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            declared_grants(ctx)
+        message = str(caught.exception)
+        self.assertIn('required shared path is missing', message)
+        self.assertIn(str(self.shared / 'mise'), message)
+        self.assertIn(str(self.shared), message, 'the message says where it has to live')
+
+    def test_an_absent_optional_toolchain_is_skipped_not_granted(self):
+        """An OPTIONAL resource is declared as optional, so its absence is not an
+        error — it is simply not granted."""
+        import shutil
+
+        shutil.rmtree(self.shared / 'bin')
+        ctx = self.context(toolchain_specs=('mise',), optional_toolchain_specs=('bin',))
         grants = declared_grants(ctx)
-        self.assertNotIn(str(self.home / '.local/bin'), [g['path'] for g in grants])
+        self.assertNotIn(str(self.shared / 'bin'), [g['path'] for g in grants])
+        self.assertIn(str(self.shared / 'mise'), [g['path'] for g in grants])
 
     def test_the_worktrees_and_their_common_git_dir_are_both_granted(self):
         ctx = self.context(roots=(self.wt,))
@@ -504,28 +552,32 @@ class AclGrantTest(Base):
 
 
 class RefusalTest(Base):
-    def test_a_worktree_inside_the_home_needs_an_explicit_opt_in(self):
+    def test_a_worktree_inside_the_home_is_refused(self):
+        """The home is not traversable by the agent, so a worktree there cannot be
+        reached.
+
+        The opt-in (`--allow-in-home`) bought a traverse grant on the home, and
+        that grant is what issue #9 removes: it opened every world-readable file
+        under the home. So the option went with it.
+        """
         inside = self.home / 'work' / 'wt'
         inside.mkdir(parents=True)
         (inside / '.git').mkdir()
         ctx = self.context(roots=(inside,))
         with self.assertRaises(aa.AgentAccountError) as caught:
             aa.validate_roots(ctx.cfg, ctx.git)
-        self.assertIn('--allow-in-home', str(caught.exception))
-        self.assertIn(str(inside), str(caught.exception))
+        message = str(caught.exception)
+        self.assertIn('not traversable', message)
+        self.assertIn(str(inside), message)
+        self.assertNotIn('--allow-in-home', message, 'the opt-in went with the grant it paid for')
 
-        ctx = self.context(roots=(inside,), allow_in_home=True)
-        _, _, err = self.quiet(aa.validate_roots, ctx.cfg, ctx.git)
-        self.assertIn('warning', err)
-        self.assertIn('world-readable', err)
-
-    def test_the_home_itself_is_refused_even_with_the_opt_in(self):
+    def test_the_home_itself_is_refused(self):
         """The home is snapshotted as a NODE; a recursive grant over the same path
-        could not be undone by that snapshot."""
-        ctx = self.context(roots=(self.home,), allow_in_home=True)
+        could not be undone by that snapshot — and now it is refused outright."""
+        ctx = self.context(roots=(self.home,))
         with self.assertRaises(aa.AgentAccountError) as caught:
             aa.validate_roots(ctx.cfg, ctx.git)
-        self.assertIn('traverse-only snapshot cannot undo', str(caught.exception))
+        self.assertIn('not traversable', str(caught.exception))
 
     def test_a_bare_repository_is_not_a_worktree(self):
         ctx = self.context(roots=(self.wt,), is_worktree=False)
@@ -1146,6 +1198,25 @@ class PolicyDocumentationTest(unittest.TestCase):
             with self.subTest(phrase):
                 self.assertIn(phrase, section)
         self.assertIn('check', section, 'the check half of the invariant is documented')
+
+    def test_the_shared_toolchain_root_is_documented(self):
+        """An intentionally shared resource is documented with its ownership and
+        its permissions — a reader has to be able to tell what is shared and
+        what the agent may do with it."""
+        section = self.readme[self.readme.index('### The shared toolchain root'):]
+        section = section[:section.index('\n### ')]
+        for phrase in ('/opt/agent-toolchains', 'root:root', '0755', 'rX',
+                       '--toolchain-root', '--optional-toolchain'):
+            with self.subTest(phrase):
+                self.assertIn(phrase, section)
+
+    def test_the_closed_home_is_documented(self):
+        section = self.readme[self.readme.index('### The shared toolchain root'):]
+        section = section[:section.index('\n### ')]
+        for phrase in ('not a traverse bit, not a read bit',
+                       'entry for the agent'):
+            with self.subTest(phrase):
+                self.assertIn(phrase, section)
 
     def test_the_seam_is_documented_as_both_identities(self):
         """A README that describes the group as optional for the developer would
@@ -1994,8 +2065,11 @@ class AclParsingTest(unittest.TestCase):
         tmp = pathlib.Path(tempfile.mkdtemp(prefix='aa-acl-'))
         self.addCleanup(shutil.rmtree, tmp, True)
         home = tmp / 'home'
-        (home / 'Android/Sdk').mkdir(parents=True)
-        ctx = make_context(dev_home=home, agent_home=str(tmp / 'agent'), sdk_dir_rel='Android/Sdk', toolchain_rels=(), roots=())
+        home.mkdir()
+        shared = tmp / 'shared'
+        (shared / 'Android/Sdk').mkdir(parents=True)
+        ctx = make_context(dev_home=home, agent_home=str(tmp / 'agent'), shared_root=shared,
+                           sdk_dir_spec='Android/Sdk', toolchain_specs=(), roots=())
         ctx.runner.responses = ((('getfacl',), aa.Result(1, '', 'permission denied')),)
         with self.assertRaises(aa.AgentAccountError) as caught:
             declared_grants(ctx)
@@ -2005,8 +2079,11 @@ class AclParsingTest(unittest.TestCase):
         tmp = pathlib.Path(tempfile.mkdtemp(prefix='aa-acl-'))
         self.addCleanup(shutil.rmtree, tmp, True)
         home = tmp / 'home'
-        (home / 'Android/Sdk').mkdir(parents=True)
-        ctx = make_context(dev_home=home, agent_home=str(tmp / 'agent'), sdk_dir_rel='Android/Sdk', toolchain_rels=(), roots=())
+        home.mkdir()
+        shared = tmp / 'shared'
+        (shared / 'Android/Sdk').mkdir(parents=True)
+        ctx = make_context(dev_home=home, agent_home=str(tmp / 'agent'), shared_root=shared,
+                           sdk_dir_spec='Android/Sdk', toolchain_specs=(), roots=())
         ctx.runner.responses = ((('getfacl',), aa.Result(0, 'garbage', '')),)
         with self.assertRaises(aa.AgentAccountError) as caught:
             declared_grants(ctx)
@@ -2500,32 +2577,34 @@ class CheckTest(Base):
         The ACL half asks REAL `getfacl` questions, so a host that was never
         `apply`-ed fails them for reasons unrelated to the verdict under test.
         `RecordingAnsible` writes no ACLs, so the answers are supplied — and they
-        depend on the PATH, because one answer cannot both be the traverse-only
-        grant on `$HOME`, the read grant on a toolchain directory, and the absence
-        of any grant on `.git/config`. Those three are what `check` asserts.
+        depend on the PATH, because one answer cannot both be the closed home,
+        the traverse grant on an intermediate, the read grant on a shared
+        directory and the absence of any grant on `.git/config`. Those four are
+        what `check` asserts.
         """
         ctx = self.context(**kwargs)
         base = ctx.runner._exec
         home = str(self.home)
+        leaves = {str(self.shared / 'Android/Sdk'), str(self.shared / 'mise'), str(self.shared / 'bin')}
 
         def body_for(path: str) -> str:
             if path.endswith(('/config', '/hooks')):
                 # Denied outright: no entry for the seam at all.
                 return 'user::rw-\ngroup::r--\nmask::r--\nother::r--\n'
             if path == home:
-                # The home is TRAVERSE only, never a read. A read here is the
-                # boundary failure the `home_read_grant` predicate exists to catch.
-                return (
-                    f'user::rwx\nuser:{AGENT}:--x\ngroup::---\nmask::--x\nother::---\n'
-                )
-            if path in (str(self.home / 'Android/Sdk'),
-                        str(self.home / '.local/share/mise'),
-                        str(self.home / '.local/bin')):
+                # The home is CLOSED: no entry for the agent at all, access or
+                # default. A grant here is the boundary failure this check exists
+                # to catch.
+                return 'user::rwx\ngroup::---\nmask::--x\nother::---\n'
+            if path in leaves:
+                # A shared toolchain: read and traverse, and a default entry so
+                # what it installs next is reachable too.
                 return (
                     f'user::rwx\nuser:{AGENT}:r-x\ndefault:user:{AGENT}:r-x\n'
                     'group::r-x\nmask::r-x\nother::---\n'
                 )
-            # Everything else in the tree: the recursive worktree/store grant.
+            # Everything else in the tree: the traverse grant on the
+            # intermediates, and the recursive worktree/store grant.
             return (
                 f'user::rwx\nuser:{AGENT}:--x\n'
                 f'group:{SEAM}:rwx\ndefault:group:{SEAM}:rwx\n'
@@ -2541,18 +2620,25 @@ class CheckTest(Base):
         return ctx
 
     def _stub_agent_probes(self, checker):
-        """Only the TRANSITION works; every negative probe says "no access".
+        """Only the TRANSITION works; every probe answers from the POLICY.
 
-        Without this the run picks up the test host's own docker socket and
-        /dev/kvm and reports real FAILs, which would make the exit code 1 for
-        reasons that have nothing to do with the unverified sudo listing.
+        The developer's home is closed to the agent — no traversal, no file — and
+        the shared toolchains are granted. A stub that answered "yes" to
+        everything would report a boundary failure for a host that is fine, and
+        one that answered "no" to everything would certify a toolchain the agent
+        cannot use.
         """
         def as_agent(*argv):
             if tuple(argv) == ('id', '-u'):
                 return aa.Result(0, f'{aa.agent_uid(checker.cfg, checker.accounts)}\n', '')
             return aa.Result(1, '', '')
         checker._as_agent = as_agent
-        checker.agent_can = lambda path, bits: True
+
+        def can(path, bits):
+            home = str(checker.cfg.dev_home)
+            text = str(path)
+            return not (text == home or text.startswith(home + os.sep))
+        checker.agent_can = can
 
     def _run_full(self, checker):
         """The whole `check`, so the case exercises the real summary and exit code."""
@@ -2873,8 +2959,8 @@ class ToolchainDefaultTest(Base):
     certifies about half of what it provisioned.
     """
 
-    def _acl(self, *, default: bool) -> str:
-        text = 'user::rwx\nuser:agent:r-x\ngroup::r-x\nmask::r-x\nother::r-x\n'
+    def _acl(self, *, default: bool, perms: str = 'r-x') -> str:
+        text = f'user::rwx\nuser:agent:{perms}\ngroup::r-x\nmask::r-x\nother::r-x\n'
         if default:
             text += 'default:user:agent:r-x\ndefault:group::r-x\ndefault:other::r-x\n'
         return text
@@ -2890,7 +2976,7 @@ class ToolchainDefaultTest(Base):
 
     def test_each_toolchain_directory_is_asked_independently(self):
         """Removing the default from ONE of them must fail for that one."""
-        for missing in ('.local/share/mise', '.local/bin'):
+        for missing in ('mise', 'bin'):
             ctx = self.context()
             found = {'text': ''}
 
@@ -2944,7 +3030,7 @@ class RunPathTest(Base):
     def test_the_real_install_dirs_come_before_the_shims(self):
         import shutil as sh
 
-        installs = self.home / '.local' / 'share' / 'mise' / 'installs'
+        installs = self.shared / 'mise' / 'installs'
         binary_tool = installs / 'heavy' / '0'
         binary_tool.mkdir(parents=True)
         (binary_tool / 'heavy').write_text('#!/bin/sh\n', encoding='utf-8')
@@ -2958,7 +3044,7 @@ class RunPathTest(Base):
         self.assertLess(entries.index(str(toolchain)), 1_000)
 
     def test_the_shims_are_still_present_but_later(self):
-        installs = self.home / '.local' / 'share' / 'mise' / 'installs'
+        installs = self.shared / 'mise' / 'installs'
         version = installs / 'heavy' / '0'
         version.mkdir(parents=True)
         # The single-binary layout is recognised BY the binary being there.
@@ -3536,23 +3622,31 @@ class ToolchainTraverseTest(Base):
     ACL, so `agent` could not traverse into `.local/bin` however richly that
     directory was granted. `check`'s ACL half said PASS while the kernel refused —
     which is exactly what the behavioural probes exist to catch.
+
+    Since issue #9 the toolchain no longer lives under the developer's home: it
+    lives under the host-managed shared root, and the intermediates on the way
+    there are granted `--x`.
     """
 
     def test_every_intermediate_directory_gets_a_traverse_grant(self):
         ctx = self.context()
         grants = declared_grants(ctx)
-        # `$HOME` is granted separately; the intermediate is `.local`.
-        intermediate = [g for g in grants if g['path'] == str(self.home / '.local')]
-        self.assertEqual(1, len(intermediate), 'the 0700 parent needs its own entry')
+        # The shared root is an intermediate: the leaves under it are granted
+        # `rX`, but the root itself has to be traversable to reach them.
+        intermediate = [g for g in grants if g['path'] == str(self.shared)]
+        self.assertEqual(1, len(intermediate), 'the shared root needs its own entry')
         self.assertEqual('--x', intermediate[0]['permissions'], 'traverse, never a listing')
         self.assertFalse(intermediate[0]['recursive'], 'one entry, not a tree')
 
-    def test_the_home_itself_is_not_listed_as_a_parent(self):
+    def test_the_home_is_never_an_intermediate(self):
+        """The developer's home carries no grant at all, so it cannot be on the
+        way to anything — not even as a directory to traverse."""
         ctx = self.context()
         parents = ctx.cfg.toolchain_parents
         self.assertNotIn(self.home, parents)
-        self.assertIn(self.home / '.local', parents)
-        self.assertNotIn(self.home / '.local' / 'bin', parents, 'the leaf is not its own parent')
+        self.assertNotIn(self.home / '.local', parents)
+        self.assertIn(self.shared, parents)
+        self.assertNotIn(self.shared / 'mise', parents, 'the leaf is not its own parent')
 
     def test_an_intermediate_is_snapshotted_before_it_is_written(self):
         ctx = self.context()
@@ -3560,8 +3654,8 @@ class ToolchainTraverseTest(Base):
         store = aa.StateStore(self.tmp / 'state')
         self.quiet(build_provisioner(ctx, store).apply)
         saved = aa.State.from_json(store.path.read_text())
-        self.assertIn(str(self.home / '.local'), saved.targets)
-        self.assertEqual('node', saved.targets[str(self.home / '.local')].kind)
+        self.assertIn(str(self.shared), saved.targets)
+        self.assertEqual('node', saved.targets[str(self.shared)].kind)
 
     def test_check_asks_for_the_intermediate_traverse(self):
         ctx = self.context()
@@ -3569,7 +3663,159 @@ class ToolchainTraverseTest(Base):
         checker = build_checker(ctx)
         checker.report = aa.Report()
         _, out, _ = self.quiet(checker._acls)
-        self.assertIn(f"{self.home}/.local: no 'user:agent:--x'", out)
+        self.assertIn(f"{self.shared}: no 'user:agent:--x'", out)
+
+
+class ClosedHomeTest(Base):
+    """Issue #9: the developer's home is closed, and the toolchain is shared.
+
+    The acceptance criteria are about EFFECTIVE kernel access, not about ACL
+    text. Two different questions, and only the second one says a grant is
+    doing its job:
+
+    * the agent cannot open a KNOWN file in the home — a denied directory
+      listing is not evidence, because a listing can be denied for the wrong
+      reason while the file itself is still open;
+    * the agent can RUN the shared toolchain — a binary it can execute and a
+      runtime file it can read.
+
+    The kernel half of `check` is faked here (this suite runs without root and
+    without a second uid), so what is pinned is the QUESTION, not the answer.
+    """
+
+    def _policy_can(self, path, bits):
+        """The kernel's answer for a correctly provisioned host.
+
+        The developer's home is closed — no traversal, no file — and the shared
+        toolchains are granted.
+        """
+        home = str(self.home)
+        text = str(path)
+        return not (text == home or text.startswith(home + os.sep))
+
+    def _checker(self, ctx, *, can=None):
+        checker = build_checker(ctx)
+        checker.transition_ok = True
+        checker.sudo_rules_verified = True
+        checker.agent_can = can or self._policy_can
+        checker._as_agent = lambda *argv: aa.Result(1, '', '')
+        return checker
+
+    def test_a_known_home_file_the_agent_cannot_open_passes(self):
+        ctx = self.context()
+        checker = self._checker(ctx)
+        _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn(f'cannot traverse {self.home}', out)
+        self.assertIn(f'cannot read {self.home / ".gitconfig"}', out)
+
+    def test_a_known_home_file_the_agent_CAN_open_is_a_failure(self):
+        """The evidence is the file, not the listing."""
+        ctx = self.context()
+        checker = self._checker(ctx, can=lambda path, bits: True)
+        _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn(f'CAN traverse {self.home}', out)
+        self.assertIn(f'CAN read {self.home / ".gitconfig"}', out)
+
+    def test_a_stale_grant_on_the_home_is_a_failure(self):
+        """A host provisioned by an earlier version still carries `user:agent:--x`.
+
+        The ACL half has to catch it, or the boundary is only closed on a host
+        that was provisioned with this version.
+        """
+        ctx = self.context()
+        text = f'user::rwx\nuser:{AGENT}:--x\ngroup::---\nmask::--x\nother::---\n'
+        ctx.runner.responses = ((('getfacl',), aa.Result(0, text)),)
+        checker = build_checker(ctx)
+        checker.report = aa.Report()
+        _, out, _ = self.quiet(checker._acls)
+        self.assertIn('grants agent access', out)
+        self.assertIn('must stay closed', out)
+
+    def test_the_shared_toolchain_is_usable_not_merely_granted(self):
+        """A directory the agent may list is not a toolchain it can run.
+
+        The probe asks about FILES: a binary it can execute and a runtime file
+        it can read. That is what the ACL is for.
+        """
+        binary = self.shared / 'mise' / 'bin' / 'tool'
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text('#!/bin/sh\n', encoding='utf-8')
+        binary.chmod(0o755)
+        runtime = self.shared / 'mise' / 'bin' / 'tool.ini'
+        runtime.write_text('[settings]\n', encoding='utf-8')
+        runtime.chmod(0o644)
+        ctx = self.context()
+        checker = self._checker(ctx)
+        _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn(f'can execute {binary}', out)
+        self.assertIn(f'can read {runtime}', out)
+
+    def test_a_toolchain_the_agent_cannot_execute_is_a_failure(self):
+        """Granted but not usable is still broken."""
+        binary = self.shared / 'mise' / 'bin' / 'tool'
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text('#!/bin/sh\n', encoding='utf-8')
+        binary.chmod(0o755)
+        ctx = self.context()
+
+        def can(path, bits):
+            if str(path) == str(binary):
+                return False
+            return self._policy_can(path, bits)
+        checker = self._checker(ctx, can=can)
+        _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn(f'cannot execute {binary}', out)
+        self.assertIn('granted but not usable', out)
+
+    def test_check_fails_when_a_required_toolchain_is_missing(self):
+        import shutil
+
+        shutil.rmtree(self.shared / 'mise')
+        ctx = self.context()
+        checker = self._checker(ctx)
+        _, out, _ = self.quiet(checker._acls)
+        self.assertIn('required shared path is missing', out)
+        self.assertIn(str(self.shared / 'mise'), out)
+
+    def test_apply_refuses_before_it_writes_anything(self):
+        """A missing required toolchain is a refusal, not a warning.
+
+        The playbook must not run: a half-provisioned host that looks successful
+        is exactly what this is here to prevent.
+        """
+        import shutil
+
+        shutil.rmtree(self.shared / 'mise')
+        ctx = self.context()
+        store = aa.StateStore(self.tmp / 'state')
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            self.quiet(build_provisioner(ctx, store).apply)
+        self.assertIn('required shared path is missing', str(caught.exception))
+        self.assertEqual([], ctx.ansible.calls, 'the playbook never ran')
+
+    def test_the_shared_root_is_granted_traversal_and_nothing_more(self):
+        """The container is the HOST's: the agent traverses it and never writes it.
+
+        The tool does not create it either — the operator does, once — so this
+        tool never changes host state the journal could not undo.
+        """
+        ctx = self.context()
+        grants = [g for g in declared_grants(ctx) if g['path'] == str(self.shared)]
+        self.assertTrue(grants, 'the shared root is on the way to the toolchain')
+        for grant in grants:
+            self.assertEqual('--x', grant['permissions'], 'traverse, never a write')
+            self.assertFalse(grant['recursive'], 'one entry, not a tree')
+
+    def test_the_playbook_does_not_touch_the_shared_root(self):
+        """Ownership and mode of the shared root are the host's business.
+
+        A task that created or chmod'ed it would change state the journal does
+        not record, so `rollback` could not put it back.
+        """
+        playbook = (REPO_ROOT / 'src' / 'agent_isolation' / 'ansible'
+                    / 'agent-account.yml').read_text(encoding='utf-8')
+        self.assertNotIn('agent_shared_dirs', playbook)
+        self.assertNotIn('Ensure the shared toolchain root exists', playbook)
 
 
 class MaskPreservationTest(Base):
@@ -4165,9 +4411,20 @@ class ConfigTest(unittest.TestCase):
             aa.Config(dev_name='root', dev_home=pathlib.Path('/home/x'))
         self.assertIn('name the developer', str(caught.exception))
 
-    def test_the_sdk_path_cannot_leave_the_developer_home(self):
+    def test_a_shared_path_cannot_walk_out_of_the_shared_root(self):
+        """A relative path is resolved against the shared root — and `..` is
+        refused, so it cannot name something outside what was authorized."""
         with self.assertRaises(Exception):
-            aa.Config(dev_name=DEV, dev_home=pathlib.Path('/home/x'), sdk_dir_rel='../etc')
+            aa.Config(dev_name=DEV, dev_home=pathlib.Path('/home/x'), sdk_dir_spec='../etc')
+
+    def test_a_shared_path_inside_the_developer_home_is_refused(self):
+        """The home carries no grant for the agent, so a resource under it would be
+        unreachable. Refused at the configuration, not discovered by a failing
+        check."""
+        with self.assertRaises(Exception) as caught:
+            aa.Config(dev_name=DEV, dev_home=pathlib.Path('/home/x'),
+                      sdk_dir_spec='/home/x/.local/share/mise')
+        self.assertIn("inside the developer's home", str(caught.exception))
 
     def test_the_sudoers_rule_names_the_developer_and_the_agent(self):
         cfg = aa.Config(dev_name=DEV, dev_home=pathlib.Path('/home/x'))

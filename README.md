@@ -22,7 +22,7 @@ $ sudo agent-account rollback                  # undo what apply wrote
 |---|---|
 | user `agent` | **locked** password — not merely absent, which is not the same thing under `nullok` — a real shell, in none of `wheel`/`docker`/`kvm` |
 | group `agent-dev` | narrow: the developer **and** `agent` — both are required, and `check` fails when either is missing. The collaboration seam for authorized worktrees |
-| ACLs | `--x` to traverse the developer home (path access, **never** a listing); `rX` + default `rX` on configured read-only trees; `rwX` + default `rwX` on authorized worktree roots and the shared Git directory |
+| ACLs | **nothing** on the developer home — no traverse bit, no read bit; `rX` + default `rX` on the shared SDK and the shared toolchains; `--x` on the explicitly approved directories on the way to them; `rwX` + default `rwX` on authorized worktree roots and the shared Git directory |
 | sudoers | one rule, and it is the **developer's**: re-execute `/usr/bin/env` AS `agent`. The agent holds no sudo right at all |
 
 The agent cannot write Git config or hooks: `.git/config` and `.git/hooks` are explicitly
@@ -34,6 +34,56 @@ password at all) is locked by `apply`; `NP` matters because a PAM stack with `nu
 accepts it as a login. `L` is left alone. A status that cannot be read is a refusal, not
 a silent skip, and `rollback` restores the recorded original — `P` and `NP` are unlocked
 back, `L` is never unlocked.
+
+### The shared toolchain root
+
+The developer's home is **closed** to the agent: it carries no ACL entry for `agent` at
+all, not even a traverse bit. A traverse bit there opened every world-readable file under
+it (`.gitconfig`, `.envrc`, the mode-0644 dotfiles) to an agent that had no business
+reading them, so the grant is gone.
+
+The price is that a toolchain the agent needs can no longer live in the home. It lives
+under a **host-managed shared root**, and this tool owns nothing in it — the operator
+creates the root and moves the toolchain in:
+
+| Path | Owner | Mode | Contents |
+|---|---|---|---|
+| `/opt/agent-toolchains` | `root:root` | `0755` | the container; the **operator** creates it, and neither it nor the toolchain inside it belongs to this tool |
+
+`--toolchain-root` names the root (default `/opt/agent-toolchains`). `--sdk-dir` and
+`--toolchain` name a directory inside it — a relative path resolves against the root, an
+absolute path is taken as it is. The toolchain itself is the **host's data**: move it
+there, or bind-mount it there. `apply` never moves, copies or re-owns it, never changes
+the root's ownership or mode, and never copies the developer's private configuration
+into the agent's home.
+
+```console
+$ sudo install -d -o root -g root -m 0755 /opt/agent-toolchains
+$ sudo mv ~/.local/share/mise /opt/agent-toolchains/mise   # or: mount --bind …
+$ sudo agent-account apply --toolchain mise ~/work/wt1
+```
+
+Ownership and permissions, deliberately:
+
+| Resource | Owner | Mode | Why |
+|---|---|---|---|
+| the shared root | `root:root` | `0755` | the host's own directory; the agent gets `--x` on it anyway, so it reaches the toolchain whatever the mode is, and nothing in it is writable by the agent |
+| a shared toolchain | the host's | as it is | the agent gets `rX` (read + execute) and a default `rX`, never write: the agent must not install into somebody else's toolchain |
+| the directories on the way to it | the host's | `--x` for the agent | a grant on the leaf is unreachable through an ancestor that cannot be traversed; the path is opened, never listed |
+| the developer's home | the developer | unchanged | **no** entry for the agent: not a traverse bit, not a read bit |
+| the agent's own caches | `agent` | private | `run` points `GRADLE_USER_HOME` and the rest at the agent's own home |
+
+A **required** toolchain that is not there is a refusal, before the first write: `apply`
+stops and names the path, and `check` fails. A toolchain declared with
+`--optional-toolchain` may be absent — its absence is reported and skipped.
+
+A worktree inside the developer's home is refused: reaching it would mean traversing the
+home. `--allow-in-home` is gone with the grant it paid for.
+
+The home's own mode is the developer's business, and it is part of the boundary: `check`
+fails when the agent can traverse the home, which is what a world-traversable home
+(mode `0755`) allows — `apply` removes this tool's ACL grant, but it does not `chmod`
+somebody else's home. A `0700` or `0750` home keeps the agent out.
 
 ### What a worktree root may contain
 
@@ -201,10 +251,11 @@ agent-account [OPTIONS] rollback [ROOTS...]
 | `--dev USER` | the interactive developer | `$SUDO_USER`, then the caller |
 | `--agent-user NAME` | the account to create or adopt | `agent` |
 | `--agent-group NAME` | the collaboration group | `agent-dev` |
-| `--sdk-dir REL` | a read-only SDK, relative to `$HOME` | none (skipped) |
-| `--toolchain REL` | a read-only toolchain directory, repeatable | none (skipped) |
+| `--toolchain-root PATH` | the host-managed directory the shared toolchains live in | `/opt/agent-toolchains` |
+| `--sdk-dir PATH` | a **required** read-only SDK: absolute, or relative to the shared root | none (skipped) |
+| `--toolchain PATH` | a **required** read-only toolchain: absolute, or relative to the shared root; repeatable | none (skipped) |
+| `--optional-toolchain PATH` | a read-only toolchain that may be absent; repeatable | none (skipped) |
 | `--dry-run` | print the plan, change nothing | off |
-| `--allow-in-home` | accept a root inside `$HOME` | off |
 
 Exit codes: `0` every invariant holds **and** every security boundary was verified,
 `1` at least one invariant does not hold, `2` usage or error, `3` nothing failed but at
@@ -238,9 +289,10 @@ privileged half resolves both from its own installation: `--ansible-collections`
 import code from a writable directory.
 
 **Nothing host-specific is assumed.** The Singularity consumer passes
-`--agent-group sing-dev --sdk-dir Android/Sdk --toolchain .local/share/mise
---toolchain .local/bin`; a plain host passes none of them and gets the account, the
-worktree grants and the sudoers rule alone.
+`--agent-group sing-dev --toolchain-root /opt/agent-toolchains --sdk-dir Android/Sdk
+--toolchain mise --toolchain bin`, against the shared root that holds those directories;
+a plain host passes none of them and gets the account, the worktree grants and the
+sudoers rule alone.
 
 ### Compatibility
 
@@ -258,6 +310,12 @@ worktree grants and the sudoers rule alone.
   re-provisioning.
 - `--agent-group` changes what the collaboration seam is called. An existing host that
   used `sing-dev` must pass it, or `apply` will create a second group.
+- The developer's home is closed to the agent. A host that provisioned a toolchain under
+  the home has to move it under the shared root (`--toolchain-root`, default
+  `/opt/agent-toolchains`) and pass `--toolchain`/`--sdk-dir` for it; `--allow-in-home`
+  and a root inside `$HOME` are refused, because reaching either would mean traversing
+  the home. `apply` on a host provisioned by an earlier version removes the old
+  `user:agent:--x` entry from the home, and `rollback` restores the ACL the host had.
 
 ## Development
 

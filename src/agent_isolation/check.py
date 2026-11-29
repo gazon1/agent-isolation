@@ -35,6 +35,43 @@ from .errors import SELF_NAME, AgentAccountError
 from .git import Git
 from .runner import Result, Runner
 
+#: Representative files in the developer's home that are world-readable on an
+#: ordinary host. They are the EVIDENCE for "the agent cannot open a known file in
+#: the home": a denied directory listing is not enough, because a listing can be
+#: denied for the wrong reason while the file itself is still open.
+HOME_PROBE_FILES = (".gitconfig", ".bashrc", ".profile", ".envrc", ".netrc")
+
+
+def sample_shared_files(directory: Path, limit: int = 500) -> tuple[Path | None, Path | None]:
+    """One executable and one regular file inside a shared tree, for the kernel probe.
+
+    A grant that says "the agent may read this directory" is a claim about a
+    DIRECTORY. What the agent actually needs is to run a binary and to read a
+    runtime file, so the probe asks about files. The walk is bounded: a toolchain
+    tree is large and `check` must not become a disk scan.
+    """
+    binary: Path | None = None
+    runtime: Path | None = None
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(directory):
+        dirnames.sort()
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            try:
+                mode = path.stat().st_mode
+            except OSError:
+                continue
+            seen += 1
+            if binary is None and mode & 0o111:
+                binary = path
+            if runtime is None and not mode & 0o111:
+                runtime = path
+            if (binary is not None and runtime is not None) or seen >= limit:
+                break
+        if (binary is not None and runtime is not None) or seen >= limit:
+            break
+    return binary, runtime or binary
+
 
 class Report:
     """Three outcomes, not two. The THIRD one is why this is not a bool.
@@ -334,16 +371,31 @@ class Checker:
     def _acls(self) -> None:
         cfg, report = self.cfg, self.report
         agent, group = cfg.agent_user, cfg.agent_group
-        self.check_grant(cfg.dev_home, AclSpec("user", agent, "--x"))
-        # What a NEW file in the home inherits, not a scan for named `r` entries:
-        # the named-only predicate was measured to pass a home carrying
-        # `default:other::r--`, which makes every file created there mode 644
-        # through the traverse grant. See `home_read_grant`.
+        # The developer's home carries NO grant for the agent. Not a traverse bit,
+        # not a read bit, nothing: a traverse grant there made every world-readable
+        # file under it reachable (`.gitconfig`, `.envrc`), which is the broad
+        # access this design removed.
         try:
             home_entries = self.read_acl(cfg.dev_home)
         except AgentAccountError as error:
             report.fail(str(error))
             home_entries = []
+        reaching = [
+            str(entry)
+            for entry in home_entries
+            if (entry.tag, entry.qualifier) in (("user", agent), ("group", group))
+        ]
+        if reaching:
+            report.fail(
+                f"{cfg.dev_home} grants {agent} access ({', '.join(reaching)}) — the developer's home "
+                f"must stay closed; run '{SELF_NAME} apply' to remove the grant"
+            )
+        else:
+            report.ok(f"{cfg.dev_home} carries no grant for {agent}, access or default")
+        # What a NEW file in the home inherits, not a scan for named `r` entries:
+        # the named-only predicate was measured to pass a home carrying
+        # `default:other::r--`, which makes every file created there mode 644
+        # through the traverse grant. See `home_read_grant`.
         read_grants = home_read_grant(
             home_entries,
             agent,
@@ -365,11 +417,24 @@ class Checker:
                 # leaf is unreachable and only the kernel probe notices.
                 self.check_grant(parent, AclSpec("user", agent, "--x"))
         for directory in cfg.read_dirs:
-            if directory.is_dir():
-                # The DEFAULT entry too: `apply` writes it, and a host whose default
-                # was removed still passes an access-only check while every file the
-                # toolchain installs next is unreachable.
-                self.check_grant(directory, read, read.as_default(), "read-only tool")
+            if not directory.is_dir():
+                # A REQUIRED shared resource that is not there. `apply` refuses it;
+                # a host that lost it must not read as provisioned.
+                report.fail(
+                    f"required shared path is missing: {directory} — a toolchain the agent needs "
+                    f"has to live under {cfg.shared_root}"
+                )
+                continue
+            # The DEFAULT entry too: `apply` writes it, and a host whose default
+            # was removed still passes an access-only check while every file the
+            # toolchain installs next is unreachable.
+            self.check_grant(directory, read, read.as_default(), "read-only tool")
+        for directory in cfg.optional_toolchain_dirs:
+            if not directory.is_dir():
+                # OPTIONAL: absent on purpose, so its absence is not a failure.
+                report.ok(f"optional shared path is absent, as declared: {directory}")
+                continue
+            self.check_grant(directory, read, read.as_default(), "read-only tool")
 
         # A writable worktree over a read-only object store is a worktree an agent
         # cannot commit in, so the common git dir is checked too.
@@ -475,6 +540,25 @@ class Checker:
                     f"{agent} cannot read or traverse {path} — the ACL is present but the kernel refuses "
                     "(SELinux, a parent directory's mode, or a mount option)"
                 )
+        # A shared toolchain is not USABLE because a directory can be listed. The
+        # agent has to be able to EXECUTE a binary in it and READ a file in it —
+        # that is what "the toolchain works" means, and it is what the ACL is for.
+        for directory in cfg.read_dirs:
+            if not directory.is_dir():
+                continue
+            binary, runtime = sample_shared_files(directory)
+            if binary is not None and not self.agent_can(binary, "x"):
+                report.fail(
+                    f"{agent} cannot execute {binary} — the toolchain is granted but not usable"
+                )
+            elif binary is not None:
+                report.ok(f"{agent} can execute {binary} (kernel, not ACL text)")
+            if runtime is not None and not self.agent_can(runtime, "r"):
+                report.fail(
+                    f"{agent} cannot read {runtime} — the toolchain is granted but not usable"
+                )
+            elif runtime is not None:
+                report.ok(f"{agent} can read {runtime} (kernel, not ACL text)")
         for root in cfg.roots:
             if not root.is_dir():
                 continue
@@ -482,6 +566,35 @@ class Checker:
                 report.ok(f"{agent} can write and traverse {root} (kernel, not ACL text)")
             else:
                 report.fail(f"{agent} cannot write or traverse {root} — the grant is present but the kernel refuses")
+
+        # The developer's home. A traverse grant there made every world-readable
+        # file under it reachable, so the agent must not be able to traverse it AT
+        # ALL — and the evidence is a KNOWN file it cannot open, not a listing it
+        # failed to get.
+        if self.agent_can(cfg.dev_home, "x"):
+            report.fail(
+                f"{agent} CAN traverse {cfg.dev_home} — every world-readable file under it is then reachable. "
+                "The home must not be world-traversable (0700 or 0750) and must carry no ACL entry for the agent"
+            )
+        else:
+            report.ok(f"{agent} cannot traverse {cfg.dev_home}")
+        probed = 0
+        for name in HOME_PROBE_FILES:
+            candidate = cfg.dev_home / name
+            if not candidate.is_file():
+                continue
+            probed += 1
+            if self.agent_can(candidate, "r"):
+                report.fail(f"{agent} CAN read {candidate} — the boundary does not hold")
+            else:
+                report.ok(f"{agent} cannot read {candidate}")
+        if not probed:
+            # Nothing to open. The traverse probe above still answers the question,
+            # but it is a NOTE: the file-level evidence was not collected.
+            report.note(
+                f"no representative file in {cfg.dev_home} to probe "
+                f"({', '.join(HOME_PROBE_FILES)}); the traverse check above still applies"
+            )
 
         # What the traverse grant on `$HOME` means for a secret directory: `test -r`
         # on the DIRECTORY answers "can it list this", so traversal is checked

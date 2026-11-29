@@ -66,6 +66,21 @@ class Provisioner:
         print(f"=== agent account: {cfg.agent_user} (group {cfg.agent_group}) for {cfg.dev_name} ===")
 
         account = self.accounts.passwd(cfg.agent_user)
+        # A REQUIRED shared resource that is not there is a refusal, and it happens
+        # BEFORE the first write: the host asked for a toolchain the agent needs,
+        # and skipping it silently left a provisioned-looking host whose agent
+        # could not run its toolchain.
+        missing = cfg.missing_required
+        if missing:
+            raise AgentAccountError(
+                "required shared path is missing: "
+                + ", ".join(str(directory) for directory in missing)
+                + f" — a toolchain the agent needs has to live under {cfg.shared_root} "
+                "(move it there, or bind-mount it there), not in the developer's home"
+            )
+        for directory in cfg.optional_toolchain_dirs:
+            if not directory.is_dir():
+                print(f"note: optional shared path is absent, as declared: {directory}")
         # Every refusal and every record happens BEFORE the playbook runs, so a
         # refused host is untouched and rollback has a record to work from.
         removed = self._record_account(account)
@@ -265,13 +280,13 @@ class Provisioner:
         `default:` block with it. The dump is the inverse.
         """
         cfg = self.cfg
-        targets: list[tuple[Path, str]] = [(cfg.dev_home, "node")]  # the `--x` grant is not recursive
+        targets: list[tuple[Path, str]] = [(cfg.dev_home, "node")]  # the removed grant is not recursive
         # The intermediate directories get a `--x` grant too, so they are snapshotted
         # as a node: a tree dump would be enormous and is not what is written.
         for parent in cfg.toolchain_parents:
             if parent.is_dir() and (parent, "node") not in targets:
                 targets.append((parent, "node"))
-        for directory in cfg.read_dirs:
+        for directory in cfg.shared_dirs:
             if directory.is_dir():
                 targets.append((directory, "tree"))
         for root in cfg.roots:

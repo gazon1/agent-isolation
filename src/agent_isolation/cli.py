@@ -40,8 +40,9 @@ WHAT IT CREATES, AND NOTHING ELSE
                     agent has to run commands
   group `agent-dev`  narrow: the developer and `agent`. It is the collaboration
                     seam for the authorized worktrees
-  ACLs              --x to traverse the developer home (path access, never a
-                    listing), rX on the Android SDK and the toolchain, and
+  ACLs              NOTHING on the developer's home: no traverse bit, no read
+                    bit. rX on the shared SDK and the shared toolchains, --x on
+                    the explicitly approved directories on the way to them, and
                     rwX + a default rwX on the authorized worktree roots
   sudoers           one line: the DEVELOPER may re-execute /usr/bin/env AS
                     `agent`, which is what `run` uses. `agent` gets no sudo rule
@@ -52,18 +53,21 @@ WHAT IT DELIBERATELY DOES NOT DO
   - It does not share the developer's Gradle home. `run` points GRADLE_USER_HOME
     at the agent's own home: the honest price of "the agent cannot write what the
     developer's build reads".
-  - It does not move, copy or re-own an SDK or a toolchain. They are read where they
-    live, and a host with neither configures neither.
+  - It does not move, copy or re-own an SDK or a toolchain, and it does not create
+    the shared root. It reads them where the HOST put them, under the shared root,
+    and a host with neither configures neither.
   - It does not change any agent's launcher.
 
 THE ONE COST, STATED
 
-Traversing `$HOME` (--x) lets `agent` open any file under it whose own mode
-allows it — `.gitconfig`, `.envrc`, the mode-0644 dotfiles. It does not let it
-list the home. The secrets stay shut (the home is 0700, `~/.ssh` and `.gnupg` are
-0700), but a dotfile that was unreachable from outside becomes reachable, which is
-why the authorized worktree root is recommended outside the home
-(`--allow-in-home` opts in, loudly). It goes away when the home needs no shared SDK.
+The developer's home is closed to the agent, and that is the point: a traverse
+grant there made every world-readable file under it reachable (`.gitconfig`,
+`.envrc`, the mode-0644 dotfiles) to an agent that had no business reading them.
+The price is that a toolchain the agent needs cannot live in the home any more.
+It has to live under the shared root -- `/opt/agent-toolchains` by default --
+either moved there or bind-mounted there, and it is granted `rX` there: read and
+execute, never write. A worktree inside the developer's home is refused for the
+same reason: reaching it would mean traversing the home.
 
 Exit codes: 0 every invariant holds and every security boundary was verified;
 1 at least one invariant does not hold; 2 usage/error; 3 nothing failed but at
@@ -133,6 +137,7 @@ import click
 
 from . import bootstrap
 from .accounts import require_boundary, require_unprivileged_uid
+from .config import DEFAULT_SHARED_ROOT
 from .errors import SELF_NAME, AgentAccountError
 from .git import validate_roots
 
@@ -167,12 +172,21 @@ def agent_options(command: Callable) -> Callable:
         click.option("--agent-user", envvar="AGENT_USER", default="agent", show_default=True, show_envvar=True),
         click.option("--agent-group", envvar="AGENT_GROUP", default="agent-dev", show_default=True, show_envvar=True),
         click.option(
-            "--sdk-dir", "sdk_dir_rel", envvar="SDK_DIR_REL", default=None,
-            help="A read-only SDK the agent needs, relative to the developer's home. Default: none.",
+            "--toolchain-root", "toolchain_root", default=str(DEFAULT_SHARED_ROOT),
+            type=click.Path(), show_default=True,
+            help="The host-managed directory the shared toolchains live in. A relative --sdk-dir/--toolchain resolves here.",
         ),
         click.option(
-            "--toolchain", "toolchain_rels", multiple=True, envvar="AGENT_TOOLCHAIN",
-            metavar="REL", help="A read-only toolchain directory, relative to the developer's home. Repeatable.",
+            "--sdk-dir", "sdk_dir_spec", envvar="SDK_DIR", default=None,
+            help="A REQUIRED read-only SDK the agent needs: an absolute path, or one relative to the shared root.",
+        ),
+        click.option(
+            "--toolchain", "toolchain_specs", multiple=True, envvar="AGENT_TOOLCHAIN",
+            metavar="PATH", help="A REQUIRED read-only toolchain: an absolute path, or one relative to the shared root. Repeatable.",
+        ),
+        click.option(
+            "--optional-toolchain", "optional_toolchain_specs", multiple=True, envvar="AGENT_OPTIONAL_TOOLCHAIN",
+            metavar="PATH", help="A read-only toolchain that may be absent. Repeatable.",
         ),
     ]  # fmt: skip
     for option in reversed(options):
@@ -199,13 +213,9 @@ def cli(ctx: click.Context) -> None:
 @cli.command()
 @agent_options
 @dry_run_option
-@click.option(
-    "--allow-in-home", is_flag=True,
-    help="Accept a worktree inside the developer's home (opens its world-readable dotfiles to the agent).",
-)  # fmt: skip
 @roots_argument
 @click.pass_obj
-def apply(deps: bootstrap.Deps, dry_run: bool, allow_in_home: bool, roots: tuple[Path, ...],
+def apply(deps: bootstrap.Deps, dry_run: bool, roots: tuple[Path, ...],
          **identity: object) -> None:
     """Create or reconcile the account and authorize the worktree ROOTS.
 
@@ -213,7 +223,7 @@ def apply(deps: bootstrap.Deps, dry_run: bool, allow_in_home: bool, roots: tuple
     the plan cannot drift from what runs.
     """
     cfg, runner = bootstrap.build_config(
-        deps, roots=roots, dry_run=dry_run, allow_in_home=allow_in_home, **identity
+        deps, roots=roots, dry_run=dry_run, **identity
     )
     require_unprivileged_uid(cfg, deps.accounts)
     # Everything that can refuse, refuses before the first write.
