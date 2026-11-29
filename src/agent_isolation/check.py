@@ -16,10 +16,10 @@ from .accounts import (
     SystemAccounts,
     agent_home,
     agent_uid,
+    classify_sudo_listing,
     foreign_members,
     home_problem,
     in_group,
-    parse_sudo_rules,
 )
 from .acl import (
     AclEntry,
@@ -227,12 +227,21 @@ class Checker:
                 f"{agent}'s sudo rights UNVERIFIED (needs root): sudo -n -l -U {agent}"
             )
             return
-        self.sudo_rules_verified = True
-        rules = parse_sudo_rules(result.out)
+        # `rc == 0` is not an answer by itself: the TEXT has to be understood before
+        # it certifies anything. An empty or unrecognised successful answer used to
+        # report PASS, which is a boundary this run never examined.
+        rules, understood = classify_sudo_listing(result.out)
         if rules:
             self.report.fail(f"{agent} holds a sudo rule — it can leave its account: " + "; ".join(rules))
-        else:
-            self.report.ok(f"{agent} holds no sudo rule")
+            return
+        if not understood:
+            self.report.unverified(
+                f"{agent}'s sudo rights UNVERIFIED: the listing is not one this check "
+                f"recognises — run as root and inspect `sudo -n -l -U {agent}` by hand"
+            )
+            return
+        self.sudo_rules_verified = True
+        self.report.ok(f"{agent} holds no sudo rule")
 
     # -- ACLs ---------------------------------------------------------------
 

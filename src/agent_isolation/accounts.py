@@ -146,6 +146,32 @@ def parse_password_status(result: Result, name: str) -> str:
     return state
 
 
+def classify_sudo_listing(text: str) -> tuple[list[str], bool]:
+    """The rules a `sudo -l` listing names, and whether the text was UNDERSTOOD.
+
+    `parse_sudo_rules` returning `[]` is ambiguous on its own: "no rules" for a
+    recognised listing, "unreadable" for anything else. Both callers must tell
+    those apart, so the distinction lives here instead of being re-derived.
+
+    Exactly two shapes are recognised, and each must be the WHOLE answer:
+
+      * `<...> may run the following commands ...` plus at least one rule line;
+      * a single line saying the account may not run sudo:
+        `User agent is not allowed to run sudo on <host>.`
+
+    Anything else — empty output, a header with no rules, or output that merely
+    contains the phrase (`unexpected output: user agent is not allowed to run
+    sudo`) — is unreadable, and unreadable never certifies a boundary.
+    """
+    rules = parse_sudo_rules(text)
+    if rules:
+        return rules, True
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) == 1 and lines[0].startswith("User ") and " is not allowed to run sudo" in lines[0]:
+        return [], True
+    return [], False
+
+
 def parse_sudo_rules(text: str) -> list[str]:
     """The rule lines of `sudo -l`: those after "may run the following commands".
 
@@ -341,16 +367,16 @@ def require_boundary(cfg: Config, accounts: SystemAccounts, runner: Runner) -> N
             f"{agent} holds a sudo rule — it can leave its account: " + "; ".join(listed)
         )
     if listing.rc == 0:
-        # The listing RAN and printed a policy, so "no rules parsed" has to be an
-        # answer, not a silence: either it says so explicitly, or this parser could
-        # not follow it and the boundary is unknown. Treating unparseable output as
-        # "no rules" is the fail-open this branch exists to prevent.
-        if "may run the following commands" in listing.out:
+        # The listing RAN, so its text has to be UNDERSTOOD before it certifies
+        # anything: `parse_sudo_rules()` returning `[]` means "no rules" only for the
+        # two recognised shapes. Empty output, a header with no rules, or output that
+        # merely contains the phrase is an unexamined boundary, not a clean one.
+        understood_rules, understood = classify_sudo_listing(listing.out)
+        if understood_rules:
             raise AgentAccountError(
-                f"{agent}'s sudo policy lists rules this check could not read: run "
-                f"'{SELF_NAME} check' (as root)"
+                f"{agent} holds a sudo rule — it can leave its account: " + "; ".join(understood_rules)
             )
-        if "is not allowed to run sudo" not in listing.out:
+        if not understood:
             raise AgentAccountError(
                 f"cannot verify {agent}'s sudo rights: the listing is not one this check "
                 f"recognises — run '{SELF_NAME} check' (as root)"

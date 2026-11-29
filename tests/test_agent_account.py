@@ -2269,6 +2269,32 @@ class CheckTest(Base):
         _, out, _ = self.quiet(checker._behaviour_probes)
         self.assertIn('cannot run sudo', out, out)
 
+    def test_a_malformed_successful_listing_is_unverified_not_a_pass(self):
+        """Final-review finding in `check`: `rc=0` with unparseable text reported PASS.
+
+        An empty or unrecognised successful listing is a boundary this run did not
+        examine, which is exit 3 — never the certification of a clean account.
+        """
+        for out in ('', 'unexpected', 'User agent may run the following commands:'):
+            with self.subTest(out=out):
+                ctx = self.context()
+                ctx.runner.responses = ((('sudo', '--non-interactive', '--list'),
+                                         aa.Result(0, out, '')),)
+                checker = self._checker(ctx)
+                _, stdout, _ = self.quiet(checker._sudo_rules)
+                self.assertIn('UNVERIFIED', stdout, stdout)
+                self.assertNotIn('holds no sudo rule', stdout)
+                self.assertFalse(checker.sudo_rules_verified)
+
+    def test_a_recognised_no_rules_listing_is_a_pass(self):
+        ctx = self.context()
+        ctx.runner.responses = ((('sudo', '--non-interactive', '--list'),
+                                 aa.Result(0, 'User agent is not allowed to run sudo on host.\n', '')),)
+        checker = self._checker(ctx)
+        _, stdout, _ = self.quiet(checker._sudo_rules)
+        self.assertIn('holds no sudo rule', stdout)
+        self.assertTrue(checker.sudo_rules_verified)
+
     def test_the_rules_being_unreadable_marks_the_verdict_unverified(self):
         """`_sudo_rules` is what sets the flag the probe relies on."""
         ctx = self.context()
@@ -3073,6 +3099,47 @@ class RunBoundaryTest(Base):
         with self.assertRaises(aa.AgentAccountError) as caught:
             ctx.require_boundary()
         self.assertIn('cannot verify', str(caught.exception))
+
+    def test_a_malformed_successful_listing_is_refused(self):
+        """Final-review finding: `rc=0` is not an answer; the TEXT must be understood.
+
+        Output that merely CONTAINS the no-rules phrase is not a policy. Before the
+        fix it certified the boundary and launched.
+        """
+        for out in (
+            'unexpected output: user agent is not allowed to run sudo',
+            '',
+            'User agent may run the following commands:',          # header, no rules
+            'totally unrelated text',
+        ):
+            with self.subTest(out=out):
+                ctx = self.context()
+
+                def sudo(argv, input_text, capture, _o=out):
+                    argv = list(argv)
+                    if '-l' in argv:
+                        return aa.Result(0, _o, '')
+                    if '--status' in argv:
+                        return aa.Result(0, 'agent L 01/01/2026\n', '')
+                    return aa.Result(0, '2001\n', '')
+
+                ctx.runner._exec = sudo
+                with self.assertRaises(aa.AgentAccountError) as caught:
+                    ctx.require_boundary()
+                self.assertIn('not one this check recognises', str(caught.exception))
+
+    def test_the_recognised_no_rules_listing_is_the_whole_answer(self):
+        """The one shape that does certify: a single line saying so."""
+        ctx = self.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '-l' in argv:
+                return aa.Result(0, 'User agent is not allowed to run sudo on host.\n', '')
+            return aa.Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        ctx.require_boundary()  # must not raise
 
     def test_an_unrecognised_listing_failure_is_refused(self):
         """Role-A review finding: only "a password is required" is interpretable.
