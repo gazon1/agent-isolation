@@ -340,7 +340,7 @@ class Provisioner:
                 f"{target}: cannot read the ACLs with getfacl ({detail}); refusing to provision a "
                 "shared toolchain whose permissions cannot be examined"
             )
-        return path_facts(target, result.out, self._group_name, self._acl_of)
+        return path_facts(target, result.out, self._group_name, self._acl_of, self._dump_of)
 
     def _acl_of(self, path: str) -> tuple[AclEntry, ...]:
         """The ACL entries of ONE path, read from the host.
@@ -357,6 +357,23 @@ class Provisioner:
                 "shared toolchain whose permissions cannot be examined"
             )
         return tuple(parse_getfacl(result.out))
+
+    def _dump_of(self, path: str) -> str:
+        """The recursive ACL dump of a directory the tree reaches through a symlink.
+
+        The agent reaches everything under such a target, so the audit has to
+        read everything under it as well.
+        """
+        result = self.runner.capture(
+            "getfacl", "--absolute-names", "--physical", "--recursive", path
+        )
+        if result.rc != 0:
+            detail = (result.err or result.out).strip() or f"exit {result.rc}"
+            raise AgentAccountError(
+                f"{path}: cannot read the ACLs with getfacl ({detail}); refusing to provision a "
+                "shared toolchain whose permissions cannot be examined"
+            )
+        return result.out
 
     def _group_name(self, gid: int) -> str:
         """The name of the group with this gid — the gid itself when unknown."""

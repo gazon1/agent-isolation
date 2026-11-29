@@ -800,6 +800,31 @@ class RefusalTest(Base):
         self.assertIn(f'user:{AGENT}:rw-', message)
         self.assertEqual([], ctx.ansible.calls, 'a refused host was not provisioned')
 
+    def test_a_symlinked_directory_with_a_writable_file_inside_is_refused(self):
+        """A link to a DIRECTORY reaches everything under that directory.
+
+        `os.walk` does not descend into a link, so a writable file under the
+        target escaped the audit while the agent reaches it through the link —
+        the toolchain file the agent can replace. The tree under the target is
+        audited as well.
+        """
+        outside = self.tmp / 'outside'
+        (outside / 'bin').mkdir(parents=True)
+        compiler = outside / 'bin' / 'compiler'
+        compiler.write_text('#!/bin/sh\n', encoding='utf-8')
+        compiler.chmod(0o777)
+        link = self.shared / 'mise' / 'bin' / 'ext'
+        link.symlink_to(outside)
+        ctx = self.context(roots=(self.wt,))
+        store = aa.StateStore(self.tmp / 'state')
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            self.quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.exception)
+        self.assertIn('must not be writable by the agent', message)
+        self.assertIn(str(compiler), message)
+        self.assertIn('world-writable', message)
+        self.assertEqual([], ctx.ansible.calls, 'a refused host was not provisioned')
+
     def test_a_symlink_in_the_toolchain_into_the_home_is_refused(self):
         """The grant on a shared resource is recursive and the kernel follows a
         symlink: a link inside the toolchain that points at the home hands the
@@ -2710,6 +2735,31 @@ class CheckTest(Base):
         self.assertIn('CAN write', out, out)
         self.assertIn(str(tool), out, out)
 
+    def test_an_acl_the_kernel_refuses_is_reported_as_a_failure(self):
+        """The ACL text is not the kernel's answer.
+
+        `check` asks the kernel as the agent, because an entry that says `r-x`
+        and a kernel that says "Permission denied" are different things:
+        SELinux, the mode of a parent directory, a mount option. The production
+        Checker has to FAIL when the kernel refuses — trusting the ACL text
+        would certify a toolchain the agent cannot open.
+        """
+        ctx = self.context()
+        prefix = (
+            'sudo', '--non-interactive', f'--user={AGENT}', '--', aa.SUDO_COMMAND, '-i',
+            f'HOME={self.agent_home}', 'PATH=/usr/local/bin:/usr/bin:/bin',
+        )
+        ctx.runner.responses = (
+            (prefix + ('id',), aa.Result(0, '2001\n', '')),
+            (prefix + ('test',), aa.Result(1, '', 'Permission denied')),
+        )
+        checker = self._checker(ctx)
+        checker.report = aa.Report()
+        self.quiet(checker._transition)
+        _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn('FAIL', out, out)
+        self.assertIn('the ACL is present but the kernel refuses', out, out)
+
     def test_a_shared_toolchain_whose_acl_cannot_be_read_is_unverified(self):
         """A tree whose ACL could not be read is not a tree without writable
         files — so the answer is UNVERIFIED, never a pass."""
@@ -2722,6 +2772,23 @@ class CheckTest(Base):
         checker.report = aa.Report()
         _, out, _ = self.quiet(checker._acls)
         self.assertIn('UNVERIFIED', out, out)
+
+    def test_a_symlinked_directory_with_a_writable_file_inside_is_reported(self):
+        """A link to a DIRECTORY reaches everything under it, so the tree under
+        the target is audited as well: `os.walk` does not descend into a link."""
+        outside = self.tmp / 'outside'
+        (outside / 'bin').mkdir(parents=True)
+        compiler = outside / 'bin' / 'compiler'
+        compiler.write_text('#!/bin/sh\n', encoding='utf-8')
+        compiler.chmod(0o777)
+        link = self.shared / 'mise' / 'bin' / 'ext'
+        link.symlink_to(outside)
+        ctx = self.context()
+        checker = self._checker(ctx)
+        checker.report = aa.Report()
+        _, out, _ = self.quiet(checker._acls)
+        self.assertIn('CAN write', out, out)
+        self.assertIn(str(compiler), out, out)
 
     def test_a_symlink_in_the_toolchain_into_the_home_is_reported(self):
         """The grant on a shared resource is recursive and the kernel follows a

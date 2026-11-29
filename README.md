@@ -100,10 +100,12 @@ writable and is a binary the agent can replace even when the root itself is `075
 A **symlink inside** the toolchain is weighed by its **target**: the agent writes
 through the link, so the target's mode, owner and ACL are the facts that count. A
 target outside the toolchain is read on its own, and `apply` refuses when it cannot be
-read — an unreadable target is not a clean one. A symlink that points **into the
-developer's home** is refused outright: the grant on a shared resource is recursive and
-the kernel follows the link, so the agent would reach the home's files through the
-toolchain.
+read — an unreadable target is not a clean one. A link to a **directory** reaches
+everything under that directory, so the tree under it is audited too — a writable file
+below the target would otherwise escape the audit while the agent reaches it through
+the link. A symlink that points **into the developer's home** is refused outright: the
+grant on a shared resource is recursive and the kernel follows the link, so the agent
+would reach the home's files through the toolchain.
 
 A shared resource may not be a directory that **contains** the developer's home.
 The grant on a toolchain is recursive, so `--toolchain /` would hand the agent `rX`

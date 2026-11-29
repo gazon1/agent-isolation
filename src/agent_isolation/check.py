@@ -484,7 +484,10 @@ class Checker:
         for directory in cfg.shared_dirs:
             if not directory.is_dir():
                 continue
-            facts, problem = self._shared_tree_facts(directory)
+            # The REAL directory, like the grant: the ACL of a symlinked
+            # toolchain lives on its target, and `getfacl --physical` on the
+            # link itself fails with ELOOP.
+            facts, problem = self._shared_tree_facts(cfg.grant_target(directory))
             if problem is not None:
                 report.unverified(
                     f"{directory}: the ACL of the shared toolchain could not be read ({problem}), "
@@ -604,8 +607,17 @@ class Checker:
                 raise AgentAccountError((one.err or one.out).strip() or f"exit {one.rc}")
             return tuple(parse_getfacl(one.out))
 
+        def dump_of(path: str) -> str:
+            """The recursive dump of a directory the tree reaches through a symlink."""
+            one = self.runner.capture(
+                "getfacl", "--absolute-names", "--physical", "--recursive", path
+            )
+            if one.rc != 0:
+                raise AgentAccountError((one.err or one.out).strip() or f"exit {one.rc}")
+            return one.out
+
         try:
-            return path_facts(target, result.out, group_name, acl_of), None
+            return path_facts(target, result.out, group_name, acl_of, dump_of), None
         except AgentAccountError as error:
             return [], str(error)
 

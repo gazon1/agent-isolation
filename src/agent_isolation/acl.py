@@ -26,6 +26,14 @@ _ENTRY_RE = re.compile(
     r"(?P<perms>[r-][w-][x-])(?:\s+#effective:(?P<eff>[r-][w-][x-]))?\s*$"
 )
 
+#: How many paths a directory may hold before the audit gives up on it.
+#:
+#: The audit reads the ACL of every file under a symlink's target, and a link
+#: to `/` would turn `apply` into a scan of the whole filesystem. Past the
+#: budget the answer is a REFUSAL — the tree was not examined, and "not
+#: examined" is not "clean".
+SCAN_BUDGET = 20_000
+
 
 @dataclass(frozen=True)
 class AclEntry:
@@ -395,6 +403,7 @@ def path_facts(
     dump: str,
     group_name: Callable[[int], str],
     acl_of: Callable[[str], Sequence[AclEntry]] | None = None,
+    dump_of: Callable[[str], str] | None = None,
 ) -> list[PathFacts]:
     """Every path UNDER `root`, with the facts the write question needs.
 
@@ -416,44 +425,96 @@ def path_facts(
     (`0777`) is never used — on Linux a link is written THROUGH its target.
     A target outside the dumped tree is read with `acl_of`; without it, a
     target whose ACL cannot be read is a REFUSAL, not a clean path.
+
+    A link to a DIRECTORY reaches everything under that directory, so the tree
+    under it is audited too: `os.walk` does not descend into a link, and a
+    writable file under the target would otherwise escape the audit while the
+    agent reaches it through the link. A target INSIDE the tree needs no extra
+    work — the walk already visited it under its real path. A target OUTSIDE is
+    walked and dumped on its own (`dump_of`), within a budget: a link to `/`
+    would otherwise turn `apply` into a scan of the whole filesystem, and past
+    the budget the answer is a REFUSAL, not a guess.
     """
-    entries_by_path = {entry.path: entry.entries for entry in parse_getfacl_tree(dump)}
+    root_real = os.path.realpath(root)
     facts: list[PathFacts] = []
-    for path in walk_below(str(root)):
-        try:
-            status = os.lstat(path)
-        except OSError:
-            continue
-        target: str | None = None
-        entries = entries_by_path.get(str(path), ())
-        if stat.S_ISLNK(status.st_mode):
-            target = os.path.realpath(path)
+    scanned: set[str] = {root_real}
+
+    def scan(directory: str, entries_by_path: Mapping[str, Sequence[AclEntry]]) -> None:
+        for path in walk_below(directory):
             try:
-                status = os.stat(path)
+                status = os.lstat(path)
             except OSError:
-                # A DANGLING link: there is nothing to write through.
                 continue
-            if target in entries_by_path:
-                entries = entries_by_path[target]
-            elif acl_of is not None:
-                entries = tuple(acl_of(target))
-            else:
-                raise AgentAccountError(
-                    f"{path}: cannot read the ACLs of its target {target}; refusing to guess whether "
-                    "the agent can write through it"
+            target: str | None = None
+            entries = entries_by_path.get(str(path), ())
+            if stat.S_ISLNK(status.st_mode):
+                target = os.path.realpath(path)
+                try:
+                    status = os.stat(path)
+                except OSError:
+                    # A DANGLING link: there is nothing to write through.
+                    continue
+                if target in entries_by_path:
+                    entries = entries_by_path[target]
+                elif acl_of is not None:
+                    entries = tuple(acl_of(target))
+                else:
+                    raise AgentAccountError(
+                        f"{path}: cannot read the ACLs of its target {target}; refusing to guess whether "
+                        "the agent can write through it"
+                    )
+            facts.append(
+                PathFacts(
+                    path=str(path),
+                    uid=status.st_uid,
+                    gid=status.st_gid,
+                    mode=status.st_mode,
+                    group_name=group_name(status.st_gid),
+                    entries=tuple(entries),
+                    target=target,
                 )
-        facts.append(
-            PathFacts(
-                path=str(path),
-                uid=status.st_uid,
-                gid=status.st_gid,
-                mode=status.st_mode,
-                group_name=group_name(status.st_gid),
-                entries=entries,
-                target=target,
             )
-        )
+            if target is None or not os.path.isdir(target):
+                continue
+            if _inside(target, root_real) or target in scanned:
+                # Inside the tree the walk has already been there; a target
+                # already scanned is a link back into one — a cycle.
+                continue
+            scanned.add(target)
+            if tree_size(target) > SCAN_BUDGET:
+                raise AgentAccountError(
+                    f"{path}: the directory it points at ({target}) holds more than {SCAN_BUDGET} paths; "
+                    "refusing to audit a shared toolchain that reaches that far"
+                )
+            if dump_of is None:
+                raise AgentAccountError(
+                    f"{path}: the ACLs of {target} cannot be read; refusing to guess whether the agent "
+                    "can write inside it"
+                )
+            sub = {entry.path: entry.entries for entry in parse_getfacl_tree(dump_of(target))}
+            scan(target, sub)
+
+    scan(str(root), {entry.path: entry.entries for entry in parse_getfacl_tree(dump)})
     return facts
+
+
+def _inside(path: str, base: str) -> bool:
+    """Whether a resolved path lies under a resolved base."""
+    return path == base or path.startswith(base.rstrip("/") + "/")
+
+
+def tree_size(root: str) -> int:
+    """How many paths live under a directory.
+
+    Counted with a walk, not with a dump: the point is to know whether the
+    tree is small enough to audit BEFORE the audit reads every file's ACL.
+    """
+    count = 0
+    for _ in walk_below(root):
+        count += 1
+        if count > SCAN_BUDGET:
+            break
+    return count
 
 
 def writable_paths(
