@@ -366,18 +366,26 @@ def write_reason(
     The MASK decides the last one: a named entry capped by `mask::r--` grants
     nothing, and `getfacl` prints the cap as `#effective:`.
 
-    A sticky path is exempt: there an entry may only be removed or renamed by
-    its owner, so the agent cannot replace the host's toolchain whatever the
-    write bits say.
+    A sticky DIRECTORY the agent does NOT own is exempt: there an entry may
+    only be removed or renamed by its owner, so the agent cannot replace the
+    host's toolchain whatever the write bits say. The exemption is narrow on
+    purpose, because the sticky bit is narrower than it looks:
+
+      - it protects the ENTRIES of a DIRECTORY, so it says NOTHING about a
+        regular file — a sticky file is still a file the agent can rewrite;
+      - it protects an entry against everyone but the DIRECTORY's owner, so a
+        sticky directory the AGENT owns is a directory the agent may empty and
+        refill — there the owner check below is the one that must run.
 
     A SYMLINK is weighed by its TARGET (the facts carry it in `target`): the
     agent writes THROUGH the link, so the target's mode, owner and ACL are
     what decide — the link's own `0777` says nothing.
     """
-    if facts.mode & 0o1000:
-        return None
     subject = f"it is a symlink to {facts.target}, which " if facts.target else "it "
-    if agent_uid is not None and facts.uid == agent_uid:
+    owned_by_agent = agent_uid is not None and facts.uid == agent_uid
+    if not owned_by_agent and facts.mode & 0o1000 and stat.S_ISDIR(facts.mode):
+        return None
+    if owned_by_agent:
         return f"{subject}is owned by {agent}"
     if facts.mode & 0o002:
         return f"{subject}is world-writable"
@@ -427,7 +435,7 @@ def path_facts(
     target whose ACL cannot be read is a REFUSAL, not a clean path.
 
     A link to a DIRECTORY reaches everything under that directory, so the tree
-    under it is audited too: `os.walk` does not descend into a link, and a
+    under it is audited too: the walk does not descend into a link, and a
     writable file under the target would otherwise escape the audit while the
     agent reaches it through the link. A target INSIDE the tree needs no extra
     work — the walk already visited it under its real path. A target OUTSIDE is
@@ -440,9 +448,13 @@ def path_facts(
     scanned: set[str] = {root_real}
 
     def scan(directory: str, entries_by_path: Mapping[str, Sequence[AclEntry]]) -> None:
-        for path in walk_below(directory):
+        for path, dirfd, name in walk_below(directory):
             try:
-                status = os.lstat(path)
+                # Through the descriptor of the directory the walk listed, not
+                # through its path: a directory swapped for another one between
+                # the listing and the examination then no longer decides what
+                # the audit saw.
+                status = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
             except OSError:
                 continue
             target: str | None = None
@@ -450,7 +462,7 @@ def path_facts(
             if stat.S_ISLNK(status.st_mode):
                 target = os.path.realpath(path)
                 try:
-                    status = os.stat(path)
+                    status = os.stat(target)
                 except OSError:
                     # A DANGLING link: there is nothing to write through.
                     continue
@@ -506,14 +518,30 @@ def _inside(path: str, base: str) -> bool:
 def tree_size(root: str) -> int:
     """How many paths live under a directory.
 
-    Counted with a walk, not with a dump: the point is to know whether the
-    tree is small enough to audit BEFORE the audit reads every file's ACL.
+    Counted with `scandir`, not with a walk: the point is to know whether the
+    tree is small enough to audit BEFORE the audit reads every file's ACL, so
+    the count has to stop the moment the answer is known. A walk builds a list
+    of names for every directory it visits; `scandir` hands them out one at a
+    time, and the budget ends the count right there.
+
+    A SYMLINK to a directory is not descended into, exactly as the audit's own
+    walk does not: the tree under such a link is audited on its own, against
+    the same budget.
     """
     count = 0
-    for _ in walk_below(root):
-        count += 1
-        if count > SCAN_BUDGET:
-            break
+    pending = [root]
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    count += 1
+                    if count > SCAN_BUDGET:
+                        return count
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+        except OSError:
+            continue
     return count
 
 
@@ -598,10 +626,21 @@ def dump_paths(dump: str) -> set[str]:
     return {getfacl_unescape(line[len("# file: ") :]) for line in dump.split("\n") if line.startswith("# file: ")}
 
 
-def walk_below(root: str) -> Iterator[str]:
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+def walk_below(root: str) -> Iterator[tuple[str, int, str]]:
+    """Every path under `root`, with the descriptor of the directory it was found in.
+
+    `os.fwalk` rather than `os.walk`: it hands out the descriptor of the
+    directory it is listing, so an entry can be examined THROUGH that
+    descriptor. A directory swapped for another one between the listing and the
+    examination then no longer decides what the audit saw — the audit reads
+    the directory it actually listed.
+
+    The descriptor is only open while the walk is in that directory, so the
+    consumer has to use it before asking for the next entry.
+    """
+    for dirpath, dirnames, filenames, dirfd in os.fwalk(root, follow_symlinks=False):
         for name in dirnames + filenames:
-            yield os.path.join(dirpath, name)
+            yield os.path.join(dirpath, name), dirfd, name
 
 
 def mask_covers_grant(runner: Runner, cfg: Config, path: Path, needed: str, default: bool) -> bool:

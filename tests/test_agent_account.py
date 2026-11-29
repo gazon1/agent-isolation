@@ -657,6 +657,55 @@ class RefusalTest(Base):
         self.quiet(build_provisioner(ctx, store).apply)
         self.assertEqual(2, len(ctx.ansible.calls), 'the host was provisioned')
 
+    def test_a_sticky_world_writable_file_inside_the_toolchain_is_refused(self):
+        """The sticky bit protects the ENTRIES of a DIRECTORY — it says nothing
+        about a regular file.
+
+        A toolchain file with the sticky bit set is still a file the agent may
+        rewrite, and a rewritten toolchain file runs with the developer's
+        credentials. The exemption is for directories, so this one is weighed
+        like any other writable file.
+        """
+        tool = self.shared / 'mise' / 'bin' / 'tool'
+        tool.chmod(0o1666)
+        ctx = self.context(roots=(self.wt,))
+        store = aa.StateStore(self.tmp / 'state')
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            self.quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.exception)
+        self.assertIn('must not be writable by the agent', message)
+        self.assertIn(str(tool), message)
+        self.assertIn('world-writable', message)
+        self.assertEqual([], ctx.ansible.calls, 'a refused host was not provisioned')
+
+    def test_a_sticky_directory_the_agent_owns_is_refused(self):
+        """The sticky bit protects an entry against everyone but the DIRECTORY's
+        owner — so a sticky directory the AGENT owns is a directory the agent
+        may empty and refill, and the toolchain files in it are replaceable.
+
+        The owner check has to run for such a directory, which means the sticky
+        exemption cannot come first.
+        """
+        owned = self.shared / 'mise' / 'bin' / 'owned'
+        owned.mkdir()
+        owned.chmod(0o1777)
+        ctx = self.context(roots=(self.wt,))
+        # The agent account's uid IS the uid that owns the directory. The
+        # developer's uid moves out of the way first, or the account would be
+        # refused for sharing the developer's identity — a different refusal.
+        owner = owned.stat().st_uid
+        ctx.accounts.users[DEV] = aa.PasswdEntry(DEV, owner + 1, ctx.accounts.users[DEV].gid,
+                                                 ctx.accounts.users[DEV].home, '/bin/bash')
+        ctx.accounts.users[AGENT] = aa.PasswdEntry(AGENT, owner, 2001, str(self.agent_home), '/bin/bash')
+        store = aa.StateStore(self.tmp / 'state')
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            self.quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.exception)
+        self.assertIn('must not be writable by the agent', message)
+        self.assertIn(str(owned), message)
+        self.assertIn(f'is owned by {AGENT}', message)
+        self.assertEqual([], ctx.ansible.calls, 'a refused host was not provisioned')
+
     def test_a_group_writable_shared_root_the_agent_is_in_is_refused(self):
         """A shared root of `root:developers 0775` hands the agent the directory.
 
@@ -2358,6 +2407,25 @@ class InterruptedApplyTest(Base):
 
 
 class AclParsingTest(unittest.TestCase):
+    def test_the_sticky_bit_exempts_a_directory_the_agent_does_not_own(self):
+        """`/tmp` is world-writable on purpose: the sticky bit is what keeps it
+        harmless, because an entry there may only be renamed by its owner."""
+        facts = aa.PathFacts(path='/tmp', uid=0, gid=0, mode=0o041777, group_name='root', entries=())
+        self.assertIsNone(aa.write_reason(facts, AGENT, 2001, ()))
+
+    def test_the_sticky_bit_does_not_exempt_a_file(self):
+        """The sticky bit protects the ENTRIES of a DIRECTORY. It says nothing
+        about a regular file — a sticky file is still a file to rewrite."""
+        facts = aa.PathFacts(path='/x', uid=0, gid=0, mode=0o101666, group_name='root', entries=())
+        self.assertIn('world-writable', aa.write_reason(facts, AGENT, 2001, ()))
+
+    def test_the_sticky_bit_does_not_exempt_a_directory_the_agent_owns(self):
+        """The owner of a sticky directory may remove and rename every entry in
+        it, so a sticky directory the agent owns is a directory the agent may
+        empty — the owner check has to run for it."""
+        facts = aa.PathFacts(path='/x', uid=2001, gid=2001, mode=0o041777, group_name='dev', entries=())
+        self.assertIn(f'is owned by {AGENT}', aa.write_reason(facts, AGENT, 2001, ()))
+
     def test_a_named_entry_is_parsed(self):
         entries = aa.parse_getfacl('# file: /x\nuser::rwx\ngroup:agent-dev:r-x\nmask::r-x\nother::---\n')
         self.assertEqual(4, len(entries))
@@ -2789,6 +2857,19 @@ class CheckTest(Base):
         _, out, _ = self.quiet(checker._acls)
         self.assertIn('CAN write', out, out)
         self.assertIn(str(compiler), out, out)
+
+    def test_a_sticky_world_writable_file_inside_the_toolchain_is_reported(self):
+        """The sticky bit is a DIRECTORY's protection: a sticky FILE in the
+        toolchain is still a file the agent may rewrite, so `check` has to
+        name it rather than pass it."""
+        tool = self.shared / 'mise' / 'bin' / 'tool'
+        tool.chmod(0o1666)
+        ctx = self.context()
+        checker = self._checker(ctx)
+        checker.report = aa.Report()
+        _, out, _ = self.quiet(checker._acls)
+        self.assertIn('CAN write', out, out)
+        self.assertIn(str(tool), out, out)
 
     def test_a_symlink_in_the_toolchain_into_the_home_is_reported(self):
         """The grant on a shared resource is recursive and the kernel follows a

@@ -124,7 +124,7 @@ class Rollback:
                 return
             raise
         agent, group = self.cfg.agent_user, self.cfg.agent_group
-        for path in walk_below(key):
+        for path, _dirfd, _name in walk_below(key):
             if path in covered or os.path.islink(path):
                 continue
             entries = [f"u:{agent}", f"g:{group}"]
