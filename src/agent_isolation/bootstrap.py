@@ -24,10 +24,11 @@ from pydantic import ValidationError
 from .accounts import SystemAccounts
 from .ansible import Ansible
 from .check import Checker
-from .config import DEFAULT_STATE_DIR, DEFAULT_SUDOERS_PATH, Config
+from .config import DEFAULT_HOST_POLICY_PATH, DEFAULT_STATE_DIR, DEFAULT_SUDOERS_PATH, Config
 from .errors import AgentAccountError, describe_validation_error
 from .git import Git
 from .launcher import Launcher
+from .policy import ExecutionPlan, resolve_project
 from .provision import Provisioner
 from .rollback import Rollback
 from .runner import Runner
@@ -44,6 +45,9 @@ class Deps:
     geteuid: Callable[[], int] = os.geteuid
     state_dir: Path = DEFAULT_STATE_DIR
     sudoers_path: Path = DEFAULT_SUDOERS_PATH
+    #: The root-owned host policy. A test points it at a file of its own; the
+    #: installed tool never names anything else.
+    host_policy_path: Path = DEFAULT_HOST_POLICY_PATH
     #: The test seam: a fake declares nothing to Ansible and records the variables
     #: a real run would have handed the playbook.
     ansible_factory: Callable[[Config, Runner], Ansible] = Ansible
@@ -136,7 +140,34 @@ def reexec_command(cfg: Config, verb: str) -> list[str]:
         argv += ["--toolchain", rel]
     if cfg.allow_in_home:
         argv.append("--allow-in-home")
+    # The project travels with the transition: the privileged half resolves the
+    # plan for ITSELF, from the manifest and the root-owned policy, so the grants
+    # it writes cannot be dictated by the unprivileged caller.
+    if cfg.project is not None:
+        argv += ["--project", str(cfg.project)]
     return argv + ["--", *map(str, cfg.roots)]
+
+
+def project_plan(
+    deps: Deps,
+    project: Path | None,
+    authorized_roots: Sequence[Path] | None = None,
+) -> ExecutionPlan | None:
+    """The plan for a project, resolved from its manifest and the host policy.
+
+    `authorized_roots` is the set of worktree roots the caller has authorized:
+    `apply` and `check` pass the roots they were given, so a project that asks
+    for a writable tree nobody authorized is refused. `run` and `plan` pass
+    `None`: they grant nothing, so they have no business asking.
+
+    The plan is resolved in BOTH halves of the `sudo` transition, and the
+    privileged half resolves it again for itself. That is deliberate: the plan
+    says which grants the root half writes, so it must come from the documents,
+    not from the unprivileged caller that asked for them.
+    """
+    if project is None:
+        return None
+    return resolve_project(project, deps.host_policy_path, authorized_roots)
 
 
 def build_config(
@@ -151,6 +182,8 @@ def build_config(
     dry_run: bool = False,
     allow_in_home: bool = False,
     needs_ansible: bool = True,
+    project: Path | None = None,
+    plan: ExecutionPlan | None = None,
 ) -> tuple[Config, Runner]:
     """The validated configuration, and the runner built for its dry-run mode.
 
@@ -170,6 +203,7 @@ def build_config(
             toolchain_rels=tuple(toolchain_rels),
             state_dir=deps.state_dir,
             sudoers_path=deps.sudoers_path,
+            host_policy_path=deps.host_policy_path,
             dev_name=name,
             dev_home=home,
             roots=tuple(roots),
@@ -177,6 +211,10 @@ def build_config(
             allow_in_home=allow_in_home,
             ansible_playbook=playbook,
             ansible_collections_path=collections,
+            project=project,
+            # The plan's read-only half, granted exactly like an SDK or a
+            # toolchain: `rX` on the tree, probed by the kernel in `check`.
+            read_paths=plan.read_only_paths if plan else (),
         )
     except ValidationError as error:
         raise AgentAccountError(describe_validation_error(error)) from error
@@ -200,8 +238,8 @@ def checker(deps: Deps, cfg: Config, runner: Runner) -> Checker:
     return Checker(cfg, runner, deps.accounts, git(deps, cfg, runner))
 
 
-def launcher(deps: Deps, cfg: Config, environ: Mapping[str, str]) -> Launcher:
-    return Launcher(cfg, deps.accounts, environ, deps.execvp)
+def launcher(deps: Deps, cfg: Config, environ: Mapping[str, str], plan: ExecutionPlan | None = None) -> Launcher:
+    return Launcher(cfg, deps.accounts, environ, deps.execvp, plan)
 
 
 def rollback(deps: Deps, cfg: Config, runner: Runner, store: StateStore) -> Rollback:

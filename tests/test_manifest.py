@@ -1,0 +1,343 @@
+"""The manifest may only NAME things, and the host policy is what a name means.
+
+Two documents, one trust boundary: the manifest lives in the project (so
+anybody who can write the project can write it) and the host policy is
+root-owned outside every checkout (so it is the only authority). These tests
+pin the refusals on the untrusted side and the resolution on the trusted side,
+because the whole design rests on the manifest being unable to widen what the
+host granted.
+"""
+
+import json
+
+import pytest
+from click.testing import CliRunner
+
+from agent_isolation.bootstrap import Deps, build_config, project_plan
+from agent_isolation.cli import cli
+from agent_isolation.errors import AgentAccountError
+from agent_isolation.policy import MANIFEST_NAME, ExecutionPlan, read_manifest, resolve_project
+from support.builders import AGENT, DEV, SEAM, build_launcher
+
+POLICY = """\
+version: 1
+capabilities:
+  git:
+    executables:
+      - /usr/bin/git
+    settings:
+      GIT_CONFIG_NOSYSTEM: "1"
+  build:
+    executables:
+      - /opt/tools/gradle
+resources:
+  tree:
+    paths:
+      - path: "."
+        mode: read-write
+    git_common_dir: read-write
+  sdk:
+    paths:
+      - path: /opt/android-sdk
+        mode: read-only
+"""
+
+
+def write(path, text):
+    """A file with this text in it, and its path."""
+    path.write_text(text, encoding='utf-8')
+    return path
+
+
+def project(tmp_path, manifest=None, policy=POLICY):
+    """A project directory and a host policy file, where a test may write both."""
+    root = tmp_path / 'project'
+    root.mkdir()
+    if manifest is not None:
+        write(root / MANIFEST_NAME, manifest)
+    policy_path = write(tmp_path / 'policy.yaml', policy) if policy is not None else tmp_path / 'absent.yaml'
+    return root, policy_path
+
+
+class TestTheManifest:
+    """The untrusted document: names only, and every refusal says why."""
+
+    def test_a_manifest_that_carries_a_path_is_refused(self, tmp_path):
+        """A path in the manifest would be the project naming its own authority."""
+        root, policy_path = project(tmp_path, manifest='version: 1\npaths:\n  - /etc\n')
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'paths' in str(caught.value), str(caught.value)
+
+    def test_the_same_name_twice_is_refused(self, tmp_path):
+        """A name asked for twice is ambiguous, and an ambiguous request is a
+        refusal rather than a choice."""
+        root, policy_path = project(tmp_path, manifest='version: 1\ncapabilities: [git, git]\n')
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'twice' in str(caught.value), str(caught.value)
+
+    def test_a_name_the_host_policy_does_not_define_is_refused(self, tmp_path):
+        """And the refusal names what IS allowed, so the fix is one edit."""
+        root, policy_path = project(tmp_path, manifest='version: 1\ncapabilities: [docker]\n')
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'docker' in str(caught.value), str(caught.value)
+        assert 'git' in str(caught.value), str(caught.value)
+
+    def test_a_host_policy_with_a_duplicate_key_is_refused(self, tmp_path):
+        """PyYAML keeps the LAST of two identical keys and says nothing, so a
+        policy that declares `git` twice would have two meanings."""
+        doubled = """\
+version: 1
+capabilities:
+  git:
+    executables:
+      - /usr/bin/git
+  git:
+    executables:
+      - /usr/bin/curl
+"""
+        root, policy_path = project(tmp_path, manifest='version: 1\ncapabilities: [git]\n', policy=doubled)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'duplicate key' in str(caught.value), str(caught.value)
+
+    def test_a_path_that_walks_out_of_the_project_is_refused(self, tmp_path):
+        """`..` in a resource path would let the project reach a host directory."""
+        escaping = POLICY.replace('path: "."', 'path: "../elsewhere"')
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [tree]\n', policy=escaping)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'out of its own directory' in str(caught.value), str(caught.value)
+
+
+class TestTheValidators:
+    """The bounds that keep a name from becoming a path to somewhere else."""
+
+    def _refusal(self, tmp_path, policy):
+        root, policy_path = project(tmp_path, manifest='version: 1\n', policy=policy)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        return str(caught.value)
+
+    def test_an_executable_must_be_an_absolute_path(self, tmp_path):
+        """A relative executable would be resolved against whatever directory
+        the tool happened to run in."""
+        message = self._refusal(tmp_path, 'version: 1\ncapabilities:\n  git:\n    executables: [git]\n')
+        assert 'absolute path' in message, message
+
+    def test_a_device_must_be_under_dev(self, tmp_path):
+        message = self._refusal(
+            tmp_path, 'version: 1\ncapabilities:\n  gpu:\n    devices: [/etc/passwd]\n'
+        )
+        assert 'device node under /dev' in message, message
+
+    def test_a_setting_must_be_a_name(self, tmp_path):
+        message = self._refusal(
+            tmp_path, 'version: 1\ncapabilities:\n  git:\n    settings:\n      "not a name": "x"\n'
+        )
+        assert 'environment variable name' in message, message
+
+    def test_a_setting_value_may_not_carry_a_newline(self, tmp_path):
+        message = self._refusal(
+            tmp_path, 'version: 1\ncapabilities:\n  git:\n    settings:\n      GIT: "a\\nb"\n'
+        )
+        assert 'newline' in message, message
+
+    def test_two_spellings_of_one_setting_are_refused(self, tmp_path):
+        """`Path` and `PATH` would be two settings, and the last one would win."""
+        message = self._refusal(
+            tmp_path,
+            'version: 1\ncapabilities:\n  git:\n    settings:\n      path: "/a"\n      PATH: "/b"\n',
+        )
+        assert 'declared twice' in message, message
+
+    def test_a_read_only_git_common_dir_is_refused(self, tmp_path):
+        """The shared Git directory is either written or not granted; a
+        read-only half of it is not a mode it has."""
+        message = self._refusal(
+            tmp_path,
+            'version: 1\nresources:\n  tree:\n    paths:\n      - path: "."\n        mode: read-only\n'
+            '    git_common_dir: read-only\n',
+        )
+        assert 'write boundary' in message, message
+
+    def test_a_document_that_is_not_a_mapping_is_refused(self, tmp_path):
+        root, policy_path = project(tmp_path, manifest='version: 1\n', policy='- just\n- a list\n')
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'must be a mapping' in str(caught.value), str(caught.value)
+
+    def test_a_document_that_cannot_be_read_is_a_refusal(self, tmp_path):
+        with pytest.raises(AgentAccountError) as caught:
+            read_manifest(tmp_path / 'absent.yaml')
+        assert 'cannot read' in str(caught.value), str(caught.value)
+
+
+class TestThePlan:
+    """The trusted side: the host policy says what a name is worth."""
+
+    def test_an_unknown_resource_name_is_refused(self, tmp_path):
+        """The same rule as for a capability: the policy is the authority."""
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [nope]\n')
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'nope' in str(caught.value), str(caught.value)
+        assert 'tree' in str(caught.value), str(caught.value)
+
+    def test_a_device_is_recorded_in_the_plan(self, tmp_path):
+        """The ACL layer does not enforce devices — the host does — so the plan
+        documents them rather than pretending to grant them."""
+        policy = 'version: 1\ncapabilities:\n  gpu:\n    devices: [/dev/dri/card0]\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\ncapabilities: [gpu]\n', policy=policy)
+        plan = resolve_project(root, policy_path)
+        assert plan.devices == ('/dev/dri/card0',), plan
+
+    def test_a_read_only_path_becomes_a_read_grant(self, tmp_path):
+        """Read-only host paths are granted like an SDK: `rX`, never `rwX`."""
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [sdk]\n')
+        plan = resolve_project(root, policy_path)
+        assert [str(path) for path in plan.read_only_paths] == ['/opt/android-sdk'], plan
+        assert plan.read_write_paths == (), plan
+
+    def test_only_the_project_tree_may_be_written(self, tmp_path):
+        """A writable host path would be a grant this tool has no mechanism for."""
+        writable = POLICY.replace('path: /opt/android-sdk\n        mode: read-only', 'path: /opt/elsewhere\n        mode: read-write')
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [sdk]\n', policy=writable)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'only the project tree may be written' in str(caught.value), str(caught.value)
+
+    def test_a_writable_tree_nobody_authorized_is_refused(self, tmp_path):
+        """`apply` grants the roots it was given, so a project asking for a
+        writable tree outside them gets a refusal, not a silent absence."""
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [tree]\n')
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path, authorized_roots=[tmp_path / 'elsewhere'])
+        assert 'not an authorized root' in str(caught.value), str(caught.value)
+
+    def test_no_host_policy_allows_nothing(self, tmp_path):
+        """The policy is the authority, and its absence is not permission."""
+        root, policy_path = project(tmp_path, manifest='version: 1\ncapabilities: [git]\n', policy=None)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'does not define' in str(caught.value), str(caught.value)
+
+    def test_the_git_common_dir_boundary_must_cover_the_project_tree(self, tmp_path):
+        """The shared Git directory belongs to the tree it serves."""
+        stray = """\
+version: 1
+resources:
+  other:
+    paths:
+      - path: /opt/elsewhere
+        mode: read-only
+    git_common_dir: read-write
+"""
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [other]\n', policy=stray)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'does not cover the project tree' in str(caught.value), str(caught.value)
+
+    def test_the_same_documents_produce_the_same_plan(self, tmp_path):
+        """Two runs over one pair of documents must agree byte for byte, or
+        `apply` and `run` can grant different things."""
+        root, policy_path = project(tmp_path, manifest='version: 1\ncapabilities: [build, git]\nresources: [sdk]\n')
+        first = resolve_project(root, policy_path)
+        second = resolve_project(root, policy_path)
+        assert first.as_json() == second.as_json()
+        assert list(first.executables) == sorted(first.executables), first.executables
+
+    def test_a_project_without_a_manifest_resolves_to_nothing(self, tmp_path):
+        """A tool that was not given a manifest behaves exactly as it did
+        before manifests existed."""
+        root, policy_path = project(tmp_path)
+        assert resolve_project(root, policy_path) == ExecutionPlan()
+
+    def test_the_read_grant_reaches_the_configuration(self, tmp_path, tree):
+        """The plan's read-only half has to become an ACL grant, or the plan
+        would only be a document."""
+        ctx = tree.context()
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [sdk]\n')
+        plan = resolve_project(root, policy_path)
+        cfg, _ = build_config(
+            Deps(accounts=ctx.accounts),
+            dev=DEV,
+            agent_user=AGENT,
+            agent_group=SEAM,
+            sdk_dir_rel=None,
+            toolchain_rels=(),
+            roots=(),
+            needs_ansible=False,
+            project=root,
+            plan=plan,
+        )
+        assert '/opt/android-sdk' in [str(path) for path in cfg.read_dirs], cfg.read_dirs
+
+
+class TestTheLauncher:
+    """The plan's command half: what the agent may run, and with what."""
+
+    def test_the_approved_executables_replace_the_system_path(self, tree, tmp_path):
+        """PATH is the only thing that can say what may be run, so with a plan
+        the system directories are gone."""
+        ctx = tree.context()
+        plan = ExecutionPlan(executables=('/opt/tools/gradle',))
+        argv = build_launcher(ctx, plan=plan).command(('gradle',))
+        path = next(part for part in argv if part.startswith('PATH='))
+        assert '/opt/tools' in path, path
+        assert '/usr/bin' not in path, path
+
+    def test_the_policy_settings_come_last(self, tree):
+        """The root-owned policy fixes the environment, so its settings win over
+        what the tool would have chosen on its own."""
+        ctx = tree.context()
+        plan = ExecutionPlan(executables=('/usr/bin/git',), settings=(('GIT_CONFIG_NOSYSTEM', '1'),))
+        argv = build_launcher(ctx, plan=plan).command(('git',))
+        assert 'GIT_CONFIG_NOSYSTEM=1' in argv, argv
+        path_at = next(index for index, part in enumerate(argv) if part.startswith('PATH='))
+        assert argv.index('GIT_CONFIG_NOSYSTEM=1') > path_at, argv
+
+    def test_a_plan_without_executables_leaves_the_path_alone(self, tree):
+        """A manifest that names no capability does not narrow anything: the
+        tool behaves as it did before manifests existed."""
+        ctx = tree.context()
+        argv = build_launcher(ctx, plan=ExecutionPlan()).command(('true',))
+        path = next(part for part in argv if part.startswith('PATH='))
+        assert '/usr/bin' in path, path
+
+
+class TestTheCommandLine:
+    """The verbs: `plan` prints what the pair resolves to, and a refusal is a
+    refusal (exit 2), not a traceback."""
+
+    def test_the_plan_verb_prints_the_resolved_plan(self, tmp_path):
+        root, policy_path = project(tmp_path, manifest='version: 1\ncapabilities: [git]\nresources: [sdk]\n')
+        result = CliRunner().invoke(
+            cli,
+            ['plan', '--project', str(root)],
+            obj=Deps(host_policy_path=policy_path),
+        )
+        assert result.exit_code == 0, result.output
+        printed = json.loads(result.output)
+        assert printed['executables'] == ['/usr/bin/git'], printed
+        assert printed['read_only_paths'] == ['/opt/android-sdk'], printed
+
+    def test_a_refusal_is_exit_code_two(self, tmp_path):
+        root, policy_path = project(tmp_path, manifest='version: 1\ncapabilities: [docker]\n')
+        result = CliRunner().invoke(
+            cli,
+            ['plan', '--project', str(root)],
+            obj=Deps(host_policy_path=policy_path),
+        )
+        assert result.exit_code == 2, result.output
+        assert 'docker' in result.output, result.output
+
+    def test_the_plan_is_resolved_from_the_documents_not_the_caller(self, tmp_path):
+        """The privileged half re-resolves the plan for itself, so the grants it
+        writes come from the documents."""
+        root, policy_path = project(tmp_path, manifest='version: 1\ncapabilities: [git]\n')
+        deps = Deps(host_policy_path=policy_path)
+        plan = project_plan(deps, root)
+        assert plan.executables == ('/usr/bin/git',), plan

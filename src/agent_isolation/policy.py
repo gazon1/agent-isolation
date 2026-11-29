@@ -1,0 +1,450 @@
+"""Project manifests, the root-owned host policy, and the plan they resolve to.
+
+Two documents, and they are not equal:
+
+- the **project manifest** (`.agent-isolation.yaml`) lives IN the project, so
+  anybody who can write the project can write it. It is untrusted input.
+- the **host policy** (`/etc/agent-isolation/policy.yaml`) is root-owned, outside
+  every checkout, and is the ONLY thing that says what a name means. It is the
+  trust anchor.
+
+So a manifest may only NAME things. It cannot carry a path, a mode, a user, a
+group, a device, a systemd property, a Bubblewrap argument or a limit: the
+schema forbids every key it does not define, and a name it does not define is a
+refusal, not a default. A project checked into a repository is still untrusted
+input — being in git is not a grant.
+
+The resolver turns the pair into an `ExecutionPlan`: a frozen, sorted,
+deterministic description of what the agent may run and read. `apply` turns its
+filesystem half into ACL grants and `run` turns its command half into the
+environment the agent starts with, so the two cannot disagree about what was
+allowed.
+
+Nothing here touches the host: it is a pure function of the two documents and
+the project directory, which is what makes it testable without root.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path, PurePosixPath
+from typing import Annotated, Literal
+
+import yaml
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from .config import DEFAULT_HOST_POLICY_PATH
+from .errors import AgentAccountError, describe_validation_error
+
+#: The manifest's name inside a project. It is the project's own file, so it is
+#: read as untrusted input even when it is committed.
+MANIFEST_NAME = ".agent-isolation.yaml"
+
+#: Re-exported so a caller has one place to import the trust anchor from.
+__all__ = [
+    "DEFAULT_HOST_POLICY_PATH",
+    "MANIFEST_NAME",
+    "AccessMode",
+    "ExecutionPlan",
+    "HostCapability",
+    "HostPolicy",
+    "HostResource",
+    "HostResourcePath",
+    "ProjectManifest",
+    "read_host_policy",
+    "read_manifest",
+    "resolve",
+    "resolve_project",
+]
+
+#: A name in either document. Lower case, so a name cannot be spelled two ways
+#: that differ only in case.
+PolicyName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")]
+
+
+class AccessMode(StrEnum):
+    """How much of a filesystem resource the agent gets.
+
+    Two modes, and no third: `read-only` and `read-write`. The point of naming
+    them is that the meaning is documented rather than implied by a flag.
+    """
+
+    READ_ONLY = "read-only"
+    READ_WRITE = "read-write"
+
+
+def _path_text(value: str) -> str:
+    """A path that can be recorded and compared exactly."""
+    if not value or value.strip() != value:
+        raise ValueError(f"not a usable path: {value!r}")
+    if any(char in value for char in ("\n", "\r", "\x00")):
+        raise ValueError(f"a path cannot carry a control character: {value!r}")
+    if ".." in PurePosixPath(value).parts:
+        raise ValueError(f"must not walk out of its own directory: {value!r}")
+    return value
+
+
+def _absolute(value: str) -> str:
+    _path_text(value)
+    if not value.startswith("/"):
+        raise ValueError(f"must be an absolute path: {value!r}")
+    return value
+
+
+def _device(value: str) -> str:
+    _absolute(value)
+    if not value.startswith("/dev/"):
+        raise ValueError(f"must be a device node under /dev: {value!r}")
+    return value
+
+
+def _setting_name(value: str) -> str:
+    if not value or value.strip() != value or any(c in value for c in ("\n", "\r", "\x00", "=")):
+        raise ValueError(f"not a usable environment variable name: {value!r}")
+    if not value.replace("_", "").isalnum() or not value[0].isalpha():
+        raise ValueError(f"not a usable environment variable name: {value!r}")
+    return value.upper()
+
+
+def _setting_value(value: str) -> str:
+    if "\n" in value or "\r" in value or "\x00" in value:
+        raise ValueError("an environment value cannot carry a newline or a NUL")
+    if len(value) > 512:
+        raise ValueError("an environment value is bounded to 512 characters")
+    return value
+
+
+class HostCapability(BaseModel):
+    """What one named capability means on this host.
+
+    The commands are PATHS, not command lines: there is no shell, so there is
+    nothing to quote and nothing to inject. The settings are bounded values the
+    host fixes for the agent — a name and a literal, never an expansion.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    executables: tuple[str, ...] = ()
+    devices: tuple[str, ...] = ()
+    settings: dict[str, str] = {}
+
+    @field_validator("settings", mode="before")
+    @classmethod
+    def _the_setting_names_are_normalized(cls, value: object) -> object:
+        """One spelling per name, so `Path` and `PATH` cannot be two settings."""
+        if not isinstance(value, dict):
+            return value
+        normalized: dict[str, object] = {}
+        for name, item in value.items():
+            key = _setting_name(name)
+            if key in normalized:
+                raise ValueError(f"the setting {key} is declared twice")
+            normalized[key] = item
+        return normalized
+
+    @model_validator(mode="after")
+    def _the_paths_are_paths(self) -> HostCapability:
+        for executable in self.executables:
+            _absolute(executable)
+        for device in self.devices:
+            _device(device)
+        for name, value in self.settings.items():
+            _setting_name(name)
+            _setting_value(value)
+        return self
+
+
+class HostResourcePath(BaseModel):
+    """One path of a resource profile, and the access it carries."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    path: str
+    mode: AccessMode
+
+    @model_validator(mode="after")
+    def _the_path_is_usable(self) -> HostResourcePath:
+        _path_text(self.path)
+        if self.path.startswith("/"):
+            _absolute(self.path)
+        return self
+
+
+class HostResource(BaseModel):
+    """What one named resource profile means on this host.
+
+    `git_common_dir` is the SPECIAL CASE, and it is spelled out rather than
+    pretended away: the shared Git directory is not an ordinary writable
+    directory. `apply` grants exactly `objects`, `refs`, `logs` and `worktrees`
+    inside it, leaves `.git` itself read-only, and denies `config` and `hooks`,
+    because write on a directory is what lets a fresh `config.lock` be renamed
+    over `config`. A profile that covers the project tree declares that
+    boundary; a profile that does not touch the tree may not claim it.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    paths: tuple[HostResourcePath, ...] = ()
+    git_common_dir: AccessMode | None = None
+
+    @model_validator(mode="after")
+    def _the_boundary_is_a_write_boundary(self) -> HostResource:
+        if self.git_common_dir is not None and self.git_common_dir is not AccessMode.READ_WRITE:
+            raise ValueError(
+                "the Git common-dir boundary is a write boundary; read-only is not a mode it has"
+            )
+        return self
+
+
+class HostPolicy(BaseModel):
+    """The root-owned document. The sole authority for what a name means."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    version: Literal[1]
+    capabilities: dict[PolicyName, HostCapability] = {}
+    resources: dict[PolicyName, HostResource] = {}
+
+
+class ProjectManifest(BaseModel):
+    """The project's own document: names, and nothing else.
+
+    `extra="forbid"` is the security property, not a style choice. A manifest
+    that carried `paths`, `user`, `devices`, `bwrap_args` or `limits` would be
+    asking for authority the host policy never granted, and a schema that
+    quietly ignored those keys would let a project believe it had them.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    version: Literal[1]
+    capabilities: tuple[PolicyName, ...] = ()
+    resources: tuple[PolicyName, ...] = ()
+
+    @model_validator(mode="after")
+    def _no_name_is_declared_twice(self) -> ProjectManifest:
+        for field in ("capabilities", "resources"):
+            names = getattr(self, field)
+            if len(set(names)) != len(names):
+                repeated = sorted({name for name in names if names.count(name) > 1})
+                raise ValueError(f"the same name is requested twice in {field}: {', '.join(repeated)}")
+        return self
+
+
+@dataclass(frozen=True)
+class ExecutionPlan:
+    """What the pair resolves to: a frozen, sorted, explicit description.
+
+    Sorted, so two runs over the same documents produce the same plan, and a
+    plan that reaches `apply` and `run` is the same plan they both saw.
+    """
+
+    capabilities: tuple[str, ...] = ()
+    resources: tuple[str, ...] = ()
+    executables: tuple[str, ...] = ()
+    devices: tuple[str, ...] = ()
+    settings: tuple[tuple[str, str], ...] = ()
+    read_only_paths: tuple[Path, ...] = ()
+    read_write_paths: tuple[Path, ...] = ()
+    git_common_dir: AccessMode | None = None
+
+    def as_dict(self) -> dict[str, object]:
+        """The plan as plain data, for `agent-account plan` and for a test."""
+        return {
+            "capabilities": list(self.capabilities),
+            "resources": list(self.resources),
+            "executables": list(self.executables),
+            "devices": list(self.devices),
+            "settings": dict(self.settings),
+            "read_only_paths": [str(path) for path in self.read_only_paths],
+            "read_write_paths": [str(path) for path in self.read_write_paths],
+            "git_common_dir": self.git_common_dir.value if self.git_common_dir else None,
+        }
+
+    def as_json(self) -> str:
+        """The plan as JSON, with sorted keys so two runs print the same bytes."""
+        return json.dumps(self.as_dict(), indent=2, sort_keys=True)
+
+
+class _StrictLoader(yaml.SafeLoader):
+    """`safe_load`, and a duplicate key is a refusal instead of a choice.
+
+    PyYAML keeps the LAST value of a duplicated mapping key and says nothing.
+    A policy that declares `git` twice — once narrow, once wide — would then be
+    read as the wide one, and the document that is the trust anchor would have
+    two meanings.
+    """
+
+    def construct_mapping(self, node, deep: bool = False) -> dict:  # type: ignore[override]
+        seen: list[object] = []
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            seen.append(key)
+        return super().construct_mapping(node, deep)
+
+
+def _load(path: Path) -> object:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise AgentAccountError(f"cannot read {path}: {error}") from None
+    try:
+        # `_StrictLoader` IS a SafeLoader; the only thing added to it is the
+        # duplicate-key refusal below.
+        return yaml.load(text, Loader=_StrictLoader)
+    except yaml.YAMLError as error:
+        raise AgentAccountError(f"{path} is not valid YAML: {error}") from None
+
+
+def _validate(model: type[BaseModel], data: object, path: Path):
+    if not isinstance(data, dict):
+        raise AgentAccountError(f"{path} must be a mapping")
+    try:
+        return model.model_validate(data)
+    except ValidationError as error:
+        raise AgentAccountError(f"{path}: {describe_validation_error(error)}") from error
+
+
+def read_manifest(path: Path) -> ProjectManifest:
+    """The project's manifest. Untrusted input, and read as such."""
+    return _validate(ProjectManifest, _load(path), path)
+
+
+def read_host_policy(path: Path) -> HostPolicy:
+    """The root-owned policy. The only authority for what a name means."""
+    return _validate(HostPolicy, _load(path), path)
+
+
+def _resolve_path(raw: str, project_root: Path) -> Path:
+    """A path of a resource profile, resolved against the project.
+
+    A relative path is relative to the PROJECT, never to the current directory
+    and never to `$HOME`: the same manifest must mean the same thing whatever
+    directory the tool runs in. `_path_text` has already refused `..`, so the
+    result cannot leave the project.
+    """
+    if raw.startswith("/"):
+        return Path(raw)
+    return (project_root / raw).resolve()
+
+
+def _allowed(names: Iterable[str]) -> str:
+    known = sorted(names)
+    return f" (the host policy allows: {', '.join(known)})" if known else " (the host policy allows nothing)"
+
+
+def resolve(
+    manifest: ProjectManifest,
+    policy: HostPolicy,
+    project_root: Path,
+    authorized_roots: Sequence[Path] | None = None,
+) -> ExecutionPlan:
+    """The plan. Deterministic, and every refusal names what was allowed.
+
+    `authorized_roots` is the set of worktree roots the caller has authorized.
+    `None` means "not checked here" — the launcher does not grant anything, so
+    it has no business asking; `apply` and `check` pass the roots they were
+    given, and a project that asks for a writable tree it was not authorized
+    gets a refusal instead of a grant that silently is not there.
+    """
+    executables: list[str] = []
+    devices: list[str] = []
+    settings: dict[str, str] = {}
+    for name in manifest.capabilities:
+        capability = policy.capabilities.get(name)
+        if capability is None:
+            raise AgentAccountError(
+                f"the manifest asks for the capability '{name}', which the host policy does not define"
+                + _allowed(policy.capabilities)
+            )
+        executables.extend(capability.executables)
+        devices.extend(capability.devices)
+        settings.update(capability.settings)
+
+    read_only: list[Path] = []
+    read_write: list[Path] = []
+    git_common_dir: AccessMode | None = None
+    for name in manifest.resources:
+        resource = policy.resources.get(name)
+        if resource is None:
+            raise AgentAccountError(
+                f"the manifest asks for the resource '{name}', which the host policy does not define"
+                + _allowed(policy.resources)
+            )
+        paths = [_resolve_path(entry.path, project_root) for entry in resource.paths]
+        if resource.git_common_dir is not None and project_root not in paths:
+            raise AgentAccountError(
+                f"the resource '{name}' declares the Git common-dir boundary but does not cover the project tree; "
+                "that boundary belongs to the tree itself"
+            )
+        for entry, resolved in zip(resource.paths, paths, strict=True):
+            if entry.mode is AccessMode.READ_ONLY:
+                read_only.append(resolved)
+                continue
+            # A WRITE grant is the dangerous direction, so it is narrow: the
+            # project tree and nothing else. A policy that named a writable host
+            # path would be asking for a grant this tool has no mechanism for,
+            # and saying so is better than granting half of it.
+            if resolved != project_root:
+                raise AgentAccountError(
+                    f"the resource '{name}' asks for write access to {resolved}; "
+                    "only the project tree may be written"
+                )
+            read_write.append(resolved)
+        if resource.git_common_dir is not None:
+            git_common_dir = resource.git_common_dir
+
+    if read_write and authorized_roots is not None and project_root not in set(authorized_roots):
+        raise AgentAccountError(
+            f"the project tree {project_root} is not an authorized root; pass it to apply as a root"
+        )
+
+    return ExecutionPlan(
+        capabilities=tuple(sorted(set(manifest.capabilities))),
+        resources=tuple(sorted(set(manifest.resources))),
+        executables=tuple(sorted(set(executables))),
+        devices=tuple(sorted(set(devices))),
+        settings=tuple(sorted(settings.items())),
+        read_only_paths=tuple(sorted(set(read_only))),
+        read_write_paths=tuple(sorted(set(read_write))),
+        git_common_dir=git_common_dir,
+    )
+
+
+def resolve_project(
+    project_root: Path,
+    host_policy_path: Path = DEFAULT_HOST_POLICY_PATH,
+    authorized_roots: Sequence[Path] | None = None,
+) -> ExecutionPlan:
+    """The plan for a project directory, read from the two documents.
+
+    A project with no manifest resolves to an empty plan: the tool then behaves
+    exactly as it did before manifests existed. A host with no policy file
+    allows nothing, so a manifest that asks for anything is refused — the
+    policy is the authority, and its absence is not permission.
+    """
+    manifest_path = project_root / MANIFEST_NAME
+    manifest = read_manifest(manifest_path) if manifest_path.is_file() else ProjectManifest(version=1)
+    policy = (
+        read_host_policy(host_policy_path)
+        if host_policy_path.is_file()
+        else HostPolicy(version=1)
+    )
+    return resolve(manifest, policy, project_root, authorized_roots)

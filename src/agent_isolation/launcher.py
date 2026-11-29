@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 
 from .accounts import SystemAccounts, agent_home
 from .config import SUDO_COMMAND, Config
 from .errors import SELF_NAME, AgentAccountError
+from .policy import ExecutionPlan
 
 
 def bin_dirs(cfg: Config) -> str:
@@ -41,7 +43,8 @@ def bin_dirs(cfg: Config) -> str:
 
 class Launcher:
     """`run`. The configuration, the identities it launches as, the caller's
-    environment (for TERM and Android only), and the exec seam a test replaces."""
+    environment (for TERM and Android only), the exec seam a test replaces, and
+    the resolved plan the environment is built from."""
 
     def __init__(
         self,
@@ -49,11 +52,29 @@ class Launcher:
         accounts: SystemAccounts,
         environ: Mapping[str, str],
         execvp: Callable[[str, list[str]], object] = os.execvp,
+        plan: ExecutionPlan | None = None,
     ):
         self.cfg = cfg
         self.accounts = accounts
         self.environ = environ
         self.execvp = execvp
+        self.plan = plan
+
+    def _path(self) -> str:
+        """The agent's PATH.
+
+        With a plan, the system directories are GONE and the directories the
+        host policy approved take their place: a capability is a directory
+        here, because PATH is the only thing that can say it. The operator's
+        own toolchain stays in front of it — that is the operator's grant, made
+        on the command line, not the project's.
+        """
+        parts = [directory for directory in bin_dirs(self.cfg).split(":") if directory]
+        if self.plan and self.plan.executables:
+            parts += sorted({str(Path(executable).parent) for executable in self.plan.executables})
+        else:
+            parts += ["/usr/local/bin", "/usr/bin", "/bin"]
+        return ":".join(parts)
 
     def command(self, argv: Sequence[str]) -> list[str]:
         if not argv:
@@ -76,7 +97,7 @@ class Launcher:
             # nothing: measured on this host, `heavy` answered "heavy is not a valid
             # shim" for the agent while the real
             # `mise/installs/github-mokevnin-heavy/latest/heavy` ran fine.
-            f"PATH={':'.join(p for p in (bin_dirs(cfg), '/usr/local/bin', '/usr/bin', '/bin') if p)}",
+            f"PATH={self._path()}",
             # `heavy` is a machine-wide counting semaphore, and its slot files live
             # in `/tmp/heavy` — owned by the developer. The agent cannot open them,
             # so `heavy -- <cmd>` answered "Permission denied (os error 13)" while
@@ -94,6 +115,10 @@ class Launcher:
         sdk = self.environ.get("ANDROID_HOME") or cfg.sdk_dir
         if sdk:
             env.append(f"ANDROID_HOME={sdk}")
+        # The host policy's bounded settings come LAST, so what the root-owned
+        # policy fixes wins over what this tool would have chosen on its own.
+        if self.plan:
+            env += [f"{name}={value}" for name, value in self.plan.settings]
         return ["sudo", "--non-interactive", f"--user={cfg.agent_user}", "--", SUDO_COMMAND, "-i", *env, *argv]
 
     def run(self, argv: Sequence[str]) -> None:

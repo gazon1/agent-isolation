@@ -71,6 +71,161 @@ treated as privileged, because they grant log or sudo *reading* rather than an
 unmediated path to root. A group whose installer makes it root-equivalent on your
 distribution and is not listed here is a gap to report, not something `check` will guess.
 
+## Project manifests and the host policy
+
+A project may **ask** for what it needs. It may not **grant** it to itself.
+
+Two documents, and they are not equal:
+
+| Document | Path | Written by | May say |
+|---|---|---|---|
+| project manifest | `<project>/.agent-isolation.yaml` | the project — **untrusted input**, even when it is committed | **names only** |
+| host policy | `/etc/agent-isolation/policy.yaml` | root, outside every checkout | what a name is worth |
+
+The manifest is untrusted because it lives *in* the project: anybody who can write the
+project can write it, and being in git is not a grant. The host policy is the trust
+anchor — root-owned, outside every checkout, and the only thing that says what a name
+means. Its path is **fixed**, not an option: a caller that could name its own policy
+would own the authority. A host with no policy file allows nothing, so its absence is
+not permission.
+
+### The manifest
+
+```yaml
+# <project>/.agent-isolation.yaml
+version: 1
+capabilities:
+  - git
+resources:
+  - tree
+```
+
+That is the whole schema. A manifest may not carry a path, a mode, a user, a group, a
+device, a limit or a Bubblewrap argument: unknown keys are **refused**, not ignored, so
+a project cannot believe it asked for something it did not get. A name the host policy
+does not define is a refusal too, and the refusal names what *is* allowed. The same
+name twice is a refusal as well — an ambiguous request has no honest reading.
+
+### The host policy
+
+```yaml
+# /etc/agent-isolation/policy.yaml
+version: 1
+capabilities:
+  git:
+    executables:
+      - /usr/bin/git
+    devices: []                       # device nodes the agent may open
+    settings:
+      GIT_CONFIG_NOSYSTEM: "1"
+resources:
+  tree:
+    paths:
+      - path: "."                     # relative to the project; ".." is refused
+        mode: read-write
+    git_common_dir: read-write
+  sdk:
+    paths:
+      - path: /opt/android-sdk
+        mode: read-only
+```
+
+| Field | Meaning |
+|---|---|
+| `capabilities.<name>.executables` | absolute paths of commands the agent may run |
+| `capabilities.<name>.devices` | absolute device nodes under `/dev` the agent may open |
+| `capabilities.<name>.settings` | environment variables the host fixes for the agent (a name and a literal, never an expansion) |
+| `resources.<name>.paths[].path` | an absolute path, or one relative to the project (`..` is refused) |
+| `resources.<name>.paths[].mode` | `read-only` or `read-write` |
+| `resources.<name>.git_common_dir` | `read-write` — the shared Git directory, for a profile that covers the project tree |
+
+The mode lives in the host policy because the host policy is the authority: the manifest
+may neither widen a grant nor narrow one. Two modes, and no third.
+
+### What the resolved plan does
+
+`agent-account plan --project DIR` prints the plan the two documents resolve to, and
+that plan is what both halves of the tool use:
+
+| Plan half | What it changes |
+|---|---|
+| read-only paths | granted like an SDK: `rX` on the tree, probed by the kernel in `check` |
+| the project tree | the only path that may be written; granted by the existing worktree mechanism, and only when the tree is one of the roots `apply` was given |
+| executables | the agent's `PATH` becomes the directories of the approved executables (plus the operator's own toolchain directories), and the system directories are gone |
+| settings | appended **last** to the environment, so the root-owned policy wins over what the tool would have chosen on its own |
+| devices | recorded in the plan; the ACL layer does not enforce them — device access is host-enforced, and the plan documents it rather than pretending to grant it |
+
+A project with no manifest resolves to an empty plan, and the tool then behaves exactly
+as it did before manifests existed. A plan that approves no executable leaves the system
+`PATH` alone for the same reason.
+
+The privileged half **re-resolves** the plan for itself, from the manifest and the
+root-owned policy, instead of taking it from the caller: the plan says which grants
+root writes, so it must come from the documents and not from the unprivileged process
+that asked for them. `apply` and `check` additionally require the project tree to be
+among the roots they were given — a project asking for a writable tree nobody
+authorized is a refusal, not a silent absence.
+
+Every refusal is exit code `2`, and every one of them says why:
+
+| Refusal | Why it exists |
+|---|---|
+| a manifest key that is not in the schema | the project asked for authority the host never granted |
+| a name the host policy does not define | the policy is the authority; its absence is not permission |
+| the same name twice | an ambiguous request has no honest reading |
+| a duplicate key in the host policy | PyYAML keeps the **last** of two identical keys and says nothing, so the trust anchor would have two meanings |
+| a path that walks out of the project (`..`) | the project would reach a host directory |
+| write access to anything but the project tree | a writable host path is a grant this tool has no mechanism for |
+| `git_common_dir` on a profile that does not cover the project tree | the shared Git directory belongs to the tree it serves |
+
+## Coding-agent launchers
+
+One launcher is integrated: `agent-account run`. Every other way of starting a coding
+agent is either routed through it or **explicitly** deferred, and the list is here so
+that "deferred" is a decision rather than an omission.
+
+| Launcher | Where it lives | Status |
+|---|---|---|
+| `agent-account run --project DIR -- CMD` | this repository | **integrated** — the supported way to start a command as the agent |
+| desktop application's PTY daemon | the desktop application's repository | **integrated by contract**: it must exec `agent-account run --project <dir> -- <cmd>` and start no agent process itself |
+| `gazon1/pi-afk-runner` | `gazon1/pi-afk-runner` | **integrated by contract**: same — exec the trusted launcher, start nothing itself |
+| ACP clients | — | **deferred, explicitly**: ACP has its own lifecycle and security requirements, which are not agreed here. Do not add ACP integration until they are |
+
+The desktop daemon and `pi-afk-runner` live in other repositories, so this repository
+delivers the contract they must satisfy, not the change itself: the one-line switch
+from "spawn the agent myself" to "exec `agent-account run`" belongs to those
+repositories.
+
+### The identity of descendants, not just of the launcher
+
+`run` hands the command over in **one exec**:
+
+```console
+$ agent-account run --project ~/work/wt1 -- sh -c 'id -u; ps -o user= -p $$'
+```
+
+There is no shell in the middle and no second process to lose the identity: `sudo`
+becomes `/usr/bin/env -i …`, which becomes the command. So the real and effective uid of
+the launched process — **and of every descendant it starts** — is the agent's uid, with
+the agent's supplementary groups, and the environment is the one the launcher built and
+not the developer's. `env -i` is what makes that last part true: a secret in the
+developer's shell cannot reach a descendant that the agent started.
+
+A descendant cannot climb out of that either: the agent holds no sudo rule at all, so
+`run` refuses to start when the agent's sudo rights cannot be **inspected**
+(`sudo -u agent … sudo -n -l`), and `check` reports the same boundary.
+
+### Lifecycle: restart, failure, termination, cleanup
+
+| Moment | What happens |
+|---|---|
+| start | one `exec`, no daemonizing and no background helper: the tool's process *becomes* the transition |
+| failure before the hand-over | `exec` failed (`sudo` missing, not executable, denied) — a refusal with exit code `2`, and **nothing** is left running |
+| failure after the hand-over | `sudo` is running, so its own message and exit code are the honest answer; the tool does not translate them |
+| termination | `SIGINT`/`SIGTERM` reach the foreground process group, so the agent's own processes die with it; `sudo` exits when the command exits |
+| cleanup | nothing to clean up: no state file, no lock, no daemon. `run` holds no lock and writes nothing |
+| restart | the **caller** owns the restart. The tool never respawns anything: a supervisor that wants a restart policy runs `agent-account run` again |
+
 ## Install
 
 Prerequisites: a Linux host with ACL support, `sudo`, and [`uv`](https://docs.astral.sh/uv/).
@@ -192,6 +347,7 @@ The CLI is the contract. Everything on this list is stable; anything else is int
 ```
 agent-account [OPTIONS] apply    [ROOTS...]
 agent-account [OPTIONS] check    [ROOTS...]
+agent-account [OPTIONS] plan --project DIR
 agent-account [OPTIONS] run -- COMMAND [ARGS...]
 agent-account [OPTIONS] rollback [ROOTS...]
 ```
@@ -203,6 +359,7 @@ agent-account [OPTIONS] rollback [ROOTS...]
 | `--agent-group NAME` | the collaboration group | `agent-dev` |
 | `--sdk-dir REL` | a read-only SDK, relative to `$HOME` | none (skipped) |
 | `--toolchain REL` | a read-only toolchain directory, repeatable | none (skipped) |
+| `--project DIR` | the project whose manifest is read and resolved against the root-owned host policy | none (no manifest, nothing changes) |
 | `--dry-run` | print the plan, change nothing | off |
 | `--allow-in-home` | accept a root inside `$HOME` | off |
 

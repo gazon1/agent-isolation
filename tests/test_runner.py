@@ -1,7 +1,9 @@
 """Handing the command over to the agent."""
 
 import errno
+import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 
@@ -618,3 +620,40 @@ class TestRunBoundary:
              Result(0, '2001\n', '')),
         )
         ctx.require_boundary()  # must not raise
+
+
+class TestTheIdentityOfDescendants:
+    """The acceptance criterion for the launcher work is the identity of the
+    DESCENDANTS, not only of the launcher.
+
+    It holds because of two things together: the hand-over is ONE exec (no
+    shell in the middle, nothing that could change the uid on the way), and the
+    environment is built explicitly (`env -i`), so a descendant starts from what
+    the launcher gave it and not from the developer's shell. The first is a
+    shape this suite can check exactly; the second is a property of `env -i`
+    that is checked here on this host, with the real binary.
+    """
+
+    def test_the_hand_over_is_one_exec_with_no_shell_in_the_middle(self, tree):
+        ctx = tree.context()
+        argv = build_launcher(ctx).command(('gradle', 'build'))
+        assert argv[:5] == ['sudo', '--non-interactive', f'--user={AGENT}', '--', '/usr/bin/env'], argv
+        assert argv[5] == '-i', argv
+        assert '/bin/sh' not in argv and '/bin/bash' not in argv, argv
+        assert argv[-2:] == ['gradle', 'build'], argv
+
+    def test_a_descendant_keeps_the_identity_and_loses_the_environment(self):
+        """What the descendants of the launched process inherit: the uid and the
+        supplementary groups of the process that started them, and nothing of
+        the environment around it."""
+        result = subprocess.run(
+            ['/usr/bin/env', '-i', 'sh', '-c', 'id -u; id -G; echo "${AGENT_TEST_SECRET:-}"'],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, AGENT_TEST_SECRET='do-not-leak'),
+            check=True,
+        )
+        uid, groups, secret = result.stdout.splitlines()
+        assert uid == str(os.getuid()), result.stdout
+        assert set(groups.split()) == {str(group) for group in os.getgroups()}, result.stdout
+        assert secret == '', result.stdout
