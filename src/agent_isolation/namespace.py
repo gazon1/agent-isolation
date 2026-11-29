@@ -162,6 +162,26 @@ def launch_tree(cfg: Config, candidate: Path | None) -> Path | None:
     return tree
 
 
+def worktree_root(candidate: Path | None) -> Path | None:
+    """The Git worktree a directory belongs to, or None.
+
+    A directory INSIDE a worktree is not the worktree: git writes into the
+    worktree's ROOT, and that root is what the ACL layer was applied to. The
+    launch used to look for `.git` in the directory itself, so a launch from a
+    subdirectory found no tree at all — and the developer's home, hidden
+    behind the namespace's tmpfs, then hid the worktree the agent was sent
+    to work in. Measured: from `wt1/src`, the launch mounted nothing writable
+    and the agent could not even see `wt1`.
+    """
+    if candidate is None:
+        return None
+    directory = Path(os.path.realpath(candidate))
+    for parent in (directory, *directory.parents):
+        if (parent / ".git").exists():
+            return parent
+    return None
+
+
 def asked_trees(cfg: Config, plan: ExecutionPlan | None, cwd: Path | None) -> list[Path]:
     """Every tree this launch ASKS to write.
 
@@ -179,7 +199,9 @@ def asked_trees(cfg: Config, plan: ExecutionPlan | None, cwd: Path | None) -> li
     never a fallback for a launch that names one: `run --project tree` from
     another worktree must not hand the agent a write in the worktree it is
     sitting in. Without a project there is no resolved policy at all, and the
-    tree the developer launched from is the tree the ACL layer was applied to.
+    tree the developer launched from is the tree the ACL layer was applied to —
+    the WORKTREE it is in, because a subdirectory of a worktree is not a root
+    the ACL layer ever granted.
     """
     asked = read_write_paths(plan)
     if asked:
@@ -187,7 +209,10 @@ def asked_trees(cfg: Config, plan: ExecutionPlan | None, cwd: Path | None) -> li
     if plan is not None:
         candidate = Path(cfg.project) if cfg.project is not None else None
     else:
-        candidate = cwd
+        # Without a plan the launch's own tree is the tree, and a directory
+        # inside a worktree belongs to that worktree. A directory that is in
+        # no worktree is reported as it is: the ACL layer's rules refuse it.
+        candidate = worktree_root(cwd) or cwd
     return [candidate] if candidate is not None else []
 
 

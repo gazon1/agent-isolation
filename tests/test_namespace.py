@@ -214,6 +214,26 @@ class TestTheWritableTrees:
 
         assert ('--bind', str(tree.wt), str(tree.wt)) in asked, asked
 
+    def test_a_launch_from_a_subdirectory_writes_the_worktree_it_is_in(self, tree, monkeypatch):
+        """A directory inside a worktree belongs to that worktree.
+
+        Git writes into the worktree's ROOT and the ACL layer was applied to
+        that root, so a launch from `wt/src` must bind `wt`. It used to look
+        for `.git` in the directory itself, found none, and mounted nothing
+        writable — and the developer's home, hidden behind the namespace's
+        tmpfs, then hid the worktree the agent was sent to work in.
+        """
+        sub = tree.wt / 'src'
+        sub.mkdir()
+        monkeypatch.chdir(sub)
+        ctx = tree.context()
+        argv = namespace_of(build_launcher(ctx).command(('true',)))[0]
+        asked = mounts(argv)
+
+        assert ('--bind', str(tree.wt), str(tree.wt)) in asked, asked
+        # And the agent still starts where the developer was.
+        assert Path(argv[argv.index('--chdir') + 1]) == sub, argv
+
     def test_the_tree_the_launch_is_for_is_written_and_not_the_one_it_starts_in(self, tree, tmp_path, monkeypatch):
         """The project the launch names is the writable tree.
 
@@ -506,6 +526,26 @@ class TestTheRealBoundary:
         assert 'ok' not in printed['write-config'], printed
         # The agent's own home keeps working.
         assert printed['write-agent-home'] == 'ok', printed
+
+    @needs_bubblewrap
+    def test_a_launch_from_a_subdirectory_reaches_the_worktree(self, tree, monkeypatch):
+        """A launch that starts inside a worktree still writes in it.
+
+        The mount is the worktree's ROOT, so the write lands in the
+        developer's own tree and the agent starts where the developer was.
+        """
+        sub = tree.wt / 'src'
+        sub.mkdir()
+        (sub / 'file.txt').write_text('work\n', encoding='utf-8')
+        monkeypatch.chdir(sub)
+        ctx = tree.context()
+        command = build_launcher(ctx).command(('true',))
+        result = inside(command, f'echo x >> {sub}/file.txt; echo "write=$?"; pwd')
+
+        assert result.returncode == 0, result.stderr
+        assert 'write=0' in result.stdout, result.stdout
+        assert (sub / 'file.txt').read_text(encoding='utf-8') == 'work\nx\n'
+        assert str(sub) in result.stdout, result.stdout
 
     @needs_bubblewrap
     def test_a_plan_that_names_the_developers_home_does_not_bring_it_back(self, tree):

@@ -384,7 +384,9 @@ the agent works in is not one of them). The directory the developer happens to s
 never that tree: `run --project tree` from another worktree does not hand the agent a
 write in the worktree it is sitting in. Without a project — `run` without `--project` —
 there is no resolved policy at all, and the tree the launch **starts in** is the writable
-one.
+one: the **worktree** it starts in, because a directory inside a worktree is not a root —
+git writes into the worktree's root, and that root is what the ACL layer was applied to.
+A launch from `wt/src` therefore binds `wt`, not `wt/src`, and the agent starts in `wt/src`.
 
 Every writable tree — the plan's or the launch's — answers to the same rules, because
 the ACL layer is the authority on what the agent may change: it must be a git worktree, it
@@ -442,11 +444,16 @@ same probe script inside each of them. The answers were the same on every probe 
 | write in the authorized worktree | allowed | allowed |
 | write in the git metadata the ACL layer grants | allowed | allowed |
 | write in a worktree nobody authorized | denied | denied |
-| read a worktree nobody authorized | denied | denied |
+| read a worktree nobody authorized (**inside the developer's home**, which the namespace hides) | denied | denied |
 | write the agent's own home | allowed | allowed |
 | read `/etc/passwd` | allowed | allowed |
 | connect to a unix socket in the developer's home | denied | denied |
 | **egress to the network** | **allowed** | **denied** |
+
+The unauthorized worktree in these probes sits **inside the developer's home**, and that is
+what the namespace hides. Outside the home the host filesystem stays visible and read-only,
+and the kernel's DAC decides what the agent may read: a world-readable file there is still
+readable, and only the write is taken away.
 
 The one difference is the network, and it is exactly the difference between a filesystem
 mechanism and a policy owner of its own: SRT filters traffic through its HTTP proxy, so
