@@ -4165,6 +4165,40 @@ class RunTest(Base):
         self.assertIn(f'HOME={self.agent_home}', argv)
         self.assertNotIn(f'HOME={self.home}', argv)
 
+    def test_the_configured_sdk_wins_over_the_developers_inherited_android_home(self):
+        """The agent gets the SDK that was GRANTED, not the developer's.
+
+        The inherited `ANDROID_HOME` points into the developer's home, which
+        is closed to the agent (issue #9). Exporting it hands the agent a path
+        it cannot open: the Android build dies with a permission error even
+        though provisioning and the ACL checks passed.
+        """
+        ctx = self.context()
+        launcher = build_launcher(ctx, {'ANDROID_HOME': str(self.home / 'Android' / 'Sdk')})
+        argv = launcher.command(('true',))
+        self.assertIn(f'ANDROID_HOME={self.shared / "Android" / "Sdk"}', argv)
+        self.assertNotIn(f'ANDROID_HOME={self.home}', argv)
+
+    def test_an_inherited_android_home_inside_the_home_is_not_exported(self):
+        """No configured SDK and an unusable inherited one: export neither.
+
+        A broken pointer is worse than a missing variable — the build fails on
+        a permission error instead of on a missing SDK, and the failure looks
+        like a provisioning bug.
+        """
+        ctx = self.context(sdk_dir_spec=None)
+        launcher = build_launcher(ctx, {'ANDROID_HOME': str(self.home / 'Android' / 'Sdk')})
+        argv = launcher.command(('true',))
+        self.assertFalse([entry for entry in argv if entry.startswith('ANDROID_HOME=')],
+                         f'the unusable SDK was exported: {argv}')
+
+    def test_an_inherited_android_home_outside_the_home_is_still_exported(self):
+        """An SDK the agent CAN reach is left alone."""
+        ctx = self.context(sdk_dir_spec=None)
+        launcher = build_launcher(ctx, {'ANDROID_HOME': '/opt/android-sdk'})
+        argv = launcher.command(('true',))
+        self.assertIn('ANDROID_HOME=/opt/android-sdk', argv)
+
     def test_the_launcher_execs_rather_than_shelling_out(self):
         ctx = self.context()
         calls = []

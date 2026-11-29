@@ -146,20 +146,8 @@ class Config(BaseModel):
         grant on the home itself. Measured: `/home/dev/shared-tools` ->
         `/opt/shared-tools` was accepted, and the home was then granted `--x`.
         """
-        homes = (
-            Path(os.path.normpath(str(self.dev_home))),
-            _resolved(self.dev_home),
-        )
         for directory in self.shared_dirs:
-            forms = (
-                Path(os.path.normpath(str(directory))),
-                _resolved(directory),
-            )
-            if any(
-                is_within(str(form), str(home))
-                for form in forms
-                for home in homes
-            ):
+            if is_inside_home(directory, self.dev_home):
                 raise ValueError(
                     f"{directory} is inside the developer's home; the home is not traversable by the agent, "
                     f"so a resource there is unreachable — move it under {self.shared_root} or bind-mount it there"
@@ -271,3 +259,19 @@ class Config(BaseModel):
 def is_within(path: str, base: str) -> bool:
     base = base.rstrip("/")
     return path == base or path.startswith(base + "/")
+
+
+def is_inside_home(path: str | Path, home: Path) -> bool:
+    """Whether a path lies inside a home directory — as written OR resolved.
+
+    Both forms count, and the direction matters: a path inside the home is
+    unreachable for the agent whether or not a symlink in it points outside,
+    because the agent cannot traverse the home to reach the link. So the
+    as-written form inside the home is enough to answer "yes".
+
+    Used for the shared resources (which are refused inside the home) and for
+    the developer's inherited `ANDROID_HOME` (which the agent cannot open).
+    """
+    homes = (Path(os.path.normpath(str(home))), _resolved(home))
+    forms = (Path(os.path.normpath(str(path))), _resolved(Path(path)))
+    return any(is_within(str(form), str(base)) for form in forms for base in homes)

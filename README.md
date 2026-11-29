@@ -89,7 +89,18 @@ home. `--allow-in-home` is gone with the grant it paid for.
 The home's own mode is the developer's business, and it is part of the boundary: `check`
 fails when the agent can traverse the home, which is what a world-traversable home
 (mode `0755`) allows — `apply` removes this tool's ACL grant, but it does not `chmod`
-somebody else's home. A `0700` or `0750` home keeps the agent out.
+somebody else's home. A `0700` home keeps the agent out. A `0750` home keeps it out only
+while the agent is **not** a member of the home's owning group: `apply` preserves the
+agent's existing non-privileged supplementary groups, and a `0750` home is traversable by
+every member of that group. The mode is the developer's to fix; `check` asks the kernel as
+the agent and fails when the home can be traversed anyway.
+
+`run` hands the agent the SDK this tool provisioned — the one named by `--sdk-dir` under
+the shared root. The developer's own `ANDROID_HOME` is not passed on when it points into
+their home: that path is closed to the agent, so an inherited value would break the
+Android build with a permission error while provisioning and the ACL checks looked fine.
+An inherited `ANDROID_HOME` outside the home is still honoured when no `--sdk-dir` is
+configured.
 
 ### What a worktree root may contain
 
