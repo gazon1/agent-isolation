@@ -398,10 +398,10 @@ def _sample(directory: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     """
     from agent_isolation.check import sample_shared_files
 
-    binary, runtime, _whole_tree = sample_shared_files(directory)
-    if binary is None or runtime is None:
+    sample = sample_shared_files(directory)
+    if sample.binary is None or sample.runtime is None:
         raise AssertionError(f"the production sampler found nothing to probe in {directory}")
-    return binary, runtime
+    return sample.binary, sample.runtime
 
 
 def _probes(

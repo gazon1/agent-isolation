@@ -25,6 +25,7 @@ import struct
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from .config import Config
 from .errors import AgentAccountError
@@ -61,6 +62,19 @@ class AclEntry:
 
     def __str__(self) -> str:
         return f"{'default:' if self.default else ''}{self.tag}:{self.qualifier}:{self.perms}"
+
+
+class RawEntry(NamedTuple):
+    """One entry of an ACL xattr, as the kernel stores it.
+
+    `tag` is the entry kind (`user`, `group`, `mask`, `other`), `qualifier` the
+    name it carries (empty for the owner, the owning group, the mask and other)
+    and `perms` the permission bits.
+    """
+
+    tag: str
+    qualifier: str
+    perms: str
 
 
 #: Where the kernel keeps a POSIX ACL.
@@ -291,24 +305,24 @@ class AclReader:
             raise AgentAccountError(
                 f"unsupported ACL version {version}; refusing to guess what the ACL of this path allows"
             )
-        raw: list[tuple[str, str, str]] = []
+        raw: list[RawEntry] = []
         mask: str | None = None
         for offset in range(4, len(data) - 7, 8):
             tag, bits, ident = struct.unpack_from("<HHI", data, offset)
             perms = _perms(bits)
             if tag == _ACL_USER_OBJ:
-                raw.append(("user", "", perms))
+                raw.append(RawEntry("user", "", perms))
             elif tag == _ACL_USER:
-                raw.append(("user", self.user_name(ident), perms))
+                raw.append(RawEntry("user", self.user_name(ident), perms))
             elif tag == _ACL_GROUP_OBJ:
-                raw.append(("group", "", perms))
+                raw.append(RawEntry("group", "", perms))
             elif tag == _ACL_GROUP:
-                raw.append(("group", self.group_name(ident), perms))
+                raw.append(RawEntry("group", self.group_name(ident), perms))
             elif tag == _ACL_MASK:
                 mask = perms
-                raw.append(("mask", "", perms))
+                raw.append(RawEntry("mask", "", perms))
             elif tag == _ACL_OTHER:
-                raw.append(("other", "", perms))
+                raw.append(RawEntry("other", "", perms))
         entries: list[AclEntry] = []
         for tag, qualifier, perms in raw:
             effective = None
@@ -709,24 +723,23 @@ def path_facts(
     scanned: set[str] = {root_real}
 
     def scan(directory: str) -> None:
-        for path, dirfd, name in walk_below(directory, onerror=_refuse_unreadable):
+        for entry in walk_below(directory, onerror=_refuse_unreadable):
+            path = entry.path
             try:
-                found = reader.object(dirfd, name, str(path))
+                found = reader.object(entry.dir_fd, entry.name, path)
             except AgentAccountError:
                 # A path that is GONE is not a path the agent can write: there is
                 # nothing left to weigh. A link that points at nothing cannot be
                 # written through either. A path that is still there and cannot
                 # be read is a REFUSAL — the reader decides that, not this loop.
-                if not os.path.lexists(str(path)) or (
-                    os.path.islink(str(path)) and not os.path.exists(str(path))
-                ):
+                if not os.path.lexists(path) or (os.path.islink(path) and not os.path.exists(path)):
                     continue
                 raise
             status = found.status
             target = found.target
             facts.append(
                 PathFacts(
-                    path=str(path),
+                    path=path,
                     uid=status.st_uid,
                     gid=status.st_gid,
                     mode=status.st_mode,
@@ -810,12 +823,47 @@ def tree_size(root: str) -> int:
     return count
 
 
+class WritablePath(NamedTuple):
+    """A path the agent could WRITE, and why.
+
+    `path` is the path the write bit was found on. `reason` names the grant
+    that gave it — the world bit, the owning group, the mask, the default
+    entry — so a refusal can name it.
+    """
+
+    path: str
+    reason: str
+
+
+class SymlinkTarget(NamedTuple):
+    """A symlink among the audited facts, and what it points at.
+
+    `path` is the link itself. `target` is what it points at — the path the
+    kernel follows when the agent writes through it.
+    """
+
+    path: str
+    target: str
+
+
+class WalkEntry(NamedTuple):
+    """One path found by `walk_below`, and the directory it was found in.
+
+    `dir_fd` is the descriptor of the directory the walk was listing, so the
+    entry can be examined THROUGH it rather than by name.
+    """
+
+    path: str
+    dir_fd: int
+    name: str
+
+
 def writable_paths(
     facts: Sequence[PathFacts],
     agent: str,
     agent_uid: int | None,
     agent_groups: Sequence[str],
-) -> list[tuple[str, str]]:
+) -> list[WritablePath]:
     """Every path the agent could WRITE, with the reason.
 
     The grant on a shared resource is RECURSIVE: the agent reaches everything
@@ -823,21 +871,21 @@ def writable_paths(
     a world-writable file inside the toolchain stays writable — and a writable
     toolchain file is a toolchain the agent can replace.
     """
-    problems: list[tuple[str, str]] = []
+    problems: list[WritablePath] = []
     for fact in facts:
         reason = write_reason(fact, agent, agent_uid, agent_groups)
         if reason is not None:
-            problems.append((fact.path, reason))
+            problems.append(WritablePath(fact.path, reason))
     return problems
 
 
-def symlink_targets(facts: Sequence[PathFacts]) -> list[tuple[str, str]]:
+def symlink_targets(facts: Sequence[PathFacts]) -> list[SymlinkTarget]:
     """Every symlink among the facts, with the path it points at.
 
     Plain values, so the caller decides what a link may not point at — the
     home is the host's business, not this module's.
     """
-    return [(fact.path, fact.target) for fact in facts if fact.target is not None]
+    return [SymlinkTarget(fact.path, fact.target) for fact in facts if fact.target is not None]
 
 
 def find_entry(entries: Sequence[AclEntry], spec: AclSpec) -> AclEntry | None:
@@ -891,7 +939,7 @@ def dump_paths(dump: str) -> set[str]:
     return {getfacl_unescape(line[len("# file: ") :]) for line in dump.split("\n") if line.startswith("# file: ")}
 
 
-def walk_below(root: str, onerror: Callable[[OSError], None] | None = None) -> Iterator[tuple[str, int, str]]:
+def walk_below(root: str, onerror: Callable[[OSError], None] | None = None) -> Iterator[WalkEntry]:
     """Every path under `root`, with the descriptor of the directory it was found in.
 
     `os.fwalk` rather than `os.walk`: it hands out the descriptor of the
@@ -915,7 +963,7 @@ def walk_below(root: str, onerror: Callable[[OSError], None] | None = None) -> I
     try:
         for dirpath, dirnames, filenames, dirfd in os.fwalk(root, follow_symlinks=False, onerror=onerror):
             for name in dirnames + filenames:
-                yield os.path.join(dirpath, name), dirfd, name
+                yield WalkEntry(os.path.join(dirpath, name), dirfd, name)
     except FileNotFoundError:
         return
     except OSError as error:

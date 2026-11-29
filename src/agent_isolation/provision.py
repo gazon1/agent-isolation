@@ -14,6 +14,7 @@ import shlex
 import stat
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 from .accounts import (
     LOCKABLE_PASSWORD_STATES,
@@ -47,6 +48,17 @@ from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
 from .runner import Runner
 from .state import Journal, RemovedGroup, StateStore
+
+
+class SnapshotTarget(NamedTuple):
+    """One path `apply` snapshots before it writes, and how deeply.
+
+    `path` is the path the ACL is read from. `kind` is `node` for a single
+    path's ACL and `tree` for a recursive dump of the directory under it.
+    """
+
+    path: Path
+    kind: str
 
 
 class Provisioner:
@@ -318,20 +330,20 @@ class Provisioner:
                 continue
             target = cfg.grant_target(directory)
             facts = self._shared_tree_facts(target)
-            for path, reason in writable_paths(
+            for writable in writable_paths(
                 facts,
                 cfg.agent_user,
                 agent.uid if agent is not None else None,
                 agent_groups,
             ):
-                problems.append(f"{path} (under {target}) {reason}")
+                problems.append(f"{writable.path} (under {target}) {writable.reason}")
             # A SYMLINK inside the toolchain that points at the home hands the
             # agent the home's files THROUGH the toolchain: the kernel follows
             # the link, and the grant on the resource is recursive.
-            for path, link in symlink_targets(facts):
-                if is_inside_home(link, cfg.dev_home):
+            for link in symlink_targets(facts):
+                if is_inside_home(link.target, cfg.dev_home):
                     home_problems.append(
-                        f"{path} (under {target}) is a symlink to {link}, which is inside the "
+                        f"{link.path} (under {target}) is a symlink to {link.target}, which is inside the "
                         f"developer's home ({cfg.dev_home})"
                     )
         if problems:
@@ -532,24 +544,26 @@ class Provisioner:
         `default:` block with it. The dump is the inverse.
         """
         cfg = self.cfg
-        targets: list[tuple[Path, str]] = [(cfg.dev_home, "node")]  # the removed grant is not recursive
+        targets: list[SnapshotTarget] = [
+            SnapshotTarget(cfg.dev_home, "node")
+        ]  # the removed grant is not recursive
         # The intermediate directories get a `--x` grant too, so they are snapshotted
         # as a node: a tree dump would be enormous and is not what is written.
         for parent in cfg.toolchain_parents:
-            if parent.is_dir() and (parent, "node") not in targets:
-                targets.append((parent, "node"))
+            if parent.is_dir() and SnapshotTarget(parent, "node") not in targets:
+                targets.append(SnapshotTarget(parent, "node"))
         for directory in cfg.shared_dirs:
             if directory.is_dir():
                 # The REAL directory, like the grant: `getfacl --physical` on a
                 # symlink fails with ELOOP, and the grant lands on the target —
                 # so the snapshot has to be of the target.
-                targets.append((cfg.grant_target(directory), "tree"))
+                targets.append(SnapshotTarget(cfg.grant_target(directory), "tree"))
         for root in cfg.roots:
             for target in (root, self.git.common_dir(root)):
-                if (target, "tree") not in targets:
-                    targets.append((target, "tree"))
-        for target, kind in targets:
-            self._snapshot(target, kind)
+                if SnapshotTarget(target, "tree") not in targets:
+                    targets.append(SnapshotTarget(target, "tree"))
+        for snapshot in targets:
+            self._snapshot(snapshot.path, snapshot.kind)
 
     def _snapshot(self, target: Path, kind: str) -> None:
         flags = ["--absolute-names", "--physical"] + (["--recursive"] if kind == "tree" else [])

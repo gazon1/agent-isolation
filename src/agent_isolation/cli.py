@@ -249,9 +249,10 @@ def apply(deps: bootstrap.Deps, dry_run: bool, roots: tuple[Path, ...],
     # The plan is resolved BEFORE the configuration, because it says which hosts
     # the agent may read: the read-only half of the plan is granted like an SDK.
     plan = bootstrap.project_plan(deps, project, roots)
-    cfg, runner = bootstrap.build_config(
+    built = bootstrap.build_config(
         deps, roots=roots, dry_run=dry_run, project=project, plan=plan, **identity
     )
+    cfg, runner = built.config, built.runner
     require_unprivileged_uid(cfg, deps.accounts)
     # Everything that can refuse, refuses before the first write.
     validate_roots(cfg, bootstrap.git(deps, cfg, runner))
@@ -275,9 +276,10 @@ def check(deps: bootstrap.Deps, roots: tuple[Path, ...], project: Path | None,
     another user's sudo rules needs root. Run through sudo to get a 0.
     """
     plan = bootstrap.project_plan(deps, project, roots)
-    cfg, runner = bootstrap.build_config(
+    built = bootstrap.build_config(
         deps, roots=roots, needs_ansible=False, project=project, plan=plan, **identity
     )
+    cfg, runner = built.config, built.runner
     click.get_current_context().exit(bootstrap.checker(deps, cfg, runner).run())
 
 
@@ -315,9 +317,10 @@ def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, **
     plan, so the manifest decides what the launched process may run.
     """
     plan = bootstrap.project_plan(deps, project, None)
-    cfg, runner = bootstrap.build_config(
+    built = bootstrap.build_config(
         deps, roots=(), needs_ansible=False, project=project, plan=plan, **identity
     )
+    cfg, runner = built.config, built.runner
     # The invariant belongs on the verb that EXECUTES, not only on the one that
     # provisions: `run -- id` must not answer uid 0 — and must not start an agent
     # that acquired `docker` since `apply` ran.
@@ -334,7 +337,8 @@ def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, **
 def rollback(deps: bootstrap.Deps, dry_run: bool, roots: tuple[Path, ...],
             **identity: object) -> None:
     """Undo what apply did, from the record it left. Needs root."""
-    cfg, runner = bootstrap.build_config(deps, roots=roots, dry_run=dry_run, **identity)
+    built = bootstrap.build_config(deps, roots=roots, dry_run=dry_run, **identity)
+    cfg, runner = built.config, built.runner
     bootstrap.elevate(deps, cfg, "rollback")
     store = bootstrap.store(cfg)
     with store.lock():

@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import shutil
 from pathlib import Path
+from typing import NamedTuple
 
 from .accounts import (
     PRIVILEGED_GROUPS,
@@ -69,19 +70,41 @@ EXEC_REFUSED = (
 )
 
 
+class SharedSample(NamedTuple):
+    """The files the kernel probe asks about, taken from a shared tree.
+
+    `binary` is an executable file in the tree, `runtime` is a NON-executable
+    one, and `whole_tree` says the walk saw the WHOLE tree. `whole_tree` False
+    means the bound stopped it — and then "no executable found" is not the same
+    answer as "there is none here", because the executable may sit further down.
+    """
+
+    binary: Path | None
+    runtime: Path | None
+    whole_tree: bool
+
+
+class SharedTreeFacts(NamedTuple):
+    """The audited facts of a shared tree, and why there are none.
+
+    `facts` are the facts of every path UNDER the tree. `problem` is the reason
+    the answer could not be given — a tree whose ACL could not be read is not a
+    tree without writable files.
+    """
+
+    facts: list[PathFacts]
+    problem: str | None
+
+
 def sample_shared_files(
     directory: Path, limit: int = SAMPLE_LIMIT
-) -> tuple[Path | None, Path | None, bool]:
+) -> SharedSample:
     """One executable and one regular file inside a shared tree, for the kernel probe.
 
     A grant that says "the agent may read this directory" is a claim about a
     DIRECTORY. What the agent actually needs is to run a binary and to read a
     runtime file, so the probe asks about files. The walk is bounded: a toolchain
     tree is large and `check` must not become a disk scan.
-
-    The third value says the walk saw the WHOLE tree. `False` means the bound
-    stopped it — and then "no executable found" is not the same answer as "there
-    is none here", because the executable may sit further down.
 
     The runtime file is the one the tree actually holds — a NON-executable file.
     When there is none, the answer is `None`, not the executable standing in for
@@ -106,10 +129,21 @@ def sample_shared_files(
                 runtime = path
             if binary is not None and runtime is not None:
                 # Both samples found: the rest of the tree cannot change the answer.
-                return binary, runtime, True
+                return SharedSample(binary, runtime, True)
             if seen >= limit:
-                return binary, runtime, False
-    return binary, runtime, True
+                return SharedSample(binary, runtime, False)
+    return SharedSample(binary, runtime, True)
+
+
+class Verdict(NamedTuple):
+    """One line of the report: its level and what it says.
+
+    `level` is `PASS`, `FAIL`, `NOTE` or `UNVERIFIED`. `message` is the text
+    printed for it.
+    """
+
+    level: str
+    message: str
 
 
 class Report:
@@ -127,10 +161,10 @@ class Report:
     """
 
     def __init__(self) -> None:
-        self.verdicts: list[tuple[str, str]] = []
+        self.verdicts: list[Verdict] = []
 
     def _add(self, level: str, message: str) -> None:
-        self.verdicts.append((level, message))
+        self.verdicts.append(Verdict(level, message))
         print(f"{level} {message}")
 
     def ok(self, message: str) -> None:
@@ -147,7 +181,7 @@ class Report:
 
     @property
     def failures(self) -> list[str]:
-        return [m for level, m in self.verdicts if level == "FAIL"]
+        return [verdict.message for verdict in self.verdicts if verdict.level == "FAIL"]
 
     @property
     def failed(self) -> bool:
@@ -155,10 +189,10 @@ class Report:
 
     @property
     def unverified_checks(self) -> list[str]:
-        return [m for level, m in self.verdicts if level == "UNVERIFIED"]
+        return [verdict.message for verdict in self.verdicts if verdict.level == "UNVERIFIED"]
 
     def count(self, level: str) -> int:
-        return sum(1 for name, _ in self.verdicts if name == level)
+        return sum(1 for verdict in self.verdicts if verdict.level == level)
 
 
 class Checker:
@@ -316,11 +350,13 @@ class Checker:
         # `rc == 0` is not an answer by itself: the TEXT has to be understood before
         # it certifies anything. An empty or unrecognised successful answer used to
         # report PASS, which is a boundary this run never examined.
-        rules, understood = classify_sudo_listing(result.out)
-        if rules:
-            self.report.fail(f"{agent} holds a sudo rule — it can leave its account: " + "; ".join(rules))
+        listing = classify_sudo_listing(result.out)
+        if listing.rules:
+            self.report.fail(
+                f"{agent} holds a sudo rule — it can leave its account: " + "; ".join(listing.rules)
+            )
             return
-        if not understood:
+        if not listing.understood:
             self.report.unverified(
                 f"{agent}'s sudo rights UNVERIFIED: the listing is not one this check "
                 f"recognises — run as root and inspect `sudo -n -l -U {agent}` by hand"
@@ -497,10 +533,10 @@ class Checker:
             # The REAL directory, like the grant: the ACL of a symlinked
             # toolchain lives on its target, and `getfacl --physical` on the
             # link itself fails with ELOOP.
-            facts, problem = self._shared_tree_facts(cfg.grant_target(directory))
-            if problem is not None:
+            tree = self._shared_tree_facts(cfg.grant_target(directory))
+            if tree.problem is not None:
                 report.unverified(
-                    f"{directory}: the ACL of the shared toolchain could not be read ({problem}), "
+                    f"{directory}: the ACL of the shared toolchain could not be read ({tree.problem}), "
                     "so whether the agent can write inside it is unverified"
                 )
                 continue
@@ -528,27 +564,27 @@ class Checker:
                     group_name=self._group_name(root_status.st_gid),
                     entries=tuple(root_entries),
                 ),
-                *facts,
+                *tree.facts,
             ]
             agent_account = self.accounts.passwd(agent)
             agent_groups = sorted({*self.accounts.groups_of(agent), group})
-            for path, reason in writable_paths(
+            for writable in writable_paths(
                 facts,
                 agent,
                 agent_account.uid if agent_account is not None else None,
                 agent_groups,
             ):
                 report.fail(
-                    f"{agent} CAN write {path} ({reason}) — it is inside the shared toolchain, and a "
-                    "writable file there is a toolchain the agent can replace"
+                    f"{agent} CAN write {writable.path} ({writable.reason}) — it is inside the shared "
+                    "toolchain, and a writable file there is a toolchain the agent can replace"
                 )
             # A SYMLINK inside the toolchain that points at the home hands the
             # agent the home's files THROUGH the toolchain: the kernel follows
             # the link, and the grant on the resource is recursive.
-            for path, link in symlink_targets(facts):
-                if is_inside_home(link, cfg.dev_home):
+            for link in symlink_targets(facts):
+                if is_inside_home(link.target, cfg.dev_home):
                     report.fail(
-                        f"{path} is a symlink to {link}, which is inside the developer's home "
+                        f"{link.path} is a symlink to {link.target}, which is inside the developer's home "
                         f"({cfg.dev_home}) — the grant on a shared resource is recursive and the kernel "
                         f"follows the link, so {agent} would reach the home's files through the toolchain"
                     )
@@ -588,15 +624,15 @@ class Checker:
                         entries=tuple(entries),
                     )
                 )
-            for path, reason in writable_paths(
+            for writable in writable_paths(
                 extra_facts,
                 agent,
                 agent_account.uid if agent_account is not None else None,
                 agent_groups,
             ):
                 report.fail(
-                    f"{agent} CAN write {path} ({reason}) — it is a path on the way to the shared "
-                    "toolchain, and `apply` refuses a shared path the agent can write"
+                    f"{agent} CAN write {writable.path} ({writable.reason}) — it is a path on the way "
+                    "to the shared toolchain, and `apply` refuses a shared path the agent can write"
                 )
 
         # A writable worktree over a read-only object store is a worktree an agent
@@ -666,16 +702,16 @@ class Checker:
             input_text=stdin_text,
         )
 
-    def _shared_tree_facts(self, target: Path) -> tuple[list[PathFacts], str | None]:
+    def _shared_tree_facts(self, target: Path) -> SharedTreeFacts:
         """The facts of every path UNDER a shared resource.
 
         The second value is the reason the answer could not be given — a tree
         whose ACL could not be read is not a tree without writable files.
         """
         try:
-            return path_facts(target, self._group_name, self.acls), None
+            return SharedTreeFacts(path_facts(target, self._group_name, self.acls), None)
         except AgentAccountError as error:
-            return [], str(error)
+            return SharedTreeFacts([], str(error))
 
     def agent_can(self, path: Path, bits: str) -> bool:
         """Ask `access(2)` — through `test` as the agent — one bit at a time.
@@ -773,8 +809,8 @@ class Checker:
         for directory in (*cfg.read_dirs, *present_optional):
             if not directory.is_dir():
                 continue
-            binary, runtime, whole_tree = sample_shared_files(directory)
-            if binary is None:
+            sample = sample_shared_files(directory)
+            if sample.binary is None:
                 # The probe found NOTHING to run. Skipping the two checks below
                 # would certify a toolchain whose usability was never shown — a
                 # check that could not answer must not pass. Measured on a shared
@@ -786,7 +822,7 @@ class Checker:
                 # toolchain with nothing to run in it is a broken toolchain —
                 # certifying it would report success for a resource that cannot
                 # do its job.
-                if whole_tree:
+                if sample.whole_tree:
                     report.fail(
                         f"no executable file was found under {directory} — the toolchain is granted, "
                         "but there is nothing to run, so its usability is not proven. Point the "
@@ -800,6 +836,7 @@ class Checker:
                         "toolchain's usability is not proven either way"
                     )
                 continue
+            binary = sample.binary
             if not self.agent_can(binary, "x"):
                 report.fail(
                     f"{agent} cannot execute {binary} — the toolchain is granted but not usable"
@@ -824,6 +861,7 @@ class Checker:
                     )
                 else:
                     report.ok(f"{agent} ran {binary} (the kernel started it, not just the ACL text)")
+            runtime = sample.runtime
             if runtime is None:
                 # The tree holds ONLY executables — there is no runtime file to
                 # read. The executable is what there is, so the read probe asks

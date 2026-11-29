@@ -18,6 +18,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 from pydantic import ValidationError
 
@@ -53,7 +54,41 @@ class Deps:
     ansible_factory: Callable[[Config, Runner], Ansible] = Ansible
 
 
-def resolve_dev(accounts: SystemAccounts, requested: str | None) -> tuple[str, Path]:
+class Developer(NamedTuple):
+    """The interactive developer: their user name and their home.
+
+    `name` is the account the agent is isolated FROM. `home` is the directory
+    the agent must not reach — the boundary issue #9 closes.
+    """
+
+    name: str
+    home: Path
+
+
+class AnsibleInstall(NamedTuple):
+    """Where this installation keeps Ansible.
+
+    `playbook` is the playbook this installation ships. `collections` is the
+    directory holding the collections the playbook needs — resolved from the
+    INSTALLATION, never from the caller's environment.
+    """
+
+    playbook: Path
+    collections: str
+
+
+class BuiltConfig(NamedTuple):
+    """The validated configuration, and the runner built for it.
+
+    Both are process state: every verb needs exactly this pair, and nothing
+    below needs to know how the environment was resolved.
+    """
+
+    config: Config
+    runner: Runner
+
+
+def resolve_dev(accounts: SystemAccounts, requested: str | None) -> Developer:
     """The interactive developer. Under sudo it is the caller (`SUDO_USER`); neither
     may be root, because a root-owned home is not the home this provision means."""
     name = requested or os.environ.get("SUDO_USER") or accounts.current_user()
@@ -62,7 +97,7 @@ def resolve_dev(accounts: SystemAccounts, requested: str | None) -> tuple[str, P
     entry = accounts.passwd(name)
     if entry is None or not entry.home:
         raise AgentAccountError(f"no such user: {name}")
-    return name, Path(entry.home)
+    return Developer(name, Path(entry.home))
 
 
 def trusted_bin(name: str) -> Path:
@@ -84,7 +119,7 @@ def trusted_bin(name: str) -> Path:
     return candidate
 
 
-def resolve_ansible() -> tuple[Path, str]:
+def resolve_ansible() -> AnsibleInstall:
     """Where Ansible and its collections are. Both come from the INSTALLATION.
 
     There is no `--ansible-playbook`, no `--ansible-collections` and no
@@ -109,7 +144,7 @@ def resolve_ansible() -> tuple[Path, str]:
             f"{collections}/ansible_collections is missing — the installation is incomplete; "
             "reinstall the tool (install.sh installs ansible.posix there)"
         )
-    return found, str(collections)
+    return AnsibleInstall(found, str(collections))
 
 
 def reexec_command(cfg: Config, verb: str) -> list[str]:
@@ -197,17 +232,21 @@ def build_config(
     needs_ansible: bool = True,
     project: Path | None = None,
     plan: ExecutionPlan | None = None,
-) -> tuple[Config, Runner]:
+) -> BuiltConfig:
     """The validated configuration, and the runner built for its dry-run mode.
 
     Both come from here because both are process state: every verb needs exactly
     this pair, and nothing below needs to know how the environment was resolved.
     """
-    name, home = resolve_dev(deps.accounts, dev)
+    developer = resolve_dev(deps.accounts, dev)
     # Only the verbs that run the playbook need the installation's Ansible. `check`
     # and `run` must keep working on a host whose install is damaged — a verdict and
     # a launch do not depend on it, and refusing there would hide the real problem.
-    playbook, collections = resolve_ansible() if needs_ansible else (Config.model_fields["ansible_playbook"].default, "")
+    ansible = (
+        resolve_ansible()
+        if needs_ansible
+        else AnsibleInstall(Config.model_fields["ansible_playbook"].default, "")
+    )
     try:
         cfg = Config(
             agent_user=agent_user,
@@ -219,12 +258,12 @@ def build_config(
             state_dir=deps.state_dir,
             sudoers_path=deps.sudoers_path,
             host_policy_path=deps.host_policy_path,
-            dev_name=name,
-            dev_home=home,
+            dev_name=developer.name,
+            dev_home=developer.home,
             roots=tuple(roots),
             dry_run=dry_run,
-            ansible_playbook=playbook,
-            ansible_collections_path=collections,
+            ansible_playbook=ansible.playbook,
+            ansible_collections_path=ansible.collections,
             project=project,
             # The plan's read-only half, granted exactly like an SDK or a
             # toolchain: `rX` on the tree, probed by the kernel in `check`.
@@ -232,7 +271,7 @@ def build_config(
         )
     except ValidationError as error:
         raise AgentAccountError(describe_validation_error(error)) from error
-    return cfg, deps.runner_factory(cfg.dry_run)
+    return BuiltConfig(cfg, deps.runner_factory(cfg.dry_run))
 
 
 def git(deps: Deps, cfg: Config, runner: Runner) -> Git:

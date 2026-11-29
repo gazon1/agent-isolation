@@ -127,7 +127,7 @@ class Launcher:
         # The host policy's bounded settings come LAST, so what the root-owned
         # policy fixes wins over what this tool would have chosen on its own.
         if self.plan:
-            env += [f"{name}={value}" for name, value in self.plan.settings]
+            env += [f"{setting.name}={setting.value}" for setting in self.plan.settings]
         return ["sudo", "--non-interactive", f"--user={cfg.agent_user}", "--", SUDO_COMMAND, "-i", *env, *argv]
 
     def run(self, argv: Sequence[str]) -> None:

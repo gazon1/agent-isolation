@@ -10,7 +10,7 @@ import pytest
 from agent_isolation import check as check_module
 from agent_isolation.accounts import SUDO_COMMAND, GroupEntry, PasswdEntry, agent_uid
 from agent_isolation.acl import owner_group_of
-from agent_isolation.check import Report, sample_shared_files
+from agent_isolation.check import Report, SharedSample, sample_shared_files
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.git import Git, validate_roots
 from agent_isolation.runner import Result, Runner
@@ -1351,7 +1351,7 @@ class TestClosedHome:
         (it was never shown)."""
         ctx = tree.context()
         checker = self._checker(tree, ctx)
-        with mock.patch.object(check_module, 'sample_shared_files', return_value=(None, None, False)):
+        with mock.patch.object(check_module, 'sample_shared_files', return_value=SharedSample(None, None, False)):
             _, out, _ = quiet(checker._behaviour_probes)
         assert 'no executable file was found in the first' in out, out
         assert 'nothing to run' not in out, out
@@ -1362,13 +1362,13 @@ class TestClosedHome:
         directory = tree.shared / 'bin'
         for index in range(5):
             (directory / f'file{index}').write_text('x\n', encoding='utf-8')
-        binary, _runtime, whole_tree = sample_shared_files(directory, limit=3)
-        assert binary is None, 'the bound stopped the walk before any executable'
-        assert not whole_tree, 'and the probe says so'
-        binary, runtime, whole_tree = sample_shared_files(directory)
-        assert binary is not None, 'the whole tree holds an executable'
-        assert runtime is not None
-        assert whole_tree
+        bounded = sample_shared_files(directory, limit=3)
+        assert bounded.binary is None, 'the bound stopped the walk before any executable'
+        assert not bounded.whole_tree, 'and the probe says so'
+        whole = sample_shared_files(directory)
+        assert whole.binary is not None, 'the whole tree holds an executable'
+        assert whole.runtime is not None
+        assert whole.whole_tree
 
     def test_the_sampler_does_not_pass_the_executable_off_as_a_runtime_file(self, tree):
         """A tree with only executables holds no runtime file.
@@ -1378,10 +1378,10 @@ class TestClosedHome:
         it had never found. There is no runtime file here, and the answer says so.
         """
         (tree.shared / 'mise' / 'bin' / 'tool.ini').unlink()
-        binary, runtime, whole_tree = sample_shared_files(tree.shared / 'mise')
-        assert binary == tree.shared / 'mise' / 'bin' / 'tool'
-        assert runtime is None, 'there is no runtime file in this tree'
-        assert whole_tree
+        sample = sample_shared_files(tree.shared / 'mise')
+        assert sample.binary == tree.shared / 'mise' / 'bin' / 'tool'
+        assert sample.runtime is None, 'there is no runtime file in this tree'
+        assert sample.whole_tree
 
     def test_a_toolchain_of_only_executables_says_what_the_read_probe_read(self, tree, quiet):
         """The read probe falls back to the executable — and says that is what

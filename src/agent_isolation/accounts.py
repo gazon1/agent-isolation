@@ -14,6 +14,7 @@ import pwd
 import re
 import stat
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from .config import SUDO_COMMAND, Config, is_within
 from .errors import SELF_NAME, AgentAccountError
@@ -151,7 +152,19 @@ def parse_password_status(result: Result, name: str) -> str:
 _NO_SUDO_RE = re.compile(r"^User \S+ is not allowed to run sudo on \S+\.$")
 
 
-def classify_sudo_listing(text: str) -> tuple[list[str], bool]:
+class SudoListing(NamedTuple):
+    """What a `sudo -l` listing says: the rules, and whether the text was understood.
+
+    `rules` are the commands the account may run as root. `understood` says the
+    listing was one of the two shapes this tool recognises — `False` means the
+    text was unreadable, and an unreadable listing never certifies a boundary.
+    """
+
+    rules: list[str]
+    understood: bool
+
+
+def classify_sudo_listing(text: str) -> SudoListing:
     """The rules a `sudo -l` listing names, and whether the text was UNDERSTOOD.
 
     `parse_sudo_rules` returning `[]` is ambiguous on its own: "no rules" for a
@@ -170,13 +183,13 @@ def classify_sudo_listing(text: str) -> tuple[list[str], bool]:
     """
     rules = parse_sudo_rules(text)
     if rules:
-        return rules, True
+        return SudoListing(rules, True)
     # The WHOLE answer, anchored: `User <name> is not allowed to run sudo on <host>.`
     # `startswith("User ")` plus a substring accepted a trailing garbage line, which
     # is exactly the "unexpected output" shape this function exists to reject.
     if _NO_SUDO_RE.match(text.strip()):
-        return [], True
-    return [], False
+        return SudoListing([], True)
+    return SudoListing([], False)
 
 
 def parse_sudo_rules(text: str) -> list[str]:
@@ -378,12 +391,12 @@ def require_boundary(cfg: Config, accounts: SystemAccounts, runner: Runner) -> N
         # anything: `parse_sudo_rules()` returning `[]` means "no rules" only for the
         # two recognised shapes. Empty output, a header with no rules, or output that
         # merely contains the phrase is an unexamined boundary, not a clean one.
-        understood_rules, understood = classify_sudo_listing(listing.out)
-        if understood_rules:
+        listing_text = classify_sudo_listing(listing.out)
+        if listing_text.rules:
             raise AgentAccountError(
-                f"{agent} holds a sudo rule — it can leave its account: " + "; ".join(understood_rules)
+                f"{agent} holds a sudo rule — it can leave its account: " + "; ".join(listing_text.rules)
             )
-        if not understood:
+        if not listing_text.understood:
             raise AgentAccountError(
                 f"cannot verify {agent}'s sudo rights: the listing is not one this check "
                 f"recognises — run '{SELF_NAME} check' (as root)"
