@@ -153,6 +153,23 @@ def _open_or_refuse(name: str, flags: int, dir_fd: int | None = None, label: str
         ) from error
 
 
+def _fd_path(fd: int, label: str) -> str:
+    """The path the KERNEL gives for an open file.
+
+    `os.path.realpath` resolves the NAME again, and the name may lead
+    somewhere else by then: the directory that held the link may have been
+    renamed or replaced. The descriptor pins the object, and the kernel's own
+    answer for that descriptor names the object that was audited — which is
+    what the scan below and the home check have to walk.
+    """
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except OSError as error:
+        raise AgentAccountError(
+            f"{label}: cannot name the object that was audited ({error.strerror}); refusing to guess"
+        ) from error
+
+
 class AclReader:
     """The ACLs of paths, read from the host.
 
@@ -207,6 +224,8 @@ class AclReader:
         opens the target, so the target cannot change under the audit either;
         and the link is checked afterwards, so a link that was changed while
         it was audited is a REFUSAL rather than a fact about another object.
+        The target is named by the KERNEL, through that descriptor, so the
+        scan that follows it walks the object that was audited.
         """
         fd = _open_or_refuse(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=dirfd, label=path)
         try:
@@ -222,7 +241,7 @@ class AclReader:
                     raise AgentAccountError(
                         f"{path}: the link changed while it was audited; refusing to guess what it points at"
                     )
-                target = os.path.realpath(path)
+                target = _fd_path(fd, path)
             return ObjectFacts(status, self._entries_of(fd, path), target)
         finally:
             os.close(fd)
@@ -831,10 +850,22 @@ def walk_below(root: str, onerror: Callable[[OSError], None] | None = None) -> I
     `onerror` decides what a directory that cannot be listed means. Without one
     the error is ignored, and a tree that was not examined looks like a tree
     that was; the audit passes one that refuses.
+
+    The ROOT is the walk's own case: `os.fwalk` raises there instead of
+    calling `onerror`. A root that is GONE is not an error — there is nothing
+    under it to audit — and any other failure to open it is the audit's
+    refusal, handed to `onerror` like any other directory it could not list.
     """
-    for dirpath, dirnames, filenames, dirfd in os.fwalk(root, follow_symlinks=False, onerror=onerror):
-        for name in dirnames + filenames:
-            yield os.path.join(dirpath, name), dirfd, name
+    try:
+        for dirpath, dirnames, filenames, dirfd in os.fwalk(root, follow_symlinks=False, onerror=onerror):
+            for name in dirnames + filenames:
+                yield os.path.join(dirpath, name), dirfd, name
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        if onerror is None:
+            raise
+        onerror(error)
 
 
 def mask_covers_grant(

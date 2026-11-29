@@ -154,20 +154,19 @@ home: it names the path and the mode and stops. `check` asks the kernel as the a
 and fails when the home can be traversed anyway.
 
 `run` hands the agent the SDK this tool provisioned — the one named by `--sdk-dir` under
-the shared root. The developer's own `ANDROID_HOME` is not passed on when it points into
-their home: that path is closed to the agent, so an inherited value would break the
-Android build with a permission error while provisioning and the ACL checks looked fine.
-An inherited `ANDROID_HOME` outside the home is still honoured when no `--sdk-dir` is
-configured.
+the shared root. It wins over the developer's inherited `ANDROID_HOME`, which points
+into their own home: that path is closed to the agent since issue #9, so an inherited
+value would break the Android build with a permission error while provisioning and the
+ACL checks looked fine. A host that granted no SDK at all keeps the caller's
+`ANDROID_HOME`, whatever it is.
 
 **What this issue did not change about the launcher.** Issue #9 is about the filesystem,
 not about the command environment, and the launcher was not turned into a sandbox. It
 moved in exactly one respect, and only because the home was closed: the agent is handed
-the SDK that was **granted** — the shared one — and an inherited `ANDROID_HOME` that
-points into the closed home is left out rather than exported broken. The search path for
-the toolchain binaries is the same one it always was, derived from the configured
-toolchains; only the toolchains' location changed, because they had to leave the home.
-Nothing else about how the agent's command is built was touched.
+the SDK that was **granted** — the shared one. The search path for the toolchain
+binaries is the same one it always was, derived from the configured toolchains; only the
+toolchains' location changed, because they had to leave the home. Nothing else about how
+the agent's command is built was touched.
 
 ### What a worktree root may contain
 

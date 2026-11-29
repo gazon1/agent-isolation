@@ -2601,6 +2601,57 @@ class AclParsingTest(unittest.TestCase):
         self.assertEqual(target.stat().st_ino, found.status.st_ino, 'the facts are the TARGET ones')
         self.assertEqual(['agent'], [e.qualifier for e in found.entries if e.named])
 
+    def test_the_tree_audit_reads_the_acl_of_the_object_it_opened(self):
+        """The PRODUCTION reader, on a real tree: a named entry that hands the
+        agent write is found even where the mode does not show it.
+
+        The fake reader answers for the tree; this one asks the kernel, through
+        the descriptor the audit opened, so the mode, the owner and the ACL are
+        the ones of ONE object.
+        """
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix='aa-acl-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        root = tmp / 'shared'
+        (root / 'bin').mkdir(parents=True)
+        tool = root / 'bin' / 'tool'
+        tool.write_text('#!/bin/sh\n', encoding='utf-8')
+        tool.chmod(0o755)
+        subprocess.run(['setfacl', '-m', 'u:2001:rwx', str(tool)], check=True)
+        facts = aa.path_facts(root, lambda gid: 'root', aa.AclReader(user_name=lambda uid: 'agent'))
+        problems = aa.writable_paths(facts, 'agent', 2001, ())
+        self.assertEqual([str(tool)], [path for path, _reason in problems])
+
+    def test_a_tree_that_is_gone_is_not_a_refusal(self):
+        """A directory that disappeared is not an error: there is nothing under
+        it to audit.
+
+        What must refuse is a tree that is THERE and unreadable — that one was
+        not examined, and "not examined" is not "clean".
+        """
+        facts = aa.path_facts(pathlib.Path('/nonexistent-agent-isolation-tree'),
+                              lambda gid: 'root', aa.AclReader())
+        self.assertEqual([], facts)
+
+    def test_a_target_whose_size_cannot_be_counted_is_refused(self):
+        """The budget bounds the audit, so a tree the audit cannot even SIZE is
+        a tree of unknown size — and a refusal, not a guess."""
+        if os.geteuid() == 0:
+            self.skipTest('root may list any directory; the refusal cannot be shown')
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix='aa-acl-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        outside = tmp / 'outside'
+        hidden = outside / 'hidden'
+        hidden.mkdir(parents=True)
+        (hidden / 'tool').write_text('#!/bin/sh\n', encoding='utf-8')
+        self.addCleanup(hidden.chmod, 0o755)
+        hidden.chmod(0o000)
+        root = tmp / 'shared'
+        root.mkdir()
+        (root / 'link').symlink_to(outside)
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            aa.path_facts(root, lambda gid: 'root', aa.AclReader())
+        self.assertIn('cannot count', str(caught.exception))
+
     def test_an_effective_qualifier_is_read(self):
         entries = aa.parse_getfacl('group:agent-dev:rwx\t#effective:r-x\n')
         self.assertEqual('r-x', entries[0].effective_perms)
@@ -4901,18 +4952,17 @@ class RunTest(Base):
         self.assertIn(f'ANDROID_HOME={self.shared / "Android" / "Sdk"}', argv)
         self.assertNotIn(f'ANDROID_HOME={self.home}', argv)
 
-    def test_an_inherited_android_home_inside_the_home_is_not_exported(self):
-        """No configured SDK and an unusable inherited one: export neither.
+    def test_a_host_that_granted_no_sdk_keeps_the_callers_android_home(self):
+        """No SDK was configured, so nothing was granted and nothing is said
+        about the caller's value.
 
-        A broken pointer is worse than a missing variable — the build fails on
-        a permission error instead of on a missing SDK, and the failure looks
-        like a provisioning bug.
+        The launcher moved in one respect only — the GRANTED SDK wins — so a
+        host that granted none keeps what it had.
         """
         ctx = self.context(sdk_dir_spec=None)
         launcher = build_launcher(ctx, {'ANDROID_HOME': str(self.home / 'Android' / 'Sdk')})
         argv = launcher.command(('true',))
-        self.assertFalse([entry for entry in argv if entry.startswith('ANDROID_HOME=')],
-                         f'the unusable SDK was exported: {argv}')
+        self.assertIn(f'ANDROID_HOME={self.home / "Android" / "Sdk"}', argv)
 
     def test_an_inherited_android_home_outside_the_home_is_still_exported(self):
         """An SDK the agent CAN reach is left alone."""

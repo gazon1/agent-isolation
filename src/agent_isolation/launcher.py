@@ -6,7 +6,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 
 from .accounts import SystemAccounts, agent_home
-from .config import SUDO_COMMAND, Config, is_inside_home
+from .config import SUDO_COMMAND, Config
 from .errors import SELF_NAME, AgentAccountError
 
 
@@ -92,33 +92,18 @@ class Launcher:
             f"ANDROID_USER_HOME={home}/.android",
         ]
         # The SDK the agent gets is the one that was GRANTED: the configured
-        # shared SDK. The developer's inherited ANDROID_HOME points into their
-        # own home — closed to the agent since issue #9 — so it used to win the
-        # race against the configured one and handed the agent a path it cannot
-        # open: the build died with a permission error instead of a missing SDK.
+        # shared SDK. The developer's own ANDROID_HOME points into their home —
+        # closed to the agent since issue #9 — and it used to win the race
+        # against the configured one, handing the agent a path it cannot open.
+        # One line, and only that: the caller's SDK is still honoured when no
+        # SDK was configured, so a host that granted none keeps what it had.
         #
         # Only when a consumer configured an SDK: an agent with no Android work must
         # not be handed `ANDROID_HOME=None`.
-        sdk = cfg.sdk_dir or self._inherited_sdk()
+        sdk = cfg.sdk_dir or self.environ.get("ANDROID_HOME")
         if sdk:
             env.append(f"ANDROID_HOME={sdk}")
         return ["sudo", "--non-interactive", f"--user={cfg.agent_user}", "--", SUDO_COMMAND, "-i", *env, *argv]
-
-    def _inherited_sdk(self) -> str | None:
-        """The caller's `ANDROID_HOME`, unless it is in the closed home.
-
-        A path inside the developer's home is unreachable for the agent since
-        issue #9, so exporting it hands over a broken pointer: the Android
-        build fails on a permission error instead of on a missing SDK. With no
-        configured SDK there is nothing better to offer, so the variable is
-        left out rather than exported broken.
-        """
-        inherited = self.environ.get("ANDROID_HOME")
-        if not inherited:
-            return None
-        if is_inside_home(inherited, self.cfg.dev_home):
-            return None
-        return inherited
 
     def run(self, argv: Sequence[str]) -> None:
         command = self.command(argv)
