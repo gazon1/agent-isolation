@@ -3104,6 +3104,30 @@ class RunBoundaryTest(Base):
                     ctx.require_boundary()
                 self.assertIn('unrecognised reason', str(caught.exception))
 
+    def test_the_phrase_alone_does_not_make_a_failure_interpretable(self):
+        """Exact match, not substring. Only the bare message is the password case —
+        a different failure that happens to CONTAIN the phrase is unreadable."""
+        for err, out in (
+            ('sudo: unable to resolve host x: a password is required', ''),
+            ('sudo: a password is required', 'extra output'),
+            ('sudo: error: a password is required for plugin init', ''),
+        ):
+            with self.subTest(err=err, out=out):
+                ctx = self.context()
+
+                def sudo(argv, input_text, capture, _e=err, _o=out):
+                    argv = list(argv)
+                    if '-l' in argv:
+                        return aa.Result(1, _o, _e)
+                    if '--status' in argv:
+                        return aa.Result(0, 'agent L 01/01/2026\n', '')
+                    return aa.Result(0, '2001\n', '')
+
+                ctx.runner._exec = sudo
+                with self.assertRaises(aa.AgentAccountError) as caught:
+                    ctx.require_boundary()
+                self.assertIn('unrecognised reason', str(caught.exception))
+
     def test_the_password_case_is_the_only_interpretable_failure(self):
         """The one message that is: `-n` cannot satisfy a password-requiring rule."""
         ctx = self.context()

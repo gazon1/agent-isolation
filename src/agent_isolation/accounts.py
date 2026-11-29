@@ -368,7 +368,13 @@ def require_boundary(cfg: Config, accounts: SystemAccounts, runner: Runner) -> N
         # rule set. Treating it as the password case was a fail-open: measured as
         # "sudo: unable to initialize policy plugin" launching the agent because the
         # password happened to be locked.
-        if "a password is required" not in (listing.err + listing.out):
+        # Exact, not substring. Measured on a host with the documented narrow rule:
+        # both the no-rule case and the password-rule case answer the SAME bytes —
+        # rc=1, empty stdout, stderr exactly `sudo: a password is required`. So exact
+        # matching cannot tell them apart (the password-state check below does); it
+        # exists so that a DIFFERENT failure which merely contains the phrase, or
+        # prints anything alongside it, is not misread as this one.
+        if (listing.out.strip() or listing.err.strip() != "sudo: a password is required"):
             raise AgentAccountError(
                 f"cannot verify {agent}'s sudo rights: the policy listing failed for an "
                 f"unrecognised reason ({(listing.err or listing.out).strip()[:120]}) — "
