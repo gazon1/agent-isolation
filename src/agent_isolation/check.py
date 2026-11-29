@@ -601,6 +601,13 @@ class Checker:
         agent = cfg.agent_user
         if not self.transition_ok:
             report.note("behavioural permissions unverified: the transition itself does not work yet")
+            # A boundary that was not examined is not a boundary that holds. The
+            # write access to the shared toolchain is one, so it is named as
+            # UNVERIFIED rather than quietly left out of the report.
+            report.unverified(
+                f"{agent}'s write access to the shared toolchain is UNVERIFIED (needs root to run "
+                f"a command as the agent): sudo -n -u {agent} test -w <shared path>"
+            )
             return
 
         for path in cfg.read_dirs:
@@ -685,6 +692,24 @@ class Checker:
                 report.ok(f"{agent} can write and traverse {root} (kernel, not ACL text)")
             else:
                 report.fail(f"{agent} cannot write or traverse {root} — the grant is present but the kernel refuses")
+
+        # The shared toolchain is the HOST's data: the agent reads it and runs it,
+        # and never writes it. A shared root the agent can write is a shared root
+        # it can put its own files in — and a toolchain directory the agent can
+        # write is a toolchain it can replace. The read-only ACL on the toolchain
+        # does NOT protect its parent: a rename needs write on the DIRECTORY, not
+        # on the file it replaces. The README's `root:root 0755` is an instruction
+        # to the operator, not an invariant this tool enforces, so the kernel is
+        # asked about every directory the agent is given access to.
+        for path in cfg.shared_paths:
+            if self.agent_can(path, "w"):
+                report.fail(
+                    f"{agent} CAN write {path} — it can replace the host's toolchain there; the "
+                    "shared root has to belong to the host (root:root 0755) and be writable by "
+                    "nobody but the host"
+                )
+            else:
+                report.ok(f"{agent} cannot write {path} (kernel, not ACL text)")
 
         # The developer's home. A traverse grant there made every world-readable
         # file under it reachable, so the agent must not be able to traverse it AT

@@ -226,7 +226,17 @@ class Config(BaseModel):
         so it is granted there; the link itself is left alone.
         """
         parents: list[Path] = []
+        optional = self.optional_toolchain_dirs
         for directory in self.shared_dirs:
+            if directory in optional and not directory.is_dir():
+                # An OPTIONAL resource that is NOT THERE grants nothing — not the
+                # leaf and not the way to it. Its ancestors are directories the
+                # operator never named, and a `--x` on them is traversal the
+                # agent was never given: `--optional-toolchain /opt/private/absent`
+                # used to hand out `/opt` and `/opt/private` for nothing.
+                # A REQUIRED resource that is missing is refused elsewhere
+                # (`missing_required`), so nothing is skipped silently here.
+                continue
             for candidate in (directory, _resolved(directory)):
                 for parent in candidate.parents:
                     if parent == parent.parent:
@@ -254,6 +264,25 @@ class Config(BaseModel):
         read the target's ACL while `apply` fell over on the link.
         """
         return _resolved(directory)
+
+    @property
+    def shared_paths(self) -> tuple[Path, ...]:
+        """Every directory the agent is given access to: the way to a shared
+        resource, and the resource itself.
+
+        ONE list, so `apply` and `check` cannot disagree about which directories
+        the agent reaches. The intermediate directories come first: a grant on
+        the leaf is unreachable through an ancestor that cannot be traversed, so
+        an ancestor is part of what the agent is given.
+        """
+        paths: list[Path] = [parent for parent in self.toolchain_parents if parent.is_dir()]
+        for directory in self.shared_dirs:
+            if not directory.is_dir():
+                continue
+            target = self.grant_target(directory)
+            if target not in paths:
+                paths.append(target)
+        return tuple(paths)
 
 
 def is_within(path: str, base: str) -> bool:

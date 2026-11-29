@@ -458,11 +458,23 @@ def _driver() -> int:
         # a snapshot that does not mention a path says nothing about it.
         late = TOOLCHAIN / "bin" / "late-tool"
         late.write_text("#!/bin/sh\necho late\n", encoding="utf-8")
-        late.chmod(0o755)
+        # 0750, not 0755: `other` has to be denied, or the probe could not tell
+        # the agent's INHERITED entry from the mode every stranger gets.
+        late.chmod(0o750)
+        # What the default entries actually buy the agent: the kernel is asked
+        # about the file that was created after the grants, not about the ACL
+        # text of the directory it was created in.
+        late_agent = {"read": _can("r", late), "execute": _can("x", late)}
+        # The same file for an identity that holds NO entry of its own: it may
+        # not read it, so the access above is the agent's and not the world's.
+        late_other = {"read": _as_other("test", "-r", str(late)).returncode == 0}
         _rollback(cfg, targets, dumps)
         rolled_back = {path: _dump(path, kind) for path, kind in targets}
         other_after = _other_effective()
         late_acl = _dump(late, "node")
+        # And after the rollback the access is gone: the file is not in any
+        # snapshot, so the SCRUB is what takes the agent's entry back.
+        late_after = {"read": _can("r", late), "execute": _can("x", late)}
     except Unsupported as reason:
         # The host cannot run the scenario at all. That is a SKIP, not a failure —
         # but it is reported, so a run cannot look like a verified boundary.
@@ -494,6 +506,11 @@ def _driver() -> int:
                     "agent_entries_left_on_the_late_file": _agent_entries(late_acl),
                     "traverse_home": _can("x", HOME),
                     "execute_tool": _can("x", binary),
+                },
+                "late_file": {
+                    "agent": late_agent,
+                    "other": late_other,
+                    "agent_after_rollback": late_after,
                 },
             }
         )
@@ -647,6 +664,23 @@ class KernelAclTest(unittest.TestCase):
             [],
             rollback["agent_entries_left_on_the_late_file"],
             "the rollback left the agent's grants on a file created after the snapshot",
+        )
+
+        # The DEFAULT entries this tool wrote are inherited by a file created
+        # AFTER them: the toolchain the agent installs next is reachable, and
+        # the kernel is the one that says so. The file is 0750, so `other` has
+        # nothing — the access is the agent's inherited entry, not the mode.
+        late = report["late_file"]
+        self.assertTrue(late["agent"]["read"], "the agent cannot read a file created in the toolchain")
+        self.assertTrue(late["agent"]["execute"], "the agent cannot execute a file created in the toolchain")
+        self.assertFalse(
+            late["other"]["read"],
+            "the file must be closed to everybody else, or the probe proves nothing",
+        )
+        # And the rollback takes that access back with the entry.
+        self.assertFalse(
+            late["agent_after_rollback"]["read"],
+            "the agent still reads a file created after the snapshot, after the rollback",
         )
 
 

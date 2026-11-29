@@ -67,7 +67,7 @@ Ownership and permissions, deliberately:
 
 | Resource | Owner | Mode | Why |
 |---|---|---|---|
-| the shared root | `root:root` | `0755` | the host's own directory; the agent gets `--x` on it anyway, so it reaches the toolchain whatever the mode is, and nothing in it is writable by the agent |
+| the shared root | `root:root` | `0755` | the host's own directory; the agent gets `--x` on it anyway, so it reaches the toolchain whatever the mode is, and nothing in it is writable by the agent — `apply` refuses a writable one, `check` fails it |
 | a shared toolchain | the host's | as it is | the agent gets `rX` (read + execute) and a default `rX`, never write: the agent must not install into somebody else's toolchain |
 | the directories on the way to it | the host's | `--x` for the agent | a grant on the leaf is unreachable through an ancestor that cannot be traversed; the path is opened, never listed |
 | the developer's home | the developer | unchanged | **no** entry for the agent: not a traverse bit, not a read bit |
@@ -75,7 +75,20 @@ Ownership and permissions, deliberately:
 
 A **required** toolchain that is not there is a refusal, before the first write: `apply`
 stops and names the path, and `check` fails. A toolchain declared with
-`--optional-toolchain` may be absent — its absence is reported and skipped.
+`--optional-toolchain` may be absent — its absence is reported and skipped, and an
+absent optional toolchain grants **nothing at all**: not even the `--x` on the
+directories on the way to it. A path that does not exist must not open the ancestors
+it does not belong to.
+
+The shared root and the toolchains under it must not be **writable by the agent**.
+A writable toolchain is a replaced toolchain: the agent can put its own binary
+where the host's one is expected, and that binary then runs with the developer's
+credentials. So `apply` refuses before the first write when a shared path is
+world-writable without the sticky bit, or belongs to the agent, and `check` asks
+the kernel whether the agent can write to each shared path and fails when it can.
+A world-writable directory **with** the sticky bit (mode `1777`, like `/tmp`) is
+exempt: the agent cannot rename or remove what it does not own there. `apply` never
+changes the shared root's ownership or mode — that is the host's to fix.
 
 `check` proves the toolchain is usable, not merely granted: it asks the kernel for the
 permission bits **and starts one of the toolchain's binaries** as the agent. A file can

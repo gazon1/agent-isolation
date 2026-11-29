@@ -539,6 +539,24 @@ class AclGrantTest(Base):
         self.assertNotIn(str(self.shared / 'bin'), [g['path'] for g in grants])
         self.assertIn(str(self.shared / 'mise'), [g['path'] for g in grants])
 
+    def test_an_absent_optional_toolchain_grants_nothing_on_its_ancestors(self):
+        """Review finding: the ancestors of an ABSENT optional resource were granted.
+
+        The leaf is skipped, but the directories on the way to it were still given
+        `--x` — traversal of directories the operator never named, for a toolchain
+        that is not there. A shared root that is a parent of a PRESENT resource is
+        still granted: that one is on the way to something the agent needs.
+        """
+        import shutil
+
+        shutil.rmtree(self.shared / 'bin')
+        ctx = self.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/absent',))
+        granted = {g['path'] for g in declared_grants(ctx) if g.get('permissions')}
+        self.assertNotIn(str(self.shared / 'private'), granted,
+                         'the way to an absent toolchain is not granted')
+        self.assertIn(str(self.shared), granted,
+                      'the shared root is still on the way to a toolchain that IS there')
+
     def test_the_worktrees_and_their_common_git_dir_are_both_granted(self):
         ctx = self.context(roots=(self.wt,))
         grants = declared_grants(ctx)
@@ -602,6 +620,42 @@ class RefusalTest(Base):
         with self.assertRaises(aa.AgentAccountError) as caught:
             aa.validate_roots(ctx.cfg, ctx.git)
         self.assertIn('not a directory', str(caught.exception))
+
+    def test_a_world_writable_shared_root_is_refused_before_any_write(self):
+        """The shared root belongs to the HOST: the agent reads and runs the
+        toolchain and never writes it.
+
+        A world-writable shared root is a shared root the agent can put its own
+        files in — and a toolchain it can replace, because a rename needs write
+        on the DIRECTORY, not on the file it replaces. `apply` never changes the
+        root's mode (that is the host's business), so it refuses and names it.
+        """
+        self.shared.chmod(0o777)
+        ctx = self.context(roots=(self.wt,))
+        store = aa.StateStore(self.tmp / 'state')
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            self.quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.exception)
+        self.assertIn('must not be writable by the agent', message)
+        self.assertIn(str(self.shared), message)
+        self.assertEqual([], ctx.ansible.calls, 'a refused host was not provisioned')
+        writes = [
+            argv for argv in ctx.runner.executed
+            if argv and argv[0] in ('useradd', 'usermod', 'groupadd', 'setfacl')
+        ]
+        self.assertEqual([], writes, 'a refused host was modified')
+
+    def test_a_sticky_world_writable_directory_is_not_refused(self):
+        """`/tmp` is world-writable on purpose, and its sticky bit is what keeps
+        it harmless: there, only the owner of an entry may rename it."""
+        self.shared.chmod(0o1777)
+        ctx = self.context(roots=(self.wt,))
+        ctx.runner.responses = (
+            (('sudo', '--non-interactive', '--list'), aa.Result(0, 'User agent is not allowed to run sudo\n', '')),
+        )
+        store = aa.StateStore(self.tmp / 'state')
+        self.quiet(build_provisioner(ctx, store).apply)
+        self.assertEqual(2, len(ctx.ansible.calls), 'the host was provisioned')
 
     def test_an_account_that_is_root_is_refused(self):
         ctx = self.context()
@@ -2646,9 +2700,15 @@ class CheckTest(Base):
             return aa.Result(1, '', '')
         checker._as_agent = as_agent
 
+        shared = {str(path) for path in checker.cfg.shared_paths}
+
         def can(path, bits):
             home = str(checker.cfg.dev_home)
             text = str(path)
+            if 'w' in bits and text in shared:
+                # The shared toolchain belongs to the host: the agent reads it and
+                # runs it, and never writes it.
+                return False
             return not (text == home or text.startswith(home + os.sep))
         checker.agent_can = can
 
@@ -2729,6 +2789,44 @@ class CheckTest(Base):
         _, out, _ = self.quiet(checker._behaviour_probes)
         self.assertIn('NOTE', out)
         self.assertIn('unverified', out)
+
+    def test_a_writable_shared_root_is_a_failure(self):
+        """The shared toolchain is the HOST's: the agent reads it and runs it, and
+        never writes it.
+
+        A shared root the agent can write is a shared root it can put its own
+        files in — and a toolchain it can replace, because a rename needs write
+        on the DIRECTORY, not on the file it replaces. The read-only ACL on the
+        toolchain does not protect its parent, so the parent is asked too.
+        """
+        ctx = self.context(roots=(self.wt,))
+        checker = self._checker(ctx)
+        checker.transition_ok = True
+        checker.report = aa.Report()
+        checker.agent_can = lambda path, bits: 'w' in bits
+        _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn(f'CAN write {self.shared}', out, out)
+
+    def test_a_read_only_shared_root_passes(self):
+        """The other half: a correctly provisioned host is not reported."""
+        ctx = self.context(roots=(self.wt,))
+        checker = self._checker(ctx)
+        checker.transition_ok = True
+        checker.report = aa.Report()
+        checker.agent_can = lambda path, bits: False
+        _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn(f'cannot write {self.shared}', out, out)
+        self.assertNotIn(f'CAN write {self.shared}', out, out)
+
+    def test_the_write_access_is_unverified_without_a_transition(self):
+        """The write access to the shared toolchain is a BOUNDARY: a run that could
+        not ask the kernel has not examined it, and must not certify it."""
+        ctx = self.context()
+        checker = self._checker(ctx)
+        checker.report = aa.Report()
+        _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn('UNVERIFIED', out, out)
+        self.assertIn('write access to the shared toolchain', out, out)
 
     def test_the_probes_ask_for_execute_as_well_as_read(self):
         """`test -r` alone passes on a directory that cannot be entered at all."""

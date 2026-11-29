@@ -81,6 +81,14 @@ class Provisioner:
         for directory in cfg.optional_toolchain_dirs:
             if not directory.is_dir():
                 print(f"note: optional shared path is absent, as declared: {directory}")
+        # The shared toolchain belongs to the HOST: the agent reads it and runs it,
+        # and never writes it. A shared path the agent can write is a path it can
+        # replace the toolchain in — and the read-only ACL on the toolchain does
+        # not protect its parent, because a rename needs write on the DIRECTORY.
+        # `apply` never changes the shared root's ownership or mode (that is the
+        # host's business), so the only honest answer to a path the agent can
+        # write is to refuse and name it — BEFORE the first write.
+        self._refuse_writable_shared()
         # Every refusal and every record happens BEFORE the playbook runs, so a
         # refused host is untouched and rollback has a record to work from.
         removed = self._record_account(account)
@@ -142,6 +150,42 @@ class Provisioner:
         self.audit_sudo()
         roots = " ".join(shlex.quote(str(r)) for r in cfg.roots)
         print(f"=== done; verify with: {SELF_NAME} check {roots} ===")
+
+    def _refuse_writable_shared(self) -> None:
+        """A shared path the agent can write is refused, before the first write.
+
+        Two ways to get there, and both are the HOST's mistake rather than ours:
+
+        * the path is WORLD-WRITABLE, so the agent may put a file of its own in
+          it. A sticky directory (`/tmp`) is exempt: there, only the owner of an
+          entry may rename it, so the agent cannot replace somebody else's
+          toolchain.
+        * the path is OWNED BY THE AGENT, so the agent may write it as its owner.
+
+        The mode and the owner are read from the host, not from the ACL text:
+        an ACL grant cannot take a write bit away, so this is the only place the
+        answer can come from.
+        """
+        cfg = self.cfg
+        agent = self.accounts.passwd(cfg.agent_user)
+        problems: list[str] = []
+        for path in cfg.shared_paths:
+            try:
+                status = os.stat(path)
+            except OSError:
+                continue
+            mode = status.st_mode
+            if mode & 0o002 and not mode & 0o1000:
+                problems.append(f"{path} is world-writable (mode {mode & 0o777:04o})")
+            if agent is not None and status.st_uid == agent.uid:
+                problems.append(f"{path} is owned by {cfg.agent_user}")
+        if problems:
+            raise AgentAccountError(
+                "the shared toolchain must not be writable by the agent: "
+                + "; ".join(problems)
+                + " — the shared root belongs to the host (root:root 0755): the agent reads and "
+                "executes the toolchain, and never writes it"
+            )
 
     def _grants(self) -> list[dict[str, object]]:
         """The declaration, with the two host questions this verb can answer.
