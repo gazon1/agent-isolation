@@ -292,6 +292,32 @@ class TestTheWritableTrees:
 
         assert str(tree.home) in capsys.readouterr().err
 
+    def test_the_launch_says_when_its_own_tree_is_not_writable(self, tree, monkeypatch, capsys):
+        """The launch's own tree answers to the ACL layer's rules too — and the
+        launch says so.
+
+        A launch that silently mounted nothing writable would look like a
+        working one: the agent would start, and every write would fail.
+        """
+        project = tree.home / 'project'
+        project.mkdir()
+        (project / '.git').mkdir()
+        monkeypatch.chdir(project)
+        ctx = tree.context()
+        build_launcher(ctx, execvp=lambda name, argv: None).run(('true',))
+
+        assert str(project) in capsys.readouterr().err
+
+    def test_the_run_verb_takes_the_same_in_home_opt_in_as_apply(self):
+        """`apply` refuses a root inside the home without the operator's
+        consent, so `run` has to be able to accept that consent — otherwise the
+        launch of an in-home worktree could never be writable."""
+        from agent_isolation.cli import cli
+
+        options = {param.name for param in cli.commands['run'].params}
+
+        assert 'allow_in_home' in options, options
+
     def test_a_refused_plan_tree_does_not_fall_back_to_the_launchs_own_tree(self, tree):
         """The plan named a tree; substituting another one would hand the agent
         a write the resolved policy never named.

@@ -374,7 +374,8 @@ one.
 Every writable tree — the plan's or the launch's — answers to the same rules, because
 the ACL layer is the authority on what the agent may change: it must be a git worktree, it
 must not be the developer's home itself, and — inside the home — it needs the operator's
-`--allow-in-home` opt-in, which the ACL layer demands for the same reason. A tree the ACL
+`--allow-in-home` opt-in, which the ACL layer demands for the same reason. `run` takes that
+opt-in too, because `apply` refuses an in-home root without it. A tree the ACL
 layer would not authorize is **not mounted writable**: a plan that names the developer's
 home cannot bind it back over the tmpfs that hides it. Such a plan gets **no** writable tree
 at all — not the launch's own tree — because substituting another tree would hand the agent a
@@ -385,6 +386,10 @@ $ agent-account run --project ~/ -- sh -c 'id -u'
 agent-account: filesystem isolation: bubblewrap (mount namespace: the developer's home is hidden, the approved trees are bound)
 agent-account: not writable: /home/developer (the ACL layer would not authorize it)
 ```
+
+The report names the launch's own tree as well as the plan's: a launch that silently mounted
+nothing writable would look like a working one — the agent would start, and every write would
+fail.
 
 Git's own ownership guard is handled in the environment the launcher builds
 (`GIT_CONFIG_COUNT` / `safe.directory`), because inside the namespace the agent owns
@@ -402,12 +407,38 @@ already performs.
 | systemd `ProtectHome=` / `InaccessiblePaths=` / `BindReadOnlyPaths=` / `ReadWritePaths=` | NO-GO | the contract fits well, but these are **unit properties**: reaching them means a transient unit in the **system** manager, which means root, which means a new root-owned helper and a new sudo rule for the developer. The agent has no login session, so there is no user manager to ask either |
 | Anthropic `sandbox-runtime` (SRT) | NO-GO | it is a **policy owner of its own** — allow/deny lists plus an HTTP proxy for the network — on a pinned Node runtime: the host would have to install and maintain it, and it would duplicate the plan this tool already resolves. Its network proxy is a *feature* for an Anthropic-hosted agent and a **dependency** for anything else: an application that does not speak the proxy is not filtered by it |
 
-The SRT spike was **not** executed as the agent uid on a disposable Linux host, so that
-NO-GO is a judgement about the shape of the three mechanisms, not a benchmark. Bubblewrap
-was measured, on this host, on bubblewrap 0.12: the source of a bind is resolved in the
-**original** root (so an approved resource under the developer's home is still found after
-the tmpfs went over it), and a mount made later covers one made earlier — which is why the
-private `/tmp` and the empty home are mounted **before** the binds that live under them.
+The NO-GO for SRT is a **measurement**, not a judgement. Both mechanisms were exercised
+on one disposable Linux host — a Fedora 45 container running as the real agent uid (1001,
+group `agent-dev`), with the account provisioned and the ACLs applied — by running the
+same probe script inside each of them. The answers were the same on every probe but one:
+
+| Probe | Bubblewrap | SRT |
+|---|---|---|
+| read a secret in the developer's home | denied | denied |
+| write the protected `.git/config` | denied | denied |
+| write the protected `.git/hooks` | denied | denied |
+| write in the authorized worktree | allowed | allowed |
+| write in the git metadata the ACL layer grants | allowed | allowed |
+| write in a worktree nobody authorized | denied | denied |
+| read a worktree nobody authorized | denied | denied |
+| write the agent's own home | allowed | allowed |
+| read `/etc/passwd` | allowed | allowed |
+| connect to a unix socket in the developer's home | denied | denied |
+| **egress to the network** | **allowed** | **denied** |
+
+The one difference is the network, and it is exactly the difference between a filesystem
+mechanism and a policy owner of its own: SRT filters traffic through its HTTP proxy, so
+anything that does not speak the proxy is not filtered by it, and the host has to install
+and maintain a pinned Node runtime to get it. Bubblewrap says nothing about the network:
+this is a filesystem view, and the network stays the host's business. (Listing the
+developer's home is the same in both and is not a leak — the home is mounted **empty**, so
+the listing succeeds and shows nothing.)
+
+Bubblewrap was measured, on this host, on bubblewrap 0.12: the source of a bind is
+resolved in the **original** root (so an approved resource under the developer's home is
+still found after the tmpfs went over it), and a mount made later covers one made earlier
+— which is why the private `/tmp` and the empty home are mounted **before** the binds that
+live under them.
 
 ### Prerequisites, and the refusal when they are missing
 
@@ -578,7 +609,7 @@ agent-account [OPTIONS] rollback [ROOTS...]
 | `--toolchain REL` | a read-only toolchain directory, repeatable | none (skipped) |
 | `--project DIR` | the project whose manifest is read and resolved against the root-owned host policy | none (no manifest, nothing changes) |
 | `--dry-run` | print the plan, change nothing | off |
-| `--allow-in-home` | accept a root inside `$HOME` | off |
+| `--allow-in-home` | accept a root inside `$HOME` (`apply` and `run`) | off |
 
 Exit codes: `0` every invariant holds **and** every security boundary was verified,
 `1` at least one invariant does not hold, `2` usage or error, `3` nothing failed but at

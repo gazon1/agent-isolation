@@ -149,16 +149,11 @@ def launch_tree(cfg: Config, candidate: Path | None) -> Path | None:
     return tree
 
 
-def writable_paths(cfg: Config, plan: ExecutionPlan | None, cwd: Path | None) -> list[Path]:
-    """The trees THIS launch may write.
+def asked_trees(cfg: Config, plan: ExecutionPlan | None, cwd: Path | None) -> list[Path]:
+    """Every tree this launch ASKS to write.
 
     The plan's trees when the plan names any: the plan is the resolved policy,
     and a launch may not widen it by adding a tree the project did not ask for.
-    They are still subject to the ACL layer's own rules — `launch_tree` — so a
-    plan cannot bind the developer's home writable and undo the hiding this
-    namespace exists for. A tree the ACL layer would not authorize is not
-    mounted writable at all: the ACL is the authority on what the agent may
-    change, and it never granted that tree.
 
     A plan that names NO writable tree still has one tree: the project the
     launch is FOR. The ACL layer grants the agent write there — `apply` was run
@@ -166,11 +161,6 @@ def writable_paths(cfg: Config, plan: ExecutionPlan | None, cwd: Path | None) ->
     that write away. The plan's silence about the project tree is not a
     refusal to write it: the manifest may only NAME resources, and the tree the
     agent works in is not one of them.
-
-    A plan that names a writable tree the ACL layer would not authorize gets
-    NOTHING writable, not the launch's own tree: the plan asked for that tree,
-    and substituting another one would hand the agent a write the resolved
-    policy never named. The launch reports the drop.
 
     The directory the developer happens to sit in is NOT that tree, and it is
     never a fallback for a launch that names one: `run --project tree` from
@@ -180,13 +170,40 @@ def writable_paths(cfg: Config, plan: ExecutionPlan | None, cwd: Path | None) ->
     """
     asked = read_write_paths(plan)
     if asked:
-        return [tree for tree in (launch_tree(cfg, path) for path in asked) if tree is not None]
+        return asked
     if plan is not None:
         candidate = Path(cfg.project) if cfg.project is not None else None
     else:
         candidate = cwd
-    tree = launch_tree(cfg, candidate)
-    return [tree] if tree is not None else []
+    return [candidate] if candidate is not None else []
+
+
+def unauthorized_trees(cfg: Config, plan: ExecutionPlan | None, cwd: Path | None) -> list[Path]:
+    """The trees this launch asked to write and the ACL layer would NOT authorize.
+
+    The ACL layer is the authority on what the agent may change, so a tree it
+    would not authorize is not mounted writable. The launch says which ones:
+    a report that hid the drop would be a report the agent cannot trust.
+    """
+    return [path for path in asked_trees(cfg, plan, cwd) if launch_tree(cfg, path) is None]
+
+
+def writable_paths(cfg: Config, plan: ExecutionPlan | None, cwd: Path | None) -> list[Path]:
+    """The trees THIS launch may write.
+
+    The trees it asked for, each one filtered through `launch_tree` — the ACL
+    layer's own rules: a root must be a git worktree, it must never be the
+    developer's home itself, and inside the home it needs the operator's
+    opt-in. A tree the ACL layer would not authorize is not mounted writable
+    at all: the ACL is the authority on what the agent may change, and it never
+    granted that tree. A plan that names a tree the ACL layer refuses gets
+    NOTHING writable, not the launch's own tree: substituting another one
+    would hand the agent a write the resolved policy never named.
+
+    `asked_trees` says which trees are candidates; `unauthorized_trees` says
+    which of them the ACL layer refused.
+    """
+    return [tree for tree in (launch_tree(cfg, path) for path in asked_trees(cfg, plan, cwd)) if tree is not None]
 
 
 def start_directory(writable: Sequence[Path], cwd: Path | None) -> Path:
