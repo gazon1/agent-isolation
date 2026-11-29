@@ -169,9 +169,14 @@ def worktree_root(candidate: Path | None) -> Path | None:
     worktree's ROOT, and that root is what the ACL layer was applied to. The
     launch used to look for `.git` in the directory itself, so a launch from a
     subdirectory found no tree at all — and the developer's home, hidden
-    behind the namespace's tmpfs, then hid the worktree the agent was sent
-    to work in. Measured: from `wt1/src`, the launch mounted nothing writable
-    and the agent could not even see `wt1`.
+    behind the namespace's tmpfs, then hid the worktree the agent was sent to
+    work in.
+
+    Measured on the disposable Fedora 45 container, as the real agent uid:
+    from `wt1/src` the launch mounted nothing writable, the agent started in
+    `/`, and `wt1` was not there to be seen. With this rule it binds `wt1`,
+    the agent starts in `wt1/src`, and the write lands in the developer's own
+    tree — while the developer's secret stays invisible.
     """
     if candidate is None:
         return None

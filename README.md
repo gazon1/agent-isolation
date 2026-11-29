@@ -387,6 +387,11 @@ there is no resolved policy at all, and the tree the launch **starts in** is the
 one: the **worktree** it starts in, because a directory inside a worktree is not a root —
 git writes into the worktree's root, and that root is what the ACL layer was applied to.
 A launch from `wt/src` therefore binds `wt`, not `wt/src`, and the agent starts in `wt/src`.
+Measured on the disposable Fedora 45 container, as the real agent uid: from `wt1/src` the
+launch used to mount nothing writable, start the agent in `/`, and leave `wt1` invisible
+(it lives inside the developer's home); with the rule it binds `wt1`, the agent starts in
+`wt1/src`, and the write lands in the developer's own tree — while the developer's secret
+stays invisible.
 
 Every writable tree — the plan's or the launch's — answers to the same rules, because
 the ACL layer is the authority on what the agent may change: it must be a git worktree, it
