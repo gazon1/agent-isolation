@@ -24,6 +24,9 @@ from .errors import AgentAccountError
 SUDO_COMMAND = "/usr/bin/env"
 DEFAULT_STATE_DIR = Path("/var/lib/agent-account")
 DEFAULT_SUDOERS_PATH = Path("/etc/sudoers.d/50-agent-account")
+#: The root-owned host policy. The trust anchor for what a name in a project
+#: manifest means, so it lives outside every checkout and is not an option.
+DEFAULT_HOST_POLICY_PATH = Path("/etc/agent-isolation/policy.yaml")
 
 
 def _require_utf8(text: str) -> str:
@@ -84,6 +87,17 @@ class Config(BaseModel):
     allow_in_home: bool = False
     ansible_playbook: AbsolutePath = Path("/usr/bin/ansible-playbook")
     ansible_collections_path: str = ""
+    #: The project whose manifest is read, when there is one. It is the
+    #: project's own file, so it is untrusted input — see `policy.py`.
+    project: AbsolutePath | None = None
+    #: The root-owned host policy. It is the trust anchor: the sole authority
+    #: for what a name in a manifest means. Not a command-line option — a
+    #: caller that could name its own policy would own the authority.
+    host_policy_path: AbsolutePath = DEFAULT_HOST_POLICY_PATH
+    #: Host paths the resolved plan grants read-only, granted like an SDK or a
+    #: toolchain: `rX` on the tree, and the kernel probe in `check` asks
+    #: whether the agent can really read it.
+    read_paths: tuple[AbsolutePath, ...] = ()
 
     @model_validator(mode="after")
     def _the_agent_is_somebody_else(self) -> Config:
@@ -109,12 +123,13 @@ class Config(BaseModel):
 
     @property
     def read_dirs(self) -> tuple[Path, ...]:
-        """Everything the agent reads but never writes: the SDK and the toolchain.
+        """Everything the agent reads but never writes: the SDK, the toolchain,
+        and the host paths the resolved plan named.
 
         One list, so apply, snapshot and check cannot disagree about the set.
         """
         configured = (self.sdk_dir,) if self.sdk_dir else ()
-        return (*configured, *self.toolchain_dirs)
+        return (*configured, *self.toolchain_dirs, *self.read_paths)
 
     @property
     def toolchain_parents(self) -> tuple[Path, ...]:

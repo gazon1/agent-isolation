@@ -71,6 +71,238 @@ treated as privileged, because they grant log or sudo *reading* rather than an
 unmediated path to root. A group whose installer makes it root-equivalent on your
 distribution and is not listed here is a gap to report, not something `check` will guess.
 
+## Project manifests and the host policy
+
+A project may **ask** for what it needs. It may not **grant** it to itself.
+
+Two documents, and they are not equal:
+
+| Document | Path | Written by | May say |
+|---|---|---|---|
+| project manifest | `<project>/.agent-isolation.yaml` | the project — **untrusted input**, even when it is committed | **names only** |
+| host policy | `/etc/agent-isolation/policy.yaml` | root, outside every checkout | what a name is worth |
+
+The manifest is untrusted because it lives *in* the project: anybody who can write the
+project can write it, and being in git is not a grant. The host policy is the trust
+anchor — root-owned, outside every checkout, and the only thing that says what a name
+means. Its path is **fixed**, not an option: a caller that could name its own policy
+would own the authority. A host with no policy file allows nothing, so its absence is
+not permission. And root-owned is not a wish: the privileged half **checks** it (see
+below).
+
+### The manifest
+
+```yaml
+# <project>/.agent-isolation.yaml
+version: 1
+capabilities:
+  - git
+resources:
+  - tree
+```
+
+That is the whole schema. A manifest may not carry a path, a mode, a user, a group, a
+device, a limit or a Bubblewrap argument: unknown keys are **refused**, not ignored, so
+a project cannot believe it asked for something it did not get. A name the host policy
+does not define is a refusal too, and the refusal names what *is* allowed. The same
+name twice is a refusal as well — an ambiguous request has no honest reading.
+
+### The host policy
+
+```yaml
+# /etc/agent-isolation/policy.yaml
+version: 1
+capabilities:
+  git:
+    executables:
+      - /usr/bin/git
+    devices: []                       # device nodes the agent may open
+    settings:
+      GIT_CONFIG_NOSYSTEM: "1"
+resources:
+  tree:
+    paths:
+      - path: "."                     # relative to the project; ".." is refused
+        mode: read-write
+    git_common_dir: read-write
+  sdk:
+    paths:
+      - path: /opt/android-sdk
+        mode: read-only
+```
+
+| Field | Meaning |
+|---|---|
+| `capabilities.<name>.executables` | absolute paths of the commands the agent may **find on its `PATH`** — not an execution allowlist, see below |
+| `capabilities.<name>.devices` | absolute device nodes under `/dev` the agent may open |
+| `capabilities.<name>.settings` | environment variables the host fixes for the agent (a name and a literal, never an expansion) |
+| `resources.<name>.paths[].path` | an absolute path, or one relative to the project (`..` is refused, and the resolved path must still be inside the project). The path must exist and be a directory: the plan may not promise a grant that `apply` will not write. Every directory of the path must be one only the host can change: owned by root, by the owner of the host policy, or by the owner of the project tree (inside the project tree only), and not writable by group or other — a group-writable directory is refused everywhere, inside the project tree as well, because the agent is in the group of the developer. The one exception to the write rule is a **sticky** directory: there only the owner of an entry may replace that entry, so the entry below it must be one the host owns |
+| `resources.<name>.paths[].mode` | `read-only` or `read-write` |
+| `resources.<name>.git_common_dir` | `read-write` — a **declaration** that this profile covers the project tree and the shared Git directory that serves it. The ACL layer grants that directory for every authorized root anyway, so the field records the boundary; it does not control the grant |
+
+The mode lives in the host policy because the host policy is the authority: the manifest
+may neither widen a grant nor narrow one. Two modes, and no third.
+
+Two capabilities that say **different** things about one setting are a refusal: the
+order the manifest happens to list them in is not a precedence rule anybody wrote down.
+The same value twice is the same meaning, and is accepted.
+
+### The trust anchor is checked, not assumed
+
+`/etc/agent-isolation/policy.yaml` is only the trust anchor while it really is root's
+own file. The privileged half — the half that writes the grants — therefore refuses a
+policy that is a symlink, that is group- or world-writable, that belongs to somebody
+else, or that sits anywhere under a directory somebody else can write. A policy that
+fails the check is refused before it is read; it is never parsed and then obeyed.
+
+The unprivileged half does not demand this: it grants nothing and only shapes the
+agent's own environment.
+
+### What the resolved plan does
+
+`agent-account plan --project DIR` prints the plan the two documents resolve to, and
+that plan is what both halves of the tool use:
+
+| Plan half | What it changes |
+|---|---|
+| read-only paths | granted like an SDK: `rX` on the tree, probed by the kernel in `check` |
+| the project tree | the only path the manifest may have written; the write itself comes from the operator's own roots, see below |
+| executables | the agent's `PATH` becomes the directories of the approved executables (plus the operator's own toolchain directories), and the system directories are gone |
+| settings | appended **last** to the environment, so the root-owned policy wins over what the tool would have chosen on its own |
+| devices | recorded in the plan; the ACL layer does not enforce them — device access is host-enforced, and the plan documents it rather than pretending to grant it |
+
+**`PATH` is not an execution boundary.** The approved executables narrow what the agent
+*finds*; the filesystem ACL is what decides what it may *run*, and a command the agent
+knows the path of is still reachable if the ACL allows it. An empty executable list is
+not a deny-all either: it means the resolved plan carries no executables — the manifest
+named no capability that has any — and the system `PATH` stays as it was.
+
+**The ACL layer never follows a symlink.** The grant is applied by pathname, so the
+question is what could change that path between the resolution and the write. Two
+answers, and both are closed. The ACL is applied *physically* (`setfacl --physical`),
+so a symlink at the granted path is refused rather than followed — measured, not
+assumed. But `--physical` protects the **last** component only: the components above
+it are resolved by the kernel, and a symlink there *is* followed, so the grant lands
+on the target — also measured. That is why a resource path outside the project has
+to be a path only the host can change: every directory of it, the path itself
+included, must be owned by root (or by the owner of the host policy) and must not be
+writable by group or other, so there is nobody who can swap it between the
+resolution and the write. A path *inside* the project is checked as well, because
+the project tree may sit **under** a directory anybody may rename: every directory
+of the chain must be owned by root, by the owner of the host policy, or — **inside
+the tree only** — by the owner of the project tree, and must not be writable by
+group or other. A group-writable directory is refused **everywhere**, inside the
+project tree as well: the agent is in the group of the developer, so a directory the
+team shares is a directory the agent may write, and an entry it may rename is a path
+it may point elsewhere. The ownership exception stops at the tree:
+above it the owner of the project tree is not trusted either — the operator
+may rename an entry there, the grant is written by root, and it would land on a
+directory of the host that the operator cannot read. So a resource path *inside*
+the project is granted only when the project tree itself sits under a directory
+the host owns (`/srv/...`, `/opt/...`); under a developer home it is refused, and
+the refusal names the directory. The one exception to the write rule is a **sticky**
+directory (`/tmp`): there only the owner of an entry may replace that entry, so
+the entry below it must be one the host owns — otherwise its owner may rename it
+and the grant lands somewhere else. And a read-only path
+**inside** the project can only be granted while the
+project is *not* one of the operator's authorized roots — that overlap is a refusal —
+so nothing inside the project is writable by the agent, and there is nobody who could
+swap a directory there. The plan hands the ACL layer the canonical path anyway, never
+the spelling the manifest used.
+
+**The roots on the command line are the operator's grant, not the manifest's.** `apply
+ROOT…` writes the agent's write access to those roots, and it does so whether or not a
+manifest exists — the operator names them, and the operator is the one who runs the
+tool with `sudo`. The plan can add read-only grants, and it can refuse to make a
+project writable, but it can neither take away nor widen the operator's own grant. A
+project that asks for a writable tree nobody authorized is a refusal, not a silent
+absence.
+
+A project with no manifest resolves to an empty plan, and the tool then behaves exactly
+as it did before manifests existed. Something that is not a regular file where the
+manifest belongs — a directory, a FIFO, a dangling symlink — is a refusal, not an
+empty plan: a manifest that cannot be read is not a manifest that asks for nothing.
+
+The privileged half **re-resolves** the plan for itself, from the manifest and the
+root-owned policy, instead of taking it from the caller: the plan says which grants
+root writes, so it must come from the documents and not from the unprivileged process
+that asked for them. `apply` and `check` additionally require the project tree to be
+among the roots they were given — a project asking for a writable tree nobody
+authorized is a refusal, not a silent absence.
+
+Every refusal is exit code `2`, and every one of them says why:
+
+| Refusal | Why it exists |
+|---|---|
+| a manifest key that is not in the schema | the project asked for authority the host never granted |
+| a name the host policy does not define | the policy is the authority; its absence is not permission |
+| the same name twice | an ambiguous request has no honest reading |
+| a duplicate key in the host policy | PyYAML keeps the **last** of two identical keys and says nothing, so the trust anchor would have two meanings |
+| a key Python cannot use (a sequence) | YAML allows it and a mapping does not, so the document has no honest reading |
+| a path that walks out of the project (`..`) | the project would reach a host directory |
+| a path that leaves the project through a symlink | the project owns its tree, so it can put a symlink where a directory is expected |
+| something that is not a regular file where the manifest belongs | a manifest that cannot be read is a refusal; an empty plan would say "nothing was asked for" instead of the truth |
+| a path that cannot be resolved (a symlink loop, a dangling symlink) | the manifest is untrusted input, so a malformed path is a refusal and never a traceback |
+| a resource path that does not exist or is a file, not a directory | the ACL layer grants the directories that are there; a path that is not there would be listed in the plan as authorized and never granted |
+| a host resource path whose directory somebody else can change | the ACL is applied by pathname and root writes it, so an ancestor somebody else may rename is a way to point the grant at another directory between the resolution and the write |
+| a project tree under a directory somebody else can rename, or a world-writable one | the same race, one level up: the project tree is the operator's, but the chain above it is not necessarily the host's |
+| a group-writable directory anywhere in the chain | the agent is in the group of the developer, so a shared directory is a directory the agent may write, and an entry it may rename is a path it may point elsewhere |
+| an entry below a sticky directory that the host does not own | the sticky bit stops anybody from replacing an entry that is not theirs, but the owner of an entry may replace it — so the grant would land on another directory |
+| a project tree inside an authorized root | the agent may write there, so it can rename the project tree and let the grant land elsewhere |
+| a host policy that is a symlink, is writable by others, or is not root's own | the trust anchor is checked, not assumed |
+| write access to anything but the project tree | a writable host path is a grant this tool has no mechanism for |
+| a read-only path that overlaps an authorized root | a named-user `rX` wins over the group `rwX`, so the plan would silently take the operator's write grant away |
+| two capabilities that say different things about one setting | the order the manifest lists them in is not a precedence rule |
+| `git_common_dir` on a profile that does not cover the project tree | the shared Git directory belongs to the tree it serves |
+
+## Coding-agent launchers
+
+One launcher is integrated: `agent-account run`. Every other way of starting a coding
+agent is either routed through it or **explicitly** deferred, and the list is here so
+that "deferred" is a decision rather than an omission.
+
+| Launcher | Where it lives | Status |
+|---|---|---|
+| `agent-account run --project DIR -- CMD` | this repository | **integrated** — the supported way to start a command as the agent |
+| desktop application's PTY daemon | the desktop application's repository | **integrated by contract**: it must exec `agent-account run --project <dir> -- <cmd>` and start no agent process itself |
+| `gazon1/pi-afk-runner` | `gazon1/pi-afk-runner` | **integrated by contract**: same — exec the trusted launcher, start nothing itself |
+| ACP clients | — | **deferred, explicitly**: ACP has its own lifecycle and security requirements, which are not agreed here. Do not add ACP integration until they are |
+
+The desktop daemon and `pi-afk-runner` live in other repositories, so this repository
+delivers the contract they must satisfy, not the change itself: the one-line switch
+from "spawn the agent myself" to "exec `agent-account run`" belongs to those
+repositories.
+
+### The identity of descendants, not just of the launcher
+
+`run` hands the command over in **one exec**:
+
+```console
+$ agent-account run --project ~/work/wt1 -- sh -c 'id -u; ps -o user= -p $$'
+```
+
+There is no shell in the middle and no second process to lose the identity: `sudo`
+becomes `/usr/bin/env -i …`, which becomes the command. So the real and effective uid of
+the launched process — **and of every descendant it starts** — is the agent's uid, with
+the agent's supplementary groups, and the environment is the one the launcher built and
+not the developer's. `env -i` is what makes that last part true: a secret in the
+developer's shell cannot reach a descendant that the agent started.
+
+A descendant cannot climb out of that either: the agent holds no sudo rule at all, so
+`run` refuses to start when the agent's sudo rights cannot be **inspected**
+(`sudo -u agent … sudo -n -l`), and `check` reports the same boundary.
+
+### Lifecycle: restart, failure, termination, cleanup
+
+| Moment | What happens |
+|---|---|
+| start | one `exec`, no daemonizing and no background helper: the tool's process *becomes* the transition |
+| failure before the hand-over | `exec` failed (`sudo` missing, not executable, denied) — a refusal with exit code `2`, and **nothing** is left running |
+| failure after the hand-over | `sudo` is running, so its own message and exit code are the honest answer; the tool does not translate them |
+| termination | `SIGINT`/`SIGTERM` reach the foreground process group, so the agent's own processes die with it; `sudo` exits when the command exits |
+| cleanup | nothing to clean up: no state file, no lock, no daemon. `run` holds no lock and writes nothing |
+| restart | the **caller** owns the restart. The tool never respawns anything: a supervisor that wants a restart policy runs `agent-account run` again |
+
 ## Install
 
 Prerequisites: a Linux host with ACL support, `sudo`, and [`uv`](https://docs.astral.sh/uv/).
@@ -192,6 +424,7 @@ The CLI is the contract. Everything on this list is stable; anything else is int
 ```
 agent-account [OPTIONS] apply    [ROOTS...]
 agent-account [OPTIONS] check    [ROOTS...]
+agent-account [OPTIONS] plan --project DIR
 agent-account [OPTIONS] run -- COMMAND [ARGS...]
 agent-account [OPTIONS] rollback [ROOTS...]
 ```
@@ -203,6 +436,7 @@ agent-account [OPTIONS] rollback [ROOTS...]
 | `--agent-group NAME` | the collaboration group | `agent-dev` |
 | `--sdk-dir REL` | a read-only SDK, relative to `$HOME` | none (skipped) |
 | `--toolchain REL` | a read-only toolchain directory, repeatable | none (skipped) |
+| `--project DIR` | the project whose manifest is read and resolved against the root-owned host policy | none (no manifest, nothing changes) |
 | `--dry-run` | print the plan, change nothing | off |
 | `--allow-in-home` | accept a root inside `$HOME` | off |
 
