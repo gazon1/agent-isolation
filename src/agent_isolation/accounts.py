@@ -11,6 +11,7 @@ from __future__ import annotations
 import grp
 import os
 import pwd
+import re
 import stat
 from dataclasses import dataclass
 
@@ -146,6 +147,10 @@ def parse_password_status(result: Result, name: str) -> str:
     return state
 
 
+#: sudo's complete "you may not run it" answer, and nothing else on the line.
+_NO_SUDO_RE = re.compile(r"^User \S+ is not allowed to run sudo on \S+\.$")
+
+
 def classify_sudo_listing(text: str) -> tuple[list[str], bool]:
     """The rules a `sudo -l` listing names, and whether the text was UNDERSTOOD.
 
@@ -166,8 +171,10 @@ def classify_sudo_listing(text: str) -> tuple[list[str], bool]:
     rules = parse_sudo_rules(text)
     if rules:
         return rules, True
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if len(lines) == 1 and lines[0].startswith("User ") and " is not allowed to run sudo" in lines[0]:
+    # The WHOLE answer, anchored: `User <name> is not allowed to run sudo on <host>.`
+    # `startswith("User ")` plus a substring accepted a trailing garbage line, which
+    # is exactly the "unexpected output" shape this function exists to reject.
+    if _NO_SUDO_RE.match(text.strip()):
         return [], True
     return [], False
 

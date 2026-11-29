@@ -3128,6 +3128,30 @@ class RunBoundaryTest(Base):
                     ctx.require_boundary()
                 self.assertIn('not one this check recognises', str(caught.exception))
 
+    def test_trailing_text_after_the_no_rules_sentence_is_refused(self):
+        """Final-review finding: `startswith` + substring accepted a garbage tail.
+
+        The recognised answer must be the WHOLE line, anchored — otherwise
+        `User agent is not allowed to run sudo on host. unexpected output` certified
+        a boundary nobody established.
+        """
+        for tail in (' unexpected output', '\nUser agent may run x', ' extra.'):
+            with self.subTest(tail=tail):
+                ctx = self.context()
+
+                def sudo(argv, input_text, capture, _t=tail):
+                    argv = list(argv)
+                    if '-l' in argv:
+                        return aa.Result(0, 'User agent is not allowed to run sudo on host.' + _t, '')
+                    if '--status' in argv:
+                        return aa.Result(0, 'agent L 01/01/2026\n', '')
+                    return aa.Result(0, '2001\n', '')
+
+                ctx.runner._exec = sudo
+                with self.assertRaises(aa.AgentAccountError) as caught:
+                    ctx.require_boundary()
+                self.assertIn('not one this check recognises', str(caught.exception))
+
     def test_the_recognised_no_rules_listing_is_the_whole_answer(self):
         """The one shape that does certify: a single line saying so."""
         ctx = self.context()
