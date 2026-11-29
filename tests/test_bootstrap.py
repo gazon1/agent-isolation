@@ -73,6 +73,15 @@ class TestElevate:
         assert '--site-packages' not in command, command
         assert not (hasattr(ctx.cfg, 'site_packages')), 'the setting is gone, not just unused'
 
+    def test_the_elevated_command_carries_the_project(self, tree):
+        """The privileged half resolves the plan for ITSELF, from the manifest and
+        the root-owned policy — so it has to know WHICH project."""
+        ctx = tree.context()
+        cfg = ctx.cfg.model_copy(update={'project': tree.wt})
+        command = reexec_command(cfg, 'apply')
+        assert '--project' in command, command
+        assert command[command.index('--project') + 1] == str(tree.wt), command
+
     def test_the_elevated_command_runs_the_installed_module(self, tree):
         """The root half must execute the INSTALLATION, never a checkout.
 

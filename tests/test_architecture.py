@@ -26,7 +26,12 @@ class TestArchitecture:
         # The docstring explains WHY; the imports and calls are what the claim is
         # about, so the check reads those and not the prose.
         code = source.split('"""', 2)[2]
-        assert len(source.splitlines()) < 300, 'the CLI stays a thin layer'
+        # The bound was 300 lines. It grew because the CLI gained the manifest
+        # verbs (`--project` on apply/check/run and the `plan` verb) and the
+        # documentation of the two documents they read. Every one of them is
+        # wiring: a Click option, a call into bootstrap, a print. It did not
+        # grow by one line of application logic, which is what this bound is for.
+        assert len(source.splitlines()) < 360, 'the CLI stays a thin layer'
         assert 'class Refusal(click.ClickException)' in code, 'the one Click error type'
         assert 'bootstrap.' in code, 'the service comes from the composition root'
         # No application implementation: no subprocess, no state file, no ACL entry.

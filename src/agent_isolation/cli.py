@@ -4,6 +4,7 @@
     agent-account apply --dry-run ~/work/wt1        # the plan, no root
     agent-account apply ~/work/wt1 ~/work/wt2       # root: creates it
     agent-account check ~/work/wt1                  # the verdict, no root
+    agent-account plan --project ~/work/wt1        # the resolved execution plan, no root
     agent-account run -- git status                 # a command AS the agent
     agent-account rollback                          # removes the account
 
@@ -56,7 +57,10 @@ WHAT IT DELIBERATELY DOES NOT DO
   - It does not move, copy or re-own an SDK or a toolchain, and it does not create
     the shared root. It reads them where the HOST put them, under the shared root,
     and a host with neither configures neither.
-  - It does not change any agent's launcher.
+  - It does not change any agent's launcher IN THIS REPOSITORY. The desktop
+    application's PTY daemon and `gazon1/pi-afk-runner` live in their own
+    repositories; what they must do is stated in README.md ("Coding-agent
+    launchers"): exec `agent-account run`, and start no agent process themselves.
 
 THE ONE COST, STATED
 
@@ -91,6 +95,10 @@ reverse of each. The package owns everything Ansible cannot decide:
     `sudo -l`; none of that is declared state (`check.py`).
   - The TRANSITION. `run` execs `sudo --user` with a built environment
     (`launcher.py`).
+  - The RESOLVED PLAN. The project manifest (untrusted, in the project) and the
+    root-owned host policy (the trust anchor) resolve to ONE plan; `apply` grants
+    its filesystem half and `run` builds the environment from its command half,
+    so the two cannot disagree about what was allowed (`policy.py`).
 
 THIS FILE IS THE COMMAND LINE
 
@@ -196,6 +204,21 @@ def agent_options(command: Callable) -> Callable:
 
 roots_argument = click.argument("roots", nargs=-1, type=click.Path(path_type=Path, resolve_path=True))
 dry_run_option = click.option("--dry-run", is_flag=True, help="Print the plan; change nothing. Needs no root.")
+def project_option(required: bool = False) -> Callable:
+    """`--project`: the project whose manifest is read and resolved against the
+    root-owned host policy.
+
+    Required by `plan`, which has nothing to say without a project; optional
+    everywhere else, where a tool that was not given one behaves exactly as it
+    did before manifests existed.
+    """
+    return click.option(
+        "--project",
+        metavar="DIR",
+        type=click.Path(path_type=Path, resolve_path=True),
+        required=required,
+        help="The project whose manifest is read and resolved against the root-owned host policy.",
+    )
 
 
 @click.group(
@@ -213,17 +236,21 @@ def cli(ctx: click.Context) -> None:
 @cli.command()
 @agent_options
 @dry_run_option
+@project_option()
 @roots_argument
 @click.pass_obj
 def apply(deps: bootstrap.Deps, dry_run: bool, roots: tuple[Path, ...],
-         **identity: object) -> None:
+         project: Path | None, **identity: object) -> None:
     """Create or reconcile the account and authorize the worktree ROOTS.
 
     Needs root: re-executes itself through sudo, so there is one password prompt and
     the plan cannot drift from what runs.
     """
+    # The plan is resolved BEFORE the configuration, because it says which hosts
+    # the agent may read: the read-only half of the plan is granted like an SDK.
+    plan = bootstrap.project_plan(deps, project, roots)
     cfg, runner = bootstrap.build_config(
-        deps, roots=roots, dry_run=dry_run, **identity
+        deps, roots=roots, dry_run=dry_run, project=project, plan=plan, **identity
     )
     require_unprivileged_uid(cfg, deps.accounts)
     # Everything that can refuse, refuses before the first write.
@@ -237,38 +264,66 @@ def apply(deps: bootstrap.Deps, dry_run: bool, roots: tuple[Path, ...],
 
 @cli.command()
 @agent_options
+@project_option()
 @roots_argument
 @click.pass_obj
-def check(deps: bootstrap.Deps, roots: tuple[Path, ...],
+def check(deps: bootstrap.Deps, roots: tuple[Path, ...], project: Path | None,
          **identity: object) -> None:
     """Print a verdict on every invariant. Needs no root.
 
     Exits 3, not 0, when a security boundary could not be examined — reading
     another user's sudo rules needs root. Run through sudo to get a 0.
     """
-    cfg, runner = bootstrap.build_config(deps, roots=roots, needs_ansible=False, **identity)
+    plan = bootstrap.project_plan(deps, project, roots)
+    cfg, runner = bootstrap.build_config(
+        deps, roots=roots, needs_ansible=False, project=project, plan=plan, **identity
+    )
     click.get_current_context().exit(bootstrap.checker(deps, cfg, runner).run())
+
+
+@cli.command()
+@project_option(required=True)
+@click.pass_obj
+def plan(deps: bootstrap.Deps, project: Path) -> None:
+    """Print the resolved execution plan for a PROJECT. Needs no root.
+
+    The plan is what the manifest asked for, narrowed to what the root-owned
+    host policy allows: the commands the agent may run, the hosts it may read
+    and the project tree it may write. `apply` grants the filesystem half and
+    `run` builds the environment from the command half, so what this prints is
+    what both of them use.
+    """
+    resolved = bootstrap.project_plan(deps, project, None)
+    assert resolved is not None  # `--project` is required, so there is always a plan
+    click.echo(resolved.as_json())
 
 
 @cli.command(context_settings={"ignore_unknown_options": True, "allow_interspersed_args": False})
 @agent_options
+@project_option()
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
 @click.pass_obj
-def run(deps: bootstrap.Deps, command: tuple[str, ...], **identity: object) -> None:
+def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, **identity: object) -> None:
     """Run COMMAND as the agent (needs no root, gains none): run -- CMD [ARGS...]
 
     Refuses to start when the agent's sudo rights cannot be INSPECTED — a
     command-scoped rule would let it become root while a behavioural probe said
     otherwise. Reading them needs root, so a caller without it gets a refusal
     pointing at `check`; the developer who ran `apply` has the rights already.
+
+    With `--project`, the agent's PATH and environment come from the resolved
+    plan, so the manifest decides what the launched process may run.
     """
-    cfg, runner = bootstrap.build_config(deps, roots=(), needs_ansible=False, **identity)
+    plan = bootstrap.project_plan(deps, project, None)
+    cfg, runner = bootstrap.build_config(
+        deps, roots=(), needs_ansible=False, project=project, plan=plan, **identity
+    )
     # The invariant belongs on the verb that EXECUTES, not only on the one that
     # provisions: `run -- id` must not answer uid 0 — and must not start an agent
     # that acquired `docker` since `apply` ran.
     require_unprivileged_uid(cfg, deps.accounts)
     require_boundary(cfg, deps.accounts, runner)
-    bootstrap.launcher(deps, cfg, os.environ).run(command)
+    bootstrap.launcher(deps, cfg, os.environ, plan).run(command)
 
 
 @cli.command()

@@ -243,10 +243,12 @@ def build_rollback(host, store):
     return Rollback(host.cfg, host.runner, host.accounts, host.ansible, store)
 
 
-def build_launcher(host, environ=None, execvp=None):
+def build_launcher(host, environ=None, execvp=None, plan=None):
     kwargs = {}
     if execvp is not None:
         kwargs['execvp'] = execvp
+    if plan is not None:
+        kwargs['plan'] = plan
     return Launcher(host.cfg, host.accounts, environ or {}, **kwargs)
 
 

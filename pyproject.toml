@@ -25,6 +25,7 @@ dependencies = [
   # requirements file installs 2.22.0 on 3.15 and 2.21.x on 3.12–3.14. The exact
   # versions still come from `uv.lock`; nothing floats at install time.
   "ansible-core>=2.21,<3",
+  "pyyaml>=6,<7",
 ]
 
 [project.scripts]
@@ -119,7 +120,7 @@ layers = [
     "agent_isolation.cli",
     "agent_isolation.bootstrap",
     "agent_isolation.provision | agent_isolation.check | agent_isolation.launcher | agent_isolation.rollback",
-    "agent_isolation.git | agent_isolation.ansible | agent_isolation.acl | agent_isolation.state",
+    "agent_isolation.git | agent_isolation.ansible | agent_isolation.acl | agent_isolation.state | agent_isolation.policy",
     "agent_isolation.accounts",
     "agent_isolation.config | agent_isolation.runner",
     "agent_isolation.errors",
@@ -138,6 +139,7 @@ source_modules = [
     "agent_isolation.errors",
     "agent_isolation.git",
     "agent_isolation.launcher",
+    "agent_isolation.policy",
     "agent_isolation.provision",
     "agent_isolation.rollback",
     "agent_isolation.runner",
@@ -157,6 +159,7 @@ source_modules = [
     "agent_isolation.errors",
     "agent_isolation.git",
     "agent_isolation.launcher",
+    "agent_isolation.policy",
     "agent_isolation.provision",
     "agent_isolation.rollback",
     "agent_isolation.runner",
@@ -174,6 +177,7 @@ source_modules = [
     "agent_isolation.config",
     "agent_isolation.errors",
     "agent_isolation.git",
+    "agent_isolation.policy",
     "agent_isolation.runner",
     "agent_isolation.state",
 ]
@@ -232,6 +236,7 @@ source_modules = [
     "agent_isolation.config",
     "agent_isolation.errors",
     "agent_isolation.git",
+    "agent_isolation.policy",
     "agent_isolation.runner",
     "agent_isolation.state",
 ]
