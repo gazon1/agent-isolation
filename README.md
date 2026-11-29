@@ -137,6 +137,15 @@ Android build with a permission error while provisioning and the ACL checks look
 An inherited `ANDROID_HOME` outside the home is still honoured when no `--sdk-dir` is
 configured.
 
+**What this issue did not change about the launcher.** Issue #9 is about the filesystem,
+not about the command environment, and the launcher was not turned into a sandbox. It
+moved in exactly one respect, and only because the home was closed: the agent is handed
+the SDK that was **granted** — the shared one — and an inherited `ANDROID_HOME` that
+points into the closed home is left out rather than exported broken. The search path for
+the toolchain binaries is the same one it always was, derived from the configured
+toolchains; only the toolchains' location changed, because they had to leave the home.
+Nothing else about how the agent's command is built was touched.
+
 ### What a worktree root may contain
 
 The grant on an authorized root is **recursive**, so every `.git` metadata directory

@@ -747,6 +747,27 @@ class RefusalTest(Base):
         self.assertIn('must not be writable by the agent', message)
         self.assertIn('group-writable', message)
 
+    def test_a_toolchain_whose_acl_cannot_be_read_is_refused(self):
+        """A tree whose ACL could not be read is NOT a tree without writable
+        files: the mode bits do not say whether a named entry hands the agent
+        write.
+
+        `apply` may not answer the question it was asked with a guess, so it
+        refuses — the same way `mask_covers_grant` refuses to guess a mask
+        change.
+        """
+        ctx = self.context(roots=(self.wt,))
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', '--physical', '--recursive'),
+             aa.Result(1, '', 'getfacl: cannot open directory')),
+        )
+        store = aa.StateStore(self.tmp / 'state')
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            self.quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.exception)
+        self.assertIn('cannot read the ACLs', message)
+        self.assertEqual([], ctx.ansible.calls, 'a refused host was not provisioned')
+
     def test_a_world_traversable_home_is_refused(self):
         """The old grant on the home is removed by this apply — but on a home
         that is world-traversable (0755) the agent keeps the ORDINARY traverse
@@ -1762,10 +1783,15 @@ class GetfaclFailureTest(Base):
 
     def test_the_snapshot_refuses_every_failure(self):
         """A snapshot that could not be read cannot be restored from, and a partial
-        one would make `rollback` reintroduce a grant."""
+        one would make `rollback` reintroduce a grant.
+
+        The host has NO shared toolchain here: the tree of a shared resource is
+        read earlier — that read is a refusal of its own — so a host with one
+        would never reach the snapshot.
+        """
         for label, result in self.FAILURES.items():
             with self.subTest(label):
-                ctx = self.context(roots=(self.wt,))
+                ctx = self.context(roots=(self.wt,), sdk_dir_spec=None, toolchain_specs=())
                 ctx.runner.responses = ((('getfacl',), result),)
                 store = aa.StateStore(self.tmp / 'state')
                 with self.assertRaises(aa.AgentAccountError) as caught:
@@ -2009,7 +2035,9 @@ class SnapshotTest(Base):
         self.assertEqual('tree', aa.State.from_json(store.path.read_text()).targets[str(self.wt)].kind)
 
     def test_a_failed_getfacl_stops_the_run(self):
-        ctx = self.context(roots=(self.wt,))
+        # No shared toolchain: the tree of a shared resource is read earlier, and
+        # that read is a refusal of its own — the snapshot has to be reached.
+        ctx = self.context(roots=(self.wt,), sdk_dir_spec=None, toolchain_specs=())
         ctx.runner.responses = ((('getfacl',), aa.Result(1, '', 'not permitted')),)
         store = aa.StateStore(self.tmp / 'state')
         with self.assertRaises(aa.AgentAccountError) as caught:
@@ -2017,7 +2045,7 @@ class SnapshotTest(Base):
         self.assertIn('could not snapshot', str(caught.exception))
 
     def test_a_partial_or_unexpected_getfacl_output_stops_the_run(self):
-        ctx = self.context(roots=(self.wt,))
+        ctx = self.context(roots=(self.wt,), sdk_dir_spec=None, toolchain_specs=())
         ctx.runner.responses = ((('getfacl',), aa.Result(0, 'garbage\n', '')),)
         store = aa.StateStore(self.tmp / 'state')
         with self.assertRaises(aa.AgentAccountError) as caught:

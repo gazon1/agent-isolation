@@ -303,13 +303,23 @@ class Provisioner:
         The resource itself is not in the answer: `_refuse_writable_shared`
         weighs it from the mode, the owner and its own ACL, and one path is
         better named once.
+
+        A tree whose ACL cannot be read is a REFUSAL, not an empty tree: the
+        mode bits do not say whether a named entry hands the agent write, so
+        an unreadable tree is a toolchain whose permissions were never
+        examined — the same question `mask_covers_grant` refuses to guess.
         """
         cfg = self.cfg
         result = self.runner.capture(
             "getfacl", "--absolute-names", "--physical", "--recursive", str(target)
         )
-        dump = result.out if result.rc == 0 else ""
-        facts = path_facts(target, dump, self._group_name)
+        if result.rc != 0:
+            detail = (result.err or result.out).strip() or f"exit {result.rc}"
+            raise AgentAccountError(
+                f"{target}: cannot read the ACLs with getfacl ({detail}); refusing to provision a "
+                "shared toolchain whose permissions cannot be examined"
+            )
+        facts = path_facts(target, result.out, self._group_name)
         agent = self.accounts.passwd(cfg.agent_user)
         return writable_paths(
             facts,
