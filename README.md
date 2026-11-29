@@ -376,7 +376,9 @@ the ACL layer is the authority on what the agent may change: it must be a git wo
 must not be the developer's home itself, and — inside the home — it needs the operator's
 `--allow-in-home` opt-in, which the ACL layer demands for the same reason. A tree the ACL
 layer would not authorize is **not mounted writable**: a plan that names the developer's
-home cannot bind it back over the tmpfs that hides it. `run` says so when it happens:
+home cannot bind it back over the tmpfs that hides it. Such a plan gets **no** writable tree
+at all — not the launch's own tree — because substituting another tree would hand the agent a
+write the resolved policy never named. `run` says so when it happens:
 
 ```console
 $ agent-account run --project ~/ -- sh -c 'id -u'

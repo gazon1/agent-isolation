@@ -292,6 +292,21 @@ class TestTheWritableTrees:
 
         assert str(tree.home) in capsys.readouterr().err
 
+    def test_a_refused_plan_tree_does_not_fall_back_to_the_launchs_own_tree(self, tree):
+        """The plan named a tree; substituting another one would hand the agent
+        a write the resolved policy never named.
+
+        The plan asks for the home, the ACL layer refuses it, so the launch has
+        no writable tree at all — not the project the launch is for.
+        """
+        (tree.home / '.git').mkdir()
+        ctx = tree.context(project=tree.wt)
+        plan = ExecutionPlan(read_write_paths=(tree.home,))
+        asked = mounts(namespace_of(build_launcher(ctx, plan=plan).command(('true',)))[0])
+
+        assert ('--bind', str(tree.wt), str(tree.wt)) not in asked, asked
+        assert ('--bind', str(tree.home), str(tree.home)) not in asked, asked
+
     def test_a_worktree_inside_the_developers_home_is_not_bound_writable(self, tree, monkeypatch):
         """The home is hidden by default, and a piece of it does not come back
         writable behind the operator's back: the ACL layer refuses such a root

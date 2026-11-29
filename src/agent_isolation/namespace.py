@@ -167,15 +167,20 @@ def writable_paths(cfg: Config, plan: ExecutionPlan | None, cwd: Path | None) ->
     refusal to write it: the manifest may only NAME resources, and the tree the
     agent works in is not one of them.
 
+    A plan that names a writable tree the ACL layer would not authorize gets
+    NOTHING writable, not the launch's own tree: the plan asked for that tree,
+    and substituting another one would hand the agent a write the resolved
+    policy never named. The launch reports the drop.
+
     The directory the developer happens to sit in is NOT that tree, and it is
     never a fallback for a launch that names one: `run --project tree` from
     another worktree must not hand the agent a write in the worktree it is
     sitting in. Without a project there is no resolved policy at all, and the
     tree the developer launched from is the tree the ACL layer was applied to.
     """
-    trees = [tree for tree in (launch_tree(cfg, path) for path in read_write_paths(plan)) if tree is not None]
-    if trees:
-        return trees
+    asked = read_write_paths(plan)
+    if asked:
+        return [tree for tree in (launch_tree(cfg, path) for path in asked) if tree is not None]
     if plan is not None:
         candidate = Path(cfg.project) if cfg.project is not None else None
     else:
