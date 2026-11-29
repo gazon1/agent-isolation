@@ -423,23 +423,30 @@ def _assert_stable_path(
     intermediate symlink is followed, and the ACL lands on its target.
 
     So every directory of the path must be owned by one of `owners` and must
-    not be writable by group or other. A sticky directory is the one exception:
-    in it, only the owner of an entry may replace that entry, and the agent
-    owns no entry of the chain.
+    not be writable by group or other.
 
-    Inside the project tree (`project_root`) the rule is the operator's: the
-    owner of the project tree counts as well (`project_owners`), and a
-    group-writable directory is the exception — it is the operator's team at
-    work, and the agent is in none of those groups.
+    A sticky directory is the one exception, whatever its mode: in it, only
+    the owner of an entry may replace that entry. But the owner of the entry
+    may replace it, so the entry BELOW a sticky directory must be one the host
+    owns — otherwise the owner of that entry may rename it and the grant
+    lands somewhere else. `/tmp` is such a directory, and a path through it is
+    accepted only when the entry in it belongs to the host.
 
-    Above the project tree the host rule applies — that part is not the
-    operator's tree, and the owner of the project tree is not trusted there:
-    the project owner may rename an entry of it, and the grant is written by
-    root, so a rename between the resolution and the write would point the
-    grant at a directory of the host the operator cannot read. A
-    world-writable directory is refused everywhere, because anybody may replace
-    an entry in it and the agent is anybody.
+    Inside the project tree (`project_root`) the ownership rule is the
+    operator's: the owner of the project tree counts as well
+    (`project_owners`). Above the project tree the host rule applies — that
+    part is not the operator's tree, and the owner of the project tree is not
+    trusted there: the project owner may rename an entry of it, and the grant
+    is written by root, so a rename between the resolution and the write
+    would point the grant at a directory of the host the operator cannot read.
+
+    A group-writable directory is refused everywhere, inside the project tree
+    as well: the agent is in the group of the developer, so a directory the
+    team shares is a directory the agent may write, and an entry it may
+    rename is a path it may point elsewhere.
     """
+    entry_uid: int | None = None
+    entry_directory: Path | None = None
     for directory in (path, *path.parents):
         try:
             info = os.lstat(directory)
@@ -460,11 +467,19 @@ def _assert_stable_path(
         writable_by_group = info.st_mode & stat.S_IWGRP
         writable_by_other = info.st_mode & stat.S_IWOTH
         sticky = info.st_mode & stat.S_ISVTX
-        if not sticky and (writable_by_other or (writable_by_group and not shared)):
+        if sticky:
+            if entry_uid is not None and entry_uid not in owners:
+                raise AgentAccountError(
+                    f"the entry {entry_directory} in the sticky directory {directory} is owned by uid {entry_uid}; "
+                    "its owner may rename it, and the grant would land on another directory"
+                )
+        elif writable_by_other or writable_by_group:
             raise AgentAccountError(
                 f"the directory {directory} of the resource path {path} is writable by group or other; "
                 "somebody else could point the grant at another directory"
             )
+        entry_uid = info.st_uid
+        entry_directory = directory
 
 
 def resolve(
@@ -741,7 +756,18 @@ def resolve_project(
     shapes the agent's own environment, so it does not demand it.
     """
     manifest_path = project_root / MANIFEST_NAME
-    manifest = read_manifest(manifest_path) if manifest_path.is_file() else ProjectManifest(version=1)
+    if manifest_path.is_file():
+        manifest = read_manifest(manifest_path)
+    elif manifest_path.exists() or manifest_path.is_symlink():
+        # Something that is not a file sits where the manifest belongs: a
+        # directory, a FIFO, a dangling symlink. That is not a project without
+        # a manifest — it is a project whose manifest cannot be read, and an
+        # empty plan would say "nothing was asked for" instead of the truth.
+        raise AgentAccountError(
+            f"the manifest {manifest_path} is not a regular file; a manifest that cannot be read is a refusal"
+        )
+    else:
+        manifest = ProjectManifest(version=1)
     if host_policy_path.is_file():
         # The trust anchor is checked BEFORE it is read: a policy that fails the
         # check must never reach the parser, let alone the grants.

@@ -10,6 +10,9 @@ host granted.
 
 import json
 import os
+import shutil
+import tempfile
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
@@ -499,15 +502,17 @@ resources:
             resolve_project(root, policy_path)
         assert 'writable by group or other' in str(caught.value), str(caught.value)
 
-    def test_a_group_writable_project_tree_is_granted(self, tmp_path):
-        """A team shares its tree with a group, and the agent is in none of
-        those groups: that is the operator at work, not a hole in the wall."""
+    def test_a_group_writable_project_tree_is_refused(self, tmp_path):
+        """The agent is in the group of the developer, so a directory the team
+        shares is a directory the agent may write — and an entry it may rename
+        is a path it may point elsewhere."""
         policy = 'version: 1\nresources:\n  vendor:\n    paths:\n      - path: vendor\n        mode: read-only\n'
         root, policy_path = project(tmp_path, manifest='version: 1\nresources: [vendor]\n', policy=policy)
         (root / 'vendor').mkdir()
         root.chmod(0o775)
-        plan = resolve_project(root, policy_path)
-        assert plan.read_only_paths == (root / 'vendor',), plan.read_only_paths
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'writable by group or other' in str(caught.value), str(caught.value)
 
     def test_a_group_writable_ancestor_of_the_project_tree_is_refused(self, tmp_path):
         """The exception stops at the project tree: above it the host rule
@@ -523,6 +528,52 @@ resources:
         with pytest.raises(AgentAccountError) as caught:
             resolve_project(root, policy_path)
         assert 'writable by group or other' in str(caught.value), str(caught.value)
+
+    def test_a_sticky_world_writable_ancestor_is_granted(self, tmp_path):
+        """A sticky directory is the one exception to both write rules, whatever
+        its mode: there, only the owner of an entry may replace that entry, and
+        the agent owns no entry of the chain — `/tmp` is such a directory."""
+        sticky = tmp_path / 'sticky'
+        sdk = sticky / 'sdk'
+        sdk.mkdir(parents=True)
+        sticky.chmod(0o1777)
+        policy = f'version: 1\nresources:\n  sdk:\n    paths:\n      - path: {sdk}\n        mode: read-only\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [sdk]\n', policy=policy)
+        plan = resolve_project(root, policy_path)
+        assert plan.read_only_paths == (sdk,), plan.read_only_paths
+
+    def test_a_sticky_directory_with_an_entry_of_the_project_owner_is_refused(self, tmp_path):
+        """The sticky bit stops anybody from replacing an entry that is not
+        theirs, but the owner of the entry may replace it — so the entry below
+        a sticky directory must be one the host owns. `/tmp` is such a
+        directory, and a project tree in it is an entry of the operator."""
+        root = Path(tempfile.mkdtemp(dir='/tmp'))
+        try:
+            (root / 'vendor').mkdir()
+            write(root / MANIFEST_NAME, 'version: 1\nresources: [vendor]\n')
+            policy = 'version: 1\nresources:\n  vendor:\n    paths:\n      - path: vendor\n        mode: read-only\n'
+            policy_path = write(tmp_path / 'policy.yaml', policy)
+            with pytest.raises(AgentAccountError) as caught:
+                resolve(
+                    read_manifest(root / MANIFEST_NAME),
+                    read_host_policy(policy_path),
+                    root,
+                    trusted_uid=0,
+                )
+            assert 'sticky directory' in str(caught.value), str(caught.value)
+        finally:
+            shutil.rmtree(root)
+
+    def test_a_manifest_that_is_not_a_file_is_refused(self, tmp_path):
+        """Something that is not a file sits where the manifest belongs: that
+        is not a project without a manifest, it is a manifest that cannot be
+        read, and an empty plan would hide it."""
+        root, policy_path = project(tmp_path, manifest='version: 1\n')
+        (root / MANIFEST_NAME).unlink()
+        (root / MANIFEST_NAME).mkdir()
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'not a regular file' in str(caught.value), str(caught.value)
 
     def test_an_ancestor_of_the_project_tree_owned_by_the_project_owner_is_refused(self, tmp_path):
         """Above the project tree the host rule applies, and the owner of the
