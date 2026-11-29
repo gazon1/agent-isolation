@@ -136,7 +136,7 @@ resources:
 | `capabilities.<name>.executables` | absolute paths of the commands the agent may **find on its `PATH`** — not an execution allowlist, see below |
 | `capabilities.<name>.devices` | absolute device nodes under `/dev` the agent may open |
 | `capabilities.<name>.settings` | environment variables the host fixes for the agent (a name and a literal, never an expansion) |
-| `resources.<name>.paths[].path` | an absolute path, or one relative to the project (`..` is refused, and the resolved path must still be inside the project) |
+| `resources.<name>.paths[].path` | an absolute path, or one relative to the project (`..` is refused, and the resolved path must still be inside the project). The path must exist and be a directory: the plan may not promise a grant that `apply` will not write |
 | `resources.<name>.paths[].mode` | `read-only` or `read-write` |
 | `resources.<name>.git_common_dir` | `read-write` — a **declaration** that this profile covers the project tree and the shared Git directory that serves it. The ACL layer grants that directory for every authorized root anyway, so the field records the boundary; it does not control the grant |
 
@@ -217,7 +217,7 @@ Every refusal is exit code `2`, and every one of them says why:
 | a path that walks out of the project (`..`) | the project would reach a host directory |
 | a path that leaves the project through a symlink | the project owns its tree, so it can put a symlink where a directory is expected |
 | a path that cannot be resolved (a symlink loop, a dangling symlink) | the manifest is untrusted input, so a malformed path is a refusal and never a traceback |
-| a resource path that is a file, not a directory | the ACL layer grants directories; a file would be listed in the plan as authorized and never granted |
+| a resource path that does not exist or is a file, not a directory | the ACL layer grants the directories that are there; a path that is not there would be listed in the plan as authorized and never granted |
 | a host policy that is a symlink, is writable by others, or is not root's own | the trust anchor is checked, not assumed |
 | write access to anything but the project tree | a writable host path is a grant this tool has no mechanism for |
 | a read-only path that overlaps an authorized root | a named-user `rX` wins over the group `rwX`, so the plan would silently take the operator's write grant away |

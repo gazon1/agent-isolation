@@ -66,6 +66,17 @@ def project(tmp_path, manifest=None, policy=POLICY):
     return root, policy_path
 
 
+def sdk_policy(tmp_path, mode='read-only'):
+    """The policy of the tests, with the SDK pointing at a directory that is there.
+
+    A resource path that is not there is a refusal, so the tests that grant the
+    SDK have to point it at a directory that exists.
+    """
+    directory = tmp_path / 'sdk'
+    directory.mkdir(exist_ok=True)
+    return POLICY.replace('/opt/android-sdk', str(directory)).replace('mode: read-only', f'mode: {mode}')
+
+
 class TestTheManifest:
     """The untrusted document: names only, and every refusal says why."""
 
@@ -304,14 +315,14 @@ class TestThePlan:
 
     def test_a_read_only_path_becomes_a_read_grant(self, tmp_path):
         """Read-only host paths are granted like an SDK: `rX`, never `rwX`."""
-        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [sdk]\n')
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [sdk]\n', policy=sdk_policy(tmp_path))
         plan = resolve_project(root, policy_path)
-        assert [str(path) for path in plan.read_only_paths] == ['/opt/android-sdk'], plan
+        assert [str(path) for path in plan.read_only_paths] == [str(tmp_path / 'sdk')], plan
         assert plan.read_write_paths == (), plan
 
     def test_only_the_project_tree_may_be_written(self, tmp_path):
         """A writable host path would be a grant this tool has no mechanism for."""
-        writable = POLICY.replace('path: /opt/android-sdk\n        mode: read-only', 'path: /opt/elsewhere\n        mode: read-write')
+        writable = sdk_policy(tmp_path, mode='read-write')
         root, policy_path = project(tmp_path, manifest='version: 1\nresources: [sdk]\n', policy=writable)
         with pytest.raises(AgentAccountError) as caught:
             resolve_project(root, policy_path)
@@ -400,6 +411,24 @@ resources:
             resolve_project(root, policy_path)
         assert 'not a directory' in str(caught.value), str(caught.value)
 
+    def test_an_absolute_resource_path_that_is_not_there_is_refused(self, tmp_path):
+        """A path that is not there would be listed in the plan as authorized
+        and never granted: the plan would lie about what the agent may read."""
+        policy = 'version: 1\nresources:\n  sdk:\n    paths:\n      - path: /opt/nonexistent-sdk\n        mode: read-only\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [sdk]\n', policy=policy)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'does not exist' in str(caught.value), str(caught.value)
+
+    def test_a_project_relative_resource_path_that_is_not_there_is_refused(self, tmp_path):
+        """The same rule for a path of the project: it must be a directory that
+        is there, not one the policy hopes for."""
+        policy = 'version: 1\nresources:\n  vendor:\n    paths:\n      - path: vendor\n        mode: read-only\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [vendor]\n', policy=policy)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'does not exist' in str(caught.value), str(caught.value)
+
     def test_the_granted_path_is_the_canonical_one(self, tmp_path):
         """The ACL layer applies a pathname, so the plan hands it the resolved
         path and not the spelling the manifest used."""
@@ -413,7 +442,9 @@ resources:
     def test_the_same_documents_produce_the_same_plan(self, tmp_path):
         """Two runs over one pair of documents must agree byte for byte, or
         `apply` and `run` can grant different things."""
-        root, policy_path = project(tmp_path, manifest='version: 1\ncapabilities: [build, git]\nresources: [sdk]\n')
+        root, policy_path = project(
+            tmp_path, manifest='version: 1\ncapabilities: [build, git]\nresources: [sdk]\n', policy=sdk_policy(tmp_path)
+        )
         first = resolve_project(root, policy_path)
         second = resolve_project(root, policy_path)
         assert first.as_json() == second.as_json()
@@ -468,7 +499,7 @@ capabilities:
         """The plan's read-only half has to become an ACL grant, or the plan
         would only be a document."""
         ctx = tree.context()
-        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [sdk]\n')
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [sdk]\n', policy=sdk_policy(tmp_path))
         plan = resolve_project(root, policy_path)
         cfg, _ = build_config(
             Deps(accounts=ctx.accounts),
@@ -482,7 +513,7 @@ capabilities:
             project=root,
             plan=plan,
         )
-        assert '/opt/android-sdk' in [str(path) for path in cfg.read_dirs], cfg.read_dirs
+        assert str(tmp_path / 'sdk') in [str(path) for path in cfg.read_dirs], cfg.read_dirs
 
 
 class TestTheLauncher:
@@ -522,7 +553,9 @@ class TestTheCommandLine:
     refusal (exit 2), not a traceback."""
 
     def test_the_plan_verb_prints_the_resolved_plan(self, tmp_path):
-        root, policy_path = project(tmp_path, manifest='version: 1\ncapabilities: [git]\nresources: [sdk]\n')
+        root, policy_path = project(
+            tmp_path, manifest='version: 1\ncapabilities: [git]\nresources: [sdk]\n', policy=sdk_policy(tmp_path)
+        )
         result = CliRunner().invoke(
             cli,
             ['plan', '--project', str(root)],
@@ -531,7 +564,7 @@ class TestTheCommandLine:
         assert result.exit_code == 0, result.output
         printed = json.loads(result.output)
         assert printed['executables'] == ['/usr/bin/git'], printed
-        assert printed['read_only_paths'] == ['/opt/android-sdk'], printed
+        assert printed['read_only_paths'] == [str(tmp_path / 'sdk')], printed
 
     def test_a_refusal_is_exit_code_two(self, tmp_path):
         root, policy_path = project(tmp_path, manifest='version: 1\ncapabilities: [docker]\n')

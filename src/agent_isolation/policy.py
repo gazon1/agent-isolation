@@ -464,7 +464,16 @@ def resolve(
                 "that boundary belongs to the tree itself"
             )
         for entry, resolved in zip(resource.paths, paths, strict=True):
-            if resolved.exists() and not resolved.is_dir():
+            if not resolved.exists():
+                # The plan promises a grant, and the ACL layer grants the
+                # directories that are there: a path that is not there would be
+                # listed in the plan as authorized and never granted, which is
+                # a plan that lies about what the agent may read.
+                raise AgentAccountError(
+                    f"the resource '{name}' names {resolved}, which does not exist; "
+                    "a resource path must be a directory that is there to be granted"
+                )
+            if not resolved.is_dir():
                 # The ACL layer grants directories; a file would be listed in
                 # the plan as authorized and never granted, which is a plan
                 # that lies about what the agent may read.
