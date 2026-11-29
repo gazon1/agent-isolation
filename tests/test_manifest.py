@@ -310,6 +310,27 @@ resources:
             resolve_project(root, policy_path)
         assert 'does not cover the project tree' in str(caught.value), str(caught.value)
 
+    def test_a_read_only_path_that_overlaps_an_authorized_root_is_refused(self, tmp_path):
+        """The ACL would answer silently: a named-user `rX` wins over the group
+        `rwX` of the operator's root, so the agent would lose the write the
+        operator authorized. Two answers to one question are a refusal."""
+        policy = 'version: 1\nresources:\n  vendor:\n    paths:\n      - path: vendor\n        mode: read-only\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [vendor]\n', policy=policy)
+        (root / 'vendor').mkdir()
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path, authorized_roots=[root])
+        assert 'overlaps the authorized root' in str(caught.value), str(caught.value)
+
+    def test_a_read_only_path_inside_an_authorized_root_is_refused(self, tmp_path):
+        """The same conflict, one level down: the recursive read grant covers
+        the subtree the operator said was writable."""
+        policy = 'version: 1\nresources:\n  vendor:\n    paths:\n      - path: vendor\n        mode: read-only\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [vendor]\n', policy=policy)
+        (root / 'vendor').mkdir()
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path, authorized_roots=[root / 'vendor'])
+        assert 'overlaps the authorized root' in str(caught.value), str(caught.value)
+
     def test_the_same_documents_produce_the_same_plan(self, tmp_path):
         """Two runs over one pair of documents must agree byte for byte, or
         `apply` and `run` can grant different things."""

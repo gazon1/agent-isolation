@@ -441,6 +441,22 @@ def resolve(
                 f"the project tree {root} is not an authorized root; pass it to apply as a root"
             )
 
+    if authorized_roots is not None:
+        # A read grant and a write grant over the same tree are two answers to
+        # one question, and the ACL would answer it silently: the named-user
+        # entry (`user:agent:rX`) wins over the group entry
+        # (`group:agent-dev:rwX`), so the agent would lose the write the
+        # operator authorized. The plan may not narrow a grant either, so the
+        # overlap is a refusal that names both sides.
+        granted = {authorized.resolve() for authorized in authorized_roots}
+        for path in read_only:
+            for other in granted:
+                if path == other or path.is_relative_to(other) or other.is_relative_to(path):
+                    raise AgentAccountError(
+                        f"the read-only path {path} overlaps the authorized root {other}; "
+                        "a read grant would take the write grant away"
+                    )
+
     return ExecutionPlan(
         capabilities=tuple(sorted(set(manifest.capabilities))),
         resources=tuple(sorted(set(manifest.resources))),

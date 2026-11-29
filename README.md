@@ -204,7 +204,11 @@ Every refusal is exit code `2`, and every one of them says why:
 | the same name twice | an ambiguous request has no honest reading |
 | a duplicate key in the host policy | PyYAML keeps the **last** of two identical keys and says nothing, so the trust anchor would have two meanings |
 | a path that walks out of the project (`..`) | the project would reach a host directory |
+| a path that leaves the project through a symlink | the project owns its tree, so it can put a symlink where a directory is expected |
+| a host policy that is a symlink, is writable by others, or is not root's own | the trust anchor is checked, not assumed |
 | write access to anything but the project tree | a writable host path is a grant this tool has no mechanism for |
+| a read-only path that overlaps an authorized root | a named-user `rX` wins over the group `rwX`, so the plan would silently take the operator's write grant away |
+| two capabilities that say different things about one setting | the order the manifest lists them in is not a precedence rule |
 | `git_common_dir` on a profile that does not cover the project tree | the shared Git directory belongs to the tree it serves |
 
 ## Coding-agent launchers
