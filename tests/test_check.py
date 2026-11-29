@@ -160,6 +160,31 @@ class TestCheck:
         assert f'CAN write {root}' in out, out
         assert f'default:group:{SEAM}:rwx' in out, out
 
+    def test_a_default_acl_that_hands_write_to_everybody_is_reported(self, tree, quiet):
+        """`default:other::rw-` makes every file created in the shared root
+        writable by EVERY user — the agent included.
+
+        The named entries are not the only ones that reach the agent: for a
+        file the host creates there, the agent is "other". The mask never caps
+        `other`, so the write is real whatever `default:mask::` says.
+        """
+        ctx = tree.context()
+        root = tree.shared / 'mise'
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                'user::rwx\ngroup::r-x\ndefault:user::rwx\ndefault:group::r-x\n'
+                'default:mask::rwx\ndefault:other::rw-\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert f'CAN write {root}' in out, out
+        assert 'default:other::rw-' in out, out
+
     def test_a_sticky_shared_root_with_a_default_write_grant_is_reported(self, tree, quiet):
         """The sticky bit protects a directory's ENTRIES, not the files created in it.
 

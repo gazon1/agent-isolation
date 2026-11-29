@@ -519,6 +519,58 @@ class TestSharedRefusal:
         assert f'default:group:{SEAM}:rwx' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
+    def test_a_default_acl_that_hands_write_to_everybody_is_refused(self, tree, quiet):
+        """`default:other::rw-` makes every file created in the shared root
+        writable by EVERY user — the agent included.
+
+        The named entries are not the only ones that reach the agent: for a
+        file the host creates there, the agent is "other". The mask never caps
+        `other`, so the write is real whatever `default:mask::` says.
+        """
+        ctx, store = self._provision(tree)
+        root = tree.shared / 'mise'
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                'user::rwx\ngroup::r-x\ndefault:user::rwx\ndefault:group::r-x\n'
+                'default:mask::rwx\ndefault:other::rw-\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert 'default:other::rw-' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_default_acl_that_hands_write_to_the_owning_group_is_refused(self, tree, quiet):
+        """`default:group::rwx` hands write to the group that owns the files
+        created in the shared root — and the agent is in the seam group.
+
+        The unnamed group entry is the one a named-entry predicate drops: it
+        names no group, so it looks like nobody's entry.
+        """
+        ctx, store = self._provision(tree)
+        root = tree.shared / 'mise'
+        _own_as(ctx, SEAM, DEV, root)
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                'user::rwx\ngroup::r-x\ndefault:user::rwx\ndefault:group::rwx\n'
+                'default:mask::rwx\ndefault:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert 'default:group::rwx' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
     def test_a_sticky_shared_root_with_a_default_write_grant_is_refused(self, tree, quiet):
         """The sticky bit does not say anything about the CONTENTS of a file.
 

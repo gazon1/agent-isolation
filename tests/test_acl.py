@@ -386,6 +386,41 @@ class TestAclParsing:
         assert parse_sudo_rules(out) == ['(root) /usr/bin/env']
 
 
+class TestDefaultWriteGrants:
+    """A `default:` entry says what the files created NEXT will carry.
+
+    The named entries are not the only ones that reach the agent: for a file
+    the host creates in the directory, the agent is "other" — and the owning
+    group of that file may be a group the agent is in. A predicate that only
+    looks at the named entries calls such a tree read-only.
+    """
+
+    def test_a_default_entry_that_hands_write_to_everybody_is_a_grant(self):
+        """`default:other::rw-` — every user is "other" for the new file."""
+        entries = parse_getfacl('default:user::rwx\ndefault:group::r-x\ndefault:other::rw-\n')
+        assert acl.default_write_grants(entries, AGENT, ()) == ['default:other::rw-']
+
+    def test_the_mask_still_caps_the_owning_group(self):
+        """`default:group::rwx` under `default:mask::r-x` grants nothing."""
+        entries = parse_getfacl(
+            'default:group::rwx\t#effective:r-x\ndefault:mask::r-x\ndefault:other::r-x\n'
+        )
+        assert acl.default_write_grants(entries, AGENT, ('devs',), 'devs') == []
+
+    def test_the_owning_group_reaches_the_agent_when_it_is_in_it(self):
+        """`default:group::rwx` on a resource the seam group owns."""
+        entries = parse_getfacl('default:group::rwx\ndefault:mask::rwx\n')
+        assert acl.default_write_grants(entries, AGENT, ('agent-dev',), 'agent-dev') == [
+            'default:group::rwx'
+        ]
+        assert acl.default_write_grants(entries, AGENT, ('agent-dev',), 'root') == []
+
+    def test_the_owner_of_the_new_file_is_the_host_and_never_the_agent(self):
+        """`default:user::rwx` is the creator's entry — the agent creates nothing."""
+        entries = parse_getfacl('default:user::rwx\ndefault:mask::rwx\n')
+        assert acl.default_write_grants(entries, AGENT, ()) == []
+
+
 class TestMaskPreservation:
     """Finding: `setfacl --modify` recalculates the mask, which can ESCALATE entries
     nobody asked about.

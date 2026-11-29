@@ -107,6 +107,16 @@ fails on it. The sticky bit does not cover it: a sticky directory protects its
 **entries** — nobody may rename or remove what it does not own — and says nothing
 about the contents of a file created in it.
 
+The **unnamed** default entries reach the agent as well, and they are the ones a
+named-entry check drops. `default:other::rw-` makes every file created in the
+directory writable by every user, the agent included — and the mask never caps
+`other`, so the write is real whatever `default:mask::` says. `default:group::rwx`
+hands write to the group that owns those files, which is the group that owns the
+shared root when the host installs the toolchain there — and `apply` puts the agent
+in the seam group, so a root the seam group owns is a root the agent can write.
+`default:user::rwx` is the creator's entry, and the creator is the host: it grants
+the agent nothing.
+
 A **symlink inside** the toolchain is weighed by its **target**: the agent writes
 through the link, so the target's mode, owner and ACL are the facts that count. A
 target outside the toolchain is read on its own, and `apply` refuses when it cannot be
@@ -168,12 +178,16 @@ the shared root. It wins over the developer's inherited `ANDROID_HOME`, which po
 into their own home: that path is closed to the agent since issue #9, so an inherited
 value would break the Android build with a permission error while provisioning and the
 ACL checks looked fine. A host that granted no SDK at all keeps the caller's
-`ANDROID_HOME`, whatever it is.
+`ANDROID_HOME` — unless it names a path inside the closed home, which the agent cannot
+open. Such a value is dropped, not rewritten: the tool does not know which SDK the
+caller meant, and a wrong one is worse than none. An inherited SDK the agent can
+reach is left alone.
 
 **What this issue did not change about the launcher.** Issue #9 is about the filesystem,
 not about the command environment, and the launcher was not turned into a sandbox. It
 moved in exactly one respect, and only because the home was closed: the agent is handed
-the SDK that was **granted** — the shared one. The search path for the toolchain
+the SDK that was **granted** — the shared one — and an inherited SDK that names the
+closed home is not handed over at all. The search path for the toolchain
 binaries is the same one it always was, derived from the configured toolchains; only the
 toolchains' location changed, because they had to leave the home. Nothing else about how
 the agent's command is built was touched.

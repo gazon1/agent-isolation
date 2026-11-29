@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from .accounts import SystemAccounts, agent_home
-from .config import SUDO_COMMAND, Config
+from .config import SUDO_COMMAND, Config, is_inside_home
 from .errors import SELF_NAME, AgentAccountError
 from .policy import ExecutionPlan
 
@@ -121,7 +121,17 @@ class Launcher:
         #
         # Only when a consumer configured an SDK: an agent with no Android work must
         # not be handed `ANDROID_HOME=None`.
-        sdk = cfg.sdk_dir or self.environ.get("ANDROID_HOME")
+        #
+        # An INHERITED value that points into the closed home is not exported
+        # either: the agent cannot open that path, so handing it over hands over
+        # a broken build — the permission error the configured SDK was introduced
+        # to remove. The path is dropped rather than rewritten: the tool does not
+        # know which SDK the caller meant, and a wrong one is worse than none.
+        sdk = cfg.sdk_dir
+        if sdk is None:
+            inherited = self.environ.get("ANDROID_HOME")
+            if inherited and not is_inside_home(inherited, cfg.dev_home):
+                sdk = inherited
         if sdk:
             env.append(f"ANDROID_HOME={sdk}")
         # The host policy's bounded settings come LAST, so what the root-owned

@@ -294,7 +294,9 @@ class Provisioner:
             # writable by the agent, while the tree reads as read-only now.
             # It is weighed even in a sticky directory — the sticky bit says
             # nothing about the CONTENTS of a file.
-            for entry in default_write_grants(entries, cfg.agent_user, agent_groups):
+            for entry in default_write_grants(
+                entries, cfg.agent_user, agent_groups, self._group_name(status.st_gid)
+            ):
                 problems.append(
                     f"{path} has a default ACL entry that lets {cfg.agent_user} write the files "
                     f"created in it: {entry}"

@@ -149,17 +149,20 @@ class TestAndroidHome:
         assert f'ANDROID_HOME={tree.shared / "Android" / "Sdk"}' in argv, argv
         assert f'ANDROID_HOME={tree.home}' not in argv, argv
 
-    def test_a_host_that_granted_no_sdk_keeps_the_callers_android_home(self, tree):
-        """No SDK was configured, so nothing was granted and nothing is said
-        about the caller's value.
+    def test_an_inherited_android_home_inside_the_closed_home_is_not_exported(self, tree):
+        """No SDK was configured, and the caller's value names a path the agent
+        cannot open.
 
-        The launcher moved in one respect only — the GRANTED SDK wins — so a
-        host that granted none keeps what it had.
+        The home is closed to the agent (issue #9), so exporting the value
+        hands the agent a broken build: the permission error the configured
+        SDK was introduced to remove, back again through the other door. The
+        value is dropped, not rewritten — the tool does not know which SDK
+        the caller meant.
         """
         ctx = tree.context(sdk_dir_spec=None)
         launcher = build_launcher(ctx, environ={'ANDROID_HOME': str(tree.home / 'Android' / 'Sdk')})
         argv = launcher.command(('true',))
-        assert f'ANDROID_HOME={tree.home / "Android" / "Sdk"}' in argv, argv
+        assert not any(argument.startswith('ANDROID_HOME=') for argument in argv), argv
 
     def test_an_inherited_android_home_outside_the_home_is_still_exported(self, tree):
         """An SDK the agent CAN reach is left alone."""

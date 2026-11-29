@@ -514,7 +514,10 @@ def write_grants(entries: Sequence[AclEntry], agent: str, agent_groups: Sequence
 
 
 def default_write_grants(
-    entries: Sequence[AclEntry], agent: str, agent_groups: Sequence[str]
+    entries: Sequence[AclEntry],
+    agent: str,
+    agent_groups: Sequence[str],
+    owner_group: str | None = None,
 ) -> list[str]:
     """The DEFAULT entries by which the agent could WRITE a file created here.
 
@@ -528,17 +531,41 @@ def default_write_grants(
 
     The EFFECTIVE permissions count here too: a default entry capped by
     `default:mask::r-x` grants nothing.
+
+    The UNNAMED entries count as well, and they are the ones a named-only
+    predicate drops on the floor — the same way `home_read_grant()` weighs
+    them for the read question:
+
+    * `default:other::rw-` — every user is "other" for a file the host
+      creates, the agent included, so the files created in this directory
+      come out writable by everybody. The mask never caps `other`, so the
+      write is real whatever `default:mask::` says.
+    * `default:group::rwx` — the owning group of the NEW file. It reaches
+      the agent only if the agent is IN that group; `owner_group` is the
+      name of the group that owns this directory, which is the group the
+      files created in it carry unless the creator says otherwise.
+    * `default:user::rwx` — the owner of the new file is whoever creates it:
+      the host, never the agent, which creates nothing here. It grants
+      nothing, and saying so keeps the answer explicit.
     """
+    groups = set(agent_groups)
     grants: list[str] = []
     for entry in entries:
         if not entry.default:
             continue
-        if not (
-            (entry.tag == "user" and entry.qualifier == agent)
-            or (entry.tag == "group" and entry.qualifier and entry.qualifier in agent_groups)
-        ):
-            continue
-        if "w" in entry.effective_perms:
+        if entry.tag == "user" and entry.qualifier == "":
+            reaches = False
+        elif entry.tag == "other":
+            reaches = True
+        elif entry.tag == "group" and entry.qualifier == "":
+            reaches = owner_group is not None and owner_group in groups
+        elif entry.tag == "group":
+            reaches = entry.qualifier in groups
+        elif entry.tag == "user":
+            reaches = entry.qualifier == agent
+        else:
+            reaches = False
+        if reaches and "w" in entry.effective_perms:
             grants.append(str(entry))
     return grants
 
@@ -650,7 +677,9 @@ def write_reason(
     default_reason = next(
         (
             f"{subject}has a default ACL entry that lets the agent write the files created in it: {grant}"
-            for grant in default_write_grants(facts.entries, agent, agent_groups)
+            for grant in default_write_grants(
+                facts.entries, agent, agent_groups, facts.group_name
+            )
         ),
         None,
     )
