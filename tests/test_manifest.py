@@ -509,9 +509,10 @@ resources:
         plan = resolve_project(root, policy_path)
         assert plan.read_only_paths == (root / 'vendor',), plan.read_only_paths
 
-    def test_a_group_writable_ancestor_of_the_project_tree_is_granted(self, tmp_path):
-        """The same, one level up: the operator's home may be shared with a
-        team, and the agent is in none of those groups either."""
+    def test_a_group_writable_ancestor_of_the_project_tree_is_refused(self, tmp_path):
+        """The exception stops at the project tree: above it the host rule
+        applies, and a group-writable directory there may be renamed by a
+        member of that group — the grant would land somewhere else."""
         shared = tmp_path / 'shared'
         root = shared / 'project'
         (root / 'vendor').mkdir(parents=True)
@@ -519,8 +520,9 @@ resources:
         policy = 'version: 1\nresources:\n  vendor:\n    paths:\n      - path: vendor\n        mode: read-only\n'
         write(root / MANIFEST_NAME, 'version: 1\nresources: [vendor]\n')
         policy_path = write(tmp_path / 'policy.yaml', policy)
-        plan = resolve_project(root, policy_path)
-        assert plan.read_only_paths == (root / 'vendor',), plan.read_only_paths
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'writable by group or other' in str(caught.value), str(caught.value)
 
     def test_a_project_tree_inside_an_authorized_root_is_refused(self, tmp_path):
         """The agent may write inside an authorized root, so it can rename the

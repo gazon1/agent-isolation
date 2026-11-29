@@ -407,7 +407,7 @@ def _allowed(names: Iterable[str]) -> str:
     return f" (the host policy allows: {', '.join(known)})" if known else " (the host policy allows nothing)"
 
 
-def _assert_stable_path(path: Path, owners: frozenset[int], group_writable_ok: bool = False) -> None:
+def _assert_stable_path(path: Path, owners: frozenset[int], project_root: Path | None = None) -> None:
     """The grant has to land on the directory the plan named.
 
     The ACL layer applies a grant BY PATHNAME, and root writes it, so every
@@ -422,10 +422,12 @@ def _assert_stable_path(path: Path, owners: frozenset[int], group_writable_ok: b
     in it, only the owner of an entry may replace that entry, and the agent
     owns no entry of the chain.
 
-    `group_writable_ok` is for the chain of the PROJECT: a group-writable
-    directory there is the operator's team at work, and the agent is in none of
-    those groups. A world-writable one is refused all the same — anybody may
-    replace an entry in it, and the agent is anybody.
+    Inside the project tree (`project_root`) a group-writable directory is the
+    exception instead: it is the operator's team at work, and the agent is in
+    none of those groups. Above the project tree the host rule applies — that
+    part is not the operator's tree — and a world-writable directory is refused
+    everywhere, because anybody may replace an entry in it and the agent is
+    anybody.
     """
     for directory in (path, *path.parents):
         try:
@@ -445,7 +447,8 @@ def _assert_stable_path(path: Path, owners: frozenset[int], group_writable_ok: b
         writable_by_group = info.st_mode & stat.S_IWGRP
         writable_by_other = info.st_mode & stat.S_IWOTH
         sticky = info.st_mode & stat.S_ISVTX
-        if not sticky and (writable_by_other or (writable_by_group and not group_writable_ok)):
+        shared = project_root is not None and directory.is_relative_to(project_root)
+        if not sticky and (writable_by_other or (writable_by_group and not shared)):
             raise AgentAccountError(
                 f"the directory {directory} of the resource path {path} is writable by group or other; "
                 "somebody else could point the grant at another directory"
@@ -547,14 +550,15 @@ def resolve(
                 # all the same. The grant is written by root and applied by
                 # pathname, so an ancestor somebody else may rename is a way to
                 # point the grant at another directory, and the project tree
-                # may sit under such an ancestor. A group-writable directory of
-                # the chain is the operator's team at work; a world-writable
-                # one is not — anybody may replace an entry in it, and the
-                # agent is anybody.
+                # may sit under such an ancestor. A group-writable directory
+                # INSIDE the tree is the operator's team at work; above the
+                # tree the host rule applies, that part is not the operator's.
+                # A world-writable one is never allowed — anybody may replace
+                # an entry in it, and the agent is anybody.
                 _assert_stable_path(
                     resolved,
                     frozenset({0, trusted_uid, project_owner}),
-                    group_writable_ok=True,
+                    project_root=root,
                 )
             else:
                 # A path of the host, and the host policy is the authority for

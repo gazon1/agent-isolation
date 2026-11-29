@@ -136,7 +136,7 @@ resources:
 | `capabilities.<name>.executables` | absolute paths of the commands the agent may **find on its `PATH`** — not an execution allowlist, see below |
 | `capabilities.<name>.devices` | absolute device nodes under `/dev` the agent may open |
 | `capabilities.<name>.settings` | environment variables the host fixes for the agent (a name and a literal, never an expansion) |
-| `resources.<name>.paths[].path` | an absolute path, or one relative to the project (`..` is refused, and the resolved path must still be inside the project). The path must exist and be a directory: the plan may not promise a grant that `apply` will not write. Every directory of the path must be one only the host can change: owned by root, by the owner of the host policy, or by the owner of the project tree, and not writable by group or other — inside the project a group-writable directory is the exception (the operator's team at work), a world-writable one is not |
+| `resources.<name>.paths[].path` | an absolute path, or one relative to the project (`..` is refused, and the resolved path must still be inside the project). The path must exist and be a directory: the plan may not promise a grant that `apply` will not write. Every directory of the path must be one only the host can change: owned by root, by the owner of the host policy, or by the owner of the project tree, and not writable by group or other — inside the project tree a group-writable directory is the exception (the operator's team at work), above the tree the host rule applies, and a world-writable one is never allowed |
 | `resources.<name>.paths[].mode` | `read-only` or `read-write` |
 | `resources.<name>.git_common_dir` | `read-write` — a **declaration** that this profile covers the project tree and the shared Git directory that serves it. The ACL layer grants that directory for every authorized root anyway, so the field records the boundary; it does not control the grant |
 
@@ -191,9 +191,12 @@ resolution and the write. A path *inside* the project is checked as well, becaus
 the project tree may sit **under** a directory anybody may rename: every directory
 of the chain must be owned by root, by the owner of the host policy, or by the
 owner of the project tree, and must not be writable by group or other. Inside the
-project a group-writable directory is the one exception — it is the operator's
-team at work, and the agent is in none of those groups — but a world-writable one
-is refused, because anybody may replace an entry in it. And a read-only path
+project *tree* a group-writable directory is the one exception — it is the
+operator's team at work, and the agent is in none of those groups — but that
+exception stops at the tree: above it the host rule applies, because a
+group-writable directory there may be renamed by one of its members and the
+grant would land somewhere else. A world-writable directory is refused
+anywhere, because anybody may replace an entry in it. And a read-only path
 **inside** the project can only be granted while the
 project is *not* one of the operator's authorized roots — that overlap is a refusal —
 so nothing inside the project is writable by the agent, and there is nobody who could
