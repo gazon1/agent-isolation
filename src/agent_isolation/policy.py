@@ -407,11 +407,51 @@ def _allowed(names: Iterable[str]) -> str:
     return f" (the host policy allows: {', '.join(known)})" if known else " (the host policy allows nothing)"
 
 
+def _assert_stable_host_path(path: Path, trusted_uid: int) -> None:
+    """The grant has to land on the directory the plan named.
+
+    The ACL layer applies a grant BY PATHNAME, and root writes it, so every
+    directory of the path has to be one that only the host can change: an
+    ancestor somebody else may rename is a way to point the grant at another
+    directory between the resolution and the write. `setfacl --physical`
+    protects the LAST component of the path only — measured, not assumed: an
+    intermediate symlink is followed, and the ACL lands on its target.
+
+    So a host path must be owned by root (or by the owner of the host policy)
+    and must not be writable by group or other. A sticky directory is the one
+    exception: in it, only the owner of an entry may replace that entry, and
+    every entry of the chain is owned by the host anyway.
+    """
+    for directory in (path, *path.parents):
+        try:
+            info = os.lstat(directory)
+        except OSError as error:
+            raise AgentAccountError(f"cannot stat the resource path {directory}: {error}") from None
+        if stat.S_ISLNK(info.st_mode):
+            raise AgentAccountError(f"the directory {directory} of the resource path {path} is a symlink")
+        if not stat.S_ISDIR(info.st_mode):
+            raise AgentAccountError(f"the directory {directory} of the resource path {path} is not a directory")
+        if info.st_uid not in (0, trusted_uid):
+            raise AgentAccountError(
+                f"the directory {directory} of the resource path {path} is owned by uid {info.st_uid}, "
+                f"not by uid 0 or uid {trusted_uid}; somebody else could point the grant at another directory"
+            )
+        writable_by_group = info.st_mode & stat.S_IWGRP
+        writable_by_other = info.st_mode & stat.S_IWOTH
+        sticky = info.st_mode & stat.S_ISVTX
+        if not sticky and (writable_by_group or writable_by_other):
+            raise AgentAccountError(
+                f"the directory {directory} of the resource path {path} is writable by group or other; "
+                "somebody else could point the grant at another directory"
+            )
+
+
 def resolve(
     manifest: ProjectManifest,
     policy: HostPolicy,
     project_root: Path,
     authorized_roots: Sequence[Path] | None = None,
+    trusted_uid: int = 0,
 ) -> ExecutionPlan:
     """The plan. Deterministic, and every refusal names what was allowed.
 
@@ -420,6 +460,10 @@ def resolve(
     it has no business asking; `apply` and `check` pass the roots they were
     given, and a project that asks for a writable tree it was not authorized
     gets a refusal instead of a grant that silently is not there.
+
+    `trusted_uid` is the uid that owns the host policy: the host that says
+    what a name means owns the paths it grants, so a resource path outside the
+    project must be a path that uid (or root) can change and nobody else.
     """
     # The canonical project root: the comparison of paths is about the tree the
     # project really has, not about the spelling the caller used for it.
@@ -481,6 +525,14 @@ def resolve(
                     f"the resource '{name}' names {resolved}, which is not a directory; "
                     "the ACL layer grants directories only"
                 )
+            if not resolved.is_relative_to(root):
+                # A path of the host, and the host policy is the authority for
+                # it: the grant is written by root and applied by pathname, so
+                # the path must be one that only the host can change. A path
+                # INSIDE the project is a different case: the operator owns
+                # that tree, and the agent is kept out of it by the overlap
+                # rule below, so nobody but the operator can swap it.
+                _assert_stable_host_path(resolved, trusted_uid)
             if entry.mode is AccessMode.READ_ONLY:
                 read_only.append(resolved)
                 continue
@@ -591,6 +643,20 @@ def assert_trusted_host_policy(path: Path, owner_uid: int = 0) -> None:
             raise AgentAccountError(f"the directory {directory} of the host policy is writable by group or other")
 
 
+def _policy_owner(path: Path) -> int:
+    """The uid that owns the host policy: the host that says what a name means.
+
+    It is also the host that owns the paths it grants: the grant is written by
+    root and applied by pathname, so a resource path must be a path that this
+    uid (or root) can change and nobody else. Root owns the policy in
+    production, and then only root may change a granted path.
+    """
+    try:
+        return path.stat().st_uid
+    except OSError as error:
+        raise AgentAccountError(f"cannot stat the host policy {path}: {error}") from None
+
+
 def resolve_project(
     project_root: Path,
     host_policy_path: Path = DEFAULT_HOST_POLICY_PATH,
@@ -617,6 +683,8 @@ def resolve_project(
         if require_trusted_policy:
             assert_trusted_host_policy(host_policy_path)
         policy = read_host_policy(host_policy_path)
+        trusted_uid = _policy_owner(host_policy_path)
     else:
         policy = HostPolicy(version=1)
-    return resolve(manifest, policy, project_root, authorized_roots)
+        trusted_uid = 0
+    return resolve(manifest, policy, project_root, authorized_roots, trusted_uid)

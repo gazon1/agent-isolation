@@ -21,7 +21,9 @@ from agent_isolation.policy import (
     MANIFEST_NAME,
     ExecutionPlan,
     assert_trusted_host_policy,
+    read_host_policy,
     read_manifest,
+    resolve,
     resolve_project,
 )
 from support.builders import AGENT, DEV, SEAM, build_launcher
@@ -428,6 +430,35 @@ resources:
         with pytest.raises(AgentAccountError) as caught:
             resolve_project(root, policy_path)
         assert 'does not exist' in str(caught.value), str(caught.value)
+
+    def test_a_host_path_whose_ancestor_somebody_else_can_write_is_refused(self, tmp_path):
+        """The ACL is applied by pathname and root writes it, so an ancestor
+        somebody else may rename is a way to point the grant at another
+        directory between the resolution and the write."""
+        shared = tmp_path / 'shared'
+        (shared / 'sdk').mkdir(parents=True)
+        shared.chmod(0o777)
+        policy = f'version: 1\nresources:\n  sdk:\n    paths:\n      - path: {shared}/sdk\n        mode: read-only\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [sdk]\n', policy=policy)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'writable by group or other' in str(caught.value), str(caught.value)
+
+    def test_a_host_path_owned_by_somebody_else_is_refused(self, tmp_path):
+        """The host that owns the policy owns the paths it grants: a path that
+        somebody else owns is a path that somebody else can point elsewhere."""
+        directory = tmp_path / 'sdk'
+        directory.mkdir()
+        policy = f'version: 1\nresources:\n  sdk:\n    paths:\n      - path: {directory}\n        mode: read-only\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [sdk]\n', policy=policy)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve(
+                read_manifest(root / MANIFEST_NAME),
+                read_host_policy(policy_path),
+                root,
+                trusted_uid=os.geteuid() + 1,
+            )
+        assert 'owned by uid' in str(caught.value), str(caught.value)
 
     def test_the_granted_path_is_the_canonical_one(self, tmp_path):
         """The ACL layer applies a pathname, so the plan hands it the resolved

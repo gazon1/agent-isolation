@@ -364,5 +364,40 @@ class TestTheGrantedPath:
             ['setfacl', '--physical', '-m', f'u:{os.getuid()}:r-x', str(link)], capture_output=True, text=True
         )
         assert done.returncode != 0, done.stdout
-        granted = subprocess.run(['getfacl', '-p', str(target)], capture_output=True, text=True).stdout
+        granted = subprocess.run(['getfacl', '-n', '-p', str(target)], capture_output=True, text=True).stdout
         assert f'user:{os.getuid()}' not in granted, granted
+
+    def test_an_intermediate_symlink_is_followed_and_the_grant_lands_on_its_target(self, tmp_path):
+        """`--physical` protects the LAST component only: the components above it
+        are resolved by the kernel, so a symlink there is followed and the
+        grant lands on the target. Measured here, because the resolver refuses
+        a path whose ancestor somebody else can swap for exactly this reason.
+        """
+        if shutil.which('setfacl') is None:
+            pytest.skip('setfacl is not installed')
+        probe = tmp_path / 'probe'
+        probe.mkdir()
+        if subprocess.run(['setfacl', '-m', f'u:{os.getuid()}:r-x', str(probe)], capture_output=True).returncode:
+            pytest.skip('this filesystem does not carry ACLs')
+        holder = tmp_path / 'holder'
+        (holder / 'sdk').mkdir(parents=True)
+        named = holder / 'sdk' / 'leaf'
+        named.mkdir()
+        elsewhere = tmp_path / 'elsewhere'
+        (elsewhere / 'leaf').mkdir(parents=True)
+        # The swap: the intermediate component becomes a symlink after the plan
+        # was resolved, and before the grant is written.
+        (holder / 'sdk').rename(holder / 'sdk.real')
+        (holder / 'sdk').symlink_to(elsewhere)
+        done = subprocess.run(
+            ['setfacl', '--physical', '-R', '-m', f'u:{os.getuid()}:r-x', str(holder / 'sdk' / 'leaf')],
+            capture_output=True,
+            text=True,
+        )
+        assert done.returncode == 0, done.stdout
+        landed = subprocess.run(['getfacl', '-n', '-p', str(elsewhere / 'leaf')], capture_output=True, text=True).stdout
+        assert f'user:{os.getuid()}' in landed, landed
+        missed = subprocess.run(
+            ['getfacl', '-n', '-p', str(holder / 'sdk.real' / 'leaf')], capture_output=True, text=True
+        ).stdout
+        assert f'user:{os.getuid()}:r-x' not in missed, missed
