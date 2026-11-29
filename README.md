@@ -397,9 +397,13 @@ Every writable tree — the plan's or the launch's — answers to the same rules
 the ACL layer is the authority on what the agent may change: it must be a git worktree, it
 must not be the developer's home itself, and — inside the home — it needs the operator's
 `--allow-in-home` opt-in, which the ACL layer demands for the same reason. `run` takes that
-opt-in too, because `apply` refuses an in-home root without it. A tree the ACL
+opt-in too, because `apply` refuses an in-home root without it. A tree that **contains**
+the developer's home is refused for the same reason the home itself is: the writable bind
+is mounted *over* the tmpfs that hides the home, so the home would come back with it —
+visible, and writable. Measured: with a tree containing the home bound writable, the
+developer's secret was readable inside the namespace; the refusal keeps it invisible. A tree the ACL
 layer's **rules** would refuse — one that is not a git worktree, the developer's home
-itself, or one inside the home without the opt-in — is **not mounted writable**: a plan
+itself, one inside the home without the opt-in, or one that contains it — is **not mounted writable**: a plan
 that names the developer's home cannot bind it back over the tmpfs that hides it. Such a plan gets **no** writable tree
 at all — not the launch's own tree — because substituting another tree would hand the agent a
 write the resolved policy never named. `run` says so when it happens:

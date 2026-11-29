@@ -149,7 +149,9 @@ def launch_tree(cfg: Config, candidate: Path | None) -> Path | None:
 
     The developer's home itself is never a tree, whatever the plan says: it is
     the tmpfs the namespace hides behind, and a bind would put the home back —
-    the very view this tool exists to take away.
+    the very view this tool exists to take away. Neither is a tree that
+    CONTAINS the home: the bind is mounted over the tmpfs, and the home comes
+    back with it — visible, and writable.
     """
     if candidate is None:
         return None
@@ -158,6 +160,10 @@ def launch_tree(cfg: Config, candidate: Path | None) -> Path | None:
         return None
     home = Path(os.path.realpath(cfg.dev_home))
     if tree == home or (tree.is_relative_to(home) and not cfg.allow_in_home):
+        return None
+    if home.is_relative_to(tree):
+        # The home is INSIDE this tree: binding the tree mounts over the tmpfs
+        # that hides the home, and the home is back.
         return None
     return tree
 

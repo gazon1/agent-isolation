@@ -547,6 +547,45 @@ class TestTheRealBoundary:
         assert (sub / 'file.txt').read_text(encoding='utf-8') == 'work\nx\n'
         assert str(sub) in result.stdout, result.stdout
 
+    def test_a_tree_that_contains_the_developers_home_is_refused(self, tree, monkeypatch):
+        """A bind over the home puts the home back.
+
+        The home is the tmpfs the namespace hides behind. A writable tree that
+        CONTAINS it would be mounted over that tmpfs, and the developer's own
+        files would come back — visible, and writable.
+        """
+        home = tree.wt / 'home'
+        home.mkdir()
+        for relative in ('Android/Sdk', '.local/share/mise', '.local/bin'):
+            (home / relative).mkdir(parents=True)
+        (home / 'secret').write_text('the developer token\n', encoding='utf-8')
+        monkeypatch.chdir(tree.wt)
+        ctx = tree.context(dev_home=home)
+        asked = mounts(namespace_of(build_launcher(ctx).command(('true',)))[0])
+
+        assert ('--bind', str(tree.wt), str(tree.wt)) not in asked, asked
+
+    @needs_bubblewrap
+    def test_a_tree_that_contains_the_developers_home_does_not_bring_it_back(self, tree, monkeypatch):
+        """The home stays invisible even when a tree contains it.
+
+        The tmpfs is mounted first and the writable bind comes later, so a
+        bind over the home would cover it — and the developer's secret would
+        be there to be read.
+        """
+        home = tree.wt / 'home'
+        home.mkdir()
+        for relative in ('Android/Sdk', '.local/share/mise', '.local/bin'):
+            (home / relative).mkdir(parents=True)
+        (home / 'secret').write_text('the developer token\n', encoding='utf-8')
+        monkeypatch.chdir(tree.wt)
+        ctx = tree.context(dev_home=home)
+        command = build_launcher(ctx).command(('true',))
+        result = inside(command, f'echo "secret=$(cat {home}/secret 2>&1)"')
+
+        assert result.returncode == 0, result.stderr
+        assert 'No such file' in result.stdout, result.stdout
+
     @needs_bubblewrap
     def test_a_plan_that_names_the_developers_home_does_not_bring_it_back(self, tree):
         """The plan cannot undo the hiding: the home stays invisible even when
