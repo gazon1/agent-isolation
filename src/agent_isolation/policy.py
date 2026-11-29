@@ -26,6 +26,7 @@ the project directory, which is what makes it testable without root.
 
 from __future__ import annotations
 
+import collections.abc
 import json
 import os
 import stat
@@ -298,9 +299,20 @@ class _StrictLoader(yaml.SafeLoader):
     """
 
     def construct_mapping(self, node, deep: bool = False) -> dict:  # type: ignore[override]
-        seen: list[object] = []
+        seen: set[object] = set()
         for key_node, _ in node.value:
             key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, collections.abc.Hashable):
+                # YAML allows a sequence as a key and Python does not. PyYAML
+                # refuses it later, but by then every sequence key has already
+                # become the same empty list here, and the refusal would say
+                # "duplicate key" about two keys that are not duplicates.
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found an unhashable key",
+                    key_node.start_mark,
+                )
             if key in seen:
                 raise yaml.constructor.ConstructorError(
                     "while constructing a mapping",
@@ -308,7 +320,7 @@ class _StrictLoader(yaml.SafeLoader):
                     f"duplicate key {key!r}",
                     key_node.start_mark,
                 )
-            seen.append(key)
+            seen.add(key)
         return super().construct_mapping(node, deep)
 
 
@@ -322,6 +334,10 @@ def _load(path: Path) -> object:
         # duplicate-key refusal below.
         return yaml.load(text, Loader=_StrictLoader)
     except yaml.YAMLError as error:
+        raise AgentAccountError(f"{path} is not valid YAML: {error}") from None
+    except TypeError as error:
+        # A malformed document is a refusal, never a traceback: PyYAML can
+        # raise a plain TypeError out of a construction it does not expect.
         raise AgentAccountError(f"{path} is not valid YAML: {error}") from None
 
 

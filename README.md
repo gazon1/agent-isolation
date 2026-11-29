@@ -203,6 +203,7 @@ Every refusal is exit code `2`, and every one of them says why:
 | a name the host policy does not define | the policy is the authority; its absence is not permission |
 | the same name twice | an ambiguous request has no honest reading |
 | a duplicate key in the host policy | PyYAML keeps the **last** of two identical keys and says nothing, so the trust anchor would have two meanings |
+| a key Python cannot use (a sequence) | YAML allows it and a mapping does not, so the document has no honest reading |
 | a path that walks out of the project (`..`) | the project would reach a host directory |
 | a path that leaves the project through a symlink | the project owns its tree, so it can put a symlink where a directory is expected |
 | a path that cannot be resolved (a symlink loop, a dangling symlink) | the manifest is untrusted input, so a malformed path is a refusal and never a traceback |

@@ -110,6 +110,16 @@ capabilities:
             resolve_project(root, policy_path)
         assert 'duplicate key' in str(caught.value), str(caught.value)
 
+    def test_a_document_with_an_unhashable_key_is_refused(self, tmp_path):
+        """YAML allows a sequence as a key and Python does not. Two such keys
+        are not duplicates, so the refusal must say which reason it is."""
+        root, policy_path = project(tmp_path, manifest='? [a]\n: 1\n? [b]\n: 2\n')
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        message = str(caught.value)
+        assert 'unhashable key' in message, message
+        assert 'duplicate key' not in message, message
+
     def test_a_path_that_walks_out_of_the_project_is_refused(self, tmp_path):
         """`..` in a resource path would let the project reach a host directory."""
         escaping = POLICY.replace('path: "."', 'path: "../elsewhere"')
