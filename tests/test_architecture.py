@@ -1,0 +1,80 @@
+"""The module boundaries are a claim about dependencies, so the claim is checked."""
+
+import inspect
+import pathlib
+
+from agent_isolation.acl import calculate_grants
+from agent_isolation.bootstrap import reexec_command
+from agent_isolation.config import Config
+from support.builders import AGENT, DEV, SEAM, module_source
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+class TestArchitecture:
+    """The split is a claim about dependencies, so the claim is checked.
+
+    The direction contracts themselves live in `pyproject.toml` and are enforced by
+    `lint-imports`, which walks every import and catches a cycle. These pin the
+    three things a reader of the layout would otherwise have to verify by hand.
+    """
+
+    def test_the_cli_is_wiring_and_nothing_else(self):
+        """It declares commands, asks bootstrap for a service, and translates
+        refusals. A CLI file that grows past this is where application logic went."""
+        source = module_source('cli')
+        # The docstring explains WHY; the imports and calls are what the claim is
+        # about, so the check reads those and not the prose.
+        code = source.split('"""', 2)[2]
+        assert len(source.splitlines()) < 300, 'the CLI stays a thin layer'
+        assert 'class Refusal(click.ClickException)' in code, 'the one Click error type'
+        assert 'bootstrap.' in code, 'the service comes from the composition root'
+        # No application implementation: no subprocess, no state file, no ACL entry.
+        for absent in ('subprocess', 'setfacl', 'useradd', 'json.dump', 'os.replace'):
+            assert absent not in code, f'{absent} belongs below the CLI'
+
+    def test_no_production_module_imports_the_cli(self):
+        """Checked structurally, so a new module cannot opt out by being unlisted."""
+        for path in sorted((REPO_ROOT / 'src' / 'agent_isolation').glob('*.py')):
+            if path.stem in ('cli', '__init__', '__main__'):
+                continue
+            source = path.read_text(encoding='utf-8')
+            assert 'from .cli' not in source, f'{path.name} must not import the CLI'
+            assert 'import agent_isolation.cli' not in source, f'{path.name} must not import the CLI'
+
+    def test_only_the_cli_knows_about_click(self):
+        for path in sorted((REPO_ROOT / 'src' / 'agent_isolation').glob('*.py')):
+            if path.stem in ('cli', '__init__', '__main__'):
+                continue
+            source = path.read_text(encoding='utf-8')
+            assert 'import click' not in source, f'{path.name} must not import Click'
+
+    def test_no_module_is_a_dumping_ground(self):
+        """`utils.py` and `models.py` are what a split looks like when it has no
+        boundaries: everything ends up there and nothing can be said about it."""
+        names = {path.stem for path in (REPO_ROOT / 'src' / 'agent_isolation').glob('*.py')}
+        for generic in ('utils', 'models', 'helpers', 'common', 'base', 'context', 'di'):
+            assert generic not in names, f'{generic}.py is not a cohesive boundary'
+
+    def test_the_acl_calculation_is_a_pure_function_of_its_arguments(self):
+        """The policy must be testable without a host, so it takes the two answers
+        it cannot compute — the common git dirs and the mask question — as inputs."""
+        signature = inspect.signature(calculate_grants)
+        assert tuple(signature.parameters)[:1] == ('cfg',)
+        assert 'common_dirs' in signature.parameters, signature.parameters
+        assert 'covered' in signature.parameters, signature.parameters
+        assert signature.parameters['common_dirs'].kind == inspect.Parameter.KEYWORD_ONLY, 'the host answers are keyword-only, so a caller cannot pass them positionally'
+
+    def test_the_privileged_half_is_composed_from_nothing_it_receives(self):
+        """The re-exec command carries settings, never objects: a container or a
+        service passed across sudo would be a component chosen by the caller."""
+        cfg = Config(
+            dev_name=DEV, dev_home=pathlib.Path('/home/devel'),
+            agent_user=AGENT, agent_group=SEAM,
+            ansible_playbook=pathlib.Path('/usr/bin/ansible-playbook'),
+        )
+        command = reexec_command(cfg, 'apply')
+        assert all(isinstance(part, str) for part in command), 'every argument is a string, so nothing object-shaped travels'
+        assert '-I' in command, 'the module is imported isolated, not from a cwd'
+        assert '--container' not in command, command
+        assert '--service' not in command, command

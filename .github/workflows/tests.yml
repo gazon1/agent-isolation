@@ -1,0 +1,27 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+      - name: Put uv in /usr/bin
+        # install.sh resets PATH to /usr/sbin:/usr/bin:/sbin:/bin and resolves
+        # `uv` from there (a user-writable uv is refused on purpose), and the
+        # integration tests bind-mount a shim over the system binary — so the
+        # runner needs uv installed system-wide, like `dnf install uv` does.
+        run: sudo install -m 0755 "$(command -v uv)" /usr/bin/uv
+      - name: Install the project and its dev dependencies
+        run: uv sync --locked --group dev
+      - name: Run the linter
+        run: uv run ruff check tests/ src/
+      - name: Check the architecture contracts
+        run: uv run lint-imports
+      - name: Run the test suite
+        run: uv run pytest -q --cov=agent_isolation --cov-report=term-missing

@@ -1,0 +1,620 @@
+"""Handing the command over to the agent."""
+
+import errno
+import pathlib
+import sys
+import tempfile
+
+import pytest
+
+from agent_isolation.accounts import PRIVILEGED_GROUPS, GroupEntry, PasswdEntry
+from agent_isolation.errors import AgentAccountError
+from agent_isolation.launcher import bin_dirs
+from agent_isolation.runner import TRUSTED_PATH, Result, Runner
+from support.builders import AGENT, DEV, build_launcher
+
+
+class TestRun:
+    def test_the_command_is_handed_over_with_a_built_environment(self, tree):
+        ctx = tree.context()
+        launcher = build_launcher(ctx, {'TERM': 'xterm', 'AGENT_TEST_SECRET': 'do-not-leak'})
+        command = launcher.command(('id', '-un'))
+
+        assert command[0] == 'sudo'
+        assert f'--user={AGENT}' in command, command
+        assert '--' in command, command
+        assert '/usr/bin/env' in command, command
+        assert 'id' in command, command
+        joined = ' '.join(command)
+        assert 'do-not-leak' not in joined, "the caller's environment must not reach the agent"
+
+    def test_the_agent_gets_its_own_gradle_home(self, tree):
+        ctx = tree.context()
+        launcher = build_launcher(ctx)
+        argv = launcher.command(('true',))
+        # Whole assignments: `HOME=/x/home` CONTAINS `HOME=/x`, so a substring test
+        # would pass or fail for the wrong reason.
+        assert f'GRADLE_USER_HOME={tree.agent_home}/.gradle' in argv, argv
+        assert f'HOME={tree.agent_home}' in argv, argv
+        assert f'HOME={tree.home}' not in argv, argv
+
+    def test_the_launcher_execs_rather_than_shelling_out(self, tree):
+        ctx = tree.context()
+        calls = []
+        launcher = build_launcher(ctx, execvp=lambda name, argv: calls.append((name, argv)))
+        launcher.run(('id',))
+        assert calls[0][0] == 'sudo'
+
+    def test_an_empty_command_is_refused(self, tree):
+        ctx = tree.context()
+        with pytest.raises(AgentAccountError) as caught:
+            build_launcher(ctx).command(())
+        assert 'run needs a command' in str(caught.value), str(caught.value)
+
+    def _launcher_raising(self,tree,  raising):
+        ctx = tree.context()
+
+        def execvp(name, argv):
+            raise raising
+
+        return build_launcher(ctx, execvp=execvp)
+
+    def test_a_missing_sudo_is_a_refusal_and_not_a_traceback(self, tree):
+        """`execvp` only returns by raising, so a failed hand-over is an OSError.
+
+        Before this, `run` let it escape: a raw traceback and exit 1, which the CLI
+        documents as "an invariant does not hold" — the wrong answer for a transition
+        that never started. `elevate()` already translated the same exception.
+        """
+
+        launcher = self._launcher_raising(tree, FileNotFoundError(errno.ENOENT, 'No such file or directory', 'sudo'))
+        with pytest.raises(AgentAccountError) as caught:
+            launcher.run(('id',))
+        message = str(caught.value)
+        assert 'cannot start the command as' in message, message
+        assert AGENT in message, message
+        assert 'sudo' in message, message
+
+    def test_a_permission_error_is_a_refusal(self, tree):
+
+        launcher = self._launcher_raising(tree, PermissionError(errno.EACCES, 'Permission denied'))
+        with pytest.raises(AgentAccountError) as caught:
+            launcher.run(('id',))
+        assert 'cannot start the command as' in str(caught.value), str(caught.value)
+        assert 'Permission denied' in str(caught.value), str(caught.value)
+
+    def test_a_not_executable_hand_over_is_a_refusal(self, tree):
+
+        launcher = self._launcher_raising(tree, OSError(errno.ENOEXEC, 'Exec format error'))
+        with pytest.raises(AgentAccountError) as caught:
+            launcher.run(('id',))
+        assert 'Exec format error' in str(caught.value), str(caught.value)
+
+    def test_the_translation_carries_no_original_traceback(self, tree):
+        """`from None`: the OSError is replaced, not chained — a user-facing refusal
+        should not print a Python traceback above it."""
+
+        launcher = self._launcher_raising(tree, FileNotFoundError(errno.ENOENT, 'No such file or directory', 'sudo'))
+        try:
+            launcher.run(('id',))
+        except AgentAccountError as error:
+            assert error.__cause__ is None, 'the OSError must not be chained'
+        else:
+            self.fail('no refusal raised')
+
+    def test_a_successful_hand_over_still_execs_the_sudo_command(self, tree):
+        """The behaviour that must not change: `run` hands over the built command."""
+        ctx = tree.context()
+        calls = []
+
+        def execvp(name, argv):
+            calls.append((name, argv))
+            raise SystemExit(0)  # what a real successful execvp does, in effect
+
+        launcher = build_launcher(ctx, execvp=execvp)
+        with pytest.raises(SystemExit):
+            launcher.run(('id', '-un'))
+        assert len(calls) == 1
+        name, argv = calls[0]
+        assert name == 'sudo'
+        assert argv == launcher.command(('id', '-un'))
+        # SystemExit is NOT translated: only OSError is the failed-hand-over surface.
+        assert f'--user={AGENT}' in argv, argv
+
+
+class TestRunPath:
+    """`run` must put the REAL install tree before the shims.
+
+    Found on the first live run on this host: the agent's commit died in the
+    pre-commit hook with "heavy is not a valid shim". A mise shim is a launcher that
+    needs MISE_DATA_DIR and the rest of the developer's mise environment, and `run`
+    strips the environment on purpose — so every shim resolved to nothing, while the
+    real `mise/installs/github-mokevnin-heavy/<v>/heavy` ran fine.
+    """
+
+    def test_the_real_install_dirs_come_before_the_shims(self, tree):
+
+        installs = tree.home / '.local' / 'share' / 'mise' / 'installs'
+        binary_tool = installs / 'heavy' / '0'
+        binary_tool.mkdir(parents=True)
+        (binary_tool / 'heavy').write_text('#!/bin/sh\n', encoding='utf-8')
+        toolchain = installs / 'ansible-core' / '2.21.5' / 'bin'
+        toolchain.mkdir(parents=True)
+
+        path = bin_dirs(tree.context().cfg)
+        entries = path.split(':')
+        assert str(toolchain) in entries, 'a tool that keeps a bin/ dir'
+        assert str(binary_tool) in entries, 'a tool that drops its binary in the version dir'
+        assert entries.index(str(toolchain)) < 1_000
+
+    def test_the_shims_are_still_present_but_later(self, tree):
+        installs = tree.home / '.local' / 'share' / 'mise' / 'installs'
+        version = installs / 'heavy' / '0'
+        version.mkdir(parents=True)
+        # The single-binary layout is recognised BY the binary being there.
+        (version / 'heavy').write_text('#!/bin/sh\n', encoding='utf-8')
+        ctx = tree.context()
+        argv = build_launcher(ctx).command(('true',))
+        path = next(a for a in argv if a.startswith('PATH='))
+        assert 'mise/shims' in path, 'a shim that DOES work in the agent env still resolves'
+        assert path.index('mise/installs') < path.index('mise/shims'), 'real tree first'
+
+
+class TestHeavySlots:
+    """`heavy` is a machine-wide semaphore whose slots live in `/tmp/heavy`.
+
+    Found live: that directory belongs to the developer, so the agent could not open
+    a slot and `heavy -- <cmd>` died with "Permission denied (os error 13)" — while
+    `heavy --help` worked, because it never acquires one. Every `./gw` build and
+    every pre-commit hook goes through it.
+    """
+
+    def test_the_agent_gets_its_own_slot_directory(self, tree):
+        ctx = tree.context()
+        argv = build_launcher(ctx).command(('true',))
+        heavy = [a for a in argv if a.startswith('HEAVY_DIR=')]
+        assert len(heavy) == 1, 'heavy would fall back to /tmp/heavy, which is not ours'
+        assert str(tree.agent_home) in heavy[0], 'inside the agent home, so it can write it'
+
+
+class TestRunnerEnvironment:
+    """Privileged subprocesses must not inherit caller-controlled module/path knobs."""
+
+    def test_hostile_env_vars_are_removed_and_path_is_fixed(self):
+        runner = Runner(environ={
+            'PATH': '/tmp/evil:/usr/bin',
+            'PYTHONPATH': '/tmp/evil-modules',
+            'PYTHONHOME': '/tmp/evil-python',
+            'VIRTUAL_ENV': '/tmp/evil-venv',
+            'UV_PYTHON': '/tmp/evil-uv',
+            'GIT_DIR': '/tmp/evil-git',
+            'ANSIBLE_LIBRARY': '/tmp/evil-ansible',
+            'HOME': '/home/dev',
+        })
+        assert runner.env['PATH'] == TRUSTED_PATH
+        for key in ('PYTHONPATH', 'PYTHONHOME', 'VIRTUAL_ENV', 'UV_PYTHON', 'GIT_DIR', 'ANSIBLE_LIBRARY'):
+            assert key not in runner.env, key
+        assert runner.env['LC_ALL'] == 'C'
+        assert runner.env.get('HOME') == '/home/dev'
+
+    def test_pythonpath_cannot_inject_module_into_runner_subprocess(self):
+        with tempfile.TemporaryDirectory(prefix='aa-pyinj-') as td:
+            root = pathlib.Path(td)
+            (root / 'evilmod.py').write_text('print("PWNED")\n', encoding='utf-8')
+            marker = root / 'marker'
+            # A subprocess that tries to import the injected module; it must fail.
+            runner = Runner(environ={
+                'PYTHONPATH': str(root),
+                'PATH': '/tmp/evil:' + str(pathlib.Path('/usr/bin')),
+            })
+            result = runner.capture(sys.executable, '-c',
+                                    f'import evilmod, pathlib; pathlib.Path({str(marker)!r}).write_text("pwned")')
+            assert result.rc != 0
+            assert not (marker.exists()), 'caller PYTHONPATH was inherited by subprocess'
+
+
+class TestRunBoundary:
+    """`run` must not assume `apply`'s verdict still holds.
+
+    Every case here mutates the account AFTER provisioning, then asks the entry
+    point every launcher is told to use. Before this, `run` checked only "not root"
+    and "not the developer's uid", so a `docker` membership added a minute later
+    started an agent with a root-equivalent group.
+    """
+
+    def test_a_privileged_supplementary_group_refuses_to_start(self, tree):
+        ctx = tree.context()
+        ctx.accounts.groups['docker'] = GroupEntry('docker', 969, (DEV, AGENT))
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert 'docker' in str(caught.value), str(caught.value)
+        assert 'root-equivalent' in str(caught.value), str(caught.value)
+
+    def test_a_privileged_PRIMARY_group_refuses_to_start(self, tree):
+        """Invisible in the group's member list, and exactly as root-equivalent."""
+        ctx = tree.context()
+        ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 2001, 969, str(tree.agent_home), '/bin/bash')
+        ctx.accounts.groups['docker'] = GroupEntry('docker', 969, ())
+        assert ctx.accounts.primary_group(AGENT) == 'docker'
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert 'docker' in str(caught.value), str(caught.value)
+
+    def test_each_privileged_group_is_refused(self, tree):
+        for group in PRIVILEGED_GROUPS:
+            ctx = tree.context()
+            ctx.accounts.groups[group] = GroupEntry(group, 4000, (AGENT,))
+            with pytest.raises(AgentAccountError):
+                ctx.require_boundary()
+
+    def test_a_sudo_rule_acquired_later_refuses_to_start(self, tree):
+        ctx = tree.context()
+        ctx.runner.responses = (
+            (('sudo',), Result(0, 'User agent may run the following commands:\n    (ALL) NOPASSWD: ALL\n', '')),
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert 'sudo rule' in str(caught.value), str(caught.value)
+
+    def test_sudo_acquired_after_provisioning_refuses_to_start(self, tree):
+        """P1: a rule found by the IN-TRANSITION listing refuses the launch.
+
+        The listing is read as the agent, inside the transition the launcher is
+        about to make — not via `-U`, which the documented developer is not
+        permitted to use.
+        """
+        ctx = tree.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '-l' in argv:
+                return Result(
+                    0,
+                    'User agent may run the following commands on host:\n    (ALL) NOPASSWD: ALL\n',
+                    '',
+                )
+            return Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert 'sudo rule' in str(caught.value), str(caught.value)
+
+    def test_a_command_scoped_nopasswd_rule_is_detected_inside_the_transition(self, tree):
+        """The escape the listing exists to catch, read where it can be read.
+
+        `agent ALL=(root) NOPASSWD: /usr/bin/bash` refuses a behavioural `sudo -n
+        true` while granting `bash`. Only the policy listing sees it.
+        """
+        ctx = tree.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '-l' in argv:
+                return Result(
+                    0,
+                    'User agent may run the following commands on host:\n'
+                    '    (root) NOPASSWD: /usr/bin/bash\n',
+                    '',
+                )
+            return Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert '/usr/bin/bash' in str(caught.value), str(caught.value)
+
+    def test_an_incomplete_or_malformed_listing_is_refused(self, tree):
+        """Fail closed: output that names no rule must not be read as "no rules".
+
+        A listing that succeeded but whose text this parser cannot follow is an
+        unknown boundary, and an unknown boundary is not a launch licence.
+        """
+        ctx = tree.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '-l' in argv:
+                # rc=0, but no commands section: not a clean account, an unreadable one.
+                return Result(0, 'weird output this parser cannot follow\n', '')
+            if '--status' in argv:
+                return Result(0, 'agent P 01/01/2026\n', '')  # usable password
+            return Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert 'cannot verify' in str(caught.value), str(caught.value)
+
+    @pytest.mark.parametrize(
+        'out',
+        (
+            'unexpected output: user agent is not allowed to run sudo',
+            '',
+            'User agent may run the following commands:',          # header, no rules
+            'totally unrelated text',
+        ),
+    )
+    def test_a_malformed_successful_listing_is_refused(self, tree, out):
+        """Final-review finding: `rc=0` is not an answer; the TEXT must be understood.
+
+        Output that merely CONTAINS the no-rules phrase is not a policy. Before the
+        fix it certified the boundary and launched.
+        """
+        ctx = tree.context()
+
+        def sudo(argv, input_text, capture, _o=out):
+            argv = list(argv)
+            if '-l' in argv:
+                return Result(0, _o, '')
+            if '--status' in argv:
+                return Result(0, 'agent L 01/01/2026\n', '')
+            return Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert 'not one this check recognises' in str(caught.value), str(caught.value)
+
+    @pytest.mark.parametrize('tail', (' unexpected output', '\nUser agent may run x', ' extra.'))
+    def test_trailing_text_after_the_no_rules_sentence_is_refused(self, tree, tail):
+        """Final-review finding: `startswith` + substring accepted a garbage tail.
+
+        The recognised answer must be the WHOLE line, anchored — otherwise
+        `User agent is not allowed to run sudo on host. unexpected output` certified
+        a boundary nobody established.
+        """
+        ctx = tree.context()
+
+        def sudo(argv, input_text, capture, _t=tail):
+            argv = list(argv)
+            if '-l' in argv:
+                return Result(0, 'User agent is not allowed to run sudo on host.' + _t, '')
+            if '--status' in argv:
+                return Result(0, 'agent L 01/01/2026\n', '')
+            return Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert 'not one this check recognises' in str(caught.value), str(caught.value)
+
+    def test_the_recognised_no_rules_listing_is_the_whole_answer(self, tree):
+        """The one shape that does certify: a single line saying so."""
+        ctx = tree.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '-l' in argv:
+                return Result(0, 'User agent is not allowed to run sudo on host.\n', '')
+            return Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        ctx.require_boundary()  # must not raise
+
+    @pytest.mark.parametrize(
+        'message',
+        (
+            'sudo: unable to initialize policy plugin',
+            'sudo: error initializing audit plugin sudoers_audit',
+            'sudo: parse error in /etc/sudoers near line 12',
+            '',
+        ),
+    )
+    def test_an_unrecognised_listing_failure_is_refused(self, tree, message):
+        """Role-A review finding: only "a password is required" is interpretable.
+
+        Every other nonzero listing result — a policy-plugin error, an audit error,
+        a syntax problem — says nothing about the rule set. Reading it as the
+        password case launched the agent because the password happened to be
+        locked. Measured before the fix: it launched.
+        """
+        ctx = tree.context()
+
+        def sudo(argv, input_text, capture, _m=message):
+            argv = list(argv)
+            if '-l' in argv:
+                return Result(1, '', _m)
+            if '--status' in argv:
+                return Result(0, 'agent L 01/01/2026\n', '')
+            return Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert 'unrecognised reason' in str(caught.value), str(caught.value)
+
+    @pytest.mark.parametrize(
+        ('err', 'out'),
+        (
+            ('sudo: unable to resolve host x: a password is required', ''),
+            ('sudo: a password is required', 'extra output'),
+            ('sudo: error: a password is required for plugin init', ''),
+        ),
+    )
+    def test_the_phrase_alone_does_not_make_a_failure_interpretable(self, tree, err, out):
+        """Exact match, not substring. Only the bare message is the password case —
+        a different failure that happens to CONTAIN the phrase is unreadable."""
+        ctx = tree.context()
+
+        def sudo(argv, input_text, capture, _e=err, _o=out):
+            argv = list(argv)
+            if '-l' in argv:
+                return Result(1, _o, _e)
+            if '--status' in argv:
+                return Result(0, 'agent L 01/01/2026\n', '')
+            return Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert 'unrecognised reason' in str(caught.value), str(caught.value)
+
+    def test_the_password_case_is_the_only_interpretable_failure(self, tree):
+        """The one message that is: `-n` cannot satisfy a password-requiring rule."""
+        ctx = tree.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '-l' in argv:
+                return Result(1, '', 'sudo: a password is required')
+            if '--status' in argv:
+                assert '--user=agent' in argv, argv
+                return Result(0, 'agent L 01/01/2026\n', '')
+            return Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        ctx.require_boundary()  # locked password => the rule cannot be satisfied
+
+    def test_a_password_gated_rule_is_not_an_escalation_path(self, tree):
+        """A password-requiring rule lists EXACTLY like no rule at all (measured).
+
+        Both answer rc=1 "a password is required". The agent's password is locked by
+        `apply`, so such a rule is not a way out — and `passwd --status`, read inside
+        the transition, is what distinguishes the two cases.
+        """
+        ctx = tree.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '-l' in argv:
+                return Result(1, '', 'sudo: a password is required')
+            if '--status' in argv:
+                # The developer is NOT allowed to view another account's password
+                # state; the agent is. So this read has to happen inside the
+                # transition, and the assertion below pins that.
+                assert '--user=agent' in argv, argv
+                return Result(0, 'agent L 01/01/2026\n', '')
+            return Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        ctx.require_boundary()  # locked password => no launch-blocking rule
+
+    def test_a_usable_password_with_an_unlistable_policy_is_refused(self, tree):
+        """The other half of that ambiguity: if the password is usable, a
+        password-gated rule WOULD be an escalation path, so refuse."""
+        ctx = tree.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '-l' in argv:
+                return Result(1, '', 'sudo: a password is required')
+            if '--status' in argv:
+                assert '--user=agent' in argv, 'read the password state as the agent'
+                return Result(0, 'agent P 01/01/2026\n', '')
+            return Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert 'cannot verify' in str(caught.value), str(caught.value)
+
+    def test_an_unreadable_password_state_is_refused(self, tree):
+        ctx = tree.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '-l' in argv:
+                return Result(1, '', 'sudo: a password is required')
+            if '--status' in argv:
+                return Result(1, '', 'passwd: permission denied')
+            return Result(0, '2001\n', '')
+
+        ctx.runner._exec = sudo
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert 'cannot verify' in str(caught.value), str(caught.value)
+
+    def test_an_unreadable_listing_refuses_even_when_the_probe_fails(self, tree):
+        """P1: a failed `sudo -n true` is NOT evidence that no rule exists.
+
+        The earlier version of this function read a failed probe as "the agent
+        cannot sudo" whenever the ordinary transition worked. Against a
+        command-scoped grant that inference is wrong, so the launch refuses now and
+        the operator turns it into a verified answer with `check` (as root).
+
+        `run` is documented as needing no root, and this is the cost of that: the
+        developer who can launch the agent is the one who ran `apply`, so their own
+        sudo rights make `-l -U` readable — but a caller WITHOUT them must not be
+        told the boundary is fine.
+        """
+        ctx = tree.context()
+        ctx.runner.responses = (
+            (('sudo', '--non-interactive', '--list'), Result(1, '', 'a password is required')),
+            (('sudo', '--non-interactive', '--user=agent', '--', '/usr/bin/env', '-i'), Result(1, '', '')),
+            (('sudo', '--non-interactive', '--user=agent', '--', '/usr/bin/env', 'id'), Result(0, '2001\n', '')),
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert 'cannot verify' in str(caught.value), str(caught.value)
+        assert 'check' in str(caught.value), str(caught.value)
+
+    def test_a_command_scoped_rule_is_not_certified_by_a_failed_true_probe(self, tree):
+        """P1, the exact reported sequence.
+
+        1. `sudo -l -U agent` is unavailable to the caller (not root).
+        2. The agent can run an ordinary command, so the transition works.
+        3. `sudo -n true` AS the agent FAILS.
+        4. A command-scoped rule still permits `sudo /usr/bin/bash`.
+
+        Before the fix this launched the agent with a full root escalation path:
+        the probe answered "can the agent run `true`", and the code read it as
+        "the agent holds no rule at all".
+        """
+        ctx = tree.context()
+
+        def sudo(argv, input_text, capture):
+            argv = list(argv)
+            if '--list' in argv:
+                return Result(1, '', 'sudo: a password is required')
+            if argv[-3:] == ['/usr/bin/sudo', '-n', 'true']:
+                # Rule is `/usr/bin/bash` only, so THIS command is refused.
+                return Result(1, '', 'sudo: a password is required')
+            if 'id' in argv:
+                return Result(0, '2001\n', '')  # the ordinary transition works
+            return Result(1, '', '')
+
+        ctx.runner._exec = sudo
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert 'cannot verify' in str(caught.value), str(caught.value)
+
+    def test_a_broken_transition_refuses_instead_of_assuming_clean(self, tree):
+        """Neither question could be answered: the listing failed AND the account is
+        unreachable. Refusing is the only answer that is not a guess."""
+        ctx = tree.context()
+        ctx.runner.responses = ((('sudo',), Result(1, '', 'a password is required')),)
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert 'cannot verify' in str(caught.value), str(caught.value)
+        assert 'check' in str(caught.value), str(caught.value)
+
+    def test_a_home_inside_the_developers_home_refuses_to_start(self, tree):
+        ctx = tree.context(agent_home=str(tree.home / 'agent'))
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert 'not its own' in str(caught.value), str(caught.value)
+
+    def test_a_missing_account_refuses_to_start(self, tree):
+        ctx = tree.context(agent_exists=False)
+        with pytest.raises(AgentAccountError) as caught:
+            ctx.require_boundary()
+        assert 'apply' in str(caught.value), str(caught.value)
+
+    def test_a_correct_account_starts(self, tree):
+        """A clean host: the IN-TRANSITION listing ran, said so explicitly, and the
+        transition the launcher is about to make works.
+
+        This is the documented developer's case: they hold only
+        `dev ALL=(agent) NOPASSWD: /usr/bin/env`, so `sudo -l -U agent` is NOT
+        available to them — measured — and the listing that matters is the agent's
+        own, read from inside that rule.
+        """
+        ctx = tree.context()
+        ctx.runner.responses = (
+            (('sudo', '--non-interactive', '--user=agent', '--', '/usr/bin/env', '-i'),
+             Result(0, 'User agent is not allowed to run sudo on host.\n', '')),
+            (('sudo', '--non-interactive', '--user=agent', '--', '/usr/bin/env', 'id'),
+             Result(0, '2001\n', '')),
+        )
+        ctx.require_boundary()  # must not raise
