@@ -51,7 +51,12 @@ def _opt_in() -> str:
 
 @pytest.fixture(scope='module')
 def vm():
-    """One booted VM, shared by the cases, torn down whatever happens."""
+    """One booted VM, shared by the cases, torn down whatever happens.
+
+    Sharing the guest is deliberate, and the cases are numbered `test_01…`
+    because they run against one install in a fixed order — the same shape the
+    suite had before the migration (one `setUpClass` per class).
+    """
     reason = _opt_in()
     if reason:
         pytest.skip(reason)

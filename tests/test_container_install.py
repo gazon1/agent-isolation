@@ -133,6 +133,10 @@ def container():
 
     The install takes about a minute, so re-creating the container per case would
     multiply that by the number of cases.
+
+    Sharing the guest is deliberate, and the cases are numbered `test_01…`
+    because they run against one install in a fixed order — the same shape the
+    suite had before the migration (one `setUpClass` per class).
     """
     reason = _skip_reason()
     if reason:

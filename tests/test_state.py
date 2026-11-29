@@ -1,6 +1,5 @@
 """The journal: what is recorded, and what it records first."""
 
-import pathlib
 import subprocess
 import sys
 import textwrap
@@ -106,10 +105,7 @@ class TestStateStore:
         in-process check alone would pass even if the lock were a no-op."""
         import subprocess
 
-        root = pathlib.Path(__file__).resolve().parent.parent
         child = textwrap.dedent(f'''
-            import sys
-            sys.path.insert(0, {str(root / 'src')!r})
             from agent_isolation.state import StateStore
             from agent_isolation.errors import AgentAccountError
             try:
@@ -150,13 +146,10 @@ class TestStateStore:
         reading while a write lands, and a torn file there would read as corruption.
         """
 
-        root = pathlib.Path(__file__).resolve().parent.parent
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'user': 'created'}))
 
         writer = textwrap.dedent(f'''
-            import sys
-            sys.path.insert(0, {str(root / 'src')!r})
             from agent_isolation.state import State, StateStore
             store = StateStore({str(tree.tmp / 'state')!r})
             for _ in range(200):

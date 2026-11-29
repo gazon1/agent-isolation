@@ -278,9 +278,6 @@ class TestSymlinkGuard:
             assert result.stderr == ''
         finally:
             shutil.rmtree(target, True)
-        result = self._run(target)
-        assert result.returncode == 0, result.stderr
-        assert result.stderr == ''
 
     def test_the_walk_uses_the_followed_stat(self, tmp_path):
         """Pinned by shape: `/usr/sbin` is a link to `bin` and reports 0777.
