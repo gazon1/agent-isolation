@@ -383,8 +383,8 @@ class Provisioner:
                 if is_inside_home(link.target, cfg.dev_home):
                     continue
                 ungranted.append(
-                    f"{link.path} (under {target}) is a symlink to {link.target}, which is outside "
-                    "every shared resource this apply grants"
+                    f"{link.path} (under {target}) is a symlink to {link.target}, which is not inside "
+                    "any shared resource this apply grants"
                 )
         if problems:
             raise AgentAccountError(
@@ -403,12 +403,12 @@ class Provisioner:
             )
         if ungranted:
             raise AgentAccountError(
-                "a shared resource must not reach outside the shared resources: "
+                "a shared resource must not reach outside the granted trees: "
                 + "; ".join(ungranted)
                 + " — the grant on a shared resource is recursive and covers that tree only, so a "
-                f"directory link to anywhere else gives {cfg.agent_user} a tree it was never granted "
-                f"(and cannot traverse it either); move the target under {cfg.shared_root} or point "
-                "the configuration at it"
+                f"directory link to anywhere else — or to a directory that merely holds it — gives "
+                f"{cfg.agent_user} a tree it was never granted (and cannot traverse it either); "
+                f"move the target under {cfg.shared_root} or point the configuration at it"
             )
 
     def _shared_tree_facts(self, target: Path) -> list[PathFacts]:

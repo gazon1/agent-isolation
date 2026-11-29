@@ -848,9 +848,32 @@ class TestSharedRefusal:
         with pytest.raises(AgentAccountError) as caught:
             quiet(build_provisioner(ctx, store).apply)
         message = str(caught.value)
-        assert 'must not reach outside the shared resources' in message, message
+        assert 'must not reach outside the granted trees' in message, message
         assert str(link) in message, message
         assert str(outside) in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_directory_link_to_an_ancestor_of_a_shared_tree_is_refused(
+        self, tree, quiet
+    ):
+        """A link to a directory that merely HOLDS a granted tree hands the
+        agent that directory itself.
+
+        Only the toolchain below it was approved: the traverse grant we add on
+        the way down says nothing about the ancestor's own contents, so a
+        world-readable `/opt` would let the agent read unrelated entries
+        through the link. A path to a toolchain is not a grant of the tree it
+        is spelled in.
+        """
+        link = tree.shared / 'mise' / 'bin' / 'current'
+        link.symlink_to(tree.shared / 'Android')
+        ctx, store = self._provision(tree)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not reach outside the granted trees' in message, message
+        assert str(link) in message, message
+        assert str(tree.shared / 'Android') in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
     def test_a_directory_link_inside_the_shared_tree_is_allowed(self, tree, quiet):
@@ -862,7 +885,7 @@ class TestSharedRefusal:
         root unusable for its own purpose.
         """
         link = tree.shared / 'mise' / 'bin' / 'current'
-        link.symlink_to(tree.shared / 'Android')
+        link.symlink_to(tree.shared / 'Android' / 'Sdk')
         ctx, store = self._provision(tree)
         ctx.runner.responses = ((('getfacl',), Result(0, 'user::rwx\nother::---\n')),)
         quiet(build_provisioner(ctx, store).apply)

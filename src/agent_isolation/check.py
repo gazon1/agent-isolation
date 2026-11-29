@@ -623,9 +623,10 @@ class Checker:
                 if is_inside_home(link.target, cfg.dev_home):
                     continue
                 report.fail(
-                    f"{link.path} is a symlink to {link.target}, which is outside every shared resource "
-                    f"the agent is granted — the recursive grant covers the tree it is applied to, so "
-                    f"{agent} reaches a tree it was never granted (and cannot traverse it either)"
+                    f"{link.path} is a symlink to {link.target}, which is not inside any shared "
+                    f"resource the agent is granted — the recursive grant covers the tree it is "
+                    f"applied to, so {agent} reaches a tree it was never granted (and cannot "
+                    f"traverse it either)"
                 )
 
         # The paths the agent is given access to, but NOT the roots of the trees

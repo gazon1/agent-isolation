@@ -339,9 +339,30 @@ class TestCheck:
         checker = self._checker(ctx)
         checker.report = Report()
         _, out, _ = quiet(checker._acls)
-        assert 'outside every shared resource' in out, out
+        assert 'not inside any shared resource' in out, out
         assert str(link) in out, out
         assert str(outside) in out, out
+
+    def test_a_directory_link_to_an_ancestor_of_a_shared_tree_is_reported(
+        self, tree, quiet
+    ):
+        """A link to a directory that merely HOLDS a granted tree hands the
+        agent that directory itself — and only the toolchain below it was
+        approved.
+
+        The traverse grant we add on the way down says nothing about the
+        ancestor's own contents, so a world-readable `/opt` would let the
+        agent read unrelated entries through the link. `check` has to name it.
+        """
+        link = tree.shared / 'mise' / 'bin' / 'current'
+        link.symlink_to(tree.shared / 'Android')
+        ctx = tree.context()
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert 'not inside any shared resource' in out, out
+        assert str(link) in out, out
+        assert str(tree.shared / 'Android') in out, out
 
     def test_a_home_owned_by_the_agent_is_reported(self, tree, quiet, monkeypatch):
         """A home the AGENT owns is a home the agent walks into.

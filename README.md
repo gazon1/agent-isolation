@@ -129,11 +129,15 @@ everything under that directory, so the tree under it is audited too — a writa
 below the target would otherwise escape the audit while the agent reaches it through
 the link. A symlink that points **into the developer's home** is refused outright: the
 grant on a shared resource is recursive and the kernel follows the link, so the agent
-would reach the home's files through the toolchain. A symlink to a **directory outside
-the granted trees** is refused as well: the recursive grant covers the tree it was
-applied to and nothing else, so the target carries no grant of ours — the agent cannot
-traverse it and the toolchain behind the link is unusable, while `apply` reported
-success. Move such a target under the shared root, or point the configuration at it.
+would reach the home's files through the toolchain. A symlink to a **directory that is
+not inside a granted tree** is refused as well — including a link that points at a
+directory that merely *holds* a granted tree (`/opt` above `/opt/agent-toolchains/mise`):
+the recursive grant covers the tree it was applied to and nothing else, so the target
+carries no grant of ours — the agent cannot traverse it and the toolchain behind the
+link is unusable, while `apply` reported success. Such a link would hand the agent the
+ancestor's own contents too, and only the toolchain below it was approved: the traverse
+grant on the way down says nothing about them. Move such a target under the shared root,
+or point the configuration at it.
 
 The ACL of a path is read from the **kernel's own xattr** (`system.posix_acl_access`,
 and `system.posix_acl_default` for a directory): one syscall per path, no subprocess,

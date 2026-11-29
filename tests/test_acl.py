@@ -466,11 +466,21 @@ class TestUngrantedLinks:
         facts = [self._link('/shared/mise/bin/current', '/shared/mise/versions/1')]
         assert acl.ungranted_directory_links(facts, ['/shared/mise']) == []
 
-    def test_a_link_to_a_directory_that_holds_a_granted_tree_is_not_named(self):
-        """The target is an ancestor of a granted tree, so it is on the way down
-        to it: the link is a path to a toolchain the agent HAS."""
+    def test_a_link_to_a_directory_that_holds_a_granted_tree_is_named(self):
+        """The target is an ANCESTOR of a granted tree, so the link hands the
+        agent that directory itself — and only the toolchain below it was
+        approved.
+
+        The traverse grant we add on the way down says nothing about the
+        ancestors' own contents: a world-readable `/opt` would let the agent
+        read unrelated entries through the link. A path to a toolchain is not a
+        grant of the tree it is spelled in.
+        """
         facts = [self._link('/shared/mise/bin/current', '/shared')]
-        assert acl.ungranted_directory_links(facts, ['/shared/mise']) == []
+        links = acl.ungranted_directory_links(facts, ['/shared/mise'])
+        assert [(link.path, link.target) for link in links] == [
+            ('/shared/mise/bin/current', '/shared')
+        ]
 
     def test_a_link_to_a_file_is_not_named(self):
         """A single file is not a tree the agent has to walk into."""

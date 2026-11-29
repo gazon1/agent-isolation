@@ -920,7 +920,7 @@ def symlink_targets(facts: Sequence[PathFacts]) -> list[SymlinkTarget]:
 
 
 class UngrantedLink(NamedTuple):
-    """A directory symlink inside a granted tree whose target is outside it.
+    """A directory symlink inside a granted tree whose target is not in one.
 
     `path` is the link itself, `target` the directory the kernel follows it to.
     """
@@ -949,9 +949,15 @@ def ungranted_directory_links(
     A link to a FILE is not this question: a single file is not a tree the
     agent has to walk into, and the usability probe asks the kernel about the
     file itself. A link whose target lies inside a granted tree is covered by
-    the recursive grant, and a link whose target HOLDS one is a path to it —
-    the target is an ancestor of that tree, so the traverse grant on the way
-    down reaches it too.
+    the recursive grant.
+
+    A link whose target HOLDS a granted tree — an ANCESTOR of it, such as
+    `/opt` above `/opt/agent-toolchains/mise` — is refused too. The link hands
+    the agent that directory ITSELF, and only the toolchain below it was
+    approved: the traverse grant we add on the way down says nothing about the
+    ancestors' own contents, so a world-readable `/opt` would let the agent
+    read unrelated entries through the link. A path to a toolchain is not a
+    grant of the tree it is spelled in.
     """
     links: list[UngrantedLink] = []
     for fact in facts:
@@ -962,10 +968,6 @@ def ungranted_directory_links(
             continue
         if any(_inside(fact.target, root) for root in granted):
             # The recursive grant reaches it.
-            continue
-        if any(_inside(root, fact.target) for root in granted):
-            # It HOLDS a granted tree: the link is a path to a toolchain the
-            # agent has, and the target is on the way down to it.
             continue
         links.append(UngrantedLink(fact.path, fact.target))
     return links
