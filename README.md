@@ -262,13 +262,17 @@ worktree grants and the sudoers rule alone.
 ## Development
 
 ```console
-$ python3 -m unittest discover -s tests
+$ pytest
 ```
 
 The suite runs **against `src/`**, not the installed copy, and needs no root: the seams
 are objects (`Deps.accounts`, `Runner._exec`, `Deps.ansible_factory`, `Deps.execvp`)
 rather than stub binaries. Tests that exercise real `setfacl`/`getfacl` create throwaway
 trees and skip when the tools are absent.
+
+The suite is pytest: tests are plain functions/classes, shared setup lives in fixtures
+(`tests/conftest.py` plus `tests/support/`), and the per-case scratch tree is the
+built-in `tmp_path` fixture.
 
 `apply` needs root and is not covered by that suite; `check` is the verdict you run on a
 real host.
@@ -281,8 +285,8 @@ the lock resolve over the network". So there is a second suite that boots Fedora
 under KVM and runs the shipped script as root, with nothing stubbed in the guest:
 
 ```console
-$ AGENT_ISOLATION_CONTAINER_TEST=1 python3 -m unittest tests.test_container_install -v   # ~2 min
-$ AGENT_ISOLATION_VM_TEST=1        python3 -m unittest tests.test_vm_install -v          # ~5 min
+$ AGENT_ISOLATION_CONTAINER_TEST=1 pytest tests/test_container_install.py -v   # ~2 min
+$ AGENT_ISOLATION_VM_TEST=1        pytest tests/test_vm_install.py -v          # ~5 min
 ```
 
 These are a pair, and the split is not arbitrary. The **container** suite is the filter:
@@ -332,7 +336,20 @@ src/agent_isolation/
   rollback.py       rollback
   ansible/agent-account.yml   the declarative half: group, account, home, ACLs
   ansible/requirements.yml    the pinned collection
-tests/test_agent_account.py   the suite
+tests/conftest.py             the shared fixtures (scratch tree, quiet runner)
+tests/support/                the fakes and builders the fixtures build on
+tests/test_accounts.py        passwd/group records and the boundary predicates
+tests/test_acl.py             ACL parsing, mask policy and the grant calculation
+tests/test_ansible.py         playbook invocation and the trusted temp environment
+tests/test_architecture.py    the import graph and the layout contract
+tests/test_bootstrap.py       process composition: trusted environment, privilege re-exec
+tests/test_check.py           check, and the three-outcome Report
+tests/test_config.py          Config and the validated path/name types
+tests/test_policy.py          the group and account naming policy
+tests/test_provision.py       apply
+tests/test_runner.py          Result and Runner
+tests/test_rollback.py        rollback
+tests/test_state.py           State, the atomic store, its lock, and the Journal
 tests/test_install_sh.py      install.sh, with root operations shimmed
 tests/test_container_install.py  install.sh end to end in a container (opt-in, fast)
 tests/test_vm_install.py      install.sh end to end on a booted VM (opt-in, authoritative)
