@@ -53,7 +53,7 @@ WORKTREE = '/srv/agent-work/wt'
 def _opt_in() -> str:
     """Why this suite should skip, or "" when it was asked for and can run."""
     if os.environ.get(OPT_IN) not in ('1', 'true', 'yes'):
-        return f'set {OPT_IN}=1 to run the VM install suite (needs KVM, ~600 MB image, several minutes)'
+        return f'set {OPT_IN}=1 to run the VM install suite (needs KVM, ~600 MB image, ~10 minutes)'
     return vm_harness.probe_host()
 
 

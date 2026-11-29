@@ -61,7 +61,7 @@ GUEST_SOURCE = f'/home/{BUILDER}/agent-isolation'
 def _skip_reason() -> str:
     """Why this suite should skip, or "" when it was asked for and can run."""
     if os.environ.get(OPT_IN) not in ('1', 'true', 'yes'):
-        return f'set {OPT_IN}=1 to run the container install suite (needs docker, ~2 minutes)'
+        return f'set {OPT_IN}=1 to run the container install suite (needs docker, ~17 minutes)'
     if shutil.which('docker') is None:
         return 'docker is not installed'
     probe = subprocess.run(['docker', 'info', '--format', '{{.ServerVersion}}'],
@@ -231,8 +231,9 @@ class TestContainerInstall:
 
     def test_the_console_script_runs_for_an_unprivileged_user(self, container):
         container.install()
-        assert (container.sh(f'test -L {BIN}', check=False).returncode == 0
-                         or 0)  # a symlink or a regular file both count
+        # A symlink into the venv or a regular file both count, so the check is
+        # "the path resolves", not "the path is a symlink".
+        assert container.sh(f'test -e {BIN}', check=False).returncode == 0, f'{BIN} is missing'
         assert 'agent-account' in text(container, f'{BIN} --help')
 
     def test_the_installed_code_is_not_the_checkout(self, container):
@@ -289,7 +290,6 @@ class TestContainerInstall:
         case documents the boundary of the fast filter.
         """
         root_mode = text(container, 'stat -c %a /')
+        # The VM suite asserts the image's real modes; here the container's root is
+        # only recorded, never the thing under test.
         assert root_mode in ('755', '775'), f'unexpected container root mode {root_mode}'
-        # The VM suite asserts the image's real modes; here we only record that the
-        # container's root is not the thing under test.
-        assert root_mode in ('755', '775')
