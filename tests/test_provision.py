@@ -469,6 +469,38 @@ class TestSharedRefusal:
         assert f'default:group:{SEAM}:rwx' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
+    def test_a_sticky_shared_root_with_a_default_write_grant_is_refused(self, tree, quiet):
+        """The sticky bit does not say anything about the CONTENTS of a file.
+
+        A sticky directory (`/tmp`-like) protects its ENTRIES: an entry may only
+        be renamed or removed by its owner, so the agent cannot replace what it
+        does not own. It says nothing about a file created in it NEXT — and a
+        default entry that hands the agent write says exactly that. The toolchain
+        the host installs in that directory would be writable by the agent, while
+        the tree reads as read-only until those files exist.
+
+        So the default entry is weighed even in a sticky directory, and the
+        sticky exemption does not swallow it.
+        """
+        root = tree.shared
+        root.chmod(0o1777)
+        ctx, store = self._provision(tree)
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                f'user::rwx\ngroup::r-x\ndefault:group:{SEAM}:rwx\ndefault:mask::rwx\n'
+                'default:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert f'default:group:{SEAM}:rwx' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
     def test_a_world_writable_file_inside_the_toolchain_is_refused(self, tree, quiet):
         """The grant on a shared toolchain is RECURSIVE: the agent reaches
         everything under it. A grant cannot take a write bit away, so a

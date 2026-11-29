@@ -553,6 +553,52 @@ class Checker:
                         f"follows the link, so {agent} would reach the home's files through the toolchain"
                     )
 
+        # The paths the agent is given access to, but NOT the roots of the trees
+        # audited above: the shared root and the directories on the way to it.
+        # `apply` weighs every one of them, and a check that weighed less would
+        # read the very tree `apply` refuses as clean. The shared root is where
+        # the host installs the toolchain, so a default entry there says what the
+        # toolchain files created in it NEXT will carry.
+        audited = {cfg.grant_target(directory) for directory in cfg.shared_dirs}
+        extra_paths = [
+            path for path in cfg.shared_paths if cfg.grant_target(path) not in audited
+        ]
+        if extra_paths:
+            agent_account = self.accounts.passwd(agent)
+            agent_groups = sorted({*self.accounts.groups_of(agent), group})
+            extra_facts: list[PathFacts] = []
+            for path in extra_paths:
+                target = cfg.grant_target(path)
+                try:
+                    status = target.stat()
+                    entries = self.read_acl(target)
+                except (OSError, AgentAccountError) as error:
+                    report.unverified(
+                        f"{target}: the ACL could not be read ({error}), so whether the agent can "
+                        "write there is unverified"
+                    )
+                    continue
+                extra_facts.append(
+                    PathFacts(
+                        path=str(target),
+                        uid=status.st_uid,
+                        gid=status.st_gid,
+                        mode=status.st_mode,
+                        group_name=self._group_name(status.st_gid),
+                        entries=tuple(entries),
+                    )
+                )
+            for path, reason in writable_paths(
+                extra_facts,
+                agent,
+                agent_account.uid if agent_account is not None else None,
+                agent_groups,
+            ):
+                report.fail(
+                    f"{agent} CAN write {path} ({reason}) — it is a path on the way to the shared "
+                    "toolchain, and `apply` refuses a shared path the agent can write"
+                )
+
         # A writable worktree over a read-only object store is a worktree an agent
         # cannot commit in, so the common git dir is checked too.
         write = AclSpec("group", group, "rwx")
@@ -702,7 +748,16 @@ class Checker:
             )
             return
 
-        for path in cfg.read_dirs:
+        # An OPTIONAL toolchain that is PRESENT is a toolchain like any other:
+        # it is granted, it is audited for writes, so the kernel has to be asked
+        # whether the agent can actually USE it. Only its ABSENCE is optional —
+        # a present one that SELinux, a mount option or a missing interpreter
+        # makes unusable is a broken toolchain, and a check that never asked
+        # would report success.
+        present_optional = tuple(
+            directory for directory in cfg.optional_toolchain_dirs if directory.is_dir()
+        )
+        for path in (*cfg.read_dirs, *present_optional):
             if not path.exists():
                 continue
             if self.agent_can(path, "rx"):
@@ -715,9 +770,10 @@ class Checker:
         # A shared toolchain is not USABLE because a directory can be listed. The
         # agent has to be able to EXECUTE a binary in it and READ a file in it —
         # that is what "the toolchain works" means, and it is what the ACL is for.
-        for directory in cfg.read_dirs:
+        for directory in (*cfg.read_dirs, *present_optional):
             if not directory.is_dir():
                 continue
+            optional = directory in present_optional
             binary, runtime, whole_tree = sample_shared_files(directory)
             if binary is None:
                 # The probe found NOTHING to run. Skipping the two checks below
@@ -725,6 +781,11 @@ class Checker:
                 # check that could not answer must not pass. Measured on a shared
                 # directory holding only data files: the ACL half said PASS and
                 # nothing had been executed.
+                if optional:
+                    # The resource is OPTIONAL: it may hold no executable at all.
+                    # Nothing is proved broken, so nothing is failed.
+                    report.note(f"no executable file was found under the optional toolchain {directory}")
+                    continue
                 if whole_tree:
                     report.fail(
                         f"no executable file was found under {directory} — the toolchain is granted, "

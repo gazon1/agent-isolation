@@ -160,6 +160,60 @@ class TestCheck:
         assert f'CAN write {root}' in out, out
         assert f'default:group:{SEAM}:rwx' in out, out
 
+    def test_a_sticky_shared_root_with_a_default_write_grant_is_reported(self, tree, quiet):
+        """The sticky bit protects a directory's ENTRIES, not the files created in it.
+
+        A sticky shared root (`/tmp`-like, mode 1777) the agent does not own is
+        exempt from the write question about the directory itself — an entry may
+        only be renamed by its owner. But a `default:group:agent-dev:rwx` entry
+        says what the files created there NEXT will carry, and the toolchain the
+        host installs in that directory is one of them. The default entry is
+        weighed even in a sticky directory, or the check would certify the very
+        tree `apply` refuses.
+        """
+        ctx = tree.context()
+        root = tree.shared / 'mise'
+        root.chmod(0o1777)
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                f'user::rwx\ngroup::r-x\ndefault:group:{SEAM}:rwx\ndefault:mask::rwx\n'
+                'default:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert f'CAN write {root}' in out, out
+        assert f'default:group:{SEAM}:rwx' in out, out
+
+    def test_a_default_write_grant_on_the_shared_root_is_reported(self, tree, quiet):
+        """The shared root itself is where the host installs the toolchain.
+
+        The audit walks what is UNDER each shared resource, so the root's own
+        entries would never be asked about — and a default entry there says what
+        the toolchain files created in it NEXT will carry. A check that skipped
+        the root would read the very tree `apply` refuses as clean.
+        """
+        ctx = tree.context()
+        root = tree.shared
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                f'user::rwx\ngroup::r-x\ndefault:group:{SEAM}:rwx\ndefault:mask::rwx\n'
+                'default:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert f'CAN write {root}' in out, out
+        assert f'default:group:{SEAM}:rwx' in out, out
+
     def test_an_acl_the_kernel_refuses_is_reported_as_a_failure(self, tree, quiet):
         """The ACL text is not the kernel's answer.
 
@@ -418,6 +472,17 @@ class TestCheck:
         shared_root_real = os.path.realpath(shared_root)
         leaves = {str(tree.shared / rel) for rel in ('Android/Sdk', 'mise', 'bin')}
         leaves_real = {os.path.realpath(leaf) for leaf in leaves}
+        roots = tuple(kwargs.get('roots') or ())
+
+        def is_git_path(path: str, real: str) -> bool:
+            """Whether a path is the worktree or lives in it."""
+            for root in roots:
+                root_real = os.path.realpath(root)
+                if path == str(root) or path.startswith(str(root) + os.sep):
+                    return True
+                if real == root_real or real.startswith(root_real + os.sep):
+                    return True
+            return False
 
         def body_for(path: str) -> str:
             # The ACL of a symlinked resource lives on its TARGET, and the tool
@@ -444,13 +509,20 @@ class TestCheck:
                 # host, so the seam does NOT write it. A write grant here would
                 # be the boundary failure the tree audit exists to catch.
                 return f'user::rwx\nuser:{AGENT}:--x\ngroup::r-x\nmask::r-x\nother::---\n'
-            # Everything else in the tree: the traverse grant on the
-            # intermediates, and the recursive worktree/store grant.
-            return (
-                f'user::rwx\nuser:{AGENT}:--x\n'
-                f'group:{SEAM}:rwx\ndefault:group:{SEAM}:rwx\n'
-                'group::r-x\nmask::rwx\nother::---\n'
-            )
+            # The worktree and its common git dir: the seam WRITES them, and the
+            # recursive grant is what makes the seam a seam.
+            if is_git_path(path, real):
+                return (
+                    f'user::rwx\nuser:{AGENT}:--x\n'
+                    f'group:{SEAM}:rwx\ndefault:group:{SEAM}:rwx\n'
+                    'group::r-x\nmask::rwx\nother::---\n'
+                )
+            # The INTERMEDIATE directories on the way to the shared root: the
+            # agent traverses them and writes nothing. `apply` refuses a host
+            # where the seam group writes one of them — the shared path would
+            # then be writable by the agent — so a provisioned host has none of
+            # them, and a check that read one as writable would be right.
+            return f'user::rwx\nuser:{AGENT}:--x\ngroup::r-x\nmask::r-x\nother::---\n'
 
         def exec_(argv, input_text, capture):
             if argv and argv[0] == 'getfacl':
@@ -613,6 +685,40 @@ class TestCheck:
         quiet(checker._behaviour_probes)
         assert 'rx' in asked, 'the toolchain is read and traversed'
         assert 'wx' in asked, 'a worktree is written and traversed'
+
+    def test_a_present_optional_toolchain_is_probed_by_the_kernel(self, tree, quiet):
+        """An OPTIONAL toolchain that is PRESENT is a toolchain like any other.
+
+        It is granted, it is audited for writes, so the kernel has to be asked
+        whether the agent can actually USE it: a present one that SELinux, a
+        mount option or a missing interpreter makes unusable is a broken
+        toolchain, and a check that never asked would report success. Only the
+        ABSENCE is optional.
+        """
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('bin',))
+        checker = self._checker(ctx)
+        asked = []
+        checker.agent_can = lambda path, bits: (asked.append((path, bits)), True)[1]
+        checker.transition_ok = True
+        checker.report = Report()
+        quiet(checker._behaviour_probes)
+        optional = tree.shared / 'bin'
+        assert (optional, 'rx') in asked, f'the optional toolchain is not traversed: {asked}'
+        assert (optional / 'bin' / 'tool', 'x') in asked, f'its binary is not executed: {asked}'
+        assert (optional / 'bin' / 'tool.ini', 'r') in asked, f'its runtime file is not read: {asked}'
+
+    def test_an_absent_optional_toolchain_is_not_probed(self, tree, quiet):
+        """The other half: an OPTIONAL resource that is not there has nothing to
+        probe, and its absence is not a failure."""
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/absent',))
+        checker = self._checker(ctx)
+        asked = []
+        checker.agent_can = lambda path, bits: (asked.append((path, bits)), True)[1]
+        checker.transition_ok = True
+        checker.report = Report()
+        quiet(checker._behaviour_probes)
+        absent = tree.shared / 'private' / 'absent'
+        assert not [pair for pair in asked if str(pair[0]).startswith(str(absent))], asked
 
     def test_a_secret_directory_is_probed_for_listing_and_traversal_separately(self, tree, quiet):
         """A mode-0711 `.ssh` answers `test -r` with 0 while a 0644 key inside is

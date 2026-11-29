@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import os
 import shlex
+import stat
 import tempfile
 from pathlib import Path
 
@@ -275,10 +276,24 @@ class Provisioner:
             if agent is not None and status.st_uid == agent.uid:
                 problems.append(f"{path} is owned by {cfg.agent_user}")
                 continue
-            if mode & 0o1000:
+            entries = self._acl_entries(path)
+            # A DEFAULT entry hands write to the files created in this directory
+            # NEXT: the toolchain the host installs in the shared root would be
+            # writable by the agent, while the tree reads as read-only now.
+            # It is weighed even in a sticky directory — the sticky bit says
+            # nothing about the CONTENTS of a file.
+            for entry in default_write_grants(entries, cfg.agent_user, agent_groups):
+                problems.append(
+                    f"{path} has a default ACL entry that lets {cfg.agent_user} write the files "
+                    f"created in it: {entry}"
+                )
+            if mode & 0o1000 and stat.S_ISDIR(mode):
                 # A sticky directory: an entry there may only be removed or
                 # renamed by the owner of THAT entry, so the agent cannot
                 # replace the host's toolchain whatever the write bits say.
+                # The default entry above is still weighed: the files the host
+                # creates here are writable by the agent when the default ACL
+                # says so.
                 continue
             if mode & 0o002:
                 problems.append(f"{path} is world-writable (mode {mode & 0o777:04o})")
@@ -290,16 +305,8 @@ class Provisioner:
                         f"{path} is group-writable by {name} (mode {mode & 0o777:04o}), "
                         f"and {cfg.agent_user} is in that group"
                     )
-            for entry in write_grants(self._acl_entries(path), cfg.agent_user, agent_groups):
+            for entry in write_grants(entries, cfg.agent_user, agent_groups):
                 problems.append(f"{path} has an ACL entry that lets {cfg.agent_user} write: {entry}")
-            # A DEFAULT entry hands write to the files created in this directory
-            # NEXT: the toolchain the host installs in the shared root would be
-            # writable by the agent, while the tree reads as read-only now.
-            for entry in default_write_grants(self._acl_entries(path), cfg.agent_user, agent_groups):
-                problems.append(
-                    f"{path} has a default ACL entry that lets {cfg.agent_user} write the files "
-                    f"created in it: {entry}"
-                )
         # The grant on a shared resource is RECURSIVE: the agent reaches
         # everything under it. A grant cannot TAKE AWAY a write bit that was
         # already there, so a world-writable file INSIDE the toolchain stays
