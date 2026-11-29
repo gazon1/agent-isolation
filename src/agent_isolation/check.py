@@ -29,6 +29,8 @@ from .acl import (
     home_read_grant,
     owner_group_of,
     parse_getfacl,
+    path_facts,
+    writable_paths,
 )
 from .config import Config
 from .errors import SELF_NAME, AgentAccountError
@@ -472,6 +474,27 @@ class Checker:
                 continue
             self.check_grant(cfg.grant_target(directory), read, read.as_default(), "read-only tool")
 
+        # The grant on a shared resource is RECURSIVE: the agent reaches
+        # everything under it. A grant cannot TAKE AWAY a write bit that was
+        # already there, so a world-writable file INSIDE the toolchain stays
+        # writable — and the root of the toolchain cannot see it. The toolchain
+        # the agent is given is the host's, all the way down.
+        for directory in cfg.shared_dirs:
+            if not directory.is_dir():
+                continue
+            problems, problem = self._writable_descendants(directory)
+            if problem is not None:
+                report.unverified(
+                    f"{directory}: the ACL of the shared toolchain could not be read ({problem}), "
+                    "so whether the agent can write inside it is unverified"
+                )
+                continue
+            for path, reason in problems:
+                report.fail(
+                    f"{agent} CAN write {path} ({reason}) — it is inside the shared toolchain, and a "
+                    "writable file there is a toolchain the agent can replace"
+                )
+
         # A writable worktree over a read-only object store is a worktree an agent
         # cannot commit in, so the common git dir is checked too.
         write = AclSpec("group", group, "rwx")
@@ -537,6 +560,39 @@ class Checker:
             "sudo", "--non-interactive", f"--user={cfg.agent_user}", "--",
             SUDO_COMMAND, "-i", f"HOME={agent_home(self.cfg, self.accounts)}", "PATH=/usr/local/bin:/usr/bin:/bin", *argv,
             input_text=stdin_text,
+        )
+
+    def _writable_descendants(self, target: Path) -> tuple[list[tuple[str, str]], str | None]:
+        """Every path UNDER a shared resource the agent could write.
+
+        The resource itself is not in the answer: the shared paths are probed
+        by the kernel above, and one path is better named once.
+
+        The second value is the reason the answer could not be given — a tree
+        whose ACL could not be read is not a tree without writable files.
+        """
+        cfg = self.cfg
+        result = self.runner.capture(
+            "getfacl", "--absolute-names", "--physical", "--recursive", str(target)
+        )
+        if result.rc != 0:
+            return [], (result.err or result.out).strip() or f"exit {result.rc}"
+
+        def group_name(gid: int) -> str:
+            owner = self.accounts.group_by_gid(gid)
+            return owner.name if owner is not None else str(gid)
+
+        facts = path_facts(target, result.out, group_name)
+        agent = self.accounts.passwd(cfg.agent_user)
+        agent_groups = sorted({*self.accounts.groups_of(cfg.agent_user), cfg.agent_group})
+        return (
+            writable_paths(
+                facts,
+                cfg.agent_user,
+                agent.uid if agent is not None else None,
+                agent_groups,
+            ),
+            None,
         )
 
     def agent_can(self, path: Path, bits: str) -> bool:

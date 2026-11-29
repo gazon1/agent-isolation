@@ -92,6 +92,11 @@ sticky bit (mode `1777`, like `/tmp`) is exempt: the agent cannot rename or remo
 what it does not own there. `apply` never changes the shared root's ownership or
 mode — that is the host's to fix.
 
+The refusal reaches **inside** the toolchain, because the grant on it is recursive:
+a grant cannot take a write bit away, so a world-writable file below the root stays
+writable and is a binary the agent can replace even when the root itself is `0755`.
+`apply` names the file, and `check` fails on it.
+
 A shared resource may not be a directory that **contains** the developer's home.
 The grant on a toolchain is recursive, so `--toolchain /` would hand the agent `rX`
 over the whole filesystem, the home's readable dotfiles included — and the removal
@@ -114,14 +119,16 @@ way* is not granted at all: the kernel checks the target's permissions, not the 
 A worktree inside the developer's home is refused: reaching it would mean traversing the
 home. `--allow-in-home` is gone with the grant it paid for.
 
-The home's own mode is the developer's business, and it is part of the boundary: `check`
-fails when the agent can traverse the home, which is what a world-traversable home
-(mode `0755`) allows — `apply` removes this tool's ACL grant, but it does not `chmod`
-somebody else's home. A `0700` home keeps the agent out. A `0750` home keeps it out only
-while the agent is **not** a member of the home's owning group: `apply` preserves the
-agent's existing non-privileged supplementary groups, and a `0750` home is traversable by
-every member of that group. The mode is the developer's to fix; `check` asks the kernel as
-the agent and fails when the home can be traversed anyway.
+The home's own mode is part of the boundary, and `apply` refuses **before the first
+write** when the agent can traverse the home: removing this tool's ACL grant does not
+take the ordinary traverse permission away, so a world-traversable home (mode `0755`)
+still lets the agent walk in and open every world-readable file under it. A `0700`
+home keeps the agent out. A `0750` home keeps it out only while the agent is **not** a
+member of the home's owning group: `apply` preserves the agent's existing
+non-privileged supplementary groups — and puts the agent in the seam group itself, so a
+home owned by that group is refused as well. `apply` does not `chmod` somebody else's
+home: it names the path and the mode and stops. `check` asks the kernel as the agent
+and fails when the home can be traversed anyway.
 
 `run` hands the agent the SDK this tool provisioned — the one named by `--sdk-dir` under
 the shared root. The developer's own `ANDROID_HOME` is not passed on when it points into

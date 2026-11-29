@@ -26,7 +26,15 @@ from .accounts import (
     parse_sudo_rules,
     require_own_home,
 )
-from .acl import AclEntry, calculate_grants, mask_covers_grant, parse_getfacl, write_grants
+from .acl import (
+    AclEntry,
+    calculate_grants,
+    mask_covers_grant,
+    parse_getfacl,
+    path_facts,
+    writable_paths,
+    write_grants,
+)
 from .ansible import Ansible
 from .config import SUDO_COMMAND, Config, require_storable
 from .errors import SELF_NAME, AgentAccountError, eprint
@@ -81,6 +89,12 @@ class Provisioner:
         for directory in cfg.optional_toolchain_dirs:
             if not directory.is_dir():
                 print(f"note: optional shared path is absent, as declared: {directory}")
+        # The developer's home is the boundary this whole change is about: the
+        # old grant on it is removed below, and that only closes the home when
+        # the home is closed for everybody else too. A world-traversable home
+        # leaves the agent the ordinary traverse permission, so it is refused
+        # here, BEFORE the first write.
+        self._refuse_traversable_home()
         # The shared toolchain belongs to the HOST: the agent reads it and runs it,
         # and never writes it. A shared path the agent can write is a path it can
         # replace the toolchain in — and the read-only ACL on the toolchain does
@@ -151,6 +165,66 @@ class Provisioner:
         roots = " ".join(shlex.quote(str(r)) for r in cfg.roots)
         print(f"=== done; verify with: {SELF_NAME} check {roots} ===")
 
+    def _agent_groups(self) -> list[str]:
+        """Every group the agent is in AFTER this apply.
+
+        The seam group counts even when it does not exist yet: `apply` puts the
+        agent IN it, so a root the seam group owns is a root the agent can
+        write the moment the apply is done.
+        """
+        return sorted({*self.accounts.groups_of(self.cfg.agent_user), self.cfg.agent_group})
+
+    def _refuse_traversable_home(self) -> None:
+        """The developer's home must not be traversable by the agent.
+
+        This apply removes the OLD traverse grant on the home — but on a home
+        that is world-traversable (0755) the agent keeps the ORDINARY traverse
+        permission, and every world-readable file under it (`.gitconfig`,
+        `.envrc`, the mode-0644 dotfiles) is reachable anyway. Removing the
+        grant is not enough: the home itself has to be closed, and `apply` says
+        so BEFORE the first write instead of provisioning a boundary that does
+        not hold and reporting success.
+
+        The agent's OWN entry is not counted: this apply removes it, so it
+        cannot be the way in afterwards. What stays is what the MODE and the
+        other named entries grant — and those are the host's business, not this
+        tool's, so they are named and refused rather than silently fixed.
+        """
+        cfg = self.cfg
+        agent_groups = self._agent_groups()
+        try:
+            status = os.stat(cfg.dev_home)
+        except OSError:
+            return
+        mode = status.st_mode
+        reason: str | None = None
+        if mode & 0o001:
+            reason = f"is world-traversable (mode {mode & 0o777:04o})"
+        elif mode & 0o010:
+            owner = self.accounts.group_by_gid(status.st_gid)
+            name = owner.name if owner is not None else str(status.st_gid)
+            if name in agent_groups:
+                reason = f"is traversable by the group {name} (mode {mode & 0o777:04o}), and {cfg.agent_user} is in it"
+        if reason is None:
+            for entry in self._acl_entries(cfg.dev_home):
+                if entry.default:
+                    continue
+                if (
+                    entry.tag == "group"
+                    and entry.qualifier
+                    and entry.qualifier in agent_groups
+                    and "x" in entry.effective_perms
+                ):
+                    reason = f"has an ACL entry that lets {entry.qualifier} traverse it: {entry}"
+                    break
+        if reason is None:
+            return
+        raise AgentAccountError(
+            f"the developer's home must not be traversable by {cfg.agent_user}: {cfg.dev_home} {reason}. "
+            "The agent may walk into the home and open every world-readable file under it, so close the "
+            "home (0700, or 0750 with a group the agent is not in) before applying"
+        )
+
     def _refuse_writable_shared(self) -> None:
         """A shared path the agent can write is refused, before the first write.
 
@@ -176,7 +250,7 @@ class Provisioner:
         """
         cfg = self.cfg
         agent = self.accounts.passwd(cfg.agent_user)
-        agent_groups = sorted({*self.accounts.groups_of(cfg.agent_user), cfg.agent_group})
+        agent_groups = self._agent_groups()
         problems: list[str] = []
         for path in cfg.shared_paths:
             try:
@@ -204,6 +278,17 @@ class Provisioner:
                     )
             for entry in write_grants(self._acl_entries(path), cfg.agent_user, agent_groups):
                 problems.append(f"{path} has an ACL entry that lets {cfg.agent_user} write: {entry}")
+        # The grant on a shared resource is RECURSIVE: the agent reaches
+        # everything under it. A grant cannot TAKE AWAY a write bit that was
+        # already there, so a world-writable file INSIDE the toolchain stays
+        # writable — and a writable toolchain file is a toolchain the agent can
+        # replace, however careful the root of that toolchain is.
+        for directory in cfg.shared_dirs:
+            if not directory.is_dir():
+                continue
+            target = cfg.grant_target(directory)
+            for path, reason in self._writable_descendants(target):
+                problems.append(f"{path} (under {target}) {reason}")
         if problems:
             raise AgentAccountError(
                 "the shared toolchain must not be writable by the agent: "
@@ -211,6 +296,32 @@ class Provisioner:
                 + " — the shared root belongs to the host (root:root 0755): the agent reads and "
                 "executes the toolchain, and never writes it"
             )
+
+    def _writable_descendants(self, target: Path) -> list[tuple[str, str]]:
+        """Every path UNDER a shared resource the agent could write.
+
+        The resource itself is not in the answer: `_refuse_writable_shared`
+        weighs it from the mode, the owner and its own ACL, and one path is
+        better named once.
+        """
+        cfg = self.cfg
+        result = self.runner.capture(
+            "getfacl", "--absolute-names", "--physical", "--recursive", str(target)
+        )
+        dump = result.out if result.rc == 0 else ""
+        facts = path_facts(target, dump, self._group_name)
+        agent = self.accounts.passwd(cfg.agent_user)
+        return writable_paths(
+            facts,
+            cfg.agent_user,
+            agent.uid if agent is not None else None,
+            self._agent_groups(),
+        )
+
+    def _group_name(self, gid: int) -> str:
+        """The name of the group with this gid — the gid itself when unknown."""
+        owner = self.accounts.group_by_gid(gid)
+        return owner.name if owner is not None else str(gid)
 
     def _acl_entries(self, path: Path) -> list[AclEntry]:
         """The directory's OWN ACL entries, as `getfacl` prints them.

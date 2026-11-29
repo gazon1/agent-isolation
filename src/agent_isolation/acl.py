@@ -256,6 +256,182 @@ def parse_getfacl(text: str) -> list[AclEntry]:
     return entries
 
 
+@dataclass(frozen=True)
+class AclPath:
+    """One path of a `getfacl --recursive` dump: its owner, its group, its entries."""
+
+    path: str
+    owner: str
+    group: str
+    entries: tuple[AclEntry, ...]
+
+
+def parse_getfacl_tree(text: str) -> list[AclPath]:
+    """Every path of a `getfacl --recursive` dump.
+
+    ONE dump instead of one `getfacl` per file: a shared toolchain holds
+    thousands of files, and a subprocess each would take minutes.
+
+    The owner and the owning group are read from the dump's own header lines,
+    because the entries alone do not say who owns the path — and the answer to
+    "may the agent write here" depends on exactly that.
+    """
+    paths: list[AclPath] = []
+    path: str | None = None
+    owner = ""
+    group = ""
+    entries: list[AclEntry] = []
+
+    def flush() -> None:
+        if path is not None:
+            paths.append(AclPath(path=path, owner=owner, group=group, entries=tuple(entries)))
+
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("# file:"):
+            flush()
+            path = stripped[len("# file:") :].strip()
+            owner = ""
+            group = ""
+            entries = []
+            continue
+        if stripped.startswith("# owner:"):
+            owner = stripped[len("# owner:") :].strip()
+            continue
+        if stripped.startswith("# group:"):
+            group = stripped[len("# group:") :].strip()
+            continue
+        match = _ENTRY_RE.match(stripped)
+        if match:
+            entries.append(
+                AclEntry(
+                    tag=match["tag"],
+                    qualifier=match["qual"],
+                    perms=match["perms"],
+                    effective=match["eff"],
+                    default=bool(match["default"]),
+                )
+            )
+    flush()
+    return paths
+
+
+@dataclass(frozen=True)
+class PathFacts:
+    """What the host says about ONE path, for the write question.
+
+    The mode and the ownership come from `stat`: they are the truth about the
+    world bits and the group bits. The named ACL entries come from `getfacl`:
+    a named entry hands the agent rights the mode does not show at all.
+    """
+
+    path: str
+    uid: int
+    gid: int
+    mode: int
+    group_name: str
+    entries: tuple[AclEntry, ...]
+
+
+def write_reason(
+    facts: PathFacts,
+    agent: str,
+    agent_uid: int | None,
+    agent_groups: Sequence[str],
+) -> str | None:
+    """Why the agent may WRITE this path — or None, when it may not.
+
+    Four ways to hold a write permission, and they are not the same thing:
+
+    * the path is WORLD-writable (`other::rw-`) — every user, the agent included;
+    * the path is GROUP-writable and the agent is in the owning group — the
+      agent keeps its supplementary groups;
+    * the path is OWNED by the agent, which writes it as its owner;
+    * a NAMED entry hands write to the agent or to one of its groups.
+
+    The MASK decides the last one: a named entry capped by `mask::r--` grants
+    nothing, and `getfacl` prints the cap as `#effective:`.
+
+    A sticky path is exempt: there an entry may only be removed or renamed by
+    its owner, so the agent cannot replace the host's toolchain whatever the
+    write bits say.
+    """
+    if facts.mode & 0o1000:
+        return None
+    if agent_uid is not None and facts.uid == agent_uid:
+        return f"it is owned by {agent}"
+    if facts.mode & 0o002:
+        return "it is world-writable"
+    if facts.mode & 0o020 and facts.group_name in agent_groups:
+        return f"it is group-writable by {facts.group_name}"
+    groups = set(agent_groups)
+    for entry in facts.entries:
+        if entry.default:
+            # A `default:` entry says what a NEW file would carry, not what the
+            # agent may write into this path.
+            continue
+        if entry.tag == "user" and entry.qualifier == agent:
+            if "w" in entry.effective_perms:
+                return f"an ACL entry lets {agent} write: {entry}"
+        elif entry.tag == "group" and entry.qualifier and entry.qualifier in groups:
+            if "w" in entry.effective_perms:
+                return f"an ACL entry lets {entry.qualifier} write: {entry}"
+    return None
+
+
+def path_facts(
+    root: Path,
+    dump: str,
+    group_name: Callable[[int], str],
+) -> list[PathFacts]:
+    """Every path UNDER `root`, with the facts the write question needs.
+
+    The mode and the ownership come from `stat` — one call per path, no
+    process. The named ACL entries come from ONE `getfacl --recursive` dump: a
+    subprocess per file would take minutes on a real toolchain tree, and the
+    dump is the same answer `apply` already takes for its snapshot.
+    """
+    entries_by_path = {entry.path: entry.entries for entry in parse_getfacl_tree(dump)}
+    facts: list[PathFacts] = []
+    for path in walk_below(str(root)):
+        try:
+            status = os.stat(path)
+        except OSError:
+            continue
+        facts.append(
+            PathFacts(
+                path=str(path),
+                uid=status.st_uid,
+                gid=status.st_gid,
+                mode=status.st_mode,
+                group_name=group_name(status.st_gid),
+                entries=entries_by_path.get(str(path), ()),
+            )
+        )
+    return facts
+
+
+def writable_paths(
+    facts: Sequence[PathFacts],
+    agent: str,
+    agent_uid: int | None,
+    agent_groups: Sequence[str],
+) -> list[tuple[str, str]]:
+    """Every path the agent could WRITE, with the reason.
+
+    The grant on a shared resource is RECURSIVE: the agent reaches everything
+    under it. A grant cannot TAKE AWAY a write bit that was already there, so
+    a world-writable file inside the toolchain stays writable — and a writable
+    toolchain file is a toolchain the agent can replace.
+    """
+    problems: list[tuple[str, str]] = []
+    for fact in facts:
+        reason = write_reason(fact, agent, agent_uid, agent_groups)
+        if reason is not None:
+            problems.append((fact.path, reason))
+    return problems
+
+
 def find_entry(entries: Sequence[AclEntry], spec: AclSpec) -> AclEntry | None:
     for entry in entries:
         if (entry.tag, entry.qualifier, entry.default) == (spec.tag, spec.qualifier, spec.default):

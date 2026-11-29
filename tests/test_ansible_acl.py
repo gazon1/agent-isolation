@@ -68,6 +68,22 @@ def _entity_name() -> str:
     return pwd.getpwuid(os.getuid()).pw_name
 
 
+def _another_user() -> str:
+    """A user name that is NOT the one the grant is written for.
+
+    The unrelated entry needs an owner of its own: it stands for somebody
+    else's rights, and it must not be the account the module writes for.
+    """
+    for name in ("nobody", "daemon", "bin"):
+        try:
+            pwd.getpwnam(name)
+        except KeyError:
+            continue
+        if name != _entity_name():
+            return name
+    return _entity_name()
+
+
 def _module_args(grant: dict[str, object]) -> str:
     """The playbook's parameters, as the module is called with them.
 
@@ -290,6 +306,89 @@ class AnsibleAclTest(unittest.TestCase):
             self.assertIn(f"user:{entity}:r-x", _getfacl(toolchain / "bin"), "the directory is not executable")
             self.assertIn(f"user:{entity}:r-x", _getfacl(tool), "the binary is not executable")
             self.assertIn(f"user:{entity}:r--", _getfacl(runtime), "the runtime file is not readable")
+
+    def test_the_module_writes_the_intermediate_grant_without_widening_the_mask(self):
+        """The intermediate directories get `--x`, and they are written with
+        `preserve_mask` — the mask must not grow, or an unrelated named entry
+        gets the bits the mask used to cap.
+
+        The kernel test translates the declaration with its OWN `setfacl`
+        helper, so it cannot catch a change in the module's PARAMETERS: a
+        `recalculate_mask` that came back as `default` would grow the mask and
+        widen the unrelated entry, while the kernel test stayed green. Here the
+        real module writes the declaration, and the ACL it leaves behind is
+        the one the declaration promised.
+        """
+        self._skip_without_the_module()
+
+        entity = _entity_name()
+        other = _another_user()
+        with tempfile.TemporaryDirectory(prefix="aa-ansible-") as td:
+            root = pathlib.Path(td)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            shared = root / "shared"
+            middle = shared / "mid"
+            toolchain = middle / "toolchain"
+            (toolchain / "bin").mkdir(parents=True)
+            tool = toolchain / "bin" / "tool"
+            tool.write_text("#!/bin/sh\n", encoding="utf-8")
+            tool.chmod(0o755)
+            # The unrelated entry the mask caps: `user:<other>:rwx` under
+            # `mask::r-x` is effectively `r-x`, and it has to STAY that way.
+            subprocess.run(
+                ["setfacl", "-m", f"u:{other}:rwx", "-m", "m::r-x", str(middle)],
+                check=True,
+            )
+            before = _getfacl(middle)
+            self.assertIn(f"user:{other}:rwx", before, "the scenario starts with the unrelated entry")
+            self.assertIn("mask::r-x", before, "the scenario starts with a mask that covers `--x`")
+
+            cfg = config_module.Config(
+                dev_name="devel",
+                dev_home=home,
+                agent_user=entity,
+                agent_group="agent-dev",
+                shared_root=shared,
+                sdk_dir_spec=None,
+                toolchain_specs=("mid/toolchain",),
+            )
+
+            def covered(path, needed, default):
+                """The production question: does the mask already cover us?"""
+                entries = acl_module.parse_getfacl(_getfacl(path))
+                return acl_module.mask_covers(entries, needed, path.is_dir(), default=default)
+
+            grants = acl_module.calculate_grants(cfg, common_dirs={}, covered=covered)
+            intermediate = [
+                grant
+                for grant in grants
+                if grant["path"] == str(middle) and grant.get("permissions") == "--x"
+            ]
+            self.assertEqual(1, len(intermediate), "the intermediate directory carries one `--x` grant")
+            grant = intermediate[0]
+            self.assertTrue(
+                grant.get("preserve_mask"),
+                "the mask already covers `--x`, so the grant must not grow it",
+            )
+
+            result, answer = _run_module(grant)
+            self.assertEqual(
+                0,
+                result.returncode,
+                f"the module failed: {result.stdout}\n{result.stderr}",
+            )
+            self.assertIsNotNone(answer, f"the module said nothing: {result.stdout}")
+            self.assertTrue(answer.get("changed"), f"the module did not write the entry: {result.stdout}")
+
+            after = _getfacl(middle)
+            self.assertIn(f"user:{entity}:--x", after, f"the traverse grant is missing:\n{after}")
+            self.assertIn("mask::r-x", after, f"the mask was widened:\n{after}")
+            self.assertIn(
+                f"user:{other}:rwx\t#effective:r-x",
+                after,
+                f"the unrelated entry was widened:\n{after}",
+            )
 
 
 if __name__ == "__main__":

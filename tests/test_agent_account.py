@@ -709,14 +709,86 @@ class RefusalTest(Base):
         self.assertIn('must not be writable by the agent', message)
         self.assertIn(f'user:{AGENT}:rw-', message)
 
-    def _own_the_shared_root_as(self, ctx, group, member):
+    def test_a_world_writable_file_inside_the_toolchain_is_refused(self):
+        """The grant on a shared toolchain is RECURSIVE: the agent reaches
+        everything under it. A grant cannot take a write bit away, so a
+        world-writable file INSIDE the toolchain stays writable — and a
+        writable toolchain file is a toolchain the agent can replace, however
+        careful the root of that toolchain is.
+
+        The root of the toolchain is 0755 here and passes; the file below it
+        does not, and `apply` names the file rather than the directory it
+        lives in.
+        """
+        tool = self.shared / 'mise' / 'bin' / 'tool'
+        tool.chmod(0o777)
+        ctx = self.context(roots=(self.wt,))
+        store = aa.StateStore(self.tmp / 'state')
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            self.quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.exception)
+        self.assertIn('must not be writable by the agent', message)
+        self.assertIn(str(tool), message)
+        self.assertIn('world-writable', message)
+        self.assertEqual([], ctx.ansible.calls, 'a refused host was not provisioned')
+
+    def test_a_group_writable_directory_inside_the_toolchain_is_refused(self):
+        """The same file, writable through the group the agent is in: the agent
+        keeps its supplementary groups, so the group bit is a real write bit
+        for it."""
+        directory = self.shared / 'mise' / 'bin'
+        directory.chmod(0o775)
+        ctx = self.context(roots=(self.wt,))
+        self._own_the_shared_root_as(ctx, 'devs', AGENT, directory)
+        store = aa.StateStore(self.tmp / 'state')
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            self.quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.exception)
+        self.assertIn('must not be writable by the agent', message)
+        self.assertIn('group-writable', message)
+
+    def test_a_world_traversable_home_is_refused(self):
+        """The old grant on the home is removed by this apply — but on a home
+        that is world-traversable (0755) the agent keeps the ORDINARY traverse
+        permission, and every world-readable file under it (`.gitconfig`,
+        `.envrc`) is reachable anyway.
+
+        Removing the grant is not enough, so `apply` refuses before the first
+        write instead of provisioning a boundary that does not hold and
+        reporting success.
+        """
+        self.home.chmod(0o755)
+        ctx = self.context(roots=(self.wt,))
+        store = aa.StateStore(self.tmp / 'state')
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            self.quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.exception)
+        self.assertIn("must not be traversable", message)
+        self.assertIn(str(self.home), message)
+        self.assertEqual([], ctx.ansible.calls, 'a refused host was not provisioned')
+
+    def test_a_home_traversable_through_the_seam_group_is_refused(self):
+        """0750 is closed enough — unless the owning group is one the agent is
+        IN, and `apply` puts the agent in the seam group itself. The home may
+        then be walked into as soon as the apply is done, so it is refused."""
+        self.home.chmod(0o750)
+        ctx = self.context(roots=(self.wt,))
+        self._own_the_shared_root_as(ctx, SEAM, DEV, self.home)
+        store = aa.StateStore(self.tmp / 'state')
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            self.quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.exception)
+        self.assertIn("must not be traversable", message)
+        self.assertIn(SEAM, message)
+
+    def _own_the_shared_root_as(self, ctx, group, member, directory=None):
         """The fake group database learns the REAL gid of the shared root.
 
         The directory belongs to the account running the tests, so its gid is
         the host's — and the fake groups have their own gids. The colliding
         one is dropped, so `group_by_gid` answers with the group named here.
         """
-        gid = self.shared.stat().st_gid
+        gid = (directory or self.shared).stat().st_gid
         for name, entry in list(ctx.accounts.groups.items()):
             if entry.gid == gid:
                 del ctx.accounts.groups[name]
@@ -2544,6 +2616,36 @@ class CheckTest(Base):
         checker.report = aa.Report()
         _, out, _ = self.quiet(checker._acls)
         self.assertIn('lets agent read files created in it', out)
+
+    def test_a_writable_file_inside_the_shared_toolchain_is_reported(self):
+        """The grant on a shared toolchain is RECURSIVE, so the agent reaches
+        everything under it — and a grant cannot take a write bit away.
+
+        A world-writable file inside the toolchain therefore stays writable,
+        and the root of the toolchain cannot see it. `check` has to look
+        INSIDE, or it certifies a toolchain the agent can replace.
+        """
+        tool = self.shared / 'mise' / 'bin' / 'tool'
+        tool.chmod(0o777)
+        ctx = self.context()
+        checker = self._checker(ctx)
+        checker.report = aa.Report()
+        _, out, _ = self.quiet(checker._acls)
+        self.assertIn('CAN write', out, out)
+        self.assertIn(str(tool), out, out)
+
+    def test_a_shared_toolchain_whose_acl_cannot_be_read_is_unverified(self):
+        """A tree whose ACL could not be read is not a tree without writable
+        files — so the answer is UNVERIFIED, never a pass."""
+        ctx = self.context()
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', '--physical', '--recursive'),
+             aa.Result(1, '', 'getfacl: cannot open')),
+        )
+        checker = self._checker(ctx)
+        checker.report = aa.Report()
+        _, out, _ = self.quiet(checker._acls)
+        self.assertIn('UNVERIFIED', out, out)
 
     def test_a_default_other_read_grant_on_the_home_is_reported(self):
         """Review finding: the named-entry scan passed `default:other::r--`.
