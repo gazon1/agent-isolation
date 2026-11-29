@@ -3,6 +3,7 @@
 import errno
 import os
 import pathlib
+import pwd
 import subprocess
 import sys
 import tempfile
@@ -656,4 +657,32 @@ class TestTheIdentityOfDescendants:
         uid, groups, secret = result.stdout.splitlines()
         assert uid == str(os.getuid()), result.stdout
         assert set(groups.split()) == {str(group) for group in os.getgroups()}, result.stdout
+        assert secret == '', result.stdout
+
+    def test_the_real_sudo_transition_keeps_the_agent_identity_and_loses_the_environment(self):
+        """The sudo layer of the hand-over, exercised for real.
+
+        The argv tests pin the shape of the hand-over and the sibling proved the
+        `env -i` half of it under the current identity; what was missing is that the
+        sudo transition itself lands the descendant on the agent account with the
+        built environment, not with the invoking shell's.
+        """
+        import shutil as sh
+
+        if sh.which('sudo') is None:
+            pytest.skip('no sudo to reach another uid')
+        try:
+            agent_uid = pwd.getpwnam(AGENT).pw_uid
+        except KeyError:
+            pytest.skip(f'the {AGENT} account is not on this host to transition to')
+
+        result = subprocess.run(
+            ['sudo', '--non-interactive', f'--user={AGENT}', '--', '/usr/bin/env', '-i', 'sh', '-c', 'id -u; echo "${AGENT_TEST_SECRET:-}"'],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, AGENT_TEST_SECRET='do-not-leak'),
+            check=True,
+        )
+        uid, secret = result.stdout.splitlines()
+        assert uid == str(agent_uid), result.stdout
         assert secret == '', result.stdout
