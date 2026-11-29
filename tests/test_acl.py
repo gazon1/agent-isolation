@@ -1,0 +1,603 @@
+"""What `apply` declares as an ACL, and how the mask is computed."""
+
+import os
+import shutil
+import subprocess
+
+import pytest
+
+from agent_isolation import acl
+from agent_isolation.accounts import parse_sudo_rules
+from agent_isolation.acl import (
+    AclReader,
+    bits_cover,
+    dump_paths,
+    getfacl_unescape,
+    mask_covers,
+    parse_getfacl,
+    unrelated_would_widen,
+)
+from agent_isolation.check import Report
+from agent_isolation.errors import AgentAccountError
+from agent_isolation.runner import Result
+from agent_isolation.state import State, StateStore
+from support.builders import SEAM, build_checker, build_provisioner, declared_grants
+from support.fakes import AGENT
+
+
+class TestAclGrant:
+    """`acl_grants` is the one answer to "what does apply write"."""
+
+    def test_the_home_carries_no_grant_at_all(self, tree):
+        """Issue #9: the developer's home is CLOSED to the agent.
+
+        Not even a traverse bit: `--x` on the home opened every world-readable
+        file under it (`.gitconfig`, `.envrc`). So the home gets no grant — and
+        the agent's OLD entry is explicitly removed, so a host provisioned by an
+        earlier version is repaired instead of keeping the broad access.
+        """
+        ctx = tree.context()
+        grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.home)]
+        assert grants, 'the old entry is removed explicitly'
+        for grant in grants:
+            assert grant['state'] == 'absent', 'no grant is written on the home'
+            assert grant['entity'] == AGENT
+            assert not grant.get('permissions'), 'the home gets no permissions at all'
+
+    def test_the_toolchain_and_sdk_carry_a_default_entry_too(self, tree):
+        ctx = tree.context()
+        grants = declared_grants(ctx)
+        for directory in (tree.shared / 'Android/Sdk', tree.shared / 'mise', tree.shared / 'bin'):
+            for grant in grants:
+                if grant['path'] != str(directory):
+                    continue
+                assert grant['permissions'] == 'rX'
+                assert grant['recursive']
+            defaults = [g for g in grants if g['path'] == str(directory) and g['default']]
+            assert len(defaults) == 1, f'{directory} needs a default entry for what it writes next'
+
+    def test_a_missing_required_toolchain_is_refused_clearly(self, tree):
+        """A toolchain the agent needs but cannot reach is a broken host.
+
+        It used to be skipped silently: `apply` reported success and the agent
+        could not run its toolchain. Now it is an error that names the path AND
+        the place it has to live.
+        """
+        shutil.rmtree(tree.shared / 'mise')
+        ctx = tree.context()
+        with pytest.raises(AgentAccountError) as caught:
+            declared_grants(ctx)
+        message = str(caught.value)
+        assert 'required shared path is missing' in message
+        assert str(tree.shared / 'mise') in message
+        assert str(tree.shared) in message, 'the message says where it has to live'
+
+    def test_an_absent_optional_toolchain_is_skipped_not_granted(self, tree):
+        """An OPTIONAL resource is declared as optional, so its absence is not an
+        error — it is simply not granted."""
+        shutil.rmtree(tree.shared / 'bin')
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('bin',))
+        grants = declared_grants(ctx)
+        assert str(tree.shared / 'bin') not in [g['path'] for g in grants]
+        assert str(tree.shared / 'mise') in [g['path'] for g in grants]
+
+    def test_an_absent_optional_toolchain_grants_nothing_on_its_ancestors(self, tree):
+        """Review finding: the ancestors of an ABSENT optional resource were granted.
+
+        The leaf is skipped, but the directories on the way to it were still given
+        `--x` — traversal of directories the operator never named, for a toolchain
+        that is not there. A shared root that is a parent of a PRESENT resource is
+        still granted: that one is on the way to something the agent needs.
+        """
+        shutil.rmtree(tree.shared / 'bin')
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/absent',))
+        granted = {g['path'] for g in declared_grants(ctx) if g.get('permissions')}
+        assert str(tree.shared / 'private') not in granted, 'the way to an absent toolchain is not granted'
+        assert str(tree.shared) in granted, 'the shared root is still on the way to a toolchain that IS there'
+
+    def test_the_worktrees_and_their_common_git_dir_are_both_granted(self, tree):
+        ctx = tree.context(roots=(tree.wt,))
+        grants = declared_grants(ctx)
+        paths = {g['path'] for g in grants if g['entity'] == SEAM}
+        # A writable worktree over a read-only object store is a worktree the agent
+        # cannot commit in.
+        assert str(tree.wt) in paths, paths
+        assert str(tree.common) in paths, paths
+
+    def test_access_and_default_are_separate_entries(self, tree):
+        """One task cannot express both: measured, `recursive` + `default` together
+        writes the default entry to directories only."""
+        ctx = tree.context(roots=(tree.wt,))
+        grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.wt)]
+        assert [g['default'] for g in grants] == [False, True]
+        for grant in grants:
+            assert grant['recursive']
+
+
+class TestAclParsing:
+    def test_the_sticky_bit_exempts_a_directory_the_agent_does_not_own(self):
+        """`/tmp` is world-writable on purpose: the sticky bit is what keeps it
+        harmless, because an entry there may only be renamed by its owner."""
+        facts = acl.PathFacts(path='/tmp', uid=0, gid=0, mode=0o041777, group_name='root', entries=())
+        assert acl.write_reason(facts, AGENT, 2001, ()) is None
+
+    def test_the_sticky_bit_does_not_exempt_a_file(self):
+        """The sticky bit protects the ENTRIES of a DIRECTORY. It says nothing
+        about a regular file — a sticky file is still a file to rewrite."""
+        facts = acl.PathFacts(path='/x', uid=0, gid=0, mode=0o101666, group_name='root', entries=())
+        assert 'world-writable' in acl.write_reason(facts, AGENT, 2001, ())
+
+    def test_the_sticky_bit_does_not_exempt_a_directory_the_agent_owns(self):
+        """The owner of a sticky directory may remove and rename every entry in
+        it, so a sticky directory the agent owns is a directory the agent may
+        empty — the owner check has to run for it."""
+        facts = acl.PathFacts(path='/x', uid=2001, gid=2001, mode=0o041777, group_name='dev', entries=())
+        assert f'is owned by {AGENT}' in acl.write_reason(facts, AGENT, 2001, ())
+
+    def test_a_named_entry_is_parsed(self):
+        entries = parse_getfacl('# file: /x\nuser::rwx\ngroup:agent-dev:r-x\nmask::r-x\nother::---\n')
+        assert len(entries) == 4
+        named = [e for e in entries if e.named]
+        assert len(named) == 1
+        assert (named[0].tag, named[0].qualifier, named[0].perms) == ('group', SEAM, 'r-x')
+
+    def test_acl_grants_fail_closed_on_getfacl_error(self, tree):
+        """An ACL that cannot be read is a REFUSAL, not an empty ACL.
+
+        The mode bits do not say whether a named entry hands the agent write, so
+        "not read" is not "clean".
+        """
+        ctx = tree.context(toolchain_specs=())
+        ctx.runner.responses = ((('getfacl',), Result(1, '', 'permission denied')),)
+        with pytest.raises(AgentAccountError) as caught:
+            declared_grants(ctx)
+        assert 'cannot read ACLs' in str(caught.value), str(caught.value)
+
+    def test_acl_grants_fail_closed_on_unexpected_output(self, tree, monkeypatch):
+        """The reader has no "unexpected output" to be confused by any more: the
+        ACL comes out of the kernel's xattr, in a format the reader knows.
+
+        An ACL in a format it does NOT know is the same case, and the grant
+        calculation must not go on as if the ACL were empty — a guess about what
+        the ACL allows would be worse than stopping.
+        """
+        monkeypatch.setattr(acl.os, 'getxattr', lambda *args, **kwargs: b'\x09\x00\x00\x00')
+        ctx = tree.context()
+        reader = AclReader()
+        with pytest.raises(AgentAccountError) as caught:
+            acl.calculate_grants(
+                ctx.cfg,
+                common_dirs={},
+                covered=lambda path, needed, default: acl.mask_covers_grant(
+                    reader.entries, ctx.cfg, path, needed, default
+                ),
+            )
+        assert 'unsupported ACL version' in str(caught.value), str(caught.value)
+
+    def test_the_acl_reader_refuses_an_acl_it_cannot_parse(self, tmp_path, monkeypatch):
+        """The ACL comes out of the kernel's xattr, so there is no "unexpected
+        output" to be confused by — but there IS a format the reader does not
+        know, and guessing what it allows would be worse than stopping."""
+        path = tmp_path / 'file'
+        path.write_text('data\n', encoding='utf-8')
+        monkeypatch.setattr(acl.os, 'getxattr', lambda *args, **kwargs: b'\x09\x00\x00\x00')
+        with pytest.raises(AgentAccountError) as caught:
+            AclReader().entries(str(path))
+        assert 'unsupported ACL version' in str(caught.value), str(caught.value)
+
+    def test_the_acl_reader_reads_the_xattr_the_kernel_keeps(self, tmp_path):
+        """The reader is the whole point of the change: the ACL comes from the
+        kernel's own xattr, in the format the kernel keeps it in."""
+        path = tmp_path / 'file'
+        path.write_text('data\n', encoding='utf-8')
+        # No extended ACL: the kernel has no xattr for it, and the ACL is the
+        # three entries the mode says.
+        entries = AclReader().entries(str(path))
+        assert [(e.tag, e.qualifier, e.perms) for e in entries] == [
+            ('user', '', 'rw-'),
+            ('group', '', 'r--'),
+            ('other', '', 'r--'),
+        ]
+
+    def test_a_named_entry_and_the_mask_that_caps_it_are_read(self, tmp_path):
+        """A named entry is what hands the agent rights the mode does not show,
+        and the mask is what takes them away again — both come out of the
+        xattr."""
+        path = tmp_path / 'file'
+        path.write_text('data\n', encoding='utf-8')
+        subprocess.run(['setfacl', '-m', 'u:2001:rwx', '-m', 'm::r-x', str(path)], check=True)
+        entries = AclReader(user_name=lambda uid: 'agent').entries(str(path))
+        named = [e for e in entries if e.named]
+        assert len(named) == 1
+        assert (named[0].tag, named[0].qualifier, named[0].perms, named[0].effective) == (
+            'user',
+            'agent',
+            'rwx',
+            'r-x',
+        )
+
+    def test_a_default_acl_is_read_for_a_directory(self, tmp_path):
+        """A default entry says what a NEW file under the directory would carry,
+        so it is a different question from the access ACL."""
+        path = tmp_path / 'dir'
+        path.mkdir()
+        subprocess.run(['setfacl', '-d', '-m', 'u:2001:r-x', str(path)], check=True)
+        entries = AclReader(user_name=lambda uid: 'agent').entries(str(path))
+        defaults = [e for e in entries if e.default and e.named]
+        assert len(defaults) == 1
+        assert (defaults[0].tag, defaults[0].qualifier, defaults[0].perms) == ('user', 'agent', 'r-x')
+
+    def test_the_reader_weighs_a_symlink_by_its_target(self, tmp_path):
+        """The reader opens ONE descriptor and reads the mode, the owner and the
+        ACL through it, so a link can never describe its target with the LINK's
+        own facts: the link's mode (`0777`) is never the answer, and the named
+        entry that hands the agent write is the TARGET's."""
+        target = tmp_path / 'target'
+        target.write_text('data\n', encoding='utf-8')
+        subprocess.run(['setfacl', '-m', 'u:2001:rwx', str(target)], check=True)
+        link = tmp_path / 'link'
+        link.symlink_to(target)
+        reader = AclReader(user_name=lambda uid: 'agent')
+        fd = os.open(tmp_path, os.O_RDONLY)
+        try:
+            found = reader.object(fd, 'link', str(link))
+        finally:
+            os.close(fd)
+        assert found.target == os.path.realpath(target)
+        assert found.status.st_ino == target.stat().st_ino, 'the facts are the TARGET ones'
+        assert [e.qualifier for e in found.entries if e.named] == ['agent']
+
+    def test_the_tree_audit_reads_the_acl_of_the_object_it_opened(self, tmp_path):
+        """The PRODUCTION reader, on a real tree: a named entry that hands the
+        agent write is found even where the mode does not show it.
+
+        The fake reader answers for the tree; this one asks the kernel, through
+        the descriptor the audit opened, so the mode, the owner and the ACL are
+        the ones of ONE object.
+        """
+        root = tmp_path / 'shared'
+        (root / 'bin').mkdir(parents=True)
+        tool = root / 'bin' / 'tool'
+        tool.write_text('#!/bin/sh\n', encoding='utf-8')
+        tool.chmod(0o755)
+        subprocess.run(['setfacl', '-m', 'u:2001:rwx', str(tool)], check=True)
+        facts = acl.path_facts(root, lambda gid: 'root', AclReader(user_name=lambda uid: 'agent'))
+        problems = acl.writable_paths(facts, 'agent', 2001, ())
+        assert [path for path, _reason in problems] == [str(tool)]
+
+    def test_a_tree_that_is_gone_is_not_a_refusal(self, tmp_path):
+        """A directory that disappeared is not an error: there is nothing under
+        it to audit.
+
+        What must refuse is a tree that is THERE and unreadable — that one was
+        not examined, and "not examined" is not "clean".
+        """
+        facts = acl.path_facts(tmp_path / 'nonexistent-agent-isolation-tree', lambda gid: 'root', AclReader())
+        assert facts == []
+
+    def test_a_target_whose_size_cannot_be_counted_is_refused(self, tmp_path):
+        """The budget bounds the audit, so a tree the audit cannot even SIZE is
+        a tree of unknown size — and a refusal, not a guess."""
+        if os.geteuid() == 0:
+            pytest.skip('root may list any directory; the refusal cannot be shown')
+        outside = tmp_path / 'outside'
+        hidden = outside / 'hidden'
+        hidden.mkdir(parents=True)
+        (hidden / 'tool').write_text('#!/bin/sh\n', encoding='utf-8')
+        hidden.chmod(0o000)
+        root = tmp_path / 'shared'
+        root.mkdir()
+        (root / 'link').symlink_to(outside)
+        try:
+            with pytest.raises(AgentAccountError) as caught:
+                acl.path_facts(root, lambda gid: 'root', AclReader())
+            assert 'cannot count' in str(caught.value), str(caught.value)
+        finally:
+            hidden.chmod(0o755)
+
+    def test_an_effective_qualifier_is_read(self):
+        entries = parse_getfacl('group:agent-dev:rwx\t#effective:r-x\n')
+        assert entries[0].effective_perms == 'r-x'
+
+    def test_without_an_effective_field_the_perms_are_the_answer(self):
+        entries = parse_getfacl('group:agent-dev:rwx\n')
+        assert entries[0].effective_perms == 'rwx'
+
+    def test_X_asks_the_target_and_not_just_any_bit(self):
+        """`X` is chmod's "execute if a directory, read if a file" — treating it as
+        "either bit" certified a directory with `rw-` as satisfying `rwX`."""
+        assert bits_cover('rwx', 'rwX', is_dir=True)
+        assert not (bits_cover('rw-', 'rwX', is_dir=True)), 'a directory without execute cannot be traversed'
+        assert bits_cover('rw-', 'rwX', is_dir=False), 'a file needs read, not execute'
+        assert not (bits_cover('r--', 'rwX', is_dir=False))
+
+    def test_a_mask_that_denies_write_is_reported(self):
+        assert not (bits_cover('r-x', 'rwx', is_dir=True))
+
+    def test_an_unlimited_entry_is_accepted(self):
+        assert bits_cover('rwx', 'rwx', is_dir=True)
+
+    def test_dump_paths_are_unescaped(self):
+        dump = '# file: /a/b\n# file: /a/newline\\012path\n'
+        assert {'/a/b', '/a/newline\npath'} == dump_paths(dump)
+
+    def test_a_backslash_is_unescaped_to_one_backslash(self):
+        assert getfacl_unescape('/a/\\\\b') == '/a/\\b'
+
+    def test_sudo_rules_are_read_from_the_heading(self):
+        out = 'Matching Defaults entries:\n    env_reset\n\nUser agent may run the following commands:\n    (ALL) NOPASSWD: ALL\n'
+        assert parse_sudo_rules(out) == ['(ALL) NOPASSWD: ALL']
+
+    def test_no_heading_means_no_rules(self):
+        assert parse_sudo_rules('User agent may not run sudo\n') == []
+
+    def test_a_command_scoped_rule_is_still_a_rule(self):
+        out = 'User agent may run the following commands:\n    (root) /usr/bin/env\n'
+        assert parse_sudo_rules(out) == ['(root) /usr/bin/env']
+
+
+class TestMaskPreservation:
+    """Finding: `setfacl --modify` recalculates the mask, which can ESCALATE entries
+    nobody asked about.
+
+    Measured on one file: an unrelated `user:nobody:rwx` capped to `#effective:r--`
+    by `mask::r--` became fully effective the moment a group entry was added.
+    """
+
+    def test_the_intermediate_grants_preserve_the_mask_too(self, tree):
+        """The traverse grants are ACLs like any other.
+
+        Without `preserve_mask` the playbook's `recalculate_mask` grows the mask
+        to cover our `--x`, and a mask that grows hands an unrelated named entry
+        the bits it used to cap — measured on a `mask::r--` directory with
+        `user:another:rwx`, the other user became effectively `rwx`. The leaf
+        grants asked the same question; the intermediates did not.
+        """
+        ctx = tree.context()
+        covering = 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n'
+        ctx.runner.responses = ((('getfacl',), Result(0, covering)),)
+        grants = [g for g in declared_grants(ctx) if g.get('permissions') == '--x']
+        assert grants, 'the intermediate directories are granted'
+        for grant in grants:
+            assert grant.get('preserve_mask'), f"mask already covers --x: {grant}"
+
+    def test_an_existing_mask_that_covers_the_grant_is_preserved(self, tree):
+        """Access AND default: they are separate masks, and each is asked separately."""
+        ctx = tree.context(roots=(tree.wt,))
+        covering = (
+            'user::rwx\ngroup:agent-dev:rwx\nmask::rwx\nother::---\n'
+            'default:user::rwx\ndefault:group:agent-dev:rwx\ndefault:mask::rwx\ndefault:other::---\n'
+        )
+        ctx.runner.responses = ((('getfacl',), Result(0, covering)),)
+        grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.wt)]
+        assert len(grants) == 2, 'access + default'
+        for grant in grants:
+            assert grant.get('preserve_mask'), f"mask already covers rwX: {grant}"
+
+    def test_a_default_entry_with_no_default_mask_lets_it_be_created(self, tree):
+        """The access mask says nothing about the DEFAULT mask: they are separate."""
+        ctx = tree.context(roots=(tree.wt,))
+        access_only = 'user::rwx\ngroup:agent-dev:rwx\nmask::rwx\nother::---\n'
+        ctx.runner.responses = ((('getfacl',), Result(0, access_only)),)
+        grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.wt)]
+        by_default = {g['default']: g for g in grants}
+        assert by_default[False].get('preserve_mask'), 'the access mask covers it'
+        assert not (by_default[True].get('preserve_mask')), 'there is no DEFAULT mask yet'
+
+    def test_a_mask_that_does_not_cover_the_grant_lets_it_grow(self, tree):
+        """`--no-mask` there would CAP our own entry — measured:
+        `user:agent:rw- #effective:r--` under `mask::r--`.
+
+        Growth is allowed when it widens nobody else: here the mask caps only our own
+        entry, so there is nothing of a third party's to protect.
+        """
+        ctx = tree.context(roots=(tree.wt,))
+        narrow = 'user::rwx\ngroup:agent-dev:rwx\nmask::r--\nother::---\n'
+        ctx.runner.responses = ((('getfacl',), Result(0, narrow)),)
+        grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.wt)]
+        for grant in grants:
+            assert not (grant.get('preserve_mask')), f"mask is too narrow, must grow: {grant}"
+
+    def test_a_growth_that_would_widen_the_OWNING_GROUP_is_refused(self, tree):
+        """The gap a review found: `AclEntry.named` is false for `group::`, so the
+        owning group was skipped and its effective rights could widen unnoticed.
+
+        Verified on the kernel: `group::rwx #effective:r--` under `mask::r--` became
+        fully effective `rwx` when an unrelated entry was added — exactly like a named
+        entry, because the mask caps the whole group class.
+        """
+        ctx = tree.context(roots=(tree.wt,))
+        owning_group = 'user::rw-\ngroup::rwx\t#effective:r--\nmask::r--\nother::r--\n'
+        ctx.runner.responses = ((('getfacl',), Result(0, owning_group)),)
+        with pytest.raises(AgentAccountError) as caught:
+            declared_grants(ctx)
+        message = str(caught.value)
+        assert 'widen permissions nobody asked about' in message, message
+        assert 'group::rwx' in message, message
+
+    def test_a_growth_that_would_widen_the_DEFAULT_OWNING_GROUP_is_refused(self, tree):
+        """The access case above has a DEFAULT twin, and it was missing.
+
+        A default ACL is inherited by every file created later, so a widened
+        `default:group::` is worse than a widened `group::` — it re-opens the rights on
+        everything the developer writes from then on. Verified on the kernel:
+        `default:group::rwx #effective:r--` under `default:mask::r--` became
+        `#effective:rw-`, and a file created afterwards inherited `group::rwx`.
+
+        `parse_getfacl` keeps the two faces apart by `entry.default`, so the check is
+        asked per face; this pins that the default face is asked at all.
+        """
+        ctx = tree.context(roots=(tree.wt,))
+        default_owning_group = (
+            'user::rwx\ngroup::r--\nmask::r--\nother::---\n'
+            'default:user::rw-\ndefault:group::rwx\t#effective:r--\n'
+            'default:mask::r--\ndefault:other::r--\n'
+        )
+        ctx.runner.responses = ((('getfacl',), Result(0, default_owning_group)),)
+        with pytest.raises(AgentAccountError) as caught:
+            declared_grants(ctx)
+        message = str(caught.value)
+        assert 'widen permissions nobody asked about' in message, message
+        assert 'default:group::rwx' in message, 'the DEFAULT face must be the one named'
+
+    def test_a_default_named_entry_that_would_widen_is_refused_too(self, tree):
+        """The default face covers NAMED entries as well; one test for the owning group
+        is not evidence for the named ones, and both are inherited."""
+        ctx = tree.context(roots=(tree.wt,))
+        default_named = (
+            'user::rwx\ngroup::r--\nmask::r--\nother::---\n'
+            'default:user::rw-\ndefault:user:nobody:rwx\t#effective:r--\n'
+            'default:group::r--\ndefault:mask::r--\ndefault:other::r--\n'
+        )
+        ctx.runner.responses = ((('getfacl',), Result(0, default_named)),)
+        with pytest.raises(AgentAccountError) as caught:
+            declared_grants(ctx)
+        assert 'default:user:nobody' in str(caught.value), str(caught.value)
+
+    def test_the_default_face_alone_does_not_refuse_a_clean_access_face(self, tree):
+        """The faces are independent: a widening default entry must not be attributed
+        to the access ACL, and a clean default face must not be excused by a dirty one."""
+        ctx = tree.context(roots=(tree.wt,))
+        clean_both = (
+            'user::rwx\ngroup::r-x\nmask::r-x\nother::---\n'
+            'default:user::rwx\ndefault:group::r-x\ndefault:mask::r-x\ndefault:other::---\n'
+        )
+        ctx.runner.responses = ((('getfacl',), Result(0, clean_both)),)
+        declared_grants(ctx)  # must not raise
+
+    def test_the_X_bit_is_resolved_before_the_union(self):
+        """`X` is not a bit: it means execute-on-a-directory, read-on-a-file. Compared
+        as the letter, `'x' in "rX"` is False and the execute bit vanishes from the
+        calculation — the same shape of hole as the owning-group one."""
+        entries = parse_getfacl('user::rwx\ngroup::rwx\t#effective:r--\nmask::r--\nother::---\n')
+        assert unrelated_would_widen(entries, ('agent',), 'rX', is_dir=True), 'a DIRECTORY gains execute, so the owning group widens'
+        assert unrelated_would_widen(entries, ('agent',), 'rX', is_dir=False) == [], 'a FILE needs read, which it already has'
+
+    def test_the_owner_and_other_are_not_reported_because_the_mask_cannot_cap_them(self, tree):
+        """`user::` and `other::` sit outside the mask — verified on the kernel:
+        `user::rwx` under `mask::r--` stays `rwx`, and so does `other::rwx`. Reporting
+        them would refuse provisioning for an expansion that cannot happen."""
+        ctx = tree.context(roots=(tree.wt,))
+        outside = 'user::rwx\ngroup::r--\nmask::r--\nother::rwx\n'
+        ctx.runner.responses = ((('getfacl',), Result(0, outside)),)
+        # Must NOT raise: nothing here can widen.
+        declared_grants(ctx)
+
+    def test_a_growth_that_would_widen_an_unrelated_entry_is_refused(self, tree):
+        """Measured: `user:nobody:rwx #effective:r--` under `mask::r--` became fully
+        effective when the mask grew for our grant. Randomising somebody's ACL is not
+        provisioning, so it is a refusal that names the entry."""
+        ctx = tree.context(roots=(tree.wt,))
+        colliding = (
+            'user::rwx\nuser:nobody:rwx\t#effective:r--\ngroup:agent-dev:rwx\n'
+            'mask::r--\nother::---\n'
+        )
+        ctx.runner.responses = ((('getfacl',), Result(0, colliding)),)
+        with pytest.raises(AgentAccountError) as caught:
+            declared_grants(ctx)
+        message = str(caught.value)
+        assert 'widen permissions nobody asked about' in message, message
+        assert 'nobody' in message, message
+
+    def test_no_mask_at_all_lets_it_be_created(self, tree):
+        ctx = tree.context(roots=(tree.wt,))
+        ctx.runner.responses = ((('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nother::r-x\n')),)
+        grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.wt)]
+        for grant in grants:
+            assert not (grant.get('preserve_mask'))
+
+    def test_mask_covers_asks_the_bitwise_question(self):
+        entries = parse_getfacl('mask::r-x\n')
+        assert mask_covers(entries, 'rX', is_dir=True)
+        assert not (mask_covers(entries, 'rwX', is_dir=True)), 'no w in the mask'
+        assert not (mask_covers(parse_getfacl('user::rwx\n'), 'rX', is_dir=True)), 'no mask line'
+
+
+class TestToolchainTraverse:
+    """A grant on the LEAF is unreachable through an ancestor that cannot be
+    traversed.
+
+    Found on the first live run on this host: `/home/max/.local` is 0700 with no
+    ACL, so `agent` could not traverse into `.local/bin` however richly that
+    directory was granted. `check`'s ACL half said PASS while the kernel refused —
+    which is exactly what the behavioural probes exist to catch.
+
+    The toolchains now live under the host-managed SHARED ROOT, outside the
+    developer's home, so the ancestor that has to be traversable is the shared
+    root (and the directory between it and a resource), not a directory in the
+    home.
+    """
+
+    def test_every_intermediate_directory_gets_a_traverse_grant(self, tree):
+        ctx = tree.context()
+        grants = declared_grants(ctx)
+        # The shared root is on the way to every toolchain, and `Android` is on
+        # the way to the SDK inside it.
+        for intermediate in (tree.shared, tree.shared / 'Android'):
+            entries = [g for g in grants if g['path'] == str(intermediate)]
+            assert len(entries) == 1, f'{intermediate} needs its own entry'
+            assert entries[0]['permissions'] == '--x', 'traverse, never a listing'
+            assert not (entries[0]['recursive']), 'one entry, not a tree'
+
+    def test_the_home_itself_is_not_listed_as_a_parent(self, tree):
+        """The home is not on the way to anything any more: the toolchains live
+        under the shared root, which is outside it."""
+        ctx = tree.context()
+        parents = ctx.cfg.toolchain_parents
+        assert tree.home not in parents, parents
+        assert tree.shared in parents, parents
+        assert tree.shared / 'Android' in parents, parents
+        assert tree.shared / 'Android' / 'Sdk' not in parents, 'the leaf is not its own parent'
+
+    def test_the_home_is_never_an_intermediate(self, tree):
+        """The developer's home carries no grant at all, so it cannot be on the
+        way to anything — not even as a directory to traverse.
+
+        The toolchains live under the shared root now, so nothing should ever
+        put the home (or a directory that used to hold a toolchain) on the list
+        of intermediates: every one of them is granted `--x`, and a `--x` on the
+        home is exactly the broad access issue #9 removes.
+        """
+        ctx = tree.context()
+        parents = ctx.cfg.toolchain_parents
+        assert tree.home not in parents, parents
+        assert tree.home / '.local' not in parents, parents
+        assert tree.shared in parents, parents
+        assert tree.shared / 'mise' not in parents, 'the leaf is not its own parent'
+
+    def test_a_symlinked_toolchain_is_granted_on_its_target(self, tree):
+        """A POSIX ACL belongs to an inode, and a symlink has none of its own.
+
+        `setfacl --physical` on a symlink fails with ELOOP — measured — and the
+        kernel opens the TARGET, so the grant has to land there. The toolchain
+        the agent reaches through the link is the one that was granted.
+        """
+        real = tree.tmp / 'real-mise'
+        (real / 'bin').mkdir(parents=True)
+        link = tree.tmp / 'linked-mise'
+        link.symlink_to(real)
+        ctx = tree.context(sdk_dir_spec=None, toolchain_specs=(str(link),))
+        grants = declared_grants(ctx)
+        paths = [g['path'] for g in grants]
+        assert str(real) in paths, 'the grant lands on the target'
+        assert str(link) not in paths, 'a symlink holds no ACL of its own'
+        leaf = [g for g in grants if g['path'] == str(real)]
+        assert leaf[0]['permissions'] == 'rX', 'the toolchain itself is granted'
+        assert link not in ctx.cfg.toolchain_parents, 'a symlink is not a traversable directory'
+
+    def test_an_intermediate_is_snapshotted_before_it_is_written(self, tree, quiet):
+        ctx = tree.context()
+        ctx.runner.responses = ((('getfacl',), Result(0, 'user::rwx\nother::---\n')),)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        saved = State.from_json(store.path.read_text())
+        assert str(tree.shared / 'Android') in saved.targets, saved.targets
+        assert saved.targets[str(tree.shared / 'Android')].kind == 'node'
+
+    def test_check_asks_for_the_intermediate_traverse(self, tree, quiet):
+        ctx = tree.context()
+        ctx.runner.responses = ((('getfacl',), Result(0, 'user::rwx\nother::---\n')),)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert f"{tree.shared}/Android: no 'user:agent:--x'" in out, out

@@ -43,8 +43,26 @@ packages = ["src/agent_isolation"]
 # here cannot change what the elevated half resolves.
 dev = [
   "import-linter>=2.0,<3",
+  "pytest>=8.0",
+  "pytest-cov>=5.0",
   "ruff>=0.6",
 ]
+
+[tool.pytest.ini_options]
+# ONE config file: the runner settings live here, next to the other tool config,
+# so there is no second `pytest.ini`/`setup.cfg` to drift out of sync.
+testpaths = ["tests"]
+# `tests/support/` holds shared fakes and builders, not tests; without this,
+# pytest would collect the package's helpers as if they were test modules.
+norecursedirs = ["tests/support"]
+# The suite talks to the real `git` and the real filesystem in places, so a
+# stray `.py` in `tests/` must not silently become a test module.
+python_files = ["test_*.py"]
+# `tests/` is the root of the test package, so `support.fakes` and
+# `support.builders` are importable from every test module. This is pytest's
+# own path setting, not a `sys.path.insert` in a test file.
+pythonpath = ["tests"]
+addopts = "-ra"
 
 [tool.ruff]
 line-length = 120
@@ -69,6 +87,19 @@ ignore = [
     "RUF005",
     "SIM108",
 ]
+
+[tool.ruff.lint.isort]
+# `support/` is the test suite's own helper package under `tests/`, so it
+# belongs with `agent_isolation` as first-party, not with `pytest` as
+# third-party.
+known-first-party = ["agent_isolation", "support"]
+
+[tool.coverage.report]
+# The floor sits BELOW the measured coverage on purpose: it catches a change
+# that quietly drops real coverage, without turning a fluctuation into a red
+# build. The number itself lives in one place, so the CI run and the local run
+# agree on what "enough" means.
+fail_under = 85
 
 [tool.importlinter]
 root_package = "agent_isolation"

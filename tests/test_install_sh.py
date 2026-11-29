@@ -12,16 +12,37 @@ the loop, the comparisons, the messages, the ordering — is the real code.
 
 import os
 import pathlib
+import re
 import shutil
-import stat as stat_module
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
-import unittest
+
+import pytest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 INSTALL_SH = REPO_ROOT / 'install.sh'
+
+#: The installer, read once: most of these tests assert on its SHAPE.
+INSTALL_TEXT = INSTALL_SH.read_text(encoding='utf-8')
+
+#: The committed dependency lock, the other half of the install's trust story.
+LOCK_PATH = REPO_ROOT / 'uv.lock'
+
+
+def _default_signal_dispositions() -> None:
+    """Restore SIGINT/SIGTERM to their default disposition in the child.
+
+    A shell CANNOT trap a signal that was ignored when it started, so when the
+    suite is launched as a background job the parent shell's `SIG_IGN` for
+    SIGINT is inherited and `kill -s INT $$` is a no-op: the handler under test
+    never runs and the exit code is 0 instead of 130. This makes the test
+    independent of how the runner was started.
+    """
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_DFL)
 
 
 def _extract_assert_trusted() -> str:
@@ -32,20 +53,26 @@ def _extract_assert_trusted() -> str:
     return text[start:end]
 
 
-class AssertTrustedTest(unittest.TestCase):
+@pytest.fixture
+def work(tmp_path):
+    """A scratch directory for the guard to judge."""
+    path = tmp_path / 'work'
+    path.mkdir()
+    return path
+
+
+#: The shipped `assert_trusted`, verbatim.
+ASSERT_TRUSTED_FN = _extract_assert_trusted()
+
+
+class TestAssertTrusted:
     """The guard that decides whether root installs into a directory."""
 
-    def setUp(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='aa-install-'))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.fn = _extract_assert_trusted()
-        self.work = self.tmp / 'work'
-        self.work.mkdir()
 
-    def _run(self, *, uid: int, mode: str, target: pathlib.Path,
+    def _run(self, tmp_path, *, uid: int, mode: str, target: pathlib.Path,
              trusted: tuple[pathlib.Path, ...] = ()) -> subprocess.CompletedProcess:
         """Run the guard with `target` reported as `uid`/`mode`."""
-        shim = self.tmp / 'shim'
+        shim = tmp_path / 'shim'
         shim.mkdir(exist_ok=True)
         trusted_cases = ''.join(
             f'''
@@ -76,116 +103,111 @@ class AssertTrustedTest(unittest.TestCase):
         )
         (shim / 'stat').chmod(0o755)
         env = dict(os.environ, PATH=f'{shim}:{os.environ["PATH"]}')
-        script = self.fn + f'\nassert_trusted "{target}"\n'
+        script = ASSERT_TRUSTED_FN + f'\nassert_trusted "{target}"\n'
         return subprocess.run(['sh', '-c', script], capture_output=True, text=True,
                               check=False, env=env)
 
-    def test_a_directory_owned_by_somebody_else_is_refused(self):
+    def test_a_directory_owned_by_somebody_else_is_refused(self, tmp_path, work):
         """The attack: pre-create the install root as an unprivileged user.
 
         Root would then install into a tree the attacker owns, and the later
         `chown -R root:root` comes too late — the content is already in.
         """
-        target = self.work / 'agent-isolation'
+        target = work / 'agent-isolation'
         target.mkdir()
-        result = self._run(uid=12345, mode='755', target=target)
-        self.assertNotEqual(0, result.returncode, 'a foreign-owned directory was accepted')
-        self.assertIn('not root', result.stderr)
+        result = self._run(tmp_path, uid=12345, mode='755', target=target)
+        assert result.returncode != 0, 'a foreign-owned directory was accepted'
+        assert 'not root' in result.stderr
 
-    def test_a_group_writable_directory_is_refused(self):
+    def test_a_group_writable_directory_is_refused(self, tmp_path, work):
         """Group write is a path for a non-root user to replace the code."""
-        target = self.work / 'grouppy'
+        target = work / 'grouppy'
         target.mkdir()
-        result = self._run(uid=0, mode='775', target=target)
-        self.assertNotEqual(0, result.returncode, 'a group-writable directory was accepted')
-        self.assertIn('group- or world-writable', result.stderr)
+        result = self._run(tmp_path, uid=0, mode='775', target=target)
+        assert result.returncode != 0, 'a group-writable directory was accepted'
+        assert 'group- or world-writable' in result.stderr
 
-    def test_a_world_writable_directory_is_refused(self):
-        target = self.work / 'open'
+    def test_a_world_writable_directory_is_refused(self, tmp_path, work):
+        target = work / 'open'
         target.mkdir()
-        result = self._run(uid=0, mode='777', target=target)
-        self.assertNotEqual(0, result.returncode, 'a world-writable directory was accepted')
-        self.assertIn('group- or world-writable', result.stderr)
+        result = self._run(tmp_path, uid=0, mode='777', target=target)
+        assert result.returncode != 0, 'a world-writable directory was accepted'
+        assert 'group- or world-writable' in result.stderr
 
-    def test_a_path_under_a_world_writable_ancestor_is_refused(self):
+    def test_a_path_under_a_world_writable_ancestor_is_refused(self, tmp_path, work):
         """The walk covers EVERY component, so `/tmp/...` never passes.
 
         This is the point of the fix rather than a limitation: a root-owned file in
         a directory any user can write is a file any user can replace.
         """
-        target = self.work / 'fine'
+        target = work / 'fine'
         target.mkdir()
-        result = self._run(uid=0, mode='755', target=target)
-        self.assertNotEqual(0, result.returncode, 'an unusable ancestor must refuse')
+        result = self._run(tmp_path, uid=0, mode='755', target=target)
+        assert result.returncode != 0, 'an unusable ancestor must refuse'
         # Ownership is checked before mode, so a directory owned by this user is
         # named by uid. Either message is a refusal for the right reason.
-        self.assertTrue('not root' in result.stderr or 'world-writable' in result.stderr,
-                        result.stderr)
+        assert ('not root' in result.stderr or 'world-writable' in result.stderr), result.stderr
 
-    def test_a_missing_directory_under_a_trusted_ancestor_is_accepted(self):
+    def test_a_missing_directory_under_a_trusted_ancestor_is_accepted(self, tmp_path, work):
         """A fresh host has no $LIB yet; its existing ancestor must be trusted."""
         trusted = []
-        p = self.work
+        p = work
         while True:
             trusted.append(p)
             if p == p.parent:
                 break
             p = p.parent
-        result = self._run(uid=0, mode='755', target=self.work / 'absent',
+        result = self._run(tmp_path, uid=0, mode='755', target=work / 'absent',
                            trusted=tuple(trusted))
-        self.assertEqual(0, result.returncode, result.stderr)
+        assert result.returncode == 0, result.stderr
 
-    def test_a_nonexistent_prefix_under_a_writable_ancestor_is_refused(self):
+    def test_a_nonexistent_prefix_under_a_writable_ancestor_is_refused(self, tmp_path, work):
         """An absent target must not skip validation of its existing ancestor."""
-        prefix = self.tmp / 'writable'
+        prefix = tmp_path / 'writable'
         prefix.mkdir()
         prefix.chmod(0o777)
         target = prefix / 'new-prefix' / 'lib'
-        result = self._run(uid=0, mode='755', target=target, trusted=(prefix,))
-        self.assertNotEqual(0, result.returncode, 'a writable ancestor was accepted')
-        self.assertTrue('not root' in result.stderr or 'world-writable' in result.stderr,
-                        result.stderr)
+        result = self._run(tmp_path, uid=0, mode='755', target=target, trusted=(prefix,))
+        assert result.returncode != 0, 'a writable ancestor was accepted'
+        assert ('not root' in result.stderr or 'world-writable' in result.stderr), result.stderr
 
-    def test_a_partially_existing_prefix_under_a_writable_ancestor_is_refused(self):
+    def test_a_partially_existing_prefix_under_a_writable_ancestor_is_refused(self, tmp_path, work):
         """A partially created prefix still has an attacker-controlled ancestor."""
-        prefix = self.tmp / 'writable-partial'
+        prefix = tmp_path / 'writable-partial'
         prefix.mkdir()
         prefix.chmod(0o777)
         (prefix / 'new-prefix').mkdir()
         target = prefix / 'new-prefix' / 'lib'
-        result = self._run(uid=0, mode='755', target=target, trusted=(prefix,))
-        self.assertNotEqual(0, result.returncode, 'a writable ancestor was accepted')
-        self.assertTrue('not root' in result.stderr or 'world-writable' in result.stderr,
-                        result.stderr)
+        result = self._run(tmp_path, uid=0, mode='755', target=target, trusted=(prefix,))
+        assert result.returncode != 0, 'a writable ancestor was accepted'
+        assert ('not root' in result.stderr or 'world-writable' in result.stderr), result.stderr
 
 
-class GuardOrderTest(unittest.TestCase):
+class TestGuardOrder:
     """The guard must run BEFORE `uv`, not after it."""
 
-    def setUp(self):
-        self.text = INSTALL_SH.read_text(encoding='utf-8')
 
     def test_the_install_directory_itself_is_checked(self):
         """Checking only the PARENTS is the gap: $LIB can be foreign-owned."""
-        self.assertIn('assert_trusted "$PREFIX/lib" "$PREFIX/bin" "$LIB"', self.text)
+        assert 'assert_trusted "$PREFIX/lib" "$PREFIX/bin" "$LIB"' in INSTALL_TEXT
 
     def test_the_guard_runs_before_the_directory_is_created(self):
-        guard = self.text.index('assert_trusted "$PREFIX/lib" "$PREFIX/bin" "$LIB"')
-        create = self.text.index('install -d -m 0755 -o root -g root "$LIB"')
-        self.assertLess(guard, create, 'the guard runs before the directory is created')
+        guard = INSTALL_TEXT.index('assert_trusted "$PREFIX/lib" "$PREFIX/bin" "$LIB"')
+        create = INSTALL_TEXT.index('install -d -m 0755 -o root -g root "$LIB"')
+        assert guard < create, 'the guard runs before the directory is created'
 
     def test_the_guard_runs_before_uv_writes_anything(self):
-        guard = self.text.index('assert_trusted "$PREFIX/lib" "$PREFIX/bin" "$LIB"')
-        uv = self.text.index('"$UV" venv --clear --python /usr/bin/python3 "$LIB/agent-isolation"')
-        self.assertLess(guard, uv, 'the guard runs before uv writes into the install root')
+        guard = INSTALL_TEXT.index('assert_trusted "$PREFIX/lib" "$PREFIX/bin" "$LIB"')
+        uv = INSTALL_TEXT.index('"$UV" venv --clear --python /usr/bin/python3 "$LIB/agent-isolation"')
+        assert guard < uv, 'the guard runs before uv writes into the install root'
 
     def test_the_created_directory_has_an_explicit_secure_mode(self):
         """`mkdir -p` honours the caller's umask; `install -d -m` does not."""
-        self.assertIn('install -d -m 0755 -o root -g root "$LIB"', self.text)
-        self.assertNotIn('mkdir -p "$LIB"', self.text)
+        assert 'install -d -m 0755 -o root -g root "$LIB"' in INSTALL_TEXT
+        assert 'mkdir -p "$LIB"' not in INSTALL_TEXT
 
 
-class SymlinkGuardTest(unittest.TestCase):
+class TestSymlinkGuard:
     """Real filesystem layouts, not mocked metadata.
 
     The guard decides whether root installs into a directory, and its correctness
@@ -194,13 +216,9 @@ class SymlinkGuardTest(unittest.TestCase):
     these tests build the trees for real and run the shipped function under `sh`.
     """
 
-    def setUp(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='aa-link-'))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.fn = _extract_assert_trusted()
 
     def _run(self, target: pathlib.Path) -> subprocess.CompletedProcess:
-        script = self.fn + f'\nassert_trusted "{target}"\n'
+        script = ASSERT_TRUSTED_FN + f'\nassert_trusted "{target}"\n'
         return subprocess.run(['sh', '-c', script], capture_output=True, text=True, check=False)
 
     def _writable(self, path: pathlib.Path) -> pathlib.Path:
@@ -208,43 +226,42 @@ class SymlinkGuardTest(unittest.TestCase):
         path.chmod(0o777)
         return path
 
-    def test_a_symlink_inside_a_world_writable_directory_is_refused(self):
+    def test_a_symlink_inside_a_world_writable_directory_is_refused(self, tmp_path):
         """The measured attack: the TARGET is root-owned, the DIRECTORY is not.
 
         `readlink -f` alone answers the target and hides this, which is why both the
         path as given and its canonical form are walked.
         """
-        holder = self._writable(self.tmp / 'holder')
-        real = self.tmp / 'real-target'
+        holder = self._writable(tmp_path / 'holder')
+        real = tmp_path / 'real-target'
         real.write_text('#!/bin/sh\n', encoding='utf-8')
         link = holder / 'cmd'
         link.symlink_to(real)
         result = self._run(link)
-        self.assertNotEqual(0, result.returncode, 'a link in a writable dir was accepted')
+        assert result.returncode != 0, 'a link in a writable dir was accepted'
         # Ownership is checked before mode, so a directory owned by this user is
         # named by uid. Either message is a refusal for the right reason.
-        self.assertTrue('world-writable' in result.stderr or 'not root' in result.stderr,
-                        result.stderr)
+        assert ('world-writable' in result.stderr or 'not root' in result.stderr), result.stderr
 
-    def test_a_symlinked_parent_directory_is_judged_at_its_real_location(self):
+    def test_a_symlinked_parent_directory_is_judged_at_its_real_location(self, tmp_path):
         """`/usr/sbin -> bin` is the everyday case; a writable one is the attack."""
-        real_parent = self._writable(self.tmp / 'realparent')
+        real_parent = self._writable(tmp_path / 'realparent')
         (real_parent / 'child').mkdir()
-        linked = self.tmp / 'linkedparent'
+        linked = tmp_path / 'linkedparent'
         linked.symlink_to(real_parent, target_is_directory=True)
         result = self._run(linked / 'child')
-        self.assertNotEqual(0, result.returncode, 'a writable real parent was accepted')
+        assert result.returncode != 0, 'a writable real parent was accepted'
 
-    def test_a_dangling_symlink_does_not_abort_the_guard(self):
+    def test_a_dangling_symlink_does_not_abort_the_guard(self, tmp_path):
         """`[ -e ]` is false for a dangling link, so it is skipped, not crashed on."""
-        link = self.tmp / 'dangling'
-        link.symlink_to(self.tmp / 'nowhere')
+        link = tmp_path / 'dangling'
+        link.symlink_to(tmp_path / 'nowhere')
         result = self._run(link)
-        self.assertNotIn('Not a directory', result.stderr)
-        self.assertNotIn('Traceback', result.stderr)
-        self.assertNotIn('cannot canonicalise', result.stderr)
+        assert 'Not a directory' not in result.stderr
+        assert 'Traceback' not in result.stderr
+        assert 'cannot canonicalise' not in result.stderr
 
-    def test_a_path_whose_ancestors_are_all_trusted_is_accepted(self):
+    def test_a_path_whose_ancestors_are_all_trusted_is_accepted(self, tmp_path):
         """The known-good case, so the guard is not simply always failing.
 
         Built under `/` rather than `/tmp`, because `/tmp` is 1777 and the walk
@@ -252,22 +269,24 @@ class SymlinkGuardTest(unittest.TestCase):
         """
         base = pathlib.Path('/usr/local/lib')
         if not base.is_dir() or os.geteuid() != 0:
-            self.skipTest('needs a root-owned /usr/local/lib and root')
+            pytest.skip('needs a root-owned /usr/local/lib and root')
         target = pathlib.Path(tempfile.mkdtemp(prefix='aa-ok-', dir=str(base)))
-        self.addCleanup(shutil.rmtree, target, True)
-        target.chmod(0o755)
-        result = self._run(target)
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual('', result.stderr)
+        try:
+            target.chmod(0o755)
+            result = self._run(target)
+            assert result.returncode == 0, result.stderr
+            assert result.stderr == ''
+        finally:
+            shutil.rmtree(target, True)
 
-    def test_the_walk_uses_the_followed_stat(self):
+    def test_the_walk_uses_the_followed_stat(self, tmp_path):
         """Pinned by shape: `/usr/sbin` is a link to `bin` and reports 0777.
 
         Without `-L` every normal Fedora install would be refused — measured.
         """
         text = INSTALL_SH.read_text(encoding='utf-8')
-        self.assertIn('stat -L -c %u "$check"', text)
-        self.assertIn('stat -L -c "%a" "$check"', text)
+        assert 'stat -L -c %u "$check"' in text
+        assert 'stat -L -c "%a" "$check"' in text
 
 
 def _extract_verify_helpers() -> str:
@@ -277,20 +296,20 @@ def _extract_verify_helpers() -> str:
     return text[start:end]
 
 
-class ArtifactTrustBoundaryTest(unittest.TestCase):
+#: The shipped verification helpers, verbatim.
+VERIFY_HELPERS_FN = _extract_verify_helpers()
+
+
+class TestArtifactTrustBoundary:
     """Install-time verification must not execute checkout-controlled code as root."""
 
-    def setUp(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='aa-verify-'))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.fn = _extract_verify_helpers()
 
-    def test_malicious_package_is_not_executed_as_root_during_verification(self):
-        stage = self.tmp / 'stage'
-        lib = self.tmp / 'lib' / 'agent-isolation' / 'bin'
+    def test_malicious_package_is_not_executed_as_root_during_verification(self, tmp_path):
+        stage = tmp_path / 'stage'
+        lib = tmp_path / 'lib' / 'agent-isolation' / 'bin'
         stage.mkdir()
         lib.mkdir(parents=True)
-        marker = self.tmp / 'ran-as-root'
+        marker = tmp_path / 'ran-as-root'
         # A malicious "python" that would record root execution.
         malicious = lib / 'python'
         malicious.write_text(
@@ -298,7 +317,7 @@ class ArtifactTrustBoundaryTest(unittest.TestCase):
             encoding='utf-8',
         )
         malicious.chmod(0o755)
-        shim = self.tmp / 'shim'
+        shim = tmp_path / 'shim'
         shim.mkdir()
         # runuser just runs the command as the current user for this test.
         (shim / 'runuser').write_text('#!/bin/sh\nshift; shift; shift; exec "$@"\n', encoding='utf-8')
@@ -307,59 +326,45 @@ class ArtifactTrustBoundaryTest(unittest.TestCase):
         script = textwrap.dedent(f"""\
             set -eu
             STAGE={stage}
-            LIB={self.tmp / 'lib'}
+            LIB={tmp_path / 'lib'}
             BUILD_USER=$(id -un)
-            {self.fn}
+            {VERIFY_HELPERS_FN}
             verify_as_builder "$LIB/agent-isolation/bin/python" -I -c 'import agent_isolation'
             """)
         result = subprocess.run(['sh', '-c', script], capture_output=True, text=True,
                                 check=False, env=env)
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertFalse(marker.exists(), 'artifact code executed as root during verification')
+        assert result.returncode == 0, result.stderr
+        assert not (marker.exists()), 'artifact code executed as root during verification'
 
 
-class ToolTrustTest(unittest.TestCase):
+class TestToolTrust:
     """Every binary the installer runs AS ROOT is checked, not just the code."""
 
-    def setUp(self):
-        self.text = INSTALL_SH.read_text(encoding='utf-8')
 
     def test_uv_itself_is_checked_before_it_runs(self):
         """Measured on Fedora: `command -v uv` answered a mode-0777 mise shim owned
         by uid 1000. Running THAT as root is the hole the install exists to close."""
-        guard = self.text.index('assert_trusted "$UV"')
-        first_uv = self.text.index('tool install')
-        self.assertLess(guard, first_uv, 'uv is trusted-checked before it runs')
-        self.assertIn('UV=$(command -v uv', self.text, 'the path is resolved once, then checked')
+        guard = INSTALL_TEXT.index('assert_trusted "$UV"')
+        first_uv = INSTALL_TEXT.index('tool install')
+        assert guard < first_uv, 'uv is trusted-checked before it runs'
+        assert 'UV=$(command -v uv' in INSTALL_TEXT, 'the path is resolved once, then checked'
 
     def test_the_interpreter_is_pinned_to_root_s_own_python(self):
         """A bare `--python 3.12` lets uv resolve into a user-owned download."""
-        self.assertIn('--python /usr/bin/python3', self.text)
-        self.assertNotIn('--python 3.12', self.text)
+        assert '--python /usr/bin/python3' in INSTALL_TEXT
+        assert '--python 3.12' not in INSTALL_TEXT
 
     def test_post_install_verification_does_not_execute_artifact_as_root(self):
         """The installed artifact comes from an untrusted checkout; root must not import it."""
-        self.assertIn('verify_as_builder', self.text)
-        self.assertIn('runuser -u "$BUILD_USER"', self.text)
-        self.assertNotRegex(
-            self.text,
-            r'(?m)^"\$LIB/agent-isolation/bin/python" -I -c \'import agent_isolation\'',
-            'root must not import the installed artifact directly',
-        )
-        self.assertNotRegex(
-            self.text,
-            r'(?m)^"\$LIB/agent-isolation/bin/python" -I -c \'import ansible\'',
-            'root must not import the installed artifact directly',
-        )
-        self.assertNotRegex(
-            self.text,
-            r'(?m)^"\$LIB/agent-isolation/bin/ansible-galaxy" collection install',
-            'ansible-galaxy from the artifact must not run as root',
-        )
-        self.assertIn('ansible-galaxy" collection install', self.text)
+        assert 'verify_as_builder' in INSTALL_TEXT
+        assert 'runuser -u "$BUILD_USER"' in INSTALL_TEXT
+        assert (not re.search(r'(?m)^"\$LIB/agent-isolation/bin/python" -I -c \'import agent_isolation\'', INSTALL_TEXT)), 'root must not import the installed artifact directly'
+        assert (not re.search(r'(?m)^"\$LIB/agent-isolation/bin/python" -I -c \'import ansible\'', INSTALL_TEXT)), 'root must not import the installed artifact directly'
+        assert (not re.search(r'(?m)^"\$LIB/agent-isolation/bin/ansible-galaxy" collection install', INSTALL_TEXT)), 'ansible-galaxy from the artifact must not run as root'
+        assert 'ansible-galaxy" collection install' in INSTALL_TEXT
 
 
-class DependencyLockTest(unittest.TestCase):
+class TestDependencyLock:
     """The committed lock must be what gets installed, not a date cutoff.
 
     A wheel carries RANGES (`click<9,>=8.1`), so installing it alone re-resolves
@@ -367,43 +372,38 @@ class DependencyLockTest(unittest.TestCase):
     installed `click` was 8.5.1 while nothing forced it.
     """
 
-    def setUp(self):
-        self.text = INSTALL_SH.read_text(encoding='utf-8')
-        self.lock = REPO_ROOT / 'uv.lock'
 
     def test_the_lock_file_is_committed(self):
-        self.assertTrue(self.lock.is_file(), 'uv.lock is the authoritative pin')
+        assert LOCK_PATH.is_file(), 'uv.lock is the authoritative pin'
 
     def test_the_lock_is_exported_with_hashes_and_installed_with_verification(self):
-        self.assertIn('"$UV" export', self.text)
-        self.assertIn('--format requirements-txt', self.text)
-        export_segment = self.text.split('"$UV" export', 1)[1].split('> "$REQUIREMENTS"', 1)[0]
-        self.assertNotIn('--no-hashes', export_segment)
-        self.assertIn('--frozen', export_segment)
+        assert '"$UV" export' in INSTALL_TEXT
+        assert '--format requirements-txt' in INSTALL_TEXT
+        export_segment = INSTALL_TEXT.split('"$UV" export', 1)[1].split('> "$REQUIREMENTS"', 1)[0]
+        assert '--no-hashes' not in export_segment
+        assert '--frozen' in export_segment
         # The dev group holds the architecture checks. Exporting it would install a
         # linter into the root-owned runtime venv the elevated half re-executes.
-        self.assertIn('--no-dev', export_segment,
-                      'the elevated half must not receive the dev dependencies')
-        install = self.text.index('"$UV" pip install \\\n    --python "$LIB/agent-isolation/bin/python" \\\n    --require-hashes')
-        segment = self.text[install:install + 300]
-        self.assertIn('--require-hashes', segment)
-        self.assertIn('--no-deps', segment)
-        self.assertIn('--no-build', segment)
-        self.assertIn('-r "$REQUIREMENTS"', segment)
-        self.assertIn("grep -q -- '--hash=' \"$REQUIREMENTS\"", self.text)
+        assert '--no-dev' in export_segment, 'the elevated half must not receive the dev dependencies'
+        install = INSTALL_TEXT.index('"$UV" pip install \\\n    --python "$LIB/agent-isolation/bin/python" \\\n    --require-hashes')
+        segment = INSTALL_TEXT[install:install + 300]
+        assert '--require-hashes' in segment
+        assert '--no-deps' in segment
+        assert '--no-build' in segment
+        assert '-r "$REQUIREMENTS"' in segment
+        assert "grep -q -- '--hash=' \"$REQUIREMENTS\"" in INSTALL_TEXT
 
     def test_a_missing_lock_refuses_instead_of_resolving_freely(self):
-        self.assertIn('cannot export the dependency lock', self.text)
-        self.assertIn('is uv.lock committed?', self.text)
-        self.assertIn('exported requirements contain no hashes; refusing to install without lock verification', self.text)
+        assert 'cannot export the dependency lock' in INSTALL_TEXT
+        assert 'is uv.lock committed?' in INSTALL_TEXT
+        assert ('exported requirements contain no hashes; refusing to install without lock verification' in INSTALL_TEXT)
 
     def test_the_date_cutoff_is_not_the_pin(self):
         """`--exclude-newer` limits the index window; it does NOT reproduce a lock."""
-        self.assertNotIn('--exclude-newer', self.text,
-                         'a date cutoff is not the locked resolution')
+        assert '--exclude-newer' not in INSTALL_TEXT, 'a date cutoff is not the locked resolution'
 
     def test_the_lock_carries_an_ansible_fork_per_python_version(self):
-        """No single ansible-core covers Python 3.12–3.15, and that is measured.
+        """No single ansible-core covers Python 3.12-3.15, and that is measured.
 
         2.21.x cannot run `ansible-galaxy`/`ansible-playbook` on 3.15
         (`AttributeError: module 'dataclasses' has no attribute '_is_type'`, while
@@ -412,81 +412,77 @@ class DependencyLockTest(unittest.TestCase):
         marker — otherwise `install.sh` pins one version and the other Python
         version installs a tool whose entry points are dead.
         """
-        lock = self.lock.read_text(encoding='utf-8')
+        lock = LOCK_PATH.read_text(encoding='utf-8')
         forks = [
             line for line in lock.splitlines()
             if 'name = "ansible-core"' in line and 'marker' in line
         ]
-        self.assertGreaterEqual(
-            len(forks), 2,
-            'uv.lock resolves a single ansible-core; a host on the other side of the '
-            f'3.13 divide would install an unusable one: {forks}',
+        assert len(forks) >= 2, (
+             'uv.lock resolves a single ansible-core; a host on the other side of the ' f'3.13 divide would install an unusable one: {forks}'
+
         )
         markers = ' '.join(forks)
-        self.assertIn("python_full_version < '3.13'", markers)
-        self.assertIn("python_full_version >= '3.13'", markers)
+        assert "python_full_version < '3.13'" in markers
+        assert "python_full_version >= '3.13'" in markers
 
     def test_the_installed_interpreter_version_is_checked_up_front(self):
         """`requires-python` governs resolution only; a too-new interpreter installs
         cleanly and fails inside Ansible later, which is the failure this prevents."""
-        self.assertIn('which this release does not support', self.text)
+        assert 'which this release does not support' in INSTALL_TEXT
         # The exact "major.minor" the variable holds: `3.12.*` needs a third
         # component and never matches `3.12` — that is how this guard first
         # rejected a supported interpreter, measured in the container suite.
-        self.assertIn('3.12|3.13|3.14|3.15)', self.text)
+        assert '3.12|3.13|3.14|3.15)' in INSTALL_TEXT
         # Checked BEFORE the venv is created, so a refused host is untouched.
-        check = self.text.index('which this release does not support')
-        venv = self.text.index('"$UV" venv --clear --python /usr/bin/python3')
-        self.assertLess(check, venv, 'the version is checked before anything is installed')
+        check = INSTALL_TEXT.index('which this release does not support')
+        venv = INSTALL_TEXT.index('"$UV" venv --clear --python /usr/bin/python3')
+        assert check < venv, 'the version is checked before anything is installed'
 
     def test_the_ansible_constraint_is_a_range_not_a_pin(self):
         """Reverting to `==` would make the lock single-version again."""
         pyproject = (REPO_ROOT / 'pyproject.toml').read_text(encoding='utf-8')
-        self.assertIn('"ansible-core>=2.21,<3"', pyproject)
-        self.assertNotIn('"ansible-core==', pyproject,
-                         'a pin cannot cover both sides of the Python 3.13 divide')
+        assert '"ansible-core>=2.21,<3"' in pyproject
+        assert '"ansible-core==' not in pyproject, 'a pin cannot cover both sides of the Python 3.13 divide'
 
     def test_every_runtime_dependency_is_pinned_in_the_lock(self):
         import re
 
-        text = self.lock.read_text(encoding='utf-8')
+        text = LOCK_PATH.read_text(encoding='utf-8')
         for name in ('click', 'pydantic', 'ansible-core'):
             entry = re.search(rf'name = "{re.escape(name)}"\nversion = "([^"]+)"', text)
-            self.assertIsNotNone(entry, f'{name} is pinned in uv.lock')
+            assert entry is not None, f'{name} is pinned in uv.lock'
 
 
-class UpgradeSafetyTest(unittest.TestCase):
+class TestUpgradeSafety:
     """A failed upgrade must not leave the host without a working install."""
 
-    def setUp(self):
-        self.text = INSTALL_SH.read_text(encoding='utf-8')
 
     def test_the_build_happens_before_the_installed_tree_is_touched(self):
-        build = self.text.index('build --wheel --out-dir "$WORK"')
-        install = self.text.index('INSTALL_STARTED=yes')
-        self.assertLess(build, install, 'a build failure leaves the old install alone')
+        build = INSTALL_TEXT.index('build --wheel --out-dir "$WORK"')
+        install = INSTALL_TEXT.index('INSTALL_STARTED=yes')
+        assert build < install, 'a build failure leaves the old install alone'
 
     def test_a_failed_build_aborts_before_any_install(self):
-        refusal = self.text.index('refusing to build as root')
-        next_install = self.text.index('INSTALL_STARTED=yes')
-        self.assertLess(refusal, next_install)
+        refusal = INSTALL_TEXT.index('refusing to build as root')
+        next_install = INSTALL_TEXT.index('INSTALL_STARTED=yes')
+        assert refusal < next_install
 
     def test_uninstall_removes_both_paths(self):
-        self.assertIn('rm -f "$BIN"', self.text)
-        self.assertIn('rm -rf "$LIB"', self.text)
+        assert 'rm -f "$BIN"' in INSTALL_TEXT
+        assert 'rm -rf "$LIB"' in INSTALL_TEXT
 
     def test_install_refuses_lib_symlink(self):
-        self.assertIn('[ -L "$LIB" ]', self.text)
-        self.assertIn('refusing to replace it', self.text)
+        assert '[ -L "$LIB" ]' in INSTALL_TEXT
+        assert 'refusing to replace it' in INSTALL_TEXT
 
     def test_uninstall_refuses_a_foreign_installed_tree(self):
         """Uninstall is root too: it must not remove a tree somebody else owns."""
-        uninstall = self.text.index('if [ "$UNINSTALL" = yes ]')
-        segment = self.text[uninstall:uninstall + 200]
-        self.assertIn('assert_trusted "$LIB" "$BIN"', segment)
+        uninstall = INSTALL_TEXT.index('if [ "$UNINSTALL" = yes ]')
+        segment = INSTALL_TEXT[uninstall:uninstall + 200]
+        assert 'assert_trusted "$LIB" "$BIN"' in segment
 
 
-class TrustedPathTest(unittest.TestCase):
+class TestTrustedPath:
     """A trust check whose OWN tools come from the caller's PATH is not a check.
 
     Measured: `sudo env PATH=/tmp/hijack:$PATH ./install.sh` executed a hostile
@@ -494,11 +490,9 @@ class TrustedPathTest(unittest.TestCase):
     `readlink` and `dirname`.
     """
 
-    def setUp(self):
-        self.text = INSTALL_SH.read_text(encoding='utf-8')
 
     def test_the_path_is_reset_before_anything_else_runs(self):
-        text = self.text
+        text = INSTALL_TEXT
         reset = text.index('PATH=/usr/sbin:/usr/bin:/sbin:/bin')
         # Nothing that could resolve a binary appears before it.
         first_use = min(
@@ -506,13 +500,10 @@ class TrustedPathTest(unittest.TestCase):
             (text.find('$(command'), text.find('assert_trusted "'))
             if position != -1
         )
-        self.assertLess(reset, first_use, 'the safe PATH is established first')
+        assert reset < first_use, 'the safe PATH is established first'
 
     def test_uv_is_resolved_after_the_reset(self):
-        self.assertLess(
-            self.text.index('PATH=/usr/sbin:/usr/bin:/sbin:/bin'),
-            self.text.index('UV=$(command -v uv'),
-        )
+        assert INSTALL_TEXT.index('PATH=/usr/sbin:/usr/bin:/sbin:/bin') < INSTALL_TEXT.index('UV=$(command -v uv')
 
 
 def _extract_tmp_root_functions() -> str:
@@ -543,7 +534,19 @@ def _shipped_tmp_wiring() -> str:
     return f'SECURE_TMPROOT=""\n{once}\nprintf "ROOT=%s\\n" "$SECURE_TMPROOT"\n{work}\nprintf "WORK=%s\\n" "$WORK"\n'
 
 
-class SecureTmpRootTest(unittest.TestCase):
+@pytest.fixture
+def fake_root(tmp_path):
+    """The parent the staging root is created under."""
+    path = tmp_path / 'fakeroot'
+    path.mkdir()
+    return path
+
+
+#: The shipped staging helpers, verbatim.
+TMP_ROOT_FN = _extract_tmp_root_functions()
+
+
+class TestSecureTmpRoot:
     """Privileged staging must not live in a directory the caller can substitute.
 
     An inherited `TMPDIR` is caller-controlled. The attack is not "read the staging
@@ -558,17 +561,11 @@ class SecureTmpRootTest(unittest.TestCase):
     the true mode of anything it was not told about, so the ancestor walk is real.
     """
 
-    def setUp(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='aa-tmproot-'))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.fn = _extract_tmp_root_functions()
-        self.fake_root = self.tmp / 'fakeroot'
-        self.fake_root.mkdir()
 
-    def _run(self, *, inherited_tmpdir: pathlib.Path, parent: pathlib.Path,
+    def _run(self, tmp_path, *, inherited_tmpdir: pathlib.Path, parent: pathlib.Path,
              hostile: pathlib.Path | None = None, hostile_mode: str | None = None,
              hostile_uid: str = '0') -> subprocess.CompletedProcess:
-        shim = self.tmp / 'shim'
+        shim = tmp_path / 'shim'
         shim.mkdir(exist_ok=True)
         (shim / 'stat').write_text(
             textwrap.dedent("""\
@@ -597,14 +594,14 @@ class SecureTmpRootTest(unittest.TestCase):
             env['HOSTILE'] = str(hostile or parent)
             env['HOSTILE_UID'] = hostile_uid
             env['HOSTILE_MODE'] = hostile_mode
-        script = 'set -eu\n' + self.fn + '\n' + _shipped_tmp_wiring()
+        script = 'set -eu\n' + TMP_ROOT_FN + '\n' + _shipped_tmp_wiring()
         # Real root semantics without root: `install -d -o root -g root` and the
         # `set -eu` abort on a failed `$(secure_tmp_root)` are both part of what is
         # under test, so the script runs where uid 0 can create root-owned paths.
         probe = subprocess.run(['unshare', '--user', '--map-root-user', 'sh', '-c', 'exit 0'],
                                capture_output=True, check=False)
         if probe.returncode != 0:
-            self.skipTest('unprivileged user namespaces unavailable')
+            pytest.skip('unprivileged user namespaces unavailable')
         return subprocess.run(
             ['unshare', '--user', '--map-root-user', '--mount', '--propagation', 'private',
              'sh', '-c', script],
@@ -615,9 +612,9 @@ class SecureTmpRootTest(unittest.TestCase):
         for line in stdout.splitlines():
             if line.startswith(f'{name}='):
                 return line.split('=', 1)[1]
-        self.fail(f'{name}= missing from {stdout!r}')
+        pytest.fail(f'{name}= missing from {stdout!r}')
 
-    def test_the_staging_parent_is_traversable_by_the_builder(self):
+    def test_the_staging_parent_is_traversable_by_the_builder(self, tmp_path, fake_root):
         """The build runs as $SUDO_USER and must reach its own WORK directory.
 
         Measured on Fedora 43 by the VM suite: with the parent at 0700 the build
@@ -626,44 +623,39 @@ class SecureTmpRootTest(unittest.TestCase):
         Group and other get `x` only: reachable by name, never listable, and never
         writable, so this is not a loosening of the trust check that follows.
         """
-        parent = self.fake_root / 'secure'
-        result = self._run(inherited_tmpdir=self.tmp, parent=parent)
-        self.assertEqual(0, result.returncode, result.stderr)
+        parent = fake_root / 'secure'
+        result = self._run(tmp_path, inherited_tmpdir=tmp_path, parent=parent)
+        assert result.returncode == 0, result.stderr
         mode = parent.stat().st_mode & 0o777
-        self.assertEqual(0o711, mode, f'the staging parent is {mode:#o}, the builder cannot traverse it')
-        self.assertEqual(0, parent.stat().st_mode & 0o022, 'the parent must not be writable')
+        assert mode == 0o711, f'the staging parent is {mode:#o}, the builder cannot traverse it'
+        assert parent.stat().st_mode & 0o022 == 0, 'the parent must not be writable'
         # `assert_trusted` still accepts it: 0711 has no group/world write bit.
-        self.assertNotIn('group- or world-writable', result.stderr)
+        assert 'group- or world-writable' not in result.stderr
 
-    def test_the_staging_root_is_not_created_in_the_inherited_tmpdir(self):
+    def test_the_staging_root_is_not_created_in_the_inherited_tmpdir(self, tmp_path, fake_root):
         """The whole point: `TMPDIR` names the ATTACKER's directory, and the
         staging tree must not appear there."""
-        hostile = self.tmp / 'hostile-tmp'
+        hostile = tmp_path / 'hostile-tmp'
         hostile.mkdir()
         hostile.chmod(0o777)
-        result = self._run(inherited_tmpdir=hostile, parent=self.fake_root / 'secure')
-        self.assertEqual(0, result.returncode, result.stderr)
+        result = self._run(tmp_path, inherited_tmpdir=hostile, parent=fake_root / 'secure')
+        assert result.returncode == 0, result.stderr
         root = pathlib.Path(self._field(result.stdout, 'ROOT'))
-        self.assertFalse(
-            str(root).startswith(str(hostile)),
-            f'the staging root was created in the inherited TMPDIR: {root}',
-        )
-        self.assertEqual([], list(hostile.iterdir()), 'nothing was created in $TMPDIR')
+        assert not (str(root).startswith(str(hostile))), f'the staging root was created in the inherited TMPDIR: {root}'
+        assert list(hostile.iterdir()) == [], 'nothing was created in $TMPDIR'
 
-    def test_the_staging_root_is_0700_root_owned(self):
-        parent = self.fake_root / 'secure'
-        result = self._run(inherited_tmpdir=self.tmp, parent=parent)
-        self.assertEqual(0, result.returncode, result.stderr)
+    def test_the_staging_root_is_0700_root_owned(self, tmp_path, fake_root):
+        parent = fake_root / 'secure'
+        result = self._run(tmp_path, inherited_tmpdir=tmp_path, parent=parent)
+        assert result.returncode == 0, result.stderr
         root = pathlib.Path(self._field(result.stdout, 'ROOT'))
-        self.assertTrue(root.is_dir())
-        self.assertEqual(0o711, root.stat().st_mode & 0o777,
-                         '0711 is traverse-only: the builder reaches WORK by name, never lists the root')
+        assert root.is_dir()
+        assert root.stat().st_mode & 0o777 == 0o711, '0711 is traverse-only: the builder reaches WORK by name, never lists the root'
         # 0711 has no group/world WRITE bit; the execute bit is the deliberate
         # traverse the builder needs, and is asserted above.
-        self.assertEqual(0, root.stat().st_mode & 0o022,
-                         'group/world write on the staging root would let the caller substitute it')
+        assert root.stat().st_mode & 0o022 == 0, 'group/world write on the staging root would let the caller substitute it'
 
-    def test_a_group_or_world_writable_ancestor_is_refused(self):
+    def test_a_group_or_world_writable_ancestor_is_refused(self, tmp_path, fake_root):
         """The substitution is an ANCESTOR, not the directory itself.
 
         `install -d -m 0700` repairs the leaf it creates, so a writable leaf is not
@@ -671,62 +663,58 @@ class SecureTmpRootTest(unittest.TestCase):
         validated subtree away after the check and put their own in its place, so
         the walk has to refuse it — which is what `assert_trusted` exists for.
         """
-        ancestor = self.fake_root / 'evil'
+        ancestor = fake_root / 'evil'
         ancestor.mkdir()
         parent = ancestor / 'secure'
         for mode in ('777', '775'):
-            result = self._run(inherited_tmpdir=self.tmp, parent=parent,
+            result = self._run(tmp_path, inherited_tmpdir=tmp_path, parent=parent,
                                hostile=ancestor, hostile_mode=mode)
-            self.assertNotEqual(0, result.returncode, f'ancestor mode {mode} was accepted')
-            self.assertIn('group- or world-writable', result.stderr)
-            self.assertFalse(parent.exists() and list(parent.iterdir()), 'nothing staged')
+            assert result.returncode != 0, f'ancestor mode {mode} was accepted'
+            assert 'group- or world-writable' in result.stderr
+            assert not (parent.exists() and list(parent.iterdir())), 'nothing staged'
             shutil.rmtree(parent, ignore_errors=True)
 
-    def test_a_foreign_owned_ancestor_is_refused(self):
+    def test_a_foreign_owned_ancestor_is_refused(self, tmp_path, fake_root):
         """Ownership of the ancestor, not just its mode: root installing under a tree
         somebody else owns is the same substitution without the write bits."""
-        ancestor = self.fake_root / 'foreign'
+        ancestor = fake_root / 'foreign'
         ancestor.mkdir()
-        result = self._run(inherited_tmpdir=self.tmp, parent=ancestor / 'secure',
+        result = self._run(tmp_path, inherited_tmpdir=tmp_path, parent=ancestor / 'secure',
                            hostile=ancestor, hostile_mode='755', hostile_uid='12345')
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn('not root', result.stderr)
+        assert result.returncode != 0
+        assert 'not root' in result.stderr
 
-    def test_the_staging_root_is_traversable_and_not_writable(self):
-        parent = self.fake_root / 'secure'
-        result = self._run(inherited_tmpdir=self.tmp, parent=parent)
-        self.assertEqual(0, result.returncode, result.stderr)
+    def test_the_staging_root_is_traversable_and_not_writable(self, tmp_path, fake_root):
+        parent = fake_root / 'secure'
+        result = self._run(tmp_path, inherited_tmpdir=tmp_path, parent=parent)
+        assert result.returncode == 0, result.stderr
         root = pathlib.Path(self._field(result.stdout, 'ROOT'))
         work = pathlib.Path(self._field(result.stdout, 'WORK'))
-        self.assertEqual(root, work.parent, 'WORK lives inside the staging root')
+        assert root == work.parent, 'WORK lives inside the staging root'
         # 0711: the builder must traverse into its own WORK, and the measured
         # failure at 0700 was "the collections failed" with the cause hidden.
-        self.assertEqual(0o711, work.stat().st_mode & 0o777,
-                         'the staging dir must be traversable by the builder')
-        self.assertEqual(0, work.stat().st_mode & 0o022,
-                         'the staging dir must not be group/world writable')
+        assert work.stat().st_mode & 0o777 == 0o711, 'the staging dir must be traversable by the builder'
+        assert work.stat().st_mode & 0o022 == 0, 'the staging dir must not be group/world writable'
 
-    def test_both_directories_share_one_staging_root(self):
+    def test_both_directories_share_one_staging_root(self, tmp_path, fake_root):
         """Measured bug: `SECURE_TMPROOT` was assigned inside `$(...)`, so the
         assignment never reached the caller. Every `secure_mktemp_dir` call then
         created its OWN `install-tmp.*` root, and `cleanup`'s `rmdir` (an empty
         variable at top level) removed nothing — two empty roots were left behind
         after a successful install."""
-        parent = self.fake_root / 'secure'
-        result = self._run(inherited_tmpdir=self.tmp, parent=parent)
-        self.assertEqual(0, result.returncode, result.stderr)
+        parent = fake_root / 'secure'
+        result = self._run(tmp_path, inherited_tmpdir=tmp_path, parent=parent)
+        assert result.returncode == 0, result.stderr
         root = pathlib.Path(self._field(result.stdout, 'ROOT'))
         work = pathlib.Path(self._field(result.stdout, 'WORK'))
-        self.assertEqual(root, work.parent)
-        self.assertEqual(1, len(list(parent.iterdir())), 'one staging root, not one per call')
+        assert root == work.parent
+        assert len(list(parent.iterdir())) == 1, 'one staging root, not one per call'
 
-    def test_cleanup_removes_the_staging_root_it_created(self):
+    def test_cleanup_removes_the_staging_root_it_created(self, tmp_path, fake_root):
         """The variable has to be set at TOP level for `cleanup` to `rmdir` it."""
         text = INSTALL_SH.read_text(encoding='utf-8')
-        self.assertIn('SECURE_TMPROOT=$(secure_tmp_root)', text,
-                      'the staging root is created once, at top level')
-        self.assertNotIn('$(secure_mktemp_dir work)', text[:text.index('SECURE_TMPROOT=$(secure_tmp_root)')],
-                         'WORK must not be created before SECURE_TMPROOT is set')
+        assert 'SECURE_TMPROOT=$(secure_tmp_root)' in text, 'the staging root is created once, at top level'
+        assert '$(secure_mktemp_dir work)' not in text[:text.index('SECURE_TMPROOT=$(secure_tmp_root)')], 'WORK must not be created before SECURE_TMPROOT is set'
 
 
 def _extract_cleanup() -> str:
@@ -738,21 +726,21 @@ def _extract_cleanup() -> str:
     return text[start:end]
 
 
-class RestoreBehaviorTest(unittest.TestCase):
+#: The shipped `cleanup` function and its traps, verbatim.
+CLEANUP_FN = _extract_cleanup()
+
+
+class TestRestoreBehavior:
     """Restore must not destroy the only recoverable backup; normal paths clean WORK."""
 
-    def setUp(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='aa-restore-'))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.fn = _extract_cleanup()
 
-    def _run(self, *, fail_mv: bool = False, backup_exists: bool = False,
+    def _run(self, tmp_path, *, fail_mv: bool = False, backup_exists: bool = False,
              committed: bool = False, install_started: bool = True,
              lib_exists: bool = True, lib_preexisting: bool | None = None,
              lib_created: bool | None = None) -> subprocess.CompletedProcess:
-        lib = self.tmp / 'lib'
-        stage = self.tmp / 'stage'
-        work = self.tmp / 'work'
+        lib = tmp_path / 'lib'
+        stage = tmp_path / 'stage'
+        work = tmp_path / 'work'
         backup = stage / 'previous'
         stage.mkdir()
         work.mkdir()
@@ -767,7 +755,7 @@ class RestoreBehaviorTest(unittest.TestCase):
             lib_preexisting = lib_exists
         if lib_created is None:
             lib_created = (not lib_preexisting) and lib_exists and (not install_started) and (not committed)
-        shim = self.tmp / 'shim'
+        shim = tmp_path / 'shim'
         shim.mkdir()
         real_rm = shutil.which('rm', path='/usr/bin:/bin') or '/bin/rm'
         os.symlink(real_rm, shim / 'rm')
@@ -788,53 +776,53 @@ class RestoreBehaviorTest(unittest.TestCase):
             CLEANUP_DONE=no
             LIB_PREEXISTING={'yes' if lib_preexisting else 'no'}
             LIB_CREATED={'yes' if lib_created else 'no'}
-            {self.fn}
+            {CLEANUP_FN}
             trap 'cleanup' EXIT
             exit 1
             """)
         return subprocess.run(['sh', '-c', script], capture_output=True, text=True,
                               check=False, env=env)
 
-    def test_failed_restore_preserves_backup_and_stage(self):
-        result = self._run(fail_mv=True, backup_exists=True)
-        self.assertNotEqual(0, result.returncode)
-        backup = self.tmp / 'stage' / 'previous'
-        self.assertTrue((backup / 'old').is_file(), 'backup was destroyed')
-        self.assertTrue((self.tmp / 'stage').is_dir(), 'stage containing backup was deleted')
-        self.assertFalse((self.tmp / 'work').exists(), 'work left behind on failed restore')
-        self.assertIn('staging directory preserved', result.stderr)
+    def test_failed_restore_preserves_backup_and_stage(self, tmp_path):
+        result = self._run(tmp_path, fail_mv=True, backup_exists=True)
+        assert result.returncode != 0
+        backup = tmp_path / 'stage' / 'previous'
+        assert (backup / 'old').is_file(), 'backup was destroyed'
+        assert (tmp_path / 'stage').is_dir(), 'stage containing backup was deleted'
+        assert not ((tmp_path / 'work').exists()), 'work left behind on failed restore'
+        assert 'staging directory preserved' in result.stderr
 
-    def test_failed_first_install_removes_partial_tree(self):
-        result = self._run(fail_mv=False, backup_exists=False)
-        self.assertNotEqual(0, result.returncode)
-        self.assertFalse((self.tmp / 'lib').exists(), 'partial install left behind')
-        self.assertFalse((self.tmp / 'stage').exists(), 'stage left behind')
-        self.assertFalse((self.tmp / 'work').exists(), 'work left behind on normal failure')
+    def test_failed_first_install_removes_partial_tree(self, tmp_path):
+        result = self._run(tmp_path, fail_mv=False, backup_exists=False)
+        assert result.returncode != 0
+        assert not ((tmp_path / 'lib').exists()), 'partial install left behind'
+        assert not ((tmp_path / 'stage').exists()), 'stage left behind'
+        assert not ((tmp_path / 'work').exists()), 'work left behind on normal failure'
 
-    def test_successful_commit_removes_work_and_stage(self):
-        result = self._run(fail_mv=False, backup_exists=True, committed=True)
-        self.assertNotEqual(0, result.returncode)
-        self.assertFalse((self.tmp / 'stage').exists(), 'stage left behind on commit')
-        self.assertFalse((self.tmp / 'work').exists(), 'work left behind on commit')
+    def test_successful_commit_removes_work_and_stage(self, tmp_path):
+        result = self._run(tmp_path, fail_mv=False, backup_exists=True, committed=True)
+        assert result.returncode != 0
+        assert not ((tmp_path / 'stage').exists()), 'stage left behind on commit'
+        assert not ((tmp_path / 'work').exists()), 'work left behind on commit'
 
-    def test_error_before_install_start_leaves_existing_install_untouched(self):
-        result = self._run(fail_mv=False, backup_exists=False, install_started=False, lib_exists=True)
-        self.assertNotEqual(0, result.returncode)
-        self.assertEqual('old', (self.tmp / 'lib' / 'installed').read_text(encoding='utf-8'))
-        self.assertFalse((self.tmp / 'stage').exists(), 'stage left behind before install start')
-        self.assertFalse((self.tmp / 'work').exists(), 'work left behind before install start')
+    def test_error_before_install_start_leaves_existing_install_untouched(self, tmp_path):
+        result = self._run(tmp_path, fail_mv=False, backup_exists=False, install_started=False, lib_exists=True)
+        assert result.returncode != 0
+        assert (tmp_path / 'lib' / 'installed').read_text(encoding='utf-8') == 'old'
+        assert not ((tmp_path / 'stage').exists()), 'stage left behind before install start'
+        assert not ((tmp_path / 'work').exists()), 'work left behind before install start'
 
-    def test_partial_backup_copy_failure_keeps_existing_install(self):
-        lib = self.tmp / 'lib2'
-        stage = self.tmp / 'stage2'
-        work = self.tmp / 'work2'
+    def test_partial_backup_copy_failure_keeps_existing_install(self, tmp_path):
+        lib = tmp_path / 'lib2'
+        stage = tmp_path / 'stage2'
+        work = tmp_path / 'work2'
         backup = stage / 'previous'
         stage.mkdir()
         work.mkdir()
         lib.mkdir()
         (lib / 'installed').write_text('old', encoding='utf-8')
         backup.mkdir()  # partial/incomplete backup directory
-        shim = self.tmp / 'shim2'
+        shim = tmp_path / 'shim2'
         shim.mkdir()
         real_rm = shutil.which('rm', path='/usr/bin:/bin') or '/bin/rm'
         os.symlink(real_rm, shim / 'rm')
@@ -852,53 +840,51 @@ class RestoreBehaviorTest(unittest.TestCase):
             CLEANUP_DONE=no
             LIB_PREEXISTING=yes
             LIB_CREATED=no
-            {self.fn}
+            {CLEANUP_FN}
             trap 'cleanup' EXIT
             exit 1
             """)
         result = subprocess.run(['sh', '-c', script], capture_output=True, text=True,
                                 check=False, env=env)
-        self.assertNotEqual(0, result.returncode)
-        self.assertEqual('old', (lib / 'installed').read_text(encoding='utf-8'))
-        self.assertFalse(stage.exists())
-        self.assertFalse(work.exists())
+        assert result.returncode != 0
+        assert (lib / 'installed').read_text(encoding='utf-8') == 'old'
+        assert not (stage.exists())
+        assert not (work.exists())
 
-    def test_signal_handlers_return_expected_codes(self):
-        for sig, code in (('INT', 130), ('TERM', 143)):
-            with self.subTest(sig=sig):
-                script = (
-                    f"set -eu\nLIB=/tmp/none\nSTAGE=''\nWORK=''\nBACKUP=''\n"
-                    f"BACKUP_READY=no\nINSTALL_STARTED=no\nCOMMITTED=yes\n"
-                    f"CLEANUP_STATUS=0\nCLEANUP_DONE=no\n{self.fn}\n"
-                    f"trap 'cleanup' EXIT\n"
-                    f"trap 'CLEANUP_STATUS=130; exit 130' INT\n"
-                    f"trap 'CLEANUP_STATUS=143; exit 143' TERM\n"
-                    f"kill -s {sig} $$\nsleep 1"
-                )
-                proc = subprocess.run(['sh', '-c', script], capture_output=True, text=True, check=False)
-                self.assertEqual(code, proc.returncode)
+    @pytest.mark.parametrize(('sig', 'code'), (('INT', 130), ('TERM', 143)))
+    def test_signal_handlers_return_expected_codes(self, tmp_path, sig, code):
+        script = (
+            f"set -eu\nLIB=/tmp/none\nSTAGE=''\nWORK=''\nBACKUP=''\n"
+            f"BACKUP_READY=no\nINSTALL_STARTED=no\nCOMMITTED=yes\n"
+            f"CLEANUP_STATUS=0\nCLEANUP_DONE=no\n{CLEANUP_FN}\n"
+            f"trap 'cleanup' EXIT\n"
+            f"trap 'CLEANUP_STATUS=130; exit 130' INT\n"
+            f"trap 'CLEANUP_STATUS=143; exit 143' TERM\n"
+            f"kill -s {sig} $$\nsleep 1"
+        )
+        proc = subprocess.run(['sh', '-c', script], capture_output=True, text=True, check=False,
+                              preexec_fn=_default_signal_dispositions)
+        assert code == proc.returncode
 
 
-class TransactionTest(unittest.TestCase):
+class TestTransaction:
     """A failed upgrade must leave a working install, whatever failed."""
 
-    def setUp(self):
-        self.text = INSTALL_SH.read_text(encoding='utf-8')
 
     def test_the_previous_tree_is_copied_before_installing(self):
-        backup = self.text.index('cp -a -- "$LIB" "$BACKUP"')
-        ready = self.text.index('BACKUP_READY=yes')
-        install = self.text.index('INSTALL_STARTED=yes')
-        pip_install = self.text.index('"$UV" pip install \\\n    --python "$LIB/agent-isolation/bin/python" \\\n    --require-hashes')
-        self.assertLess(backup, ready, 'backup is marked ready only after copy')
-        self.assertLess(ready, install, 'install starts only after backup is ready')
-        self.assertLess(install, pip_install, 'mutation marker comes before dependency install')
+        backup = INSTALL_TEXT.index('cp -a -- "$LIB" "$BACKUP"')
+        ready = INSTALL_TEXT.index('BACKUP_READY=yes')
+        install = INSTALL_TEXT.index('INSTALL_STARTED=yes')
+        pip_install = INSTALL_TEXT.index('"$UV" pip install \\\n    --python "$LIB/agent-isolation/bin/python" \\\n    --require-hashes')
+        assert backup < ready, 'backup is marked ready only after copy'
+        assert ready < install, 'install starts only after backup is ready'
+        assert install < pip_install, 'mutation marker comes before dependency install'
 
     def test_a_cleanup_trap_covers_every_failure_path(self):
-        self.assertIn("trap 'cleanup' EXIT", self.text)
-        self.assertIn("trap 'CLEANUP_STATUS=130; exit 130' INT", self.text)
-        self.assertIn("trap 'CLEANUP_STATUS=143; exit 143' TERM", self.text)
-        self.assertIn("trap '' INT TERM", self.text)
+        assert "trap 'cleanup' EXIT" in INSTALL_TEXT
+        assert "trap 'CLEANUP_STATUS=130; exit 130' INT" in INSTALL_TEXT
+        assert "trap 'CLEANUP_STATUS=143; exit 143' TERM" in INSTALL_TEXT
+        assert "trap '' INT TERM" in INSTALL_TEXT
 
     def test_each_install_step_fails_loudly_and_stops(self):
         for message in (
@@ -908,50 +894,50 @@ class TransactionTest(unittest.TestCase):
             'the installed playbook binary fails',
             'the installed collections are missing',
         ):
-            self.assertIn(message, self.text, message)
+            assert message in INSTALL_TEXT, message
 
     def test_a_committed_install_is_not_rolled_back(self):
         """Otherwise a successful install would delete itself on exit."""
-        self.assertIn('COMMITTED=yes', self.text)
-        self.assertIn('[ "${COMMITTED:-no}" = yes ]', self.text)
+        assert 'COMMITTED=yes' in INSTALL_TEXT
+        assert '[ "${COMMITTED:-no}" = yes ]' in INSTALL_TEXT
 
     def test_the_staging_swap_is_not_used_for_a_venv(self):
         """Measured: `mv` a venv and every console script's absolute shebang breaks.
 
         The install therefore happens at its real path, with a backup/restore.
         """
-        self.assertNotIn('mv "$NEW" "$LIB"', self.text)
+        assert 'mv "$NEW" "$LIB"' not in INSTALL_TEXT
 
     def test_failed_restore_preserves_the_only_backup(self):
         """A backup that cannot be restored must not be deleted by the trap."""
-        restore_else = self.text.index('COULD NOT ROLL BACK; the previous tree is at $BACKUP')
-        else_block = self.text[restore_else:self.text.index('elif [ "${INSTALL_STARTED:-no}" = yes ]', restore_else)]
-        self.assertNotIn('BACKUP=""', else_block)
-        self.assertIn('staging directory preserved at $STAGE', else_block)
-        self.assertNotIn('rm -rf -- "$STAGE" "$WORK"', else_block)
+        restore_else = INSTALL_TEXT.index('COULD NOT ROLL BACK; the previous tree is at $BACKUP')
+        else_block = INSTALL_TEXT[restore_else:INSTALL_TEXT.index('elif [ "${INSTALL_STARTED:-no}" = yes ]', restore_else)]
+        assert 'BACKUP=""' not in else_block
+        assert 'staging directory preserved at $STAGE' in else_block
+        assert 'rm -rf -- "$STAGE" "$WORK"' not in else_block
 
     def test_a_failed_first_install_removes_the_partial_tree(self):
         """With no backup, a failed install must not leave a partial root-owned tree."""
-        cleanup = self.text[self.text.index('cleanup() {'):self.text.index("trap 'cleanup' EXIT")]
-        self.assertIn('INSTALL_STARTED:-no}" = yes', cleanup)
-        self.assertIn('rm -rf -- "$LIB"', cleanup)
-        self.assertIn('rm -rf -- "$STAGE"', cleanup)
-        self.assertIn('rm -rf -- "$WORK"', cleanup)
+        cleanup = INSTALL_TEXT[INSTALL_TEXT.index('cleanup() {'):INSTALL_TEXT.index("trap 'cleanup' EXIT")]
+        assert 'INSTALL_STARTED:-no}" = yes' in cleanup
+        assert 'rm -rf -- "$LIB"' in cleanup
+        assert 'rm -rf -- "$STAGE"' in cleanup
+        assert 'rm -rf -- "$WORK"' in cleanup
 
     def test_work_is_cleaned_on_commit_and_normal_failure(self):
-        cleanup = self.text[self.text.index('cleanup() {'):self.text.index("trap 'cleanup' EXIT")]
-        self.assertIn('rm -rf -- "$STAGE"', cleanup)
-        self.assertIn('rm -rf -- "$WORK"', cleanup)
+        cleanup = INSTALL_TEXT[INSTALL_TEXT.index('cleanup() {'):INSTALL_TEXT.index("trap 'cleanup' EXIT")]
+        assert 'rm -rf -- "$STAGE"' in cleanup
+        assert 'rm -rf -- "$WORK"' in cleanup
 
     def test_cleanup_trap_is_installed_before_lib_creation(self):
-        trap = self.text.index("trap 'cleanup' EXIT")
-        create = self.text.index('install -d -m 0755 -o root -g root "$LIB"')
-        self.assertLess(trap, create, 'cleanup must be active before $LIB is created')
+        trap = INSTALL_TEXT.index("trap 'cleanup' EXIT")
+        create = INSTALL_TEXT.index('install -d -m 0755 -o root -g root "$LIB"')
+        assert trap < create, 'cleanup must be active before $LIB is created'
 
     def test_pre_install_failure_removes_newly_created_lib(self):
-        cleanup = self.text[self.text.index('cleanup() {'):self.text.index("trap 'cleanup' EXIT")]
-        self.assertIn('LIB_CREATED', cleanup)
-        self.assertIn('LIB_PREEXISTING', cleanup)
+        cleanup = INSTALL_TEXT[INSTALL_TEXT.index('cleanup() {'):INSTALL_TEXT.index("trap 'cleanup' EXIT")]
+        assert 'LIB_CREATED' in cleanup
+        assert 'LIB_PREEXISTING' in cleanup
 
 
 class InstallLifecycleHarness:
@@ -1177,13 +1163,15 @@ class InstallLifecycleHarness:
         return self.lib
 
 
-class InstallScriptIntegrationTest(unittest.TestCase):
+@pytest.fixture
+def harness(tmp_path):
+    """The real `install.sh`, driven in a user namespace."""
+    return InstallLifecycleHarness(tmp_path)
+
+
+class TestInstallScriptIntegration:
     """Executable integration tests for the real install.sh lifecycle."""
 
-    def setUp(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='aa-install-int-'))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.harness = InstallLifecycleHarness(self.tmp)
 
     def _skip_if_no_userns(self):
         probe = subprocess.run(
@@ -1191,49 +1179,46 @@ class InstallScriptIntegrationTest(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
         if probe.returncode != 0:
-            self.skipTest('unprivileged user namespaces unavailable')
+            pytest.skip('unprivileged user namespaces unavailable')
 
-    def test_fresh_install_creates_expected_layout(self):
+    def test_fresh_install_creates_expected_layout(self, tmp_path, harness):
         self._skip_if_no_userns()
-        result = self.harness.run_install()
-        self.assertEqual(0, result.returncode, msg=result.stdout + '\n' + result.stderr)
-        self.assertTrue(self.harness.lib.is_dir())
-        self.assertTrue((self.harness.lib / 'agent-isolation' / 'bin' / 'python').exists())
-        self.assertTrue((self.harness.lib / 'collections' / 'ansible_collections' / 'ansible' / 'posix').is_dir())
-        self.assertTrue(self.harness.bin.is_symlink())
-        self.assertEqual(
-            os.path.realpath(self.harness.bin),
-            os.path.realpath(self.harness.lib / 'agent-isolation' / 'bin' / 'agent-account'),
-        )
+        result = harness.run_install()
+        assert result.returncode == 0, result.stdout + '\n' + result.stderr
+        assert harness.lib.is_dir()
+        assert ((harness.lib / 'agent-isolation' / 'bin' / 'python').exists())
+        assert ((harness.lib / 'collections' / 'ansible_collections' / 'ansible' / 'posix').is_dir())
+        assert harness.bin.is_symlink()
+        assert (os.path.realpath(harness.bin) == os.path.realpath(harness.lib / 'agent-isolation' / 'bin' / 'agent-account'))
 
-    def test_upgrade_preserves_backup_on_failure_and_restores(self):
+    def test_upgrade_preserves_backup_on_failure_and_restores(self, tmp_path, harness):
         self._skip_if_no_userns()
-        self.harness.install_fake_existing('previous')
-        result = self.harness.run_install(fail_at='uv-pip-wheel')
-        self.assertNotEqual(0, result.returncode)
-        self.assertTrue(self.harness.lib.is_dir())
-        self.assertEqual('previous', (self.harness.lib / 'agent-isolation' / 'marker.txt').read_text(encoding='utf-8'))
+        harness.install_fake_existing('previous')
+        result = harness.run_install(fail_at='uv-pip-wheel')
+        assert result.returncode != 0
+        assert harness.lib.is_dir()
+        assert ((harness.lib / 'agent-isolation' / 'marker.txt').read_text(encoding='utf-8') == 'previous')
 
-    def test_uninstall_removes_installed_paths(self):
+    def test_uninstall_removes_installed_paths(self, tmp_path, harness):
         self._skip_if_no_userns()
-        self.harness.install_fake_existing()
-        self.harness.bin.symlink_to(self.harness.lib / 'agent-isolation' / 'bin' / 'agent-account')
-        result = self.harness.run_install('--uninstall')
-        self.assertEqual(0, result.returncode, msg=result.stdout + '\n' + result.stderr)
-        self.assertFalse(self.harness.lib.exists())
-        self.assertFalse(self.harness.bin.exists())
+        harness.install_fake_existing()
+        harness.bin.symlink_to(harness.lib / 'agent-isolation' / 'bin' / 'agent-account')
+        result = harness.run_install('--uninstall')
+        assert result.returncode == 0, result.stdout + '\n' + result.stderr
+        assert not (harness.lib.exists())
+        assert not (harness.bin.exists())
 
-    def test_failed_first_install_leaves_no_partial_lib(self):
+    def test_failed_first_install_leaves_no_partial_lib(self, tmp_path, harness):
         self._skip_if_no_userns()
-        result = self.harness.run_install(fail_at='uv-build')
-        self.assertNotEqual(0, result.returncode)
-        self.assertFalse(self.harness.lib.exists())
+        result = harness.run_install(fail_at='uv-build')
+        assert result.returncode != 0
+        assert not (harness.lib.exists())
 
-    def test_pre_install_failure_after_lib_creation_leaves_no_lib_on_first_install(self):
+    def test_pre_install_failure_after_lib_creation_leaves_no_lib_on_first_install(self, tmp_path, harness):
         self._skip_if_no_userns()
         # FAIL_AT=mktemp-work: make mktemp fail so WORK creation fails after trap+LIB creation.
-        env = self.harness.install_env()
-        shim = self.harness.shim
+        env = harness.install_env()
+        shim = harness.shim
         real_mktemp = shutil.which('mktemp', path='/usr/bin:/bin')
         (shim / 'mktemp').write_text(
             f"#!/bin/sh\nif [ \"${{FAIL_AT:-}}\" = mktemp-work ]; then echo forced >&2; exit 98; fi\nexec {real_mktemp} \"$@\"\n",
@@ -1258,14 +1243,14 @@ class InstallScriptIntegrationTest(unittest.TestCase):
         env['FAIL_AT'] = 'mktemp-work'
         result = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env,
                                 cwd=str(REPO_ROOT), timeout=120)
-        self.assertNotEqual(0, result.returncode)
-        self.assertFalse(self.harness.lib.exists(), 'fresh install left partial $LIB behind')
+        assert result.returncode != 0
+        assert not (harness.lib.exists()), 'fresh install left partial $LIB behind'
 
-    def test_existing_install_untouched_when_pre_install_step_fails(self):
+    def test_existing_install_untouched_when_pre_install_step_fails(self, tmp_path, harness):
         self._skip_if_no_userns()
-        self.harness.install_fake_existing('keep-me')
-        env = self.harness.install_env()
-        shim = self.harness.shim
+        harness.install_fake_existing('keep-me')
+        env = harness.install_env()
+        shim = harness.shim
         real_mktemp = shutil.which('mktemp', path='/usr/bin:/bin')
         (shim / 'mktemp').write_text(
             f"#!/bin/sh\nif [ \"${{FAIL_AT:-}}\" = mktemp-work ]; then echo forced >&2; exit 98; fi\nexec {real_mktemp} \"$@\"\n",
@@ -1290,26 +1275,22 @@ class InstallScriptIntegrationTest(unittest.TestCase):
         env['FAIL_AT'] = 'mktemp-work'
         result = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env,
                                 cwd=str(REPO_ROOT), timeout=120)
-        self.assertNotEqual(0, result.returncode)
-        self.assertEqual('keep-me', (self.harness.lib / 'agent-isolation' / 'marker.txt').read_text(encoding='utf-8'))
+        assert result.returncode != 0
+        assert ((harness.lib / 'agent-isolation' / 'marker.txt').read_text(encoding='utf-8') == 'keep-me')
 
-    def test_symlink_lib_is_refused(self):
+    def test_symlink_lib_is_refused(self, tmp_path, harness):
         self._skip_if_no_userns()
-        target = self.tmp / 'real-lib'
+        target = tmp_path / 'real-lib'
         target.mkdir()
-        self.harness.lib.symlink_to(target)
-        result = self.harness.run_install()
-        self.assertNotEqual(0, result.returncode)
+        harness.lib.symlink_to(target)
+        result = harness.run_install()
+        assert result.returncode != 0
         combined = result.stdout + result.stderr
-        self.assertIn('refusing to replace it', combined)
+        assert 'refusing to replace it' in combined
 
-    def test_failed_uv_export_refuses_without_mutating_existing_install(self):
+    def test_failed_uv_export_refuses_without_mutating_existing_install(self, tmp_path, harness):
         self._skip_if_no_userns()
-        self.harness.install_fake_existing('keep-me')
-        result = self.harness.run_install(fail_at='uv-export')
-        self.assertNotEqual(0, result.returncode)
-        self.assertEqual('keep-me', (self.harness.lib / 'agent-isolation' / 'marker.txt').read_text(encoding='utf-8'))
-
-
-if __name__ == '__main__':
-    unittest.main()
+        harness.install_fake_existing('keep-me')
+        result = harness.run_install(fail_at='uv-export')
+        assert result.returncode != 0
+        assert ((harness.lib / 'agent-isolation' / 'marker.txt').read_text(encoding='utf-8') == 'keep-me')
