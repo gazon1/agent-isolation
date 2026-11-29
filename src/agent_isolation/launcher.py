@@ -8,7 +8,9 @@ from pathlib import Path
 
 from .accounts import SystemAccounts, agent_home
 from .config import SUDO_COMMAND, Config, is_inside_home
-from .errors import SELF_NAME, AgentAccountError
+from .errors import SELF_NAME, AgentAccountError, eprint
+from .git import Git
+from .namespace import BWRAP, MECHANISM, namespace_argv, unauthorized_trees, unavailable_reason, writable_paths
 from .policy import ExecutionPlan
 
 
@@ -55,12 +57,69 @@ class Launcher:
         environ: Mapping[str, str],
         execvp: Callable[[str, list[str]], object] = os.execvp,
         plan: ExecutionPlan | None = None,
+        git: Git | None = None,
+        isolation: Callable[[], str] | None = None,
     ):
         self.cfg = cfg
         self.accounts = accounts
         self.environ = environ
         self.execvp = execvp
         self.plan = plan
+        self.git = git
+        #: Why the namespace cannot be built, or "" when it can. A seam, like
+        #: `execvp`: the refusal is the tool's, and a test needs a host that
+        #: has bubblewrap to exercise anything else.
+        self.isolation = isolation if isolation is not None else unavailable_reason
+
+    def _writable(self) -> list[Path]:
+        """The trees this launch may write: the plan's, or — without a plan —
+        the tree it starts in."""
+        return writable_paths(self.cfg, self.plan, self._cwd())
+
+    def _unauthorized(self) -> list[Path]:
+        """The trees this launch asked to write and the ACL layer would not let
+        the agent write.
+
+        A plan cannot bind the developer's home writable, and it cannot bind a
+        tree the ACL layer never authorized. Such a tree is simply not mounted
+        writable — and the launch says so, because a report that hid it would
+        be a report the agent cannot trust.
+        """
+        return unauthorized_trees(self.cfg, self.plan, self._cwd())
+
+    def _common_dirs(self) -> dict[Path, Path]:
+        """The Git common directory of every tree this launch may write.
+
+        Found with the SAME `Git` the ACL layer used, so the namespace and the
+        grants agree about where git writes. A tree that is not a repository
+        gets no Git mounts; a tree that IS one and cannot be resolved is a
+        refusal, because a namespace that quietly dropped the Git boundary
+        would be a boundary nobody has.
+        """
+        if not self.git:
+            return {}
+        found: dict[Path, Path] = {}
+        for root in self._writable():
+            if not (root / ".git").exists():
+                continue
+            found[root] = self.git.common_dir(root)
+        return found
+
+    def _safe_directories(self, common_dirs: Mapping[Path, Path]) -> list[str]:
+        """The paths git must be told to trust, for the AGENT's own git calls.
+
+        Git refuses a repository whose owner is somebody else ("detected
+        dubious ownership"), and inside the namespace the agent owns nothing:
+        the developer's worktree is the developer's. Measured on Fedora 44 /
+        git 2.56: git answered "detected dubious ownership" for the agent in
+        the developer's tree. This tool's own calls pass
+        `-c safe.directory=...`; the agent's calls need the same, and the
+        environment is the only place to put it.
+        """
+        directories = set()
+        directories.update(str(path) for path in self._writable())
+        directories.update(str(common) for common in common_dirs.values())
+        return sorted(directories)
 
     def _path(self) -> str:
         """The agent's PATH.
@@ -83,6 +142,7 @@ class Launcher:
             raise AgentAccountError(f"run needs a command: {SELF_NAME} run -- <cmd> [args...]")
         cfg = self.cfg
         home = agent_home(self.cfg, self.accounts)
+        common_dirs = self._common_dirs()
         # The environment is built here rather than inherited: `--preserve-env`
         # would hand the agent every token and credential path the developer's shell
         # carries, which is the opposite of what a dedicated uid is for.
@@ -138,10 +198,62 @@ class Launcher:
         # policy fixes wins over what this tool would have chosen on its own.
         if self.plan:
             env += [f"{setting.name}={setting.value}" for setting in self.plan.settings]
-        return ["sudo", "--non-interactive", f"--user={cfg.agent_user}", "--", SUDO_COMMAND, "-i", *env, *argv]
+        # Git's ownership guard, for the agent's own git calls. See
+        # `_safe_directories`.
+        safe = self._safe_directories(common_dirs)
+        if safe:
+            env.append(f"GIT_CONFIG_COUNT={len(safe)}")
+            for index, directory in enumerate(safe):
+                env.append(f"GIT_CONFIG_KEY_{index}=safe.directory")
+                env.append(f"GIT_CONFIG_VALUE_{index}={directory}")
+        # The namespace is the LAST thing between the transition and the agent:
+        # bubblewrap builds the view, and the command runs INSIDE it.
+        sandbox = namespace_argv(cfg, self.plan, home, common_dirs, self._cwd())
+        return [
+            "sudo",
+            "--non-interactive",
+            f"--user={cfg.agent_user}",
+            "--",
+            SUDO_COMMAND,
+            "-i",
+            *env,
+            BWRAP,
+            *sandbox,
+            "--",
+            *argv,
+        ]
+
+    def _cwd(self) -> Path | None:
+        """Where the developer was, when that is still knowable.
+
+        The agent starts there when it is inside an approved project tree; the
+        developer's own directory is where the work is.
+        """
+        try:
+            return Path.cwd()
+        except OSError:
+            # A deleted working directory: the project tree is the fallback.
+            return None
 
     def run(self, argv: Sequence[str]) -> None:
         command = self.command(argv)
+        # The refusal comes BEFORE the hand-over: a launch that cannot be
+        # isolated is not a launch. There is no flag that turns the isolation
+        # off, because a launch that silently skipped it would report a
+        # success it did not deliver.
+        reason = self.isolation()
+        if reason:
+            raise AgentAccountError(f"filesystem isolation is not available: {reason}")
+        eprint(
+            f"{SELF_NAME}: filesystem isolation: {MECHANISM} "
+            "(mount namespace: the developer's home is hidden, the approved trees are bound)"
+        )
+        dropped = self._unauthorized()
+        if dropped:
+            eprint(
+                f"{SELF_NAME}: not writable: {', '.join(str(path) for path in dropped)} "
+                "(the ACL layer's rules would not authorize it)"
+            )
         try:
             self.execvp(command[0], command)
         except OSError as error:

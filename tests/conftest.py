@@ -15,9 +15,16 @@ from support.builders import Tree
 
 
 @pytest.fixture
-def tree(tmp_path):
-    """The on-disk tree a test starts from. See `support.builders.Tree`."""
-    return Tree(tmp_path)
+def tree(tmp_path, monkeypatch):
+    """The on-disk tree a test starts from. See `support.builders.Tree`.
+
+    The test starts IN the worktree, because the launcher starts where the
+    developer started: `run` reads the current directory to find the tree the
+    launch may write.
+    """
+    tree = Tree(tmp_path)
+    monkeypatch.chdir(tree.wt)
+    return tree
 
 
 @pytest.fixture

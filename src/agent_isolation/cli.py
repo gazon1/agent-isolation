@@ -315,6 +315,10 @@ def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, **
 
     With `--project`, the agent's PATH and environment come from the resolved
     plan, so the manifest decides what the launched process may run.
+
+    A worktree inside the developer's home is never launched: the ACL layer
+    refuses that root, and the namespace refuses to bind it writable — the
+    launch says so. There is no opt-in: the home is closed to the agent.
     """
     plan = bootstrap.project_plan(deps, project, None)
     built = bootstrap.build_config(
@@ -326,7 +330,7 @@ def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, **
     # that acquired `docker` since `apply` ran.
     require_unprivileged_uid(cfg, deps.accounts)
     require_boundary(cfg, deps.accounts, runner)
-    bootstrap.launcher(deps, cfg, os.environ, plan).run(command)
+    bootstrap.launcher(deps, cfg, os.environ, plan, runner).run(command)
 
 
 @cli.command()
