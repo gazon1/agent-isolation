@@ -641,17 +641,20 @@ class KernelAclTest(unittest.TestCase):
         # And the shared toolchain is out of reach again: the intermediate
         # grants are gone, exactly as they were before apply.
         self.assertFalse(rollback["execute_tool"], "the toolchain is still reachable after the rollback")
-        # An ACL entry that is NOT ours keeps its effective permissions: the
-        # grants did not widen it, and the rollback did not either.
+        # An ACL entry that is NOT ours keeps its effective permissions in BOTH
+        # states: `other_applied` is the host WHILE the grants are in place,
+        # `other_after` is the host after the rollback. Comparing only the
+        # latter with the former would let a grant that widened somebody else's
+        # entry for as long as the agent worked pass this test.
+        self.assertEqual(
+            rollback["other_before"],
+            rollback["other_applied"],
+            "the grants widened an unrelated ACL entry while they were in place",
+        )
         self.assertEqual(
             rollback["other_before"],
             rollback["other_after"],
             "an unrelated ACL entry changed its effective permissions",
-        )
-        self.assertEqual(
-            rollback["other_before"],
-            rollback["other_applied"],
-            "the grants widened an unrelated ACL entry",
         )
         self.assertTrue(rollback["other_before"]["read"], "the unrelated entry should still read the toolchain")
         self.assertFalse(

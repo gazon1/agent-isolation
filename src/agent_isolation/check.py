@@ -345,10 +345,6 @@ class Checker:
         owner = self.accounts.group_by_gid(gid)
         return owner.name if owner is not None else str(gid)
 
-    def _acl_of(self, path: str) -> tuple[AclEntry, ...]:
-        """The entries of ONE path — the target of a symlink, usually."""
-        return self.acls.entries(path)
-
     def check_grant(
         self,
         target: Path,
@@ -605,7 +601,7 @@ class Checker:
         whose ACL could not be read is not a tree without writable files.
         """
         try:
-            return path_facts(target, self._group_name, self._acl_of), None
+            return path_facts(target, self._group_name, self.acls), None
         except AgentAccountError as error:
             return [], str(error)
 

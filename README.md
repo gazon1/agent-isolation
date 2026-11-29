@@ -114,6 +114,12 @@ xattr at all — its ACL is then the three entries the mode already says. `getfa
 still run for one thing only: the snapshot of the ACLs before `apply` writes, because
 that text is what `setfacl --restore` reads back at rollback.
 
+The mode, the owner and the ACL of a path are read through **one open descriptor**, so
+they cannot describe two different objects: a path replaced while the audit looks at it
+is either the object that was audited or a refusal. What the audit cannot read is not
+skipped either — a directory it may not list, or a path whose ACL it cannot read, is a
+refusal in `apply` and UNVERIFIED in `check`, never a silent pass.
+
 A shared resource may not be a directory that **contains** the developer's home.
 The grant on a toolchain is recursive, so `--toolchain /` would hand the agent `rX`
 over the whole filesystem, the home's readable dotfiles included — and the removal

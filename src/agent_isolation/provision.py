@@ -342,7 +342,7 @@ class Provisioner:
         an unreadable tree is a toolchain whose permissions were never
         examined — the same question `mask_covers_grant` refuses to guess.
         """
-        return path_facts(target, self._group_name, self._acl_of)
+        return path_facts(target, self._group_name, self.acls)
 
     def _acl_of(self, path: str) -> tuple[AclEntry, ...]:
         """The ACL entries of ONE path, read from the host.

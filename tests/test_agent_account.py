@@ -37,6 +37,7 @@ import io
 import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -375,9 +376,10 @@ class FakeAclReader:
     """The ACLs of a path, as the fake host answers them.
 
     The production reader asks the KERNEL for the ACL, in the xattr the kernel
-    keeps it in. A test cannot make the kernel hold an ACL for a fake agent, so
-    the fake asks the same `getfacl` the runner would have answered, and parses
-    the answer the way the reader parses the xattr.
+    keeps it in, and reads it through the descriptor it opened the path with.
+    A test cannot make the kernel hold an ACL for a fake agent, so the fake
+    asks the same `getfacl` the runner would have answered, and parses the
+    answer the way the reader parses the xattr.
     """
 
     def __init__(self, runner):
@@ -389,6 +391,24 @@ class FakeAclReader:
             detail = (result.err or result.out).strip() or f"exit {result.rc}"
             raise aa.AgentAccountError(f"{path}: cannot read ACLs ({detail})")
         return tuple(aa.parse_getfacl(result.out))
+
+    def object(self, dirfd, name, path):
+        """The facts of ONE entry, the way the production reader reads them.
+
+        The production reader opens the entry inside the directory the walk
+        listed and reads the ACL through that descriptor; the fake answers for
+        the path the entry stands for — and for a SYMLINK, for its TARGET, the
+        object the agent would really write through.
+        """
+        status = os.stat(path, follow_symlinks=False)
+        target = None
+        if stat.S_ISLNK(status.st_mode):
+            target = os.path.realpath(path)
+            try:
+                status = os.stat(target)
+            except OSError as error:
+                raise aa.AgentAccountError(f"{path}: cannot read ACLs ({error.strerror})") from error
+        return aa.ObjectFacts(status, self.entries(target or path), target)
 
 
 # The four workflows, built from a Host exactly as bootstrap builds them. Tests
@@ -839,6 +859,28 @@ class RefusalTest(Base):
             self.quiet(build_provisioner(ctx, store).apply)
         message = str(caught.exception)
         self.assertIn('cannot read ACLs', message)
+        self.assertEqual([], ctx.ansible.calls, 'a refused host was not provisioned')
+
+    def test_a_toolchain_with_a_directory_that_cannot_be_listed_is_refused(self):
+        """A tree the walk could not read is NOT a tree without writable files.
+
+        The mode bits do not say whether a named entry hands the agent write,
+        so a subtree the audit could not examine is an unknown subtree — and
+        an unknown subtree must not pass for a clean one. `apply` refuses
+        instead of skipping what it could not read.
+        """
+        if os.geteuid() == 0:
+            self.skipTest('root may list any directory; the refusal cannot be shown')
+        hidden = self.shared / 'mise' / 'bin' / 'hidden'
+        hidden.mkdir()
+        (hidden / 'tool').write_text('#!/bin/sh\n', encoding='utf-8')
+        self.addCleanup(hidden.chmod, 0o755)
+        hidden.chmod(0o000)
+        ctx = self.context(roots=(self.wt,))
+        store = aa.StateStore(self.tmp / 'state')
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            self.quiet(build_provisioner(ctx, store).apply)
+        self.assertIn('could not be read', str(caught.exception))
         self.assertEqual([], ctx.ansible.calls, 'a refused host was not provisioned')
 
     def test_a_symlink_in_the_toolchain_to_a_writable_target_is_refused(self):
@@ -2536,6 +2578,28 @@ class AclParsingTest(unittest.TestCase):
         defaults = [e for e in entries if e.default and e.named]
         self.assertEqual(1, len(defaults))
         self.assertEqual(('user', 'agent', 'r-x'), (defaults[0].tag, defaults[0].qualifier, defaults[0].perms))
+
+    def test_the_reader_weighs_a_symlink_by_its_target(self):
+        """The reader opens ONE descriptor and reads the mode, the owner and the
+        ACL through it, so a link can never describe its target with the LINK's
+        own facts: the link's mode (`0777`) is never the answer, and the named
+        entry that hands the agent write is the TARGET's."""
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix='aa-acl-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        target = tmp / 'target'
+        target.write_text('data\n', encoding='utf-8')
+        subprocess.run(['setfacl', '-m', 'u:2001:rwx', str(target)], check=True)
+        link = tmp / 'link'
+        link.symlink_to(target)
+        reader = aa.AclReader(user_name=lambda uid: 'agent')
+        fd = os.open(tmp, os.O_RDONLY)
+        try:
+            found = reader.object(fd, 'link', str(link))
+        finally:
+            os.close(fd)
+        self.assertEqual(os.path.realpath(target), found.target)
+        self.assertEqual(target.stat().st_ino, found.status.st_ino, 'the facts are the TARGET ones')
+        self.assertEqual(['agent'], [e.qualifier for e in found.entries if e.named])
 
     def test_an_effective_qualifier_is_read(self):
         entries = aa.parse_getfacl('group:agent-dev:rwx\t#effective:r-x\n')

@@ -116,6 +116,43 @@ def _base_entries(mode: int) -> list[AclEntry]:
     ]
 
 
+@dataclass(frozen=True)
+class ObjectFacts:
+    """What the host says about ONE object, read through ONE descriptor.
+
+    The mode, the owner and the ACL all come from the same open file, so they
+    cannot describe two different objects: a path that is replaced while the
+    audit looks at it is either the object that was audited or a REFUSAL,
+    never a mixture of two.
+
+    `target` is set when the object was reached through a SYMLINK: it names
+    what the link points at, and then the status and the entries are the
+    TARGET's — a link is written through its target, never through itself.
+    """
+
+    status: os.stat_result
+    entries: tuple[AclEntry, ...]
+    target: str | None = None
+
+
+def _open_or_refuse(name: str, flags: int, dir_fd: int | None = None, label: str | None = None) -> int:
+    """Open a path, or refuse: a path that cannot be opened is not a clean path.
+
+    `O_PATH` asks the kernel for a descriptor without touching the file's
+    contents, which is what the ACL read needs: the descriptor alone pins the
+    object, so the mode and the ACL that are read through it belong together.
+    """
+    try:
+        if dir_fd is None:
+            return os.open(name, flags)
+        return os.open(name, flags, dir_fd=dir_fd)
+    except OSError as error:
+        raise AgentAccountError(
+            f"{label or name}: cannot read ACLs ({error.strerror}); refusing to guess whether the agent "
+            "can write it"
+        ) from error
+
+
 class AclReader:
     """The ACLs of paths, read from the host.
 
@@ -149,27 +186,69 @@ class AclReader:
         mode bits do not say whether a named entry hands the agent write, and
         "not read" is not "clean".
         """
+        fd = _open_or_refuse(path, os.O_PATH)
         try:
-            status = os.stat(path)
-        except OSError as error:
-            raise AgentAccountError(
-                f"{path}: cannot read ACLs ({error.strerror}); refusing to guess whether the agent "
-                "can write it"
-            ) from error
-        access = self._xattr(path, ACL_ACCESS_XATTR)
+            return self._entries_of(fd, path)
+        finally:
+            os.close(fd)
+
+    def object(self, dirfd: int, name: str, path: str) -> ObjectFacts:
+        """The facts of ONE entry of a directory, read through ONE descriptor.
+
+        The entry is opened INSIDE the directory the walk listed, so a
+        directory swapped for another one between the listing and the
+        examination does not decide what the audit saw. The mode, the owner
+        and the ACL then come from that same descriptor: they cannot describe
+        two different objects, which a `stat` by one name and an ACL read by
+        another could.
+
+        A SYMLINK holds no ACL of its own — what the agent writes through it
+        is the TARGET's. The kernel resolves the link in the one call that
+        opens the target, so the target cannot change under the audit either;
+        and the link is checked afterwards, so a link that was changed while
+        it was audited is a REFUSAL rather than a fact about another object.
+        """
+        fd = _open_or_refuse(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=dirfd, label=path)
+        try:
+            status = os.fstat(fd)
+            target: str | None = None
+            if stat.S_ISLNK(status.st_mode):
+                target_fd = _open_or_refuse(name, os.O_PATH, dir_fd=dirfd, label=path)
+                os.close(fd)
+                fd = target_fd
+                status = os.fstat(fd)
+                current = os.stat(name, dir_fd=dirfd)
+                if (current.st_dev, current.st_ino) != (status.st_dev, status.st_ino):
+                    raise AgentAccountError(
+                        f"{path}: the link changed while it was audited; refusing to guess what it points at"
+                    )
+                target = os.path.realpath(path)
+            return ObjectFacts(status, self._entries_of(fd, path), target)
+        finally:
+            os.close(fd)
+
+    def _entries_of(self, fd: int, path: str) -> tuple[AclEntry, ...]:
+        """The entries of an OPEN file: its own ACL, and the default one of a directory."""
+        status = os.fstat(fd)
+        access = self._xattr(fd, ACL_ACCESS_XATTR, path)
         entries = list(_base_entries(status.st_mode)) if access is None else self._entries(access, False)
         if stat.S_ISDIR(status.st_mode):
-            default = self._xattr(path, ACL_DEFAULT_XATTR)
+            default = self._xattr(fd, ACL_DEFAULT_XATTR, path)
             if default is not None:
                 entries.extend(self._entries(default, True))
         return tuple(entries)
 
-    def _xattr(self, path: str, name: str) -> bytes | None:
-        """The raw xattr, or None when the path simply has no extended ACL."""
+    def _xattr(self, fd: int, name: str, path: str) -> bytes | None:
+        """The raw xattr of an OPEN file, or None when it has no extended ACL.
+
+        The xattr is read THROUGH the descriptor, not through the path: the
+        descriptor names the object that was audited, and a path may name
+        another one by the time it is read.
+        """
         try:
-            return os.getxattr(path, name)
+            return os.getxattr(f"/proc/self/fd/{fd}", name)
         except OSError as error:
-            if error.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+            if error.errno in (errno.ENODATA, errno.EOPNOTSUPP):
                 return None
             raise AgentAccountError(
                 f"{path}: cannot read ACLs ({error.strerror}); refusing to guess whether the agent "
@@ -518,23 +597,24 @@ def write_reason(
 def path_facts(
     root: Path,
     group_name: Callable[[int], str],
-    acl_of: Callable[[str], Sequence[AclEntry]],
+    reader: AclReader,
 ) -> list[PathFacts]:
     """Every path UNDER `root`, with the facts the write question needs.
 
-    The mode and the ownership come from `stat` — one call per path, no
-    process. The named ACL entries come from the same xattr read, one syscall
-    per path: a subprocess per file would take minutes on a real toolchain
-    tree, and a `getfacl --recursive` dump would have to be parsed to say the
-    same thing.
+    The mode, the ownership and the named ACL entries come from ONE open
+    descriptor per path: a subprocess per file would take minutes on a real
+    toolchain tree, and a `getfacl --recursive` dump would have to be parsed to
+    say the same thing. The descriptor is also what keeps the answer honest —
+    a `stat` by one name and an ACL read by another could describe two
+    different objects, and a path replaced under the audit would then be
+    weighed with somebody else's ACL.
 
-    A SYMLINK is weighed by its TARGET, and the two sources have to agree on
-    that or the answer is a mixture of two different paths. The mode follows
-    the link (`stat` follows one), so the entries have to follow it too: the
-    link's own mode (`0777`) is never used — on Linux a link is written
-    THROUGH its target — and neither are the link's own entries. The target's
-    mode, owner and entries are the facts, and the target is named in
-    `PathFacts.target`.
+    A SYMLINK is weighed by its TARGET, and the two have to agree on that or
+    the answer is a mixture of two different paths. The mode follows the link
+    (`stat` follows one), so the entries have to follow it too: the link's own
+    mode (`0777`) is never used — on Linux a link is written THROUGH its
+    target — and neither are the link's own entries. The target's mode, owner
+    and entries are the facts, and the target is named in `PathFacts.target`.
 
     A link to a DIRECTORY reaches everything under that directory, so the tree
     under it is audited too: the walk does not descend into a link, and a
@@ -544,38 +624,31 @@ def path_facts(
     walked on its own, within a budget: a link to `/` would otherwise turn
     `apply` into a scan of the whole filesystem, and past the budget the
     answer is a REFUSAL, not a guess.
+
+    What cannot be read is NOT skipped: a path that is gone is gone, but a
+    path that is there and unreadable — or a directory the walk could not
+    list — means the tree was NOT examined, and "not examined" is not "clean".
     """
     root_real = os.path.realpath(root)
     facts: list[PathFacts] = []
     scanned: set[str] = {root_real}
 
     def scan(directory: str) -> None:
-        for path, dirfd, name in walk_below(directory):
+        for path, dirfd, name in walk_below(directory, onerror=_refuse_unreadable):
             try:
-                # Through the descriptor of the directory the walk listed, not
-                # through its path: a directory swapped for another one between
-                # the listing and the examination then no longer decides what
-                # the audit saw.
-                status = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
-            except OSError:
-                continue
-            target: str | None = None
-            if stat.S_ISLNK(status.st_mode):
-                target = os.path.realpath(path)
-                try:
-                    status = os.stat(target)
-                except OSError:
-                    # A DANGLING link: there is nothing to write through.
-                    continue
-            try:
-                entries = tuple(acl_of(target if target is not None else str(path)))
+                found = reader.object(dirfd, name, str(path))
             except AgentAccountError:
                 # A path that is GONE is not a path the agent can write: there is
-                # nothing left to weigh. A path that is still there and cannot
+                # nothing left to weigh. A link that points at nothing cannot be
+                # written through either. A path that is still there and cannot
                 # be read is a REFUSAL — the reader decides that, not this loop.
-                if not os.path.lexists(target if target is not None else str(path)):
+                if not os.path.lexists(str(path)) or (
+                    os.path.islink(str(path)) and not os.path.exists(str(path))
+                ):
                     continue
                 raise
+            status = found.status
+            target = found.target
             facts.append(
                 PathFacts(
                     path=str(path),
@@ -583,11 +656,11 @@ def path_facts(
                     gid=status.st_gid,
                     mode=status.st_mode,
                     group_name=group_name(status.st_gid),
-                    entries=entries,
+                    entries=found.entries,
                     target=target,
                 )
             )
-            if target is None or not os.path.isdir(target):
+            if target is None or not stat.S_ISDIR(status.st_mode):
                 continue
             if _inside(target, root_real) or target in scanned:
                 # Inside the tree the walk has already been there; a target
@@ -603,6 +676,21 @@ def path_facts(
 
     scan(str(root))
     return facts
+
+
+def _refuse_unreadable(error: OSError) -> None:
+    """The walk could not list a directory: the tree was NOT examined.
+
+    A directory that is GONE is not a problem — there is nothing under it to
+    audit. Anything else (a directory the walk may not read) means the audit
+    is incomplete, and an incomplete audit must not pass for a clean one.
+    """
+    if error.errno == errno.ENOENT:
+        return
+    raise AgentAccountError(
+        f"cannot list a directory of the tree ({error.strerror}); refusing to audit a tree that "
+        "could not be read"
+    ) from error
 
 
 def _inside(path: str, base: str) -> bool:
@@ -635,8 +723,15 @@ def tree_size(root: str) -> int:
                         return count
                     if entry.is_dir(follow_symlinks=False):
                         pending.append(entry.path)
-        except OSError:
-            continue
+        except OSError as error:
+            # A tree that cannot be COUNTED is not a tree within the budget:
+            # the budget bounds the audit, and an uncountable tree has an
+            # unknown size. Counting it as small would let the audit read
+            # paths it never saw.
+            raise AgentAccountError(
+                f"{root}: cannot count the paths of this directory ({error.strerror}); refusing to "
+                "audit a tree of unknown size"
+            ) from error
     return count
 
 
@@ -721,7 +816,7 @@ def dump_paths(dump: str) -> set[str]:
     return {getfacl_unescape(line[len("# file: ") :]) for line in dump.split("\n") if line.startswith("# file: ")}
 
 
-def walk_below(root: str) -> Iterator[tuple[str, int, str]]:
+def walk_below(root: str, onerror: Callable[[OSError], None] | None = None) -> Iterator[tuple[str, int, str]]:
     """Every path under `root`, with the descriptor of the directory it was found in.
 
     `os.fwalk` rather than `os.walk`: it hands out the descriptor of the
@@ -732,8 +827,12 @@ def walk_below(root: str) -> Iterator[tuple[str, int, str]]:
 
     The descriptor is only open while the walk is in that directory, so the
     consumer has to use it before asking for the next entry.
+
+    `onerror` decides what a directory that cannot be listed means. Without one
+    the error is ignored, and a tree that was not examined looks like a tree
+    that was; the audit passes one that refuses.
     """
-    for dirpath, dirnames, filenames, dirfd in os.fwalk(root, follow_symlinks=False):
+    for dirpath, dirnames, filenames, dirfd in os.fwalk(root, follow_symlinks=False, onerror=onerror):
         for name in dirnames + filenames:
             yield os.path.join(dirpath, name), dirfd, name
 
