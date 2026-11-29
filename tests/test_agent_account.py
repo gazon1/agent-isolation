@@ -2640,7 +2640,7 @@ class CheckTest(Base):
         one that answered "no" to everything would certify a toolchain the agent
         cannot use.
         """
-        def as_agent(*argv):
+        def as_agent(*argv, **kwargs):
             if tuple(argv) == ('id', '-u'):
                 return aa.Result(0, f'{aa.agent_uid(checker.cfg, checker.accounts)}\n', '')
             return aa.Result(1, '', '')
@@ -3733,7 +3733,7 @@ class ClosedHomeTest(Base):
         checker.transition_ok = True
         checker.sudo_rules_verified = True
         checker.agent_can = can or self._policy_can
-        checker._as_agent = lambda *argv: aa.Result(1, '', '')
+        checker._as_agent = lambda *argv, **kwargs: aa.Result(1, '', '')
         return checker
 
     def test_a_known_home_file_the_agent_cannot_open_passes(self):
@@ -3801,6 +3801,79 @@ class ClosedHomeTest(Base):
         _, out, _ = self.quiet(checker._behaviour_probes)
         self.assertIn(f'cannot execute {binary}', out)
         self.assertIn('granted but not usable', out)
+
+    def _execute_checker(self, ctx, result):
+        """A checker whose kernel half answers `result` to every command."""
+        checker = self._checker(ctx)
+        checker._as_agent = lambda *argv, **kwargs: result
+        return checker
+
+    def test_a_toolchain_the_kernel_refuses_to_start_is_a_failure(self):
+        """`test -x` answers about the PERMISSION BITS; a file can carry them and
+        still be unstartable — a script whose interpreter is gone, a binary whose
+        loader is gone. Only starting it answers the question."""
+        ctx = self.context()
+        checker = self._execute_checker(
+            ctx,
+            aa.Result(127, '', 'sh: 1: cannot execute tool: No such file or directory'),
+        )
+        _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn('cannot START', out)
+        self.assertIn('the kernel refused to execute it', out)
+
+    def test_a_toolchain_that_starts_but_does_not_finish_is_unverified(self):
+        """It was started, so the kernel accepted it — but what it does is still
+        unknown. UNVERIFIED is the honest answer, not a pass and not a failure."""
+        ctx = self.context()
+        checker = self._execute_checker(ctx, aa.Result(124, '', ''))
+        _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn('started as', out)
+        self.assertIn('did not finish', out)
+
+    def test_a_toolchain_the_kernel_starts_is_reported_as_run(self):
+        ctx = self.context()
+        checker = self._execute_checker(ctx, aa.Result(0, '', ''))
+        _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn('the kernel started it, not just the ACL text', out)
+
+    def test_an_exit_code_alone_does_not_mean_the_kernel_refused(self):
+        """A program that ran and exited with 127 is not a refused exec — the
+        wording is what tells the two apart."""
+        ctx = self.context()
+        checker = self._execute_checker(ctx, aa.Result(127, 'out', ''))
+        _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertNotIn('cannot START', out)
+        self.assertIn('the kernel started it, not just the ACL text', out)
+
+    def test_without_a_deadline_the_execute_probe_cannot_claim_anything(self):
+        """No `timeout` means no safe way to start a program: the verdict is
+        UNVERIFIED, never a pass."""
+        import importlib
+
+        check_module = importlib.import_module('agent_isolation.check')
+        ctx = self.context()
+        checker = self._checker(ctx)
+        with mock.patch.object(check_module.shutil, 'which', return_value=None):
+            _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn('started as', out)
+        self.assertNotIn('the kernel started it, not just the ACL text', out)
+
+    def test_the_execute_probe_gives_the_binary_an_empty_stdin(self):
+        """The binary belongs to the agent, not to the developer's session: it
+        must not eat what the developer is typing."""
+        ctx = self.context()
+        checker = self._checker(ctx)
+        seen = []
+
+        def as_agent(*argv, **kwargs):
+            seen.append((argv, kwargs))
+            return aa.Result(0, '', '')
+        checker._as_agent = as_agent
+        self.quiet(checker._behaviour_probes)
+        probes = [kwargs for argv, kwargs in seen if 'timeout' in argv[0]]
+        self.assertTrue(probes, 'the execute probe did not run')
+        for kwargs in probes:
+            self.assertEqual('', kwargs.get('stdin_text'))
 
     def test_a_required_toolchain_with_nothing_to_run_is_a_failure(self):
         """A shared directory with no executable in it is not a usable toolchain.

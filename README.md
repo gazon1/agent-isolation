@@ -77,6 +77,13 @@ A **required** toolchain that is not there is a refusal, before the first write:
 stops and names the path, and `check` fails. A toolchain declared with
 `--optional-toolchain` may be absent — its absence is reported and skipped.
 
+`check` proves the toolchain is usable, not merely granted: it asks the kernel for the
+permission bits **and starts one of the toolchain's binaries** as the agent. A file can
+carry the execute bit and still be unstartable — a script whose interpreter is gone, a
+binary whose dynamic loader is gone — so only running it answers the question. A binary
+that starts but does not finish is reported as `UNVERIFIED`: it proves the kernel accepted
+it, not what it does.
+
 A toolchain may be a **symlink** (`/opt/agent-toolchains/mise` → `/mnt/shared/mise`). A
 POSIX ACL belongs to an inode, and a symlink has none of its own to hold one, so the
 grant is written on the **real** directory and the agent reaches the toolchain through

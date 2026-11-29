@@ -47,6 +47,22 @@ HOME_PROBE_FILES = (".gitconfig", ".bashrc", ".profile", ".envrc", ".netrc")
 #: is a finding, not a skip.
 SAMPLE_LIMIT = 500
 
+#: How long the execute probe waits for a toolchain binary. The binary is
+#: started to see whether the kernel accepts it, not to get work done, so a
+#: program that waits for input must not hang `check`.
+EXECUTE_TIMEOUT = 10
+
+#: What a refused exec looks like. The exit code alone cannot tell it apart
+#: from a program that ran and exited with the same code, so the wording the
+#: shell and `env` use is read too.
+EXEC_REFUSED = (
+    "No such file or directory",
+    "cannot execute",
+    "Exec format error",
+    "Permission denied",
+    "failed to run command",
+)
+
 
 def sample_shared_files(
     directory: Path, limit: int = SAMPLE_LIMIT
@@ -515,11 +531,12 @@ class Checker:
 
     # -- behaviour ----------------------------------------------------------
 
-    def _as_agent(self, *argv: str) -> Result:
+    def _as_agent(self, *argv: str, stdin_text: str | None = None) -> Result:
         cfg = self.cfg
         return self.runner.capture(
             "sudo", "--non-interactive", f"--user={cfg.agent_user}", "--",
             SUDO_COMMAND, "-i", f"HOME={agent_home(self.cfg, self.accounts)}", "PATH=/usr/local/bin:/usr/bin:/bin", *argv,
+            input_text=stdin_text,
         )
 
     def agent_can(self, path: Path, bits: str) -> bool:
@@ -529,6 +546,42 @@ class Checker:
         all, so READ and TRAVERSE are separate questions.
         """
         return all(self._as_agent("test", f"-{bit}", str(path)).rc == 0 for bit in bits)
+
+    def _execute_as_agent(self, binary: Path) -> str:
+        """Did the kernel EXECUTE this binary as the agent? `executed`/`cannot`/`unknown`.
+
+        The binary is STARTED, not asked about: `access(2)` answers about the
+        permission bits, and a file can carry them and still be unstartable — a
+        script with no interpreter, a binary whose dynamic loader is gone, a
+        file that is not an executable at all.
+
+        It is started with no arguments and with a deadline, because the point
+        is whether the kernel accepts it, not what it does. A program that
+        waits for input must not hang `check`, so it is killed; a program that
+        was killed proves it STARTED, which is the question here, so that is
+        not a failure but an UNVERIFIED answer.
+
+        Its stdin is an EMPTY pipe, not the terminal: the binary belongs to the
+        agent, not to the developer's session, and it must not eat what the
+        developer is typing.
+
+        The verdict is read from the exit code AND the wording: a refused exec
+        is `126`/`127` with the shell's "cannot execute" wording, while a
+        program that ran and exited on its own may well use those codes too.
+        """
+        timeout = shutil.which("timeout")
+        if timeout is None:
+            # Without a deadline there is no safe way to start a program.
+            return "unknown"
+        result = self._as_agent(
+            timeout, "--kill-after=2", str(EXECUTE_TIMEOUT), str(binary), stdin_text=""
+        )
+        if result.rc in (126, 127) and any(word in result.err for word in EXEC_REFUSED):
+            return "cannot"
+        if result.rc in (124, 137):
+            # `timeout` killed it: it started, and it did not finish.
+            return "unknown"
+        return "executed"
 
     def _transition(self) -> None:
         agent = self.cfg.agent_user
@@ -593,6 +646,24 @@ class Checker:
                 )
             else:
                 report.ok(f"{agent} can execute {binary} (kernel, not ACL text)")
+                # `test -x` asks `access(2)`, which answers about the PERMISSION
+                # BITS and not about the file: a script whose interpreter is
+                # missing and a binary whose loader is gone both pass it and
+                # fail when they run. Only running it answers the question the
+                # toolchain is actually asked about.
+                verdict = self._execute_as_agent(binary)
+                if verdict == "cannot":
+                    report.fail(
+                        f"{agent} cannot START {binary} — the kernel refused to execute it "
+                        "(missing interpreter, missing loader, or not an executable file)"
+                    )
+                elif verdict == "unknown":
+                    report.unverified(
+                        f"{binary} started as {agent} but did not finish — it proves the kernel "
+                        "could start it, not what it does, so its usability is not proven either way"
+                    )
+                else:
+                    report.ok(f"{agent} ran {binary} (the kernel started it, not just the ACL text)")
             if runtime is None:
                 # The tree holds ONLY executables — there is no runtime file to
                 # read. The executable is what there is, so the read probe asks

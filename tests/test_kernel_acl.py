@@ -17,6 +17,12 @@ traverse grant on the developer's home — because otherwise "the agent cannot
 read the file" would be a fact about the file's mode and not about the grant
 this issue removes.
 
+It then ROLLS BACK: the ACLs `apply` snapshots before it writes are put back by
+the production rollback, and the kernel is asked whether the host is left as it
+was — the old grant back on the home, the toolchain out of reach again, an
+unrelated ACL entry with the same effective permissions, and nothing of the
+agent's left on a file created after the snapshot.
+
 If the host forbids user namespaces, or the subuid range is missing, the test
 SKIPS with the reason. It never pretends the boundary was verified.
 """
@@ -55,9 +61,15 @@ LINKED_RUNTIME = LINKED / "bin" / "tool2.ini"
 
 #: The uid the agent gets inside the namespace. `setfacl` names it NUMERICALLY
 #: because the namespace has no `agent` account: the name is the tool's business,
-#: the kernel only ever sees the uid.
-AGENT_UID = 1
-AGENT_GID = 1
+#: the kernel only ever sees the uid. It is NOT a low uid on purpose — the host's
+#: own passwd file has an entry for every small one, and the rollback resolves
+#: `u:agent` BY NAME, so the name has to belong to this uid alone.
+AGENT_UID = 60001
+AGENT_GID = 60001
+#: An identity that is NOT the agent and NOT this tool: it holds an ACL entry of
+#: its own on the toolchain, and that entry must survive apply and rollback with
+#: the same effective permissions.
+OTHER_UID = 60002
 
 DRIVER_FLAG = "--driver"
 
@@ -95,6 +107,14 @@ def _build_tree() -> None:
     grants that directory: if the grant landed on the link instead of on its
     target, the agent would have no access to it at all — which is exactly what
     the kernel is asked about below.
+
+    `TOOLCHAIN` also carries an ACL entry that is NOT ours: another identity may
+    READ it and not execute it. The grants this tool writes must not widen it,
+    and the rollback must put it back exactly as it was. That identity gets a
+    private `--x` on the shared root, so the kernel can answer about it at all:
+    a closed shared root is closed for everybody, and the question "did the mask
+    widen somebody else's entry" has to be answered by the kernel, not by reading
+    the ACL text.
     """
     for directory, mode in (
         (TREE, 0o755),
@@ -129,13 +149,50 @@ def _build_tree() -> None:
     # The broad grant this issue removes: the agent could traverse the home, and
     # every world-readable file under it was then reachable.
     subprocess.run(["setfacl", "-m", f"u:{AGENT_UID}:--x", str(HOME)], check=True)
+    # Somebody else's entry, with the mask capping it. Apply must not widen it,
+    # and the rollback must give it back with the same effective permissions.
+    subprocess.run(["setfacl", "-m", f"u:{OTHER_UID}:r--", str(TOOLCHAIN)], check=True)
+    # That identity has to REACH the toolchain for the kernel to answer about it:
+    # the shared root is closed, so a private `--x` entry opens the way for this
+    # one identity alone — nobody else, and not the world, gains anything.
+    subprocess.run(["setfacl", "-m", f"u:{OTHER_UID}:--x", str(SHARED)], check=True)
 
 
-def _grants() -> list[dict[str, object]]:
-    """The grants `apply` writes, computed by the production code."""
-    from agent_isolation.acl import calculate_grants, mask_covers_grant
+def _install_accounts() -> None:
+    """Give the namespace an `agent` account and an `agent-dev` group.
+
+    The production rollback removes entries BY NAME (`setfacl -x u:agent`), and a
+    name that resolves to something else makes the whole command fail: the scrub
+    would then remove nothing and the rollback would look complete while the
+    agent's grants stayed on every file created after the snapshot.
+
+    The HOST already has an `agent` (uid 1001) and an `agent-dev` (gid 963), so
+    merely ADDING our lines would lose: the first match wins, and the first match
+    in the file is the host's. The namespace's account database therefore
+    REPLACES those two names with ours — inside the namespace `agent` has to MEAN
+    the agent, or the rollback restores and scrubs the wrong uid's grants. Every
+    other name still resolves, because the rest of the host's file is kept.
+    """
+    for target, name, ours in (
+        ("/etc/passwd", "agent", f"agent:x:{AGENT_UID}:{AGENT_GID}:{HOME / 'agent'}:/bin/sh"),
+        ("/etc/group", "agent-dev", f"agent-dev:x:{AGENT_GID}:"),
+    ):
+        source = pathlib.Path(target)
+        try:
+            content = source.read_text(encoding="utf-8")
+        except OSError as error:
+            raise Unsupported(f"{target} cannot be read: {error}") from None
+        kept = [line for line in content.splitlines() if line.split(":")[0] != name]
+        copy = TREE / source.name
+        copy.write_text("\n".join([ours, *kept]) + "\n", encoding="utf-8")
+        result = subprocess.run(["mount", "--bind", str(copy), target], capture_output=True, text=True)
+        if result.returncode != 0:
+            raise Unsupported(f"the namespace cannot provide an account: {result.stderr.strip()}")
+
+
+def _config():
+    """The configuration `apply` and `rollback` run with."""
     from agent_isolation.config import Config
-    from agent_isolation.runner import Runner
 
     # The runner keeps its privileged temporary files under a trusted 0700
     # parent. Inside the namespace the test is uid 0, so the default
@@ -143,7 +200,7 @@ def _grants() -> list[dict[str, object]]:
     scratch = TREE / "tmp"
     scratch.mkdir(mode=0o700, exist_ok=True)
     os.environ["AGENT_ISOLATION_TRUSTED_TMP"] = str(scratch)
-    cfg = Config(
+    return Config(
         dev_name="devel",
         dev_home=HOME,
         agent_user="agent",
@@ -151,6 +208,13 @@ def _grants() -> list[dict[str, object]]:
         shared_root=SHARED,
         toolchain_specs=("tc", "linked"),
     )
+
+
+def _grants(cfg) -> list[dict[str, object]]:
+    """The grants `apply` writes, computed by the production code."""
+    from agent_isolation.acl import calculate_grants, mask_covers_grant
+    from agent_isolation.runner import Runner
+
     runner = Runner()
     return calculate_grants(
         cfg,
@@ -226,9 +290,100 @@ def _as_agent(*argv: str) -> subprocess.CompletedProcess:
     )
 
 
+def _as_other(*argv: str) -> subprocess.CompletedProcess:
+    """A command run as the identity that holds an ACL entry of its own."""
+    return subprocess.run(
+        [
+            "setpriv",
+            f"--reuid={OTHER_UID}",
+            f"--regid={OTHER_UID}",
+            "--clear-groups",
+            *argv,
+        ],
+        capture_output=True,
+        text=True,
+        cwd="/",
+    )
+
+
 def _can(bit: str, path: pathlib.Path) -> bool:
     """May the agent have this bit on this path? The kernel decides."""
     return _as_agent("test", f"-{bit}", str(path)).returncode == 0
+
+
+def _other_effective() -> dict[str, bool]:
+    """The effective permissions of the unrelated entry, as the kernel gives them."""
+    return {
+        "read": _as_other("test", "-r", str(TOOLCHAIN)).returncode == 0,
+        "execute": _as_other("test", "-x", str(TOOLCHAIN)).returncode == 0,
+    }
+
+
+def _snapshot_targets(cfg) -> list[tuple[pathlib.Path, str]]:
+    """The targets `apply` snapshots — the same list production builds.
+
+    The home and the intermediate directories are snapshotted as a NODE (the
+    path alone); every shared resource is snapshotted as a TREE (the path and
+    everything under it), because that is where the recursive grant lands.
+    """
+    targets: list[tuple[pathlib.Path, str]] = [(cfg.dev_home, "node")]
+    for parent in cfg.toolchain_parents:
+        if parent.is_dir():
+            targets.append((parent, "node"))
+    for directory in cfg.shared_dirs:
+        if directory.is_dir():
+            targets.append((cfg.grant_target(directory), "tree"))
+    return targets
+
+
+def _dump(path: pathlib.Path, kind: str) -> str:
+    """`getfacl`'s own output — the snapshot `apply` takes before it writes."""
+    flags = ["--absolute-names", "--physical"] + (["--recursive"] if kind == "tree" else [])
+    result = subprocess.run(["getfacl", *flags, str(path)], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise AssertionError(f"getfacl failed on {path}: {result.stderr.strip()}")
+    return result.stdout
+
+
+def _blocks(dump: str) -> dict[str, str]:
+    """A dump as one block of text per path it names."""
+    blocks: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in dump.split("\n"):
+        if line.startswith("# file: "):
+            current = line[len("# file: ") :]
+            blocks[current] = []
+        elif current is not None:
+            blocks[current].append(line)
+    return {path: "\n".join(lines) for path, lines in blocks.items()}
+
+
+def _agent_entries(acl: str) -> list[str]:
+    """The ACL entries that belong to the agent."""
+    return [
+        line
+        for line in acl.split("\n")
+        if line.startswith(("user:agent:", "group:agent-dev:", "default:user:agent:", "default:group:agent-dev:"))
+    ]
+
+
+def _rollback(cfg, targets, dumps):
+    """The production rollback: every snapshot restored, the rest scrubbed."""
+    from agent_isolation.rollback import Rollback
+    from agent_isolation.runner import Runner
+    from agent_isolation.state import State, StateStore, TargetRecord
+
+    store = StateStore(TREE / "state")
+    state = State()
+    for path, kind in targets:
+        name = store.write_dump(str(path), dumps[path])
+        state.targets[str(path)] = TargetRecord(kind=kind, dump=name)
+    store.save(state)
+    rollback = Rollback(cfg, Runner(), None, None, store)
+    for key, record in state.targets.items():
+        rollback._restore(key, record)
+        rollback._scrub(key, record)
+    return rollback
 
 
 def _sample(directory: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
@@ -283,18 +438,43 @@ def _driver() -> int:
     try:
         _mount_tmpfs()
         _build_tree()
+        _install_accounts()
+        cfg = _config()
         binary, runtime = _sample(TOOLCHAIN)
         linked_binary, linked_runtime = _sample(LINKED)
         before = _probes(binary, runtime, linked_binary, linked_runtime)
-        applied = _apply(_grants())
+        # The snapshots `apply` takes BEFORE it writes, and the ACL state they
+        # record: this is what a rollback has to put back.
+        targets = _snapshot_targets(cfg)
+        dumps = {path: _dump(path, kind) for path, kind in targets}
+        other_before = _other_effective()
+        applied = _apply(_grants(cfg))
+        other_applied = _other_effective()
         after = _probes(binary, runtime, linked_binary, linked_runtime)
         tool_output = _run_tool(binary)
         linked_tool_output = _run_tool(linked_binary)
+        # A file created AFTER the snapshot: the default entries this tool wrote
+        # grant the agent access to it, and the rollback has to take that back —
+        # a snapshot that does not mention a path says nothing about it.
+        late = TOOLCHAIN / "bin" / "late-tool"
+        late.write_text("#!/bin/sh\necho late\n", encoding="utf-8")
+        late.chmod(0o755)
+        _rollback(cfg, targets, dumps)
+        rolled_back = {path: _dump(path, kind) for path, kind in targets}
+        other_after = _other_effective()
+        late_acl = _dump(late, "node")
     except Unsupported as reason:
         # The host cannot run the scenario at all. That is a SKIP, not a failure —
         # but it is reported, so a run cannot look like a verified boundary.
         print(json.dumps({"unsupported": str(reason)}))
         return 0
+    mismatched = []
+    for path, dump in dumps.items():
+        before_blocks = _blocks(dump)
+        after_blocks = _blocks(rolled_back[path])
+        for name, text in before_blocks.items():
+            if after_blocks.get(name) != text:
+                mismatched.append(name)
     print(
         json.dumps(
             {
@@ -306,6 +486,15 @@ def _driver() -> int:
                 "runtime": str(runtime),
                 "linked_binary": str(linked_binary),
                 "grants": applied,
+                "rollback": {
+                    "mismatched": mismatched,
+                    "other_before": other_before,
+                    "other_applied": other_applied,
+                    "other_after": other_after,
+                    "agent_entries_left_on_the_late_file": _agent_entries(late_acl),
+                    "traverse_home": _can("x", HOME),
+                    "execute_tool": _can("x", binary),
+                },
             }
         )
     )
@@ -420,6 +609,45 @@ class KernelAclTest(unittest.TestCase):
         granted = "\n".join(report["grants"])
         self.assertIn(str(LINKED_REAL), granted, "the grant should land on the target of the symlink")
         self.assertNotIn(f"--physical {LINKED}", granted, "the grant should not name the symlink itself")
+
+        # The rollback, by the kernel: every snapshot `apply` took is put back,
+        # so the host is left as it was before the grants.
+        rollback = report["rollback"]
+        self.assertEqual(
+            [], rollback["mismatched"], "the rollback did not restore the ACL state it snapshotted"
+        )
+        # The home carries its OLD grant again — the state an earlier version of
+        # this tool left behind — which is what "restores the previous ACL state"
+        # means.
+        self.assertTrue(rollback["traverse_home"], "the home's old grant was not put back")
+        # And the shared toolchain is out of reach again: the intermediate
+        # grants are gone, exactly as they were before apply.
+        self.assertFalse(rollback["execute_tool"], "the toolchain is still reachable after the rollback")
+        # An ACL entry that is NOT ours keeps its effective permissions: the
+        # grants did not widen it, and the rollback did not either.
+        self.assertEqual(
+            rollback["other_before"],
+            rollback["other_after"],
+            "an unrelated ACL entry changed its effective permissions",
+        )
+        self.assertEqual(
+            rollback["other_before"],
+            rollback["other_applied"],
+            "the grants widened an unrelated ACL entry",
+        )
+        self.assertTrue(rollback["other_before"]["read"], "the unrelated entry should still read the toolchain")
+        self.assertFalse(
+            rollback["other_before"]["execute"],
+            "the unrelated entry was not supposed to be able to execute in the toolchain",
+        )
+        # A file created AFTER the snapshot is not in it, so the restore cannot
+        # say anything about it — the scrub is what takes the agent's grants
+        # back, and it has to name the agent to do it.
+        self.assertEqual(
+            [],
+            rollback["agent_entries_left_on_the_late_file"],
+            "the rollback left the agent's grants on a file created after the snapshot",
+        )
 
 
 if __name__ == "__main__":
