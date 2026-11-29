@@ -340,6 +340,14 @@ layer's business: a read-only mount is a mount flag, not a grant, and the kernel
 write the ACLs do not cover (measured: the agent could not write in a tree the ACL layer
 never covered).
 
+The namespace does not make the agent root, so the kernel's DAC and POSIX ACLs apply inside
+it exactly as outside — the mount flags decide what is *visible*, the ACL layer still
+decides what may be *changed*. Measured: with bubblewrap 0.12 the process inside keeps its
+own uid and carries **no capabilities at all** (`CapPrm=CapEff=CapBnd=0`), so there is no
+`CAP_DAC_OVERRIDE` to bypass anything; and with bubblewrap 0.13.1 in the disposable Fedora
+45 container a write to a root-owned mode-0600 file was refused inside the namespace, the
+same answer the same file gets outside it.
+
 The mounts come from the **resolved plan** and the operator's own configuration — and, when
 there is no plan, from the tree the launch starts in. A project
 manifest cannot reach them: it may only *name* things (see `policy.py`), and the schema
