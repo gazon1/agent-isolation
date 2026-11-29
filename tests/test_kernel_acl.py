@@ -93,10 +93,10 @@ def _build_tree() -> None:
     gitconfig = HOME / ".gitconfig"
     gitconfig.write_text("[user]\n", encoding="utf-8")
     gitconfig.chmod(0o644)
-    tool = TOOLCHAIN / "bin" / "tool"
+    tool = TOOL
     tool.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
     tool.chmod(0o755)
-    runtime = TOOLCHAIN / "bin" / "tool.ini"
+    runtime = RUNTIME_FILE
     runtime.write_text("a=1\n", encoding="utf-8")
     runtime.chmod(0o644)
     # The broad grant this issue removes: the agent could traverse the home, and
@@ -202,18 +202,35 @@ def _can(bit: str, path: pathlib.Path) -> bool:
     return _as_agent("test", f"-{bit}", str(path)).returncode == 0
 
 
-def _probes() -> dict[str, bool]:
+def _sample() -> tuple[pathlib.Path, pathlib.Path]:
+    """The files `check` probes — the production sampler, not our own choice.
+
+    `check` picks one executable and one runtime file out of the shared tree and
+    asks the kernel about THEM. If the sampler picked a file the agent cannot
+    use, `check` would fail on a correctly provisioned host; if it picked a file
+    the agent CAN use but this scenario did not probe, the kernel answer here
+    would be about a different file. So the sampler decides, here too.
+    """
+    from agent_isolation.check import sample_shared_files
+
+    binary, runtime, _whole_tree = sample_shared_files(TOOLCHAIN)
+    if binary is None or runtime is None:
+        raise AssertionError(f"the production sampler found nothing to probe in {TOOLCHAIN}")
+    return binary, runtime
+
+
+def _probes(binary: pathlib.Path, runtime: pathlib.Path) -> dict[str, bool]:
     return {
         "traverse_home": _can("x", HOME),
         "read_home_file": _can("r", HOME / ".gitconfig"),
         "list_shared_root": _can("r", SHARED),
-        "execute_tool": _can("x", TOOL),
-        "read_runtime_file": _can("r", RUNTIME_FILE),
+        "execute_tool": _can("x", binary),
+        "read_runtime_file": _can("r", runtime),
     }
 
 
-def _run_tool() -> str:
-    result = _as_agent(str(TOOL))
+def _run_tool(binary: pathlib.Path) -> str:
+    result = _as_agent(str(binary))
     if result.returncode != 0:
         raise AssertionError(f"the toolchain binary did not run: {result.stderr.strip()}")
     return result.stdout.strip()
@@ -224,16 +241,28 @@ def _driver() -> int:
     try:
         _mount_tmpfs()
         _build_tree()
-        before = _probes()
+        binary, runtime = _sample()
+        before = _probes(binary, runtime)
         applied = _apply(_grants())
-        after = _probes()
-        tool_output = _run_tool()
+        after = _probes(binary, runtime)
+        tool_output = _run_tool(binary)
     except Unsupported as reason:
         # The host cannot run the scenario at all. That is a SKIP, not a failure —
         # but it is reported, so a run cannot look like a verified boundary.
         print(json.dumps({"unsupported": str(reason)}))
         return 0
-    print(json.dumps({"before": before, "after": after, "tool_output": tool_output, "grants": applied}))
+    print(
+        json.dumps(
+            {
+                "before": before,
+                "after": after,
+                "tool_output": tool_output,
+                "binary": str(binary),
+                "runtime": str(runtime),
+                "grants": applied,
+            }
+        )
+    )
     return 0
 
 
