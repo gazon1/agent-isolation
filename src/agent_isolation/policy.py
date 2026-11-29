@@ -347,7 +347,10 @@ def _resolve_path(raw: str, project_root: Path) -> Path:
     on `/etc`.
     """
     if raw.startswith("/"):
-        return Path(raw)
+        # The canonical form of an absolute path too: a symlink in the host
+        # policy would otherwise hide an overlap with an authorized root, and
+        # the ACL would follow it to a place nobody checked.
+        return Path(raw).resolve()
     resolved = (project_root / raw).resolve()
     if resolved != project_root and not resolved.is_relative_to(project_root):
         raise AgentAccountError(
@@ -475,8 +478,9 @@ def assert_trusted_host_policy(path: Path, owner_uid: int = 0) -> None:
     The policy says what a name means, so a policy that an unprivileged user can
     rewrite says whatever that user wants. The privileged half checks this
     before it writes a single grant: a policy that is a symlink, that is
-    group- or world-writable, that belongs to somebody else, or that sits in a
-    directory somebody else can write is refused instead of being obeyed.
+    group- or world-writable, that belongs to somebody else, or that sits
+    anywhere under a directory somebody else can write is refused instead of
+    being obeyed.
     """
     try:
         info = os.lstat(path)
@@ -492,19 +496,30 @@ def assert_trusted_host_policy(path: Path, owner_uid: int = 0) -> None:
         )
     if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise AgentAccountError(f"the host policy {path} is writable by group or other")
-    try:
-        directory = os.lstat(path.parent)
-    except OSError as error:
-        raise AgentAccountError(f"cannot stat the directory of the host policy {path}: {error}") from None
-    if stat.S_ISLNK(directory.st_mode):
-        raise AgentAccountError(f"the directory {path.parent} of the host policy is a symlink")
-    if directory.st_uid != owner_uid:
-        raise AgentAccountError(
-            f"the directory {path.parent} of the host policy is owned by uid {directory.st_uid}, "
-            f"not by uid {owner_uid}"
-        )
-    if directory.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        raise AgentAccountError(f"the directory {path.parent} of the host policy is writable by group or other")
+    # Every directory on the way to the trust anchor, not just the one next to
+    # it: an ancestor somebody else may write lets that somebody RENAME the
+    # directory and put another policy there. A sticky directory is the one
+    # exception — in it, only the owner of an entry may replace that entry.
+    for directory in (path.parent, *path.parent.parents):
+        try:
+            info = os.lstat(directory)
+        except OSError as error:
+            raise AgentAccountError(f"cannot stat {directory}: {error}") from None
+        if stat.S_ISLNK(info.st_mode):
+            raise AgentAccountError(f"the directory {directory} of the host policy is a symlink")
+        if info.st_uid not in (0, owner_uid):
+            raise AgentAccountError(
+                f"the directory {directory} of the host policy is owned by uid {info.st_uid}, "
+                f"not by uid 0 or uid {owner_uid}"
+            )
+        writable_by_group = info.st_mode & stat.S_IWGRP
+        writable_by_other = info.st_mode & stat.S_IWOTH
+        sticky = info.st_mode & stat.S_ISVTX
+        # A sticky directory is the one exception: there, only the owner of an
+        # entry may replace that entry, so a world-writable `/tmp` is still no
+        # way to swap somebody else's file.
+        if not sticky and (writable_by_group or writable_by_other):
+            raise AgentAccountError(f"the directory {directory} of the host policy is writable by group or other")
 
 
 def resolve_project(

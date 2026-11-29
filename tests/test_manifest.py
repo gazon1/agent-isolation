@@ -227,6 +227,17 @@ class TestTheTrustAnchor:
             assert_trusted_host_policy(policy_path, owner_uid=os.geteuid() + 1)
         assert 'not by uid' in str(caught.value), str(caught.value)
 
+    def test_an_ancestor_somebody_else_can_write_is_refused(self, tmp_path):
+        """An ancestor somebody else may write lets that somebody RENAME the
+        directory the policy sits in and put another one there."""
+        directory = tmp_path / 'nested'
+        directory.mkdir()
+        policy_path = write(directory / 'policy.yaml', POLICY)
+        directory.chmod(0o777)
+        with pytest.raises(AgentAccountError) as caught:
+            assert_trusted_host_policy(policy_path, owner_uid=os.geteuid())
+        assert 'writable by group or other' in str(caught.value), str(caught.value)
+
     def test_the_privileged_half_demands_the_trust_anchor(self, tmp_path):
         """The half that writes the grants is the half that must check the
         document they come from."""
@@ -329,6 +340,17 @@ resources:
         (root / 'vendor').mkdir()
         with pytest.raises(AgentAccountError) as caught:
             resolve_project(root, policy_path, authorized_roots=[root / 'vendor'])
+        assert 'overlaps the authorized root' in str(caught.value), str(caught.value)
+
+    def test_an_absolute_path_is_canonicalized_before_the_overlap_check(self, tmp_path):
+        """A symlink in the host policy must not hide an overlap with an
+        authorized root: the ACL would follow it to a place nobody checked."""
+        alias = tmp_path / 'alias'
+        alias.symlink_to(tmp_path)
+        policy = f'version: 1\nresources:\n  alias:\n    paths:\n      - path: {alias}\n        mode: read-only\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [alias]\n', policy=policy)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path, authorized_roots=[root])
         assert 'overlaps the authorized root' in str(caught.value), str(caught.value)
 
     def test_the_same_documents_produce_the_same_plan(self, tmp_path):

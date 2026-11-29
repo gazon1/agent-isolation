@@ -152,8 +152,8 @@ The same value twice is the same meaning, and is accepted.
 `/etc/agent-isolation/policy.yaml` is only the trust anchor while it really is root's
 own file. The privileged half — the half that writes the grants — therefore refuses a
 policy that is a symlink, that is group- or world-writable, that belongs to somebody
-else, or that sits in a directory somebody else can write. A policy that fails the
-check is refused before it is read; it is never parsed and then obeyed.
+else, or that sits anywhere under a directory somebody else can write. A policy that
+fails the check is refused before it is read; it is never parsed and then obeyed.
 
 The unprivileged half does not demand this: it grants nothing and only shapes the
 agent's own environment.
