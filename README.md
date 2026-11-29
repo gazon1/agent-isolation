@@ -97,6 +97,14 @@ a grant cannot take a write bit away, so a world-writable file below the root st
 writable and is a binary the agent can replace even when the root itself is `0755`.
 `apply` names the file, and `check` fails on it.
 
+A **symlink inside** the toolchain is weighed by its **target**: the agent writes
+through the link, so the target's mode, owner and ACL are the facts that count. A
+target outside the toolchain is read on its own, and `apply` refuses when it cannot be
+read — an unreadable target is not a clean one. A symlink that points **into the
+developer's home** is refused outright: the grant on a shared resource is recursive and
+the kernel follows the link, so the agent would reach the home's files through the
+toolchain.
+
 A shared resource may not be a directory that **contains** the developer's home.
 The grant on a toolchain is recursive, so `--toolchain /` would hand the agent `rX`
 over the whole filesystem, the home's readable dotfiles included — and the removal

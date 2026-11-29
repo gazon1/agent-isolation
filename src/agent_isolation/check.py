@@ -24,15 +24,17 @@ from .accounts import (
 from .acl import (
     AclEntry,
     AclSpec,
+    PathFacts,
     bits_cover,
     find_entry,
     home_read_grant,
     owner_group_of,
     parse_getfacl,
     path_facts,
+    symlink_targets,
     writable_paths,
 )
-from .config import Config
+from .config import Config, is_inside_home
 from .errors import SELF_NAME, AgentAccountError
 from .git import Git
 from .runner import Result, Runner
@@ -482,18 +484,35 @@ class Checker:
         for directory in cfg.shared_dirs:
             if not directory.is_dir():
                 continue
-            problems, problem = self._writable_descendants(directory)
+            facts, problem = self._shared_tree_facts(directory)
             if problem is not None:
                 report.unverified(
                     f"{directory}: the ACL of the shared toolchain could not be read ({problem}), "
                     "so whether the agent can write inside it is unverified"
                 )
                 continue
-            for path, reason in problems:
+            agent_account = self.accounts.passwd(agent)
+            agent_groups = sorted({*self.accounts.groups_of(agent), group})
+            for path, reason in writable_paths(
+                facts,
+                agent,
+                agent_account.uid if agent_account is not None else None,
+                agent_groups,
+            ):
                 report.fail(
                     f"{agent} CAN write {path} ({reason}) — it is inside the shared toolchain, and a "
                     "writable file there is a toolchain the agent can replace"
                 )
+            # A SYMLINK inside the toolchain that points at the home hands the
+            # agent the home's files THROUGH the toolchain: the kernel follows
+            # the link, and the grant on the resource is recursive.
+            for path, link in symlink_targets(facts):
+                if is_inside_home(link, cfg.dev_home):
+                    report.fail(
+                        f"{path} is a symlink to {link}, which is inside the developer's home "
+                        f"({cfg.dev_home}) — the grant on a shared resource is recursive and the kernel "
+                        f"follows the link, so {agent} would reach the home's files through the toolchain"
+                    )
 
         # A writable worktree over a read-only object store is a worktree an agent
         # cannot commit in, so the common git dir is checked too.
@@ -562,16 +581,12 @@ class Checker:
             input_text=stdin_text,
         )
 
-    def _writable_descendants(self, target: Path) -> tuple[list[tuple[str, str]], str | None]:
-        """Every path UNDER a shared resource the agent could write.
-
-        The resource itself is not in the answer: the shared paths are probed
-        by the kernel above, and one path is better named once.
+    def _shared_tree_facts(self, target: Path) -> tuple[list[PathFacts], str | None]:
+        """The facts of every path UNDER a shared resource.
 
         The second value is the reason the answer could not be given — a tree
         whose ACL could not be read is not a tree without writable files.
         """
-        cfg = self.cfg
         result = self.runner.capture(
             "getfacl", "--absolute-names", "--physical", "--recursive", str(target)
         )
@@ -582,18 +597,17 @@ class Checker:
             owner = self.accounts.group_by_gid(gid)
             return owner.name if owner is not None else str(gid)
 
-        facts = path_facts(target, result.out, group_name)
-        agent = self.accounts.passwd(cfg.agent_user)
-        agent_groups = sorted({*self.accounts.groups_of(cfg.agent_user), cfg.agent_group})
-        return (
-            writable_paths(
-                facts,
-                cfg.agent_user,
-                agent.uid if agent is not None else None,
-                agent_groups,
-            ),
-            None,
-        )
+        def acl_of(path: str) -> tuple[AclEntry, ...]:
+            """The entries of ONE path — the target of a symlink, usually."""
+            one = self.runner.capture("getfacl", "--absolute-names", path)
+            if one.rc != 0:
+                raise AgentAccountError((one.err or one.out).strip() or f"exit {one.rc}")
+            return tuple(parse_getfacl(one.out))
+
+        try:
+            return path_facts(target, result.out, group_name, acl_of), None
+        except AgentAccountError as error:
+            return [], str(error)
 
     def agent_can(self, path: Path, bits: str) -> bool:
         """Ask `access(2)` — through `test` as the agent — one bit at a time.

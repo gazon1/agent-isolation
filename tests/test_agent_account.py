@@ -768,6 +768,54 @@ class RefusalTest(Base):
         self.assertIn('cannot read the ACLs', message)
         self.assertEqual([], ctx.ansible.calls, 'a refused host was not provisioned')
 
+    def test_a_symlink_in_the_toolchain_to_a_writable_target_is_refused(self):
+        """A symlink inside the toolchain is weighed by its TARGET.
+
+        The dump of the tree is `--physical`: it says nothing about a link,
+        while `stat` follows one. Reading the mode from the target and the
+        ACL entries from the link described the target with the LINK's ACL —
+        and missed the grant that lets the agent write THROUGH the link
+        (`user:agent:rw-` on the target).
+
+        The target is OUTSIDE the tree, so its ACL is not in the dump at all:
+        it is read on its own.
+        """
+        outside = self.tmp / 'outside.txt'
+        outside.write_text('data\n', encoding='utf-8')
+        outside.chmod(0o644)
+        link = self.shared / 'mise' / 'bin' / 'link'
+        link.symlink_to(outside)
+        ctx = self.context(roots=(self.wt,))
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', '--physical', '--recursive'), aa.Result(0, '', '')),
+            (('getfacl', '--absolute-names', str(outside)),
+             aa.Result(0, f'user::rw-\ngroup::r--\nuser:{AGENT}:rw-\nmask::rwx\nother::r--\n', '')),
+        )
+        store = aa.StateStore(self.tmp / 'state')
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            self.quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.exception)
+        self.assertIn('must not be writable by the agent', message)
+        self.assertIn('is a symlink to', message)
+        self.assertIn(f'user:{AGENT}:rw-', message)
+        self.assertEqual([], ctx.ansible.calls, 'a refused host was not provisioned')
+
+    def test_a_symlink_in_the_toolchain_into_the_home_is_refused(self):
+        """The grant on a shared resource is recursive and the kernel follows a
+        symlink: a link inside the toolchain that points at the home hands the
+        agent the home's files THROUGH the toolchain, whatever the home says
+        about the agent."""
+        link = self.shared / 'mise' / 'bin' / 'home'
+        link.symlink_to(self.home)
+        ctx = self.context(roots=(self.wt,))
+        store = aa.StateStore(self.tmp / 'state')
+        with self.assertRaises(aa.AgentAccountError) as caught:
+            self.quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.exception)
+        self.assertIn("must not reach into the developer's home", message)
+        self.assertIn(str(self.home), message)
+        self.assertEqual([], ctx.ansible.calls, 'a refused host was not provisioned')
+
     def test_a_world_traversable_home_is_refused(self):
         """The old grant on the home is removed by this apply — but on a home
         that is world-traversable (0755) the agent keeps the ORDINARY traverse
@@ -2674,6 +2722,20 @@ class CheckTest(Base):
         checker.report = aa.Report()
         _, out, _ = self.quiet(checker._acls)
         self.assertIn('UNVERIFIED', out, out)
+
+    def test_a_symlink_in_the_toolchain_into_the_home_is_reported(self):
+        """The grant on a shared resource is recursive and the kernel follows a
+        symlink: a link inside the toolchain that points at the home hands the
+        agent the home's files THROUGH the toolchain. `check` has to name it —
+        the home probe below cannot see a link it does not know about."""
+        link = self.shared / 'mise' / 'bin' / 'home'
+        link.symlink_to(self.home)
+        ctx = self.context()
+        checker = self._checker(ctx)
+        checker.report = aa.Report()
+        _, out, _ = self.quiet(checker._acls)
+        self.assertIn('is a symlink to', out, out)
+        self.assertIn(str(self.home), out, out)
 
     def test_a_default_other_read_grant_on_the_home_is_reported(self):
         """Review finding: the named-entry scan passed `default:other::r--`.

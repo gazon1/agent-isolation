@@ -28,15 +28,17 @@ from .accounts import (
 )
 from .acl import (
     AclEntry,
+    PathFacts,
     calculate_grants,
     mask_covers_grant,
     parse_getfacl,
     path_facts,
+    symlink_targets,
     writable_paths,
     write_grants,
 )
 from .ansible import Ansible
-from .config import SUDO_COMMAND, Config, require_storable
+from .config import SUDO_COMMAND, Config, is_inside_home, require_storable
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
 from .runner import Runner
@@ -283,12 +285,28 @@ class Provisioner:
         # already there, so a world-writable file INSIDE the toolchain stays
         # writable — and a writable toolchain file is a toolchain the agent can
         # replace, however careful the root of that toolchain is.
+        home_problems: list[str] = []
         for directory in cfg.shared_dirs:
             if not directory.is_dir():
                 continue
             target = cfg.grant_target(directory)
-            for path, reason in self._writable_descendants(target):
+            facts = self._shared_tree_facts(target)
+            for path, reason in writable_paths(
+                facts,
+                cfg.agent_user,
+                agent.uid if agent is not None else None,
+                agent_groups,
+            ):
                 problems.append(f"{path} (under {target}) {reason}")
+            # A SYMLINK inside the toolchain that points at the home hands the
+            # agent the home's files THROUGH the toolchain: the kernel follows
+            # the link, and the grant on the resource is recursive.
+            for path, link in symlink_targets(facts):
+                if is_inside_home(link, cfg.dev_home):
+                    home_problems.append(
+                        f"{path} (under {target}) is a symlink to {link}, which is inside the "
+                        f"developer's home ({cfg.dev_home})"
+                    )
         if problems:
             raise AgentAccountError(
                 "the shared toolchain must not be writable by the agent: "
@@ -296,20 +314,23 @@ class Provisioner:
                 + " — the shared root belongs to the host (root:root 0755): the agent reads and "
                 "executes the toolchain, and never writes it"
             )
+        if home_problems:
+            raise AgentAccountError(
+                "a shared resource must not reach into the developer's home: "
+                + "; ".join(home_problems)
+                + " — the grant on a shared resource is recursive and the kernel follows a symlink, "
+                f"so a link into the home would hand {cfg.agent_user} the home's files; remove the "
+                "link or move the resource out of the way of the home"
+            )
 
-    def _writable_descendants(self, target: Path) -> list[tuple[str, str]]:
-        """Every path UNDER a shared resource the agent could write.
-
-        The resource itself is not in the answer: `_refuse_writable_shared`
-        weighs it from the mode, the owner and its own ACL, and one path is
-        better named once.
+    def _shared_tree_facts(self, target: Path) -> list[PathFacts]:
+        """The facts of every path UNDER a shared resource.
 
         A tree whose ACL cannot be read is a REFUSAL, not an empty tree: the
         mode bits do not say whether a named entry hands the agent write, so
         an unreadable tree is a toolchain whose permissions were never
         examined — the same question `mask_covers_grant` refuses to guess.
         """
-        cfg = self.cfg
         result = self.runner.capture(
             "getfacl", "--absolute-names", "--physical", "--recursive", str(target)
         )
@@ -319,14 +340,23 @@ class Provisioner:
                 f"{target}: cannot read the ACLs with getfacl ({detail}); refusing to provision a "
                 "shared toolchain whose permissions cannot be examined"
             )
-        facts = path_facts(target, result.out, self._group_name)
-        agent = self.accounts.passwd(cfg.agent_user)
-        return writable_paths(
-            facts,
-            cfg.agent_user,
-            agent.uid if agent is not None else None,
-            self._agent_groups(),
-        )
+        return path_facts(target, result.out, self._group_name, self._acl_of)
+
+    def _acl_of(self, path: str) -> tuple[AclEntry, ...]:
+        """The ACL entries of ONE path, read from the host.
+
+        Used for the TARGET of a symlink: it usually lies outside the dumped
+        tree, and its entries are the ones that decide whether the agent can
+        write THROUGH the link.
+        """
+        result = self.runner.capture("getfacl", "--absolute-names", path)
+        if result.rc != 0:
+            detail = (result.err or result.out).strip() or f"exit {result.rc}"
+            raise AgentAccountError(
+                f"{path}: cannot read the ACLs with getfacl ({detail}); refusing to provision a "
+                "shared toolchain whose permissions cannot be examined"
+            )
+        return tuple(parse_getfacl(result.out))
 
     def _group_name(self, gid: int) -> str:
         """The name of the group with this gid — the gid itself when unknown."""

@@ -12,6 +12,7 @@ from __future__ import annotations
 import grp
 import os
 import re
+import stat
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -323,6 +324,10 @@ class PathFacts:
     The mode and the ownership come from `stat`: they are the truth about the
     world bits and the group bits. The named ACL entries come from `getfacl`:
     a named entry hands the agent rights the mode does not show at all.
+
+    `target` is set when the path is a SYMLINK: it names what the link points
+    at, and then the mode, the owner and the entries above are the TARGET's —
+    a link is written through its target, never through itself.
     """
 
     path: str
@@ -331,6 +336,7 @@ class PathFacts:
     mode: int
     group_name: str
     entries: tuple[AclEntry, ...]
+    target: str | None = None
 
 
 def write_reason(
@@ -355,15 +361,20 @@ def write_reason(
     A sticky path is exempt: there an entry may only be removed or renamed by
     its owner, so the agent cannot replace the host's toolchain whatever the
     write bits say.
+
+    A SYMLINK is weighed by its TARGET (the facts carry it in `target`): the
+    agent writes THROUGH the link, so the target's mode, owner and ACL are
+    what decide — the link's own `0777` says nothing.
     """
     if facts.mode & 0o1000:
         return None
+    subject = f"it is a symlink to {facts.target}, which " if facts.target else "it "
     if agent_uid is not None and facts.uid == agent_uid:
-        return f"it is owned by {agent}"
+        return f"{subject}is owned by {agent}"
     if facts.mode & 0o002:
-        return "it is world-writable"
+        return f"{subject}is world-writable"
     if facts.mode & 0o020 and facts.group_name in agent_groups:
-        return f"it is group-writable by {facts.group_name}"
+        return f"{subject}is group-writable by {facts.group_name}"
     groups = set(agent_groups)
     for entry in facts.entries:
         if entry.default:
@@ -372,10 +383,10 @@ def write_reason(
             continue
         if entry.tag == "user" and entry.qualifier == agent:
             if "w" in entry.effective_perms:
-                return f"an ACL entry lets {agent} write: {entry}"
+                return f"{subject}has an ACL entry that lets {agent} write: {entry}"
         elif entry.tag == "group" and entry.qualifier and entry.qualifier in groups:
             if "w" in entry.effective_perms:
-                return f"an ACL entry lets {entry.qualifier} write: {entry}"
+                return f"{subject}has an ACL entry that lets {entry.qualifier} write: {entry}"
     return None
 
 
@@ -383,6 +394,7 @@ def path_facts(
     root: Path,
     dump: str,
     group_name: Callable[[int], str],
+    acl_of: Callable[[str], Sequence[AclEntry]] | None = None,
 ) -> list[PathFacts]:
     """Every path UNDER `root`, with the facts the write question needs.
 
@@ -390,14 +402,46 @@ def path_facts(
     process. The named ACL entries come from ONE `getfacl --recursive` dump: a
     subprocess per file would take minutes on a real toolchain tree, and the
     dump is the same answer `apply` already takes for its snapshot.
+
+    A SYMLINK is weighed by its TARGET, and the two sources have to agree on
+    that or the answer is a mixture of two different paths. The dump is
+    `--physical`: it says NOTHING about a link (measured — `getfacl` prints no
+    block for one), while `stat` follows a link to its target. Reading the mode
+    from the target and the entries from the link described the target with
+    the LINK's ACL, which missed the very grant that lets the agent write
+    through the link (`user:agent:rw-` on the target).
+
+    So a link is resolved: the target's mode, owner and ACL entries are the
+    facts, and the target is named in `PathFacts.target`. The link's own mode
+    (`0777`) is never used — on Linux a link is written THROUGH its target.
+    A target outside the dumped tree is read with `acl_of`; without it, a
+    target whose ACL cannot be read is a REFUSAL, not a clean path.
     """
     entries_by_path = {entry.path: entry.entries for entry in parse_getfacl_tree(dump)}
     facts: list[PathFacts] = []
     for path in walk_below(str(root)):
         try:
-            status = os.stat(path)
+            status = os.lstat(path)
         except OSError:
             continue
+        target: str | None = None
+        entries = entries_by_path.get(str(path), ())
+        if stat.S_ISLNK(status.st_mode):
+            target = os.path.realpath(path)
+            try:
+                status = os.stat(path)
+            except OSError:
+                # A DANGLING link: there is nothing to write through.
+                continue
+            if target in entries_by_path:
+                entries = entries_by_path[target]
+            elif acl_of is not None:
+                entries = tuple(acl_of(target))
+            else:
+                raise AgentAccountError(
+                    f"{path}: cannot read the ACLs of its target {target}; refusing to guess whether "
+                    "the agent can write through it"
+                )
         facts.append(
             PathFacts(
                 path=str(path),
@@ -405,7 +449,8 @@ def path_facts(
                 gid=status.st_gid,
                 mode=status.st_mode,
                 group_name=group_name(status.st_gid),
-                entries=entries_by_path.get(str(path), ()),
+                entries=entries,
+                target=target,
             )
         )
     return facts
@@ -430,6 +475,15 @@ def writable_paths(
         if reason is not None:
             problems.append((fact.path, reason))
     return problems
+
+
+def symlink_targets(facts: Sequence[PathFacts]) -> list[tuple[str, str]]:
+    """Every symlink among the facts, with the path it points at.
+
+    Plain values, so the caller decides what a link may not point at — the
+    home is the host's business, not this module's.
+    """
+    return [(fact.path, fact.target) for fact in facts if fact.target is not None]
 
 
 def find_entry(entries: Sequence[AclEntry], spec: AclSpec) -> AclEntry | None:
