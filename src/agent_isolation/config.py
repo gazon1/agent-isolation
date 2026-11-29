@@ -50,6 +50,19 @@ def _absolute_utf8(path: Path) -> Path:
     return path
 
 
+def _resolved(path: Path) -> Path:
+    """The real location of a path, with every symlink resolved.
+
+    `os.path.realpath` does not raise for a path that is not there: it resolves as
+    far as it can and returns the rest lexically, so an OPTIONAL resource that is
+    missing still yields a usable ancestor list.
+    """
+    try:
+        return Path(os.path.realpath(path))
+    except OSError:
+        return path
+
+
 def _shared_path(spec: str) -> str:
     """A shared resource: an absolute path, or one relative to the shared root.
 
@@ -125,10 +138,28 @@ class Config(BaseModel):
         The home carries no grant for the agent, so a path inside it cannot be
         read — the tool would be granting an ACL on a directory the agent can
         never reach. Refused here rather than discovered by a failing check.
+
+        BOTH forms of the path are refused: the one AS WRITTEN and the one the
+        symlinks RESOLVE to. The resolved form alone was not enough — a symlink
+        inside the home that points outside it passes that test, while the ACL
+        grants are derived from the path as written and would put a traverse
+        grant on the home itself. Measured: `/home/dev/shared-tools` ->
+        `/opt/shared-tools` was accepted, and the home was then granted `--x`.
         """
-        home = os.path.realpath(self.dev_home)
+        homes = (
+            Path(os.path.normpath(str(self.dev_home))),
+            _resolved(self.dev_home),
+        )
         for directory in self.shared_dirs:
-            if is_within(os.path.realpath(directory), home):
+            forms = (
+                Path(os.path.normpath(str(directory))),
+                _resolved(directory),
+            )
+            if any(
+                is_within(str(form), str(home))
+                for form in forms
+                for home in homes
+            ):
                 raise ValueError(
                     f"{directory} is inside the developer's home; the home is not traversable by the agent, "
                     f"so a resource there is unreachable — move it under {self.shared_root} or bind-mount it there"
@@ -194,15 +225,22 @@ class Config(BaseModel):
         opened, never listed. The filesystem root is excluded: it is everybody's
         ancestor and granting on it would be the broad grant this design exists
         to remove.
+
+        BOTH forms of the path contribute. The kernel resolves a symlink on the
+        way, so a resource reached through one is opened through BOTH chains: the
+        one as written (`/opt/agent-toolchains` -> `/mnt/tools`) and the real one
+        (`/mnt/tools`). Granting only the first leaves the real ancestors
+        untraversable; granting only the second leaves the written ones so.
         """
         parents: list[Path] = []
         for directory in self.shared_dirs:
-            for parent in directory.parents:
-                if parent == parent.parent:
-                    # The filesystem root itself.
-                    continue
-                if parent not in parents:
-                    parents.append(parent)
+            for candidate in (directory, _resolved(directory)):
+                for parent in candidate.parents:
+                    if parent == parent.parent:
+                        # The filesystem root itself.
+                        continue
+                    if parent not in parents:
+                        parents.append(parent)
         return tuple(parents)
 
 

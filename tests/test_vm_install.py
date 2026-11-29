@@ -338,6 +338,69 @@ class VMInstallTest(unittest.TestCase):
 
         self.vm.ssh('sudo', 'rm', '-f', '/etc/sudoers.d/50-agent-account', check=False)
 
+    def test_06c_a_shared_toolchain_is_usable_and_the_home_stays_closed(self):
+        """The shared toolchain, provisioned and USED — the case issue #9 introduced.
+
+        `test_06` provisions a worktree; it says nothing about a toolchain, because
+        before this change a toolchain lived in the developer's home. Now it lives
+        under the host-managed shared root, granted `rX`, and the agent has to be
+        able to RUN a binary in it and READ a file in it — a question only the
+        kernel can answer. So this case provisions with `--toolchain`, checks, and
+        then runs the toolchain AS THE AGENT, and looks at the developer's home
+        from there.
+        """
+        wt = '/srv/agent-work/wt'
+        shared = '/opt/agent-toolchains/demo'
+        if self.vm.ssh('test', '-x', BIN, check=False).returncode != 0:
+            installed = self.install()
+            self.assertIn('Installed:', installed.stdout)
+
+        # The shared root belongs to the HOST: the operator creates it, the tool
+        # only grants the agent access to what is inside.
+        for argv in (
+            ('sudo', 'install', '-d', '-m', '0755', '-o', 'root', '-g', 'root', '/opt/agent-toolchains'),
+            ('sudo', 'install', '-d', '-m', '0755', '-o', 'root', '-g', 'root', f'{shared}/bin'),
+            ('sudo', 'sh', '-c', f"printf '#!/bin/sh\\necho toolchain-ok\\n' > {shared}/bin/tool"),
+            ('sudo', 'chmod', '0755', f'{shared}/bin/tool'),
+            ('sudo', 'sh', '-c', f"printf 'runtime=1\\n' > {shared}/bin/tool.ini"),
+            ('sudo', 'chmod', '0644', f'{shared}/bin/tool.ini'),
+        ):
+            self.vm.ssh(*argv)
+
+        # The worktree, if an earlier case has not made it.
+        if self.vm.ssh('test', '-d', wt, check=False).returncode != 0:
+            for argv in (
+                ('sudo', 'rm', '-rf', '/srv/agent-work'),
+                ('sudo', 'install', '-d', '-m', '0755', '-o', BUILDER, '-g', BUILDER, '/srv/agent-work'),
+                ('git', 'init', '-q', wt),
+                ('chown', '-R', f'{BUILDER}:{BUILDER}', wt),
+                ('git', '-C', wt, 'config', 'user.email', 'a@b'),
+                ('git', '-C', wt, 'config', 'user.name', 'a'),
+                ('sh', '-c', f'echo x > {wt}/f && git -C {wt} add f && git -C {wt} commit -qm one'),
+            ):
+                self.vm.ssh(*argv)
+
+        applied = self.vm.ssh(BIN, 'apply', '--dev', BUILDER, '--toolchain', 'demo', wt, check=False)
+        self.assertEqual(0, applied.returncode, applied.stdout + applied.stderr)
+        checked = self.vm.ssh(BIN, 'check', '--dev', BUILDER, '--toolchain', 'demo', wt, check=False)
+        self.assertEqual(0, checked.returncode, f'{checked.stdout}\n{checked.stderr}')
+        self.assertIn('every invariant holds', checked.stdout)
+
+        # The kernel, not the ACL text: the agent RUNS the binary and READS the
+        # runtime file. `check` already asked the kernel; this is the same answer
+        # seen from the agent's own session.
+        ran = self.vm.ssh('sudo', '-u', 'agent', f'{shared}/bin/tool', check=False)
+        self.assertEqual(0, ran.returncode, ran.stdout + ran.stderr)
+        self.assertIn('toolchain-ok', ran.stdout)
+        read = self.vm.ssh('sudo', '-u', 'agent', 'cat', f'{shared}/bin/tool.ini', check=False)
+        self.assertEqual(0, read.returncode, read.stdout + read.stderr)
+        self.assertIn('runtime=1', read.stdout)
+
+        # And the developer's home is still closed, seen from the agent's side.
+        opened = self.vm.ssh('sudo', '-u', 'agent', 'cat', f'/home/{BUILDER}/.bashrc', check=False)
+        self.assertNotEqual(0, opened.returncode,
+                            'the agent can read a known file in the developer home')
+
     def test_07_an_upgrade_replaces_the_tree_and_keeps_it_working(self):
         before = self.guest_text('sudo', 'cat', f'{LIB}/agent-isolation/pyvenv.cfg', check=False)
         result = self.install()

@@ -381,6 +381,12 @@ def calculate_grants(
     # Traverse the intermediate directories on the way to a shared resource — a
     # leaf grant is unreachable through an ancestor that cannot be traversed.
     # `--x` only: it opens the path without a listing.
+    #
+    # `preserve_mask` here too: without it `setfacl --modify` RECALCULATES the
+    # mask, and a mask that grows to cover our `--x` hands an unrelated named
+    # entry the bits the mask used to cap — measured on a `mask::r--` directory
+    # with `user:another:rwx`, the other user became effectively `rwx`. The leaf
+    # grants ask the same question, and the answer is the same refusal.
     for parent in cfg.toolchain_parents:
         if not parent.is_dir():
             continue
@@ -392,6 +398,7 @@ def calculate_grants(
                 "permissions": "--x",
                 "recursive": False,
                 "default": False,
+                "preserve_mask": covered(parent, "--x", False),
                 "state": state,
             }
         )

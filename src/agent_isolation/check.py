@@ -42,13 +42,25 @@ from .runner import Result, Runner
 HOME_PROBE_FILES = (".gitconfig", ".bashrc", ".profile", ".envrc", ".netrc")
 
 
-def sample_shared_files(directory: Path, limit: int = 500) -> tuple[Path | None, Path | None]:
+#: How many files the toolchain probe looks at. A toolchain tree is large and
+#: `check` must not become a disk scan — but a bounded scan that finds nothing
+#: is a finding, not a skip.
+SAMPLE_LIMIT = 500
+
+
+def sample_shared_files(
+    directory: Path, limit: int = SAMPLE_LIMIT
+) -> tuple[Path | None, Path | None, bool]:
     """One executable and one regular file inside a shared tree, for the kernel probe.
 
     A grant that says "the agent may read this directory" is a claim about a
     DIRECTORY. What the agent actually needs is to run a binary and to read a
     runtime file, so the probe asks about files. The walk is bounded: a toolchain
     tree is large and `check` must not become a disk scan.
+
+    The third value says the walk saw the WHOLE tree. `False` means the bound
+    stopped it — and then "no executable found" is not the same answer as "there
+    is none here", because the executable may sit further down.
     """
     binary: Path | None = None
     runtime: Path | None = None
@@ -66,11 +78,12 @@ def sample_shared_files(directory: Path, limit: int = 500) -> tuple[Path | None,
                 binary = path
             if runtime is None and not mode & 0o111:
                 runtime = path
-            if (binary is not None and runtime is not None) or seen >= limit:
-                break
-        if (binary is not None and runtime is not None) or seen >= limit:
-            break
-    return binary, runtime or binary
+            if binary is not None and runtime is not None:
+                # Both samples found: the rest of the tree cannot change the answer.
+                return binary, runtime, True
+            if seen >= limit:
+                return binary, runtime or binary, False
+    return binary, runtime or binary, True
 
 
 class Report:
@@ -546,18 +559,38 @@ class Checker:
         for directory in cfg.read_dirs:
             if not directory.is_dir():
                 continue
-            binary, runtime = sample_shared_files(directory)
-            if binary is not None and not self.agent_can(binary, "x"):
+            binary, runtime, whole_tree = sample_shared_files(directory)
+            if binary is None:
+                # The probe found NOTHING to run. Skipping the two checks below
+                # would certify a toolchain whose usability was never shown — a
+                # check that could not answer must not pass. Measured on a shared
+                # directory holding only data files: the ACL half said PASS and
+                # nothing had been executed.
+                if whole_tree:
+                    report.fail(
+                        f"no executable file was found under {directory} — the toolchain is granted, "
+                        "but there is nothing to run, so its usability is not proven. Point the "
+                        "toolchain at the directory that holds the executables, or declare the "
+                        "resource optional"
+                    )
+                else:
+                    report.unverified(
+                        f"no executable file was found in the first {SAMPLE_LIMIT} files under "
+                        f"{directory} — the tree is larger than the probe looks at, so the "
+                        "toolchain's usability is not proven either way"
+                    )
+                continue
+            if not self.agent_can(binary, "x"):
                 report.fail(
                     f"{agent} cannot execute {binary} — the toolchain is granted but not usable"
                 )
-            elif binary is not None:
+            else:
                 report.ok(f"{agent} can execute {binary} (kernel, not ACL text)")
-            if runtime is not None and not self.agent_can(runtime, "r"):
+            if not self.agent_can(runtime, "r"):
                 report.fail(
                     f"{agent} cannot read {runtime} — the toolchain is granted but not usable"
                 )
-            elif runtime is not None:
+            else:
                 report.ok(f"{agent} can read {runtime} (kernel, not ACL text)")
         for root in cfg.roots:
             if not root.is_dir():

@@ -425,6 +425,18 @@ class Base(unittest.TestCase):
         self.shared = self.tmp / 'shared'
         for rel in ('Android/Sdk', 'mise', 'bin'):
             (self.shared / rel).mkdir(parents=True)
+            # Every shared resource holds something the agent can RUN and
+            # something it can READ. A required resource with nothing to run in
+            # it is a misconfiguration, and `check` says so — so the fixture is
+            # a realistic one rather than an empty directory.
+            tools = self.shared / rel / 'bin'
+            tools.mkdir()
+            tool = tools / 'tool'
+            tool.write_text('#!/bin/sh\n', encoding='utf-8')
+            tool.chmod(0o755)
+            runtime = tools / 'tool.ini'
+            runtime.write_text('[settings]\n', encoding='utf-8')
+            runtime.chmod(0o644)
         # A representative WORLD-READABLE file in the developer's home. The agent
         # must not be able to open it: that is the evidence the boundary holds,
         # and a denied directory listing is not.
@@ -3681,6 +3693,9 @@ class ClosedHomeTest(Base):
 
     The kernel half of `check` is faked here (this suite runs without root and
     without a second uid), so what is pinned is the QUESTION, not the answer.
+    The ANSWER is pinned by `tests/test_kernel_acl.py`, which applies the real
+    grants with the real `setfacl` inside a user namespace and asks the kernel
+    as a second uid.
     """
 
     def _policy_can(self, path, bits):
@@ -3767,6 +3782,48 @@ class ClosedHomeTest(Base):
         self.assertIn(f'cannot execute {binary}', out)
         self.assertIn('granted but not usable', out)
 
+    def test_a_required_toolchain_with_nothing_to_run_is_a_failure(self):
+        """A shared directory with no executable in it is not a usable toolchain.
+
+        The probe used to SKIP both checks when it found no sample, and the
+        check reported nothing at all: a host that looked provisioned, with a
+        toolchain the agent had never been shown to run.
+        """
+        (self.shared / 'bin' / 'bin' / 'tool').unlink()
+        ctx = self.context()
+        checker = self._checker(ctx)
+        _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn(f'no executable file was found under {self.shared / "bin"}', out)
+        self.assertIn('nothing to run', out)
+
+    def test_a_toolchain_too_large_for_the_probe_is_unverified_not_a_pass(self):
+        """The bound stopped the walk, so the tree may hold an executable further
+        down. That is UNVERIFIED — not a FAIL (it may be there) and not a PASS
+        (it was never shown)."""
+        import importlib
+
+        check_module = importlib.import_module('agent_isolation.check')
+        ctx = self.context()
+        checker = self._checker(ctx)
+        with mock.patch.object(check_module, 'sample_shared_files', return_value=(None, None, False)):
+            _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn('no executable file was found in the first', out)
+        self.assertNotIn('nothing to run', out)
+
+    def test_the_probe_says_when_the_bound_stopped_it(self):
+        """`no executable found` and `the tree was too big to look at` are two
+        different answers, and only the first one is about the toolchain."""
+        directory = self.shared / 'bin'
+        for index in range(5):
+            (directory / f'file{index}').write_text('x\n', encoding='utf-8')
+        binary, _runtime, whole_tree = aa.sample_shared_files(directory, limit=3)
+        self.assertIsNone(binary, 'the bound stopped the walk before any executable')
+        self.assertFalse(whole_tree, 'and the probe says so')
+        binary, runtime, whole_tree = aa.sample_shared_files(directory)
+        self.assertIsNotNone(binary, 'the whole tree holds an executable')
+        self.assertIsNotNone(runtime)
+        self.assertTrue(whole_tree)
+
     def test_check_fails_when_a_required_toolchain_is_missing(self):
         import shutil
 
@@ -3825,6 +3882,23 @@ class MaskPreservationTest(Base):
     Measured on one file: an unrelated `user:nobody:rwx` capped to `#effective:r--`
     by `mask::r--` became fully effective the moment a group entry was added.
     """
+
+    def test_the_intermediate_grants_preserve_the_mask_too(self):
+        """The traverse grants are ACLs like any other.
+
+        Without `preserve_mask` the playbook's `recalculate_mask` grows the mask
+        to cover our `--x`, and a mask that grows hands an unrelated named entry
+        the bits it used to cap — measured on a `mask::r--` directory with
+        `user:another:rwx`, the other user became effectively `rwx`. The leaf
+        grants asked the same question; the intermediates did not.
+        """
+        ctx = self.context()
+        covering = 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n'
+        ctx.runner.responses = ((('getfacl',), aa.Result(0, covering)),)
+        grants = [g for g in declared_grants(ctx) if g.get('permissions') == '--x']
+        self.assertTrue(grants, 'the intermediate directories are granted')
+        for grant in grants:
+            self.assertTrue(grant.get('preserve_mask'), f"mask already covers --x: {grant}")
 
     def test_an_existing_mask_that_covers_the_grant_is_preserved(self):
         """Access AND default: they are separate masks, and each is asked separately."""
@@ -4425,6 +4499,66 @@ class ConfigTest(unittest.TestCase):
             aa.Config(dev_name=DEV, dev_home=pathlib.Path('/home/x'),
                       sdk_dir_spec='/home/x/.local/share/mise')
         self.assertIn("inside the developer's home", str(caught.exception))
+
+    def test_a_symlink_inside_the_home_is_refused(self):
+        """The bypass a review found: a symlink INSIDE the home pointing outside it.
+
+        The RESOLVED path is outside the home, so the resolved form alone
+        accepted it — while the ACL grants are derived from the path AS
+        WRITTEN, whose intermediate directories include the home itself. The
+        traverse grant on the home is exactly the access issue #9 removes.
+        """
+        with tempfile.TemporaryDirectory(prefix='aa-symlink-') as td:
+            root = pathlib.Path(td)
+            home = root / 'home'
+            home.mkdir()
+            outside = root / 'outside'
+            outside.mkdir()
+            (home / 'shared-tools').symlink_to(outside)
+            with self.assertRaises(Exception) as caught:
+                aa.Config(dev_name=DEV, dev_home=home,
+                          shared_root=root / 'shared',
+                          toolchain_specs=(str(home / 'shared-tools'),))
+            self.assertIn("inside the developer's home", str(caught.exception))
+
+    def test_a_shared_path_that_resolves_into_the_home_is_refused(self):
+        """The other direction: the path is written outside the home and points
+        INTO it. The resolved form is what the agent would really open."""
+        with tempfile.TemporaryDirectory(prefix='aa-symlink-') as td:
+            root = pathlib.Path(td)
+            home = root / 'home'
+            (home / 'tools').mkdir(parents=True)
+            outside = root / 'outside'
+            outside.mkdir()
+            (outside / 'link').symlink_to(home / 'tools')
+            with self.assertRaises(Exception) as caught:
+                aa.Config(dev_name=DEV, dev_home=home,
+                          shared_root=root / 'shared',
+                          toolchain_specs=(str(outside / 'link'),))
+            self.assertIn("inside the developer's home", str(caught.exception))
+
+    def test_a_symlinked_shared_root_contributes_both_chains_of_intermediates(self):
+        """The kernel resolves the symlink, so BOTH chains have to be traversable.
+
+        Granting only the chain as written leaves the real ancestors
+        untraversable; granting only the real chain leaves the written ones so.
+        """
+        with tempfile.TemporaryDirectory(prefix='aa-symlink-') as td:
+            root = pathlib.Path(td)
+            home = root / 'home'
+            home.mkdir()
+            real = root / 'real' / 'tools'
+            real.mkdir(parents=True)
+            link = root / 'link'
+            link.symlink_to(real)
+            cfg = aa.Config(dev_name=DEV, dev_home=home,
+                            shared_root=link,
+                            toolchain_specs=('mise',))
+            parents = cfg.toolchain_parents
+            self.assertIn(root / 'link', parents, 'the chain as written')
+            self.assertIn(root / 'real', parents, 'the chain the kernel resolves')
+            self.assertIn(root / 'real' / 'tools', parents, 'the toolchain itself')
+            self.assertNotIn(home, parents, 'the home is never on the way')
 
     def test_the_sudoers_rule_names_the_developer_and_the_agent(self):
         cfg = aa.Config(dev_name=DEV, dev_home=pathlib.Path('/home/x'))

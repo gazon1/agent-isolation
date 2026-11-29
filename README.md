@@ -391,6 +391,7 @@ src/agent_isolation/
   ansible/agent-account.yml   the declarative half: group, account, home, ACLs
   ansible/requirements.yml    the pinned collection
 tests/test_agent_account.py   the suite
+tests/test_kernel_acl.py      the boundary, answered by the kernel in a user namespace
 tests/test_install_sh.py      install.sh, with root operations shimmed
 tests/test_container_install.py  install.sh end to end in a container (opt-in, fast)
 tests/test_vm_install.py      install.sh end to end on a booted VM (opt-in, authoritative)
