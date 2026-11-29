@@ -460,6 +460,77 @@ resources:
             )
         assert 'owned by uid' in str(caught.value), str(caught.value)
 
+    def test_a_project_tree_under_a_directory_somebody_else_can_write_is_refused(self, tmp_path):
+        """The project tree is the operator's, but it may sit under a directory
+        anybody may rename — and the ACL is applied by pathname, so a rename
+        between the resolution and the write points the grant elsewhere."""
+        shared = tmp_path / 'shared'
+        root = shared / 'project'
+        (root / 'vendor').mkdir(parents=True)
+        shared.chmod(0o777)
+        policy = 'version: 1\nresources:\n  vendor:\n    paths:\n      - path: vendor\n        mode: read-only\n'
+        write(root / MANIFEST_NAME, 'version: 1\nresources: [vendor]\n')
+        policy_path = write(tmp_path / 'policy.yaml', policy)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'writable by group or other' in str(caught.value), str(caught.value)
+
+    def test_a_world_writable_project_tree_is_refused(self, tmp_path):
+        """Inside the project the agent owns nothing, but a world-writable
+        directory is writable by anybody — and the agent is anybody."""
+        policy = 'version: 1\nresources:\n  vendor:\n    paths:\n      - path: vendor\n        mode: read-only\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [vendor]\n', policy=policy)
+        (root / 'vendor').mkdir()
+        root.chmod(0o777)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'writable by group or other' in str(caught.value), str(caught.value)
+
+    def test_a_world_writable_directory_inside_the_project_is_refused(self, tmp_path):
+        """The agent may put a symlink where a directory is expected, and
+        `--physical` protects the last component only: a world-writable
+        directory in the middle of the path is enough to point the grant
+        somewhere else."""
+        policy = 'version: 1\nresources:\n  vendor:\n    paths:\n      - path: vendor/lib\n        mode: read-only\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [vendor]\n', policy=policy)
+        (root / 'vendor' / 'lib').mkdir(parents=True)
+        (root / 'vendor').chmod(0o777)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'writable by group or other' in str(caught.value), str(caught.value)
+
+    def test_a_group_writable_project_tree_is_granted(self, tmp_path):
+        """A team shares its tree with a group, and the agent is in none of
+        those groups: that is the operator at work, not a hole in the wall."""
+        policy = 'version: 1\nresources:\n  vendor:\n    paths:\n      - path: vendor\n        mode: read-only\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [vendor]\n', policy=policy)
+        (root / 'vendor').mkdir()
+        root.chmod(0o775)
+        plan = resolve_project(root, policy_path)
+        assert plan.read_only_paths == (root / 'vendor',), plan.read_only_paths
+
+    def test_a_group_writable_ancestor_of_the_project_tree_is_granted(self, tmp_path):
+        """The same, one level up: the operator's home may be shared with a
+        team, and the agent is in none of those groups either."""
+        shared = tmp_path / 'shared'
+        root = shared / 'project'
+        (root / 'vendor').mkdir(parents=True)
+        shared.chmod(0o775)
+        policy = 'version: 1\nresources:\n  vendor:\n    paths:\n      - path: vendor\n        mode: read-only\n'
+        write(root / MANIFEST_NAME, 'version: 1\nresources: [vendor]\n')
+        policy_path = write(tmp_path / 'policy.yaml', policy)
+        plan = resolve_project(root, policy_path)
+        assert plan.read_only_paths == (root / 'vendor',), plan.read_only_paths
+
+    def test_a_project_tree_inside_an_authorized_root_is_refused(self, tmp_path):
+        """The agent may write inside an authorized root, so it can rename the
+        project tree out of the way and let the grant land somewhere else."""
+        policy = 'version: 1\nresources:\n  tree:\n    paths:\n      - path: "."\n        mode: read-write\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [tree]\n', policy=policy)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path, authorized_roots=[root, root.parent])
+        assert 'ancestor' in str(caught.value), str(caught.value)
+
     def test_the_granted_path_is_the_canonical_one(self, tmp_path):
         """The ACL layer applies a pathname, so the plan hands it the resolved
         path and not the spelling the manifest used."""

@@ -407,7 +407,7 @@ def _allowed(names: Iterable[str]) -> str:
     return f" (the host policy allows: {', '.join(known)})" if known else " (the host policy allows nothing)"
 
 
-def _assert_stable_host_path(path: Path, trusted_uid: int) -> None:
+def _assert_stable_path(path: Path, owners: frozenset[int], group_writable_ok: bool = False) -> None:
     """The grant has to land on the directory the plan named.
 
     The ACL layer applies a grant BY PATHNAME, and root writes it, so every
@@ -417,10 +417,15 @@ def _assert_stable_host_path(path: Path, trusted_uid: int) -> None:
     protects the LAST component of the path only — measured, not assumed: an
     intermediate symlink is followed, and the ACL lands on its target.
 
-    So a host path must be owned by root (or by the owner of the host policy)
-    and must not be writable by group or other. A sticky directory is the one
-    exception: in it, only the owner of an entry may replace that entry, and
-    every entry of the chain is owned by the host anyway.
+    So every directory of the path must be owned by one of `owners` and must
+    not be writable by group or other. A sticky directory is the one exception:
+    in it, only the owner of an entry may replace that entry, and the agent
+    owns no entry of the chain.
+
+    `group_writable_ok` is for the chain of the PROJECT: a group-writable
+    directory there is the operator's team at work, and the agent is in none of
+    those groups. A world-writable one is refused all the same — anybody may
+    replace an entry in it, and the agent is anybody.
     """
     for directory in (path, *path.parents):
         try:
@@ -431,15 +436,16 @@ def _assert_stable_host_path(path: Path, trusted_uid: int) -> None:
             raise AgentAccountError(f"the directory {directory} of the resource path {path} is a symlink")
         if not stat.S_ISDIR(info.st_mode):
             raise AgentAccountError(f"the directory {directory} of the resource path {path} is not a directory")
-        if info.st_uid not in (0, trusted_uid):
+        if info.st_uid not in owners:
+            allowed = " or ".join(f"uid {uid}" for uid in sorted(owners))
             raise AgentAccountError(
                 f"the directory {directory} of the resource path {path} is owned by uid {info.st_uid}, "
-                f"not by uid 0 or uid {trusted_uid}; somebody else could point the grant at another directory"
+                f"not by {allowed}; somebody else could point the grant at another directory"
             )
         writable_by_group = info.st_mode & stat.S_IWGRP
         writable_by_other = info.st_mode & stat.S_IWOTH
         sticky = info.st_mode & stat.S_ISVTX
-        if not sticky and (writable_by_group or writable_by_other):
+        if not sticky and (writable_by_other or (writable_by_group and not group_writable_ok)):
             raise AgentAccountError(
                 f"the directory {directory} of the resource path {path} is writable by group or other; "
                 "somebody else could point the grant at another directory"
@@ -463,11 +469,21 @@ def resolve(
 
     `trusted_uid` is the uid that owns the host policy: the host that says
     what a name means owns the paths it grants, so a resource path outside the
-    project must be a path that uid (or root) can change and nobody else.
+    project must be a path that uid (or root) can change and nobody else. A
+    path inside the project is the operator's tree, so its owner counts as
+    well — the chain above the project tree still belongs to the host.
     """
     # The canonical project root: the comparison of paths is about the tree the
     # project really has, not about the spelling the caller used for it.
     root = _canonical(project_root)
+    # The owner of the project tree: the operator's tree, and the operator is
+    # trusted, so the directories of it count as the host's for the ownership
+    # rule. The chain ABOVE the project tree is the host's, and the operator
+    # owns those too when they are the operator's own directories.
+    try:
+        project_owner = os.lstat(root).st_uid
+    except OSError as error:
+        raise AgentAccountError(f"cannot stat the project tree {root}: {error}") from None
     executables: list[str] = []
     devices: list[str] = []
     settings: dict[str, str] = {}
@@ -525,14 +541,26 @@ def resolve(
                     f"the resource '{name}' names {resolved}, which is not a directory; "
                     "the ACL layer grants directories only"
                 )
-            if not resolved.is_relative_to(root):
+            if resolved.is_relative_to(root):
+                # A path INSIDE the project: the operator owns that tree, so the
+                # ownership rule is the operator's — but the chain is checked
+                # all the same. The grant is written by root and applied by
+                # pathname, so an ancestor somebody else may rename is a way to
+                # point the grant at another directory, and the project tree
+                # may sit under such an ancestor. A group-writable directory of
+                # the chain is the operator's team at work; a world-writable
+                # one is not — anybody may replace an entry in it, and the
+                # agent is anybody.
+                _assert_stable_path(
+                    resolved,
+                    frozenset({0, trusted_uid, project_owner}),
+                    group_writable_ok=True,
+                )
+            else:
                 # A path of the host, and the host policy is the authority for
                 # it: the grant is written by root and applied by pathname, so
-                # the path must be one that only the host can change. A path
-                # INSIDE the project is a different case: the operator owns
-                # that tree, and the agent is kept out of it by the overlap
-                # rule below, so nobody but the operator can swap it.
-                _assert_stable_host_path(resolved, trusted_uid)
+                # the path must be one that only the host can change.
+                _assert_stable_path(resolved, frozenset({0, trusted_uid}))
             if entry.mode is AccessMode.READ_ONLY:
                 read_only.append(resolved)
                 continue
@@ -555,6 +583,17 @@ def resolve(
             raise AgentAccountError(
                 f"the project tree {root} is not an authorized root; pass it to apply as a root"
             )
+        # The agent may write inside an authorized root, so an ancestor of the
+        # project tree that is one of them is a way to RENAME the project tree
+        # and point the grant at another directory: the ACL is applied by
+        # pathname and root writes it.
+        for ancestor in root.parents:
+            for granted_root in allowed:
+                if ancestor == granted_root or ancestor.is_relative_to(granted_root):
+                    raise AgentAccountError(
+                        f"the ancestor {ancestor} of the project tree {root} is an authorized root; "
+                        "the agent could rename the project tree and point the grant at another directory"
+                    )
 
     if authorized_roots is not None:
         # A read grant and a write grant over the same tree are two answers to
@@ -571,7 +610,9 @@ def resolve(
         # what this refusal says — and then nothing inside the project is
         # writable by the agent, so there is nobody who could swap it. The last
         # component cannot be swapped either: the ACL is applied physically, so
-        # a symlink there is refused, not followed.
+        # a symlink there is refused, not followed. The chain ABOVE the
+        # project tree is a different matter and is checked separately: the
+        # project tree may sit under a directory the agent may rename.
         granted = {_canonical(authorized) for authorized in authorized_roots}
         for path in read_only:
             for other in granted:
@@ -649,7 +690,9 @@ def _policy_owner(path: Path) -> int:
     It is also the host that owns the paths it grants: the grant is written by
     root and applied by pathname, so a resource path must be a path that this
     uid (or root) can change and nobody else. Root owns the policy in
-    production, and then only root may change a granted path.
+    production, and then only root may change a granted path. A path inside
+    the project is the operator's tree, so the owner of the project counts as
+    well — but the chain above it does not belong to the project.
     """
     try:
         return path.stat().st_uid
