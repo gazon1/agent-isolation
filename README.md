@@ -77,6 +77,12 @@ A **required** toolchain that is not there is a refusal, before the first write:
 stops and names the path, and `check` fails. A toolchain declared with
 `--optional-toolchain` may be absent — its absence is reported and skipped.
 
+A toolchain may be a **symlink** (`/opt/agent-toolchains/mise` → `/mnt/shared/mise`). A
+POSIX ACL belongs to an inode, and a symlink has none of its own to hold one, so the
+grant is written on the **real** directory and the agent reaches the toolchain through
+the link exactly as the operator declared it. A symlink *among the directories on the
+way* is not granted at all: the kernel checks the target's permissions, not the link's.
+
 A worktree inside the developer's home is refused: reaching it would mean traversing the
 home. `--allow-in-home` is gone with the grant it paid for.
 

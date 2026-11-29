@@ -3677,6 +3677,26 @@ class ToolchainTraverseTest(Base):
         _, out, _ = self.quiet(checker._acls)
         self.assertIn(f"{self.shared}: no 'user:agent:--x'", out)
 
+    def test_a_symlinked_toolchain_is_granted_on_its_target(self):
+        """A POSIX ACL belongs to an inode, and a symlink has none of its own.
+
+        `setfacl --physical` on a symlink fails with ELOOP — measured — and the
+        kernel opens the TARGET, so the grant has to land there. The toolchain
+        the agent reaches through the link is the one that was granted.
+        """
+        real = self.tmp / 'real-mise'
+        (real / 'bin').mkdir(parents=True)
+        link = self.tmp / 'linked-mise'
+        link.symlink_to(real)
+        ctx = self.context(sdk_dir_spec=None, toolchain_specs=(str(link),))
+        grants = declared_grants(ctx)
+        paths = [g['path'] for g in grants]
+        self.assertIn(str(real), paths, 'the grant lands on the target')
+        self.assertNotIn(str(link), paths, 'a symlink holds no ACL of its own')
+        leaf = [g for g in grants if g['path'] == str(real)]
+        self.assertEqual('rX', leaf[0]['permissions'], 'the toolchain itself is granted')
+        self.assertNotIn(link, ctx.cfg.toolchain_parents, 'a symlink is not a traversable directory')
+
 
 class ClosedHomeTest(Base):
     """Issue #9: the developer's home is closed, and the toolchain is shared.
@@ -3823,6 +3843,29 @@ class ClosedHomeTest(Base):
         self.assertIsNotNone(binary, 'the whole tree holds an executable')
         self.assertIsNotNone(runtime)
         self.assertTrue(whole_tree)
+
+    def test_the_sampler_does_not_pass_the_executable_off_as_a_runtime_file(self):
+        """A tree with only executables holds no runtime file.
+
+        The sampler used to hand the executable back under the runtime's name,
+        so the check reported "the agent can read the runtime file" about a file
+        it had never found. There is no runtime file here, and the answer says so.
+        """
+        (self.shared / 'mise' / 'bin' / 'tool.ini').unlink()
+        binary, runtime, whole_tree = aa.sample_shared_files(self.shared / 'mise')
+        self.assertEqual(self.shared / 'mise' / 'bin' / 'tool', binary)
+        self.assertIsNone(runtime, 'there is no runtime file in this tree')
+        self.assertTrue(whole_tree)
+
+    def test_a_toolchain_of_only_executables_says_what_the_read_probe_read(self):
+        """The read probe falls back to the executable — and says that is what
+        it read, instead of claiming a runtime file the tree does not hold."""
+        (self.shared / 'mise' / 'bin' / 'tool.ini').unlink()
+        ctx = self.context(sdk_dir_spec=None, toolchain_specs=('mise',))
+        checker = self._checker(ctx)
+        _, out, _ = self.quiet(checker._behaviour_probes)
+        self.assertIn('no non-executable file under', out)
+        self.assertIn(f'can read {self.shared / "mise" / "bin" / "tool"}', out)
 
     def test_check_fails_when_a_required_toolchain_is_missing(self):
         import shutil
@@ -4538,10 +4581,14 @@ class ConfigTest(unittest.TestCase):
             self.assertIn("inside the developer's home", str(caught.exception))
 
     def test_a_symlinked_shared_root_contributes_both_chains_of_intermediates(self):
-        """The kernel resolves the symlink, so BOTH chains have to be traversable.
+        """The kernel resolves the symlink, so the REAL ancestors have to be
+        traversable — and the LINK itself is not one of them.
 
         Granting only the chain as written leaves the real ancestors
         untraversable; granting only the real chain leaves the written ones so.
+        A symlink is not granted at all: it holds no ACL of its own
+        (`setfacl --physical` on one fails with ELOOP), and the kernel checks
+        the TARGET's permissions, not the link's.
         """
         with tempfile.TemporaryDirectory(prefix='aa-symlink-') as td:
             root = pathlib.Path(td)
@@ -4555,9 +4602,10 @@ class ConfigTest(unittest.TestCase):
                             shared_root=link,
                             toolchain_specs=('mise',))
             parents = cfg.toolchain_parents
-            self.assertIn(root / 'link', parents, 'the chain as written')
             self.assertIn(root / 'real', parents, 'the chain the kernel resolves')
             self.assertIn(root / 'real' / 'tools', parents, 'the toolchain itself')
+            self.assertIn(root, parents, 'the directory both chains start from')
+            self.assertNotIn(link, parents, 'a symlink holds no ACL of its own')
             self.assertNotIn(home, parents, 'the home is never on the way')
 
     def test_the_sudoers_rule_names_the_developer_and_the_agent(self):

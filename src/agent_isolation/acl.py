@@ -343,6 +343,11 @@ def calculate_grants(
     through the developer's home: the leaf gets `rX` and each explicitly approved
     intermediate directory gets `--x` — the path is opened, never listed.
 
+    The leaf's ACL lands on the REAL directory, not on a symlink that names it:
+    a POSIX ACL belongs to an inode, and a symlink has none of its own to hold
+    one (`setfacl --physical` on a symlink fails with ELOOP). The kernel opens
+    the target, so the target is what gets the grant — see `Config.grant_target`.
+
     The SDK, the toolchain and the worktrees are TWO entries each — the access
     entry and the default entry — because `recursive` and `default` cannot be one
     declaration (see the playbook's note). Measured: the pair produces exactly what
@@ -407,16 +412,20 @@ def calculate_grants(
             # An OPTIONAL resource that is not there. A required one was already
             # refused above, so this is never a silent skip of something needed.
             continue
+        # The ACL lands on the REAL directory. A symlink holds no ACL of its own:
+        # `setfacl --physical` on one fails with ELOOP, and the kernel opens the
+        # target — so the target is what gets the grant.
+        target = cfg.grant_target(directory)
         for default in (False, True):
             grants.append(
                 {
-                    "path": str(directory),
+                    "path": str(target),
                     "entity": cfg.agent_user,
                     "etype": "user",
                     "permissions": "rX",
                     "recursive": True,
                     "default": default,
-                    "preserve_mask": covered(directory, "rX", default),
+                    "preserve_mask": covered(target, "rX", default),
                     "state": state,
                 }
             )

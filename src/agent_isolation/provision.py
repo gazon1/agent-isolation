@@ -288,7 +288,10 @@ class Provisioner:
                 targets.append((parent, "node"))
         for directory in cfg.shared_dirs:
             if directory.is_dir():
-                targets.append((directory, "tree"))
+                # The REAL directory, like the grant: `getfacl --physical` on a
+                # symlink fails with ELOOP, and the grant lands on the target —
+                # so the snapshot has to be of the target.
+                targets.append((cfg.grant_target(directory), "tree"))
         for root in cfg.roots:
             for target in (root, self.git.common_dir(root)):
                 if (target, "tree") not in targets:

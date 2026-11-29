@@ -61,6 +61,11 @@ def sample_shared_files(
     The third value says the walk saw the WHOLE tree. `False` means the bound
     stopped it — and then "no executable found" is not the same answer as "there
     is none here", because the executable may sit further down.
+
+    The runtime file is the one the tree actually holds — a NON-executable file.
+    When there is none, the answer is `None`, not the executable standing in for
+    it: a probe that reports "the agent can read the runtime file" while it read
+    the binary itself is a claim nobody made.
     """
     binary: Path | None = None
     runtime: Path | None = None
@@ -82,8 +87,8 @@ def sample_shared_files(
                 # Both samples found: the rest of the tree cannot change the answer.
                 return binary, runtime, True
             if seen >= limit:
-                return binary, runtime or binary, False
-    return binary, runtime or binary, True
+                return binary, runtime, False
+    return binary, runtime, True
 
 
 class Report:
@@ -441,13 +446,15 @@ class Checker:
             # The DEFAULT entry too: `apply` writes it, and a host whose default
             # was removed still passes an access-only check while every file the
             # toolchain installs next is unreachable.
-            self.check_grant(directory, read, read.as_default(), "read-only tool")
+            # The REAL directory, like the grant: the ACL of a symlinked
+            # toolchain lives on its target, and that is the object to ask about.
+            self.check_grant(cfg.grant_target(directory), read, read.as_default(), "read-only tool")
         for directory in cfg.optional_toolchain_dirs:
             if not directory.is_dir():
                 # OPTIONAL: absent on purpose, so its absence is not a failure.
                 report.ok(f"optional shared path is absent, as declared: {directory}")
                 continue
-            self.check_grant(directory, read, read.as_default(), "read-only tool")
+            self.check_grant(cfg.grant_target(directory), read, read.as_default(), "read-only tool")
 
         # A writable worktree over a read-only object store is a worktree an agent
         # cannot commit in, so the common git dir is checked too.
@@ -586,6 +593,14 @@ class Checker:
                 )
             else:
                 report.ok(f"{agent} can execute {binary} (kernel, not ACL text)")
+            if runtime is None:
+                # The tree holds ONLY executables — there is no runtime file to
+                # read. The executable is what there is, so the read probe asks
+                # about it, and says that is what it asked about.
+                report.note(
+                    f"no non-executable file under {directory}; the read probe used the executable {binary}"
+                )
+                runtime = binary
             if not self.agent_can(runtime, "r"):
                 report.fail(
                     f"{agent} cannot read {runtime} — the toolchain is granted but not usable"

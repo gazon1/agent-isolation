@@ -231,6 +231,11 @@ class Config(BaseModel):
         one as written (`/opt/agent-toolchains` -> `/mnt/tools`) and the real one
         (`/mnt/tools`). Granting only the first leaves the real ancestors
         untraversable; granting only the second leaves the written ones so.
+
+        A SYMLINK is not an intermediate here. It holds no ACL of its own —
+        `setfacl --physical` on one fails with ELOOP, and the kernel checks the
+        TARGET's permissions, not the link's. The target is on the real chain,
+        so it is granted there; the link itself is left alone.
         """
         parents: list[Path] = []
         for directory in self.shared_dirs:
@@ -239,9 +244,28 @@ class Config(BaseModel):
                     if parent == parent.parent:
                         # The filesystem root itself.
                         continue
+                    if parent.is_symlink():
+                        # The link is not a directory the agent traverses: the
+                        # kernel resolves it and checks the target, which is on
+                        # the real chain above.
+                        continue
                     if parent not in parents:
                         parents.append(parent)
         return tuple(parents)
+
+    def grant_target(self, directory: Path) -> Path:
+        """Where the ACL of a shared resource must land: the REAL directory.
+
+        A POSIX ACL belongs to an INODE, and a symlink has none of its own to
+        hold one: `setfacl --physical` on a symlink fails with ELOOP, and
+        without `--physical` the entry lands on the target anyway. The kernel
+        opens the TARGET, so the grant belongs there.
+
+        Resolved ONCE, here, so apply, the snapshot and `check` cannot name
+        different paths for the same resource — the drift that made `check`
+        read the target's ACL while `apply` fell over on the link.
+        """
+        return _resolved(directory)
 
 
 def is_within(path: str, base: str) -> bool:

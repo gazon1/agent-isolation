@@ -42,6 +42,16 @@ SHARED = TREE / "shared"
 TOOLCHAIN = SHARED / "tc"
 TOOL = TOOLCHAIN / "bin" / "tool"
 RUNTIME_FILE = TOOLCHAIN / "bin" / "tool.ini"
+#: A toolchain the operator reaches THROUGH A SYMLINK — `mise` on a host where
+#: `/opt/agent-toolchains/mise` -> `/mnt/shared/mise`. The ACL cannot live on the
+#: link (a POSIX ACL belongs to an inode, and a symlink has none of its own:
+#: `setfacl --physical` on one fails with ELOOP), so the grant has to land on
+#: the TARGET — and the agent still reaches the toolchain through the link,
+#: because the kernel resolves it.
+LINKED_REAL = SHARED / "real-linked"
+LINKED = SHARED / "linked"
+LINKED_TOOL = LINKED / "bin" / "tool2"
+LINKED_RUNTIME = LINKED / "bin" / "tool2.ini"
 
 #: The uid the agent gets inside the namespace. `setfacl` names it NUMERICALLY
 #: because the namespace has no `agent` account: the name is the tool's business,
@@ -75,11 +85,16 @@ def _mount_tmpfs() -> None:
 def _build_tree() -> None:
     """The host as it looks before `apply`, and after an older version of it.
 
-    `HOME` is 0700 and holds a world-readable `.gitconfig`: the file the agent
-    must NOT be able to open. `SHARED` is 0700 on purpose — the shared root is
+    `HOME` is 0700 and holds world-readable dotfiles: the files the agent must
+    NOT be able to open. `SHARED` is 0700 on purpose — the shared root is
     deliberately restrictive, so the intermediate `--x` grant is load-bearing
     rather than redundant: without it the toolchain is unreachable even though
     the toolchain directory itself is granted `rX`.
+
+    The toolchain `linked` is a SYMLINK to `real-linked`, and nothing else
+    grants that directory: if the grant landed on the link instead of on its
+    target, the agent would have no access to it at all — which is exactly what
+    the kernel is asked about below.
     """
     for directory, mode in (
         (TREE, 0o755),
@@ -87,18 +102,30 @@ def _build_tree() -> None:
         (SHARED, 0o700),
         (TOOLCHAIN, 0o755),
         (TOOLCHAIN / "bin", 0o755),
+        (LINKED_REAL, 0o755),
+        (LINKED_REAL / "bin", 0o755),
     ):
         directory.mkdir(parents=True, exist_ok=True)
         directory.chmod(mode)
-    gitconfig = HOME / ".gitconfig"
-    gitconfig.write_text("[user]\n", encoding="utf-8")
-    gitconfig.chmod(0o644)
+    LINKED.symlink_to(LINKED_REAL)
+    from agent_isolation.check import HOME_PROBE_FILES
+
+    for name in HOME_PROBE_FILES:
+        probe = HOME / name
+        probe.write_text(f"[{name}]\n", encoding="utf-8")
+        probe.chmod(0o644)
     tool = TOOL
     tool.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
     tool.chmod(0o755)
     runtime = RUNTIME_FILE
     runtime.write_text("a=1\n", encoding="utf-8")
     runtime.chmod(0o644)
+    linked_tool = LINKED_REAL / "bin" / "tool2"
+    linked_tool.write_text("#!/bin/sh\necho hi-linked\n", encoding="utf-8")
+    linked_tool.chmod(0o755)
+    linked_runtime = LINKED_REAL / "bin" / "tool2.ini"
+    linked_runtime.write_text("b=2\n", encoding="utf-8")
+    linked_runtime.chmod(0o644)
     # The broad grant this issue removes: the agent could traverse the home, and
     # every world-readable file under it was then reachable.
     subprocess.run(["setfacl", "-m", f"u:{AGENT_UID}:--x", str(HOME)], check=True)
@@ -122,7 +149,7 @@ def _grants() -> list[dict[str, object]]:
         agent_user="agent",
         agent_group="agent-dev",
         shared_root=SHARED,
-        toolchain_specs=("tc",),
+        toolchain_specs=("tc", "linked"),
     )
     runner = Runner()
     return calculate_grants(
@@ -145,25 +172,27 @@ def _setfacl(grant: dict[str, object]) -> list[str]:
     """One declared grant, as the `setfacl` call that writes it.
 
     The mapping is the one `ansible.posix.acl` uses: `recursive` and `default`
-    are separate entries, `state: absent` removes the entry, and `--no-mask` is
-    passed only when the caller said the mask already covers the grant.
+    are separate entries, `state: absent` removes the entry, `--no-mask` is
+    passed only when the caller said the mask already covers the grant, and
+    `follow: false` is `--physical` — the ACL is written on the path AS NAMED,
+    and a symlink in the way is an ERROR, not a target to write through.
     """
     path = str(grant["path"])
     etype = str(grant["etype"])
     spec = f"{etype}:{_entity(etype, str(grant['entity']))}"
-    if grant.get("state", "present") == "absent":
-        if grant.get("default", False):
-            spec = "default:" + spec
-        return ["setfacl", "--remove", spec, path]
-    permissions = str(grant["permissions"])
-    if grant.get("default", False):
-        spec = "default:" + spec
     argv = ["setfacl"]
-    if grant.get("recursive", False):
-        argv.append("--recursive")
-    if grant.get("preserve_mask", False):
-        argv.append("--no-mask")
-    argv += ["--modify", f"{spec}:{permissions}", path]
+    if grant.get("default", False):
+        argv.append("-d")
+    if grant.get("state", "present") == "absent":
+        argv += ["-x", spec]
+    else:
+        permissions = str(grant["permissions"])
+        argv += ["-m", f"{spec}:{permissions}"]
+        if grant.get("recursive", False):
+            argv.append("--recursive")
+        if grant.get("preserve_mask", False):
+            argv.append("--no-mask")
+    argv += ["--physical", path]
     return argv
 
 
@@ -202,7 +231,7 @@ def _can(bit: str, path: pathlib.Path) -> bool:
     return _as_agent("test", f"-{bit}", str(path)).returncode == 0
 
 
-def _sample() -> tuple[pathlib.Path, pathlib.Path]:
+def _sample(directory: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     """The files `check` probes — the production sampler, not our own choice.
 
     `check` picks one executable and one runtime file out of the shared tree and
@@ -213,19 +242,32 @@ def _sample() -> tuple[pathlib.Path, pathlib.Path]:
     """
     from agent_isolation.check import sample_shared_files
 
-    binary, runtime, _whole_tree = sample_shared_files(TOOLCHAIN)
+    binary, runtime, _whole_tree = sample_shared_files(directory)
     if binary is None or runtime is None:
-        raise AssertionError(f"the production sampler found nothing to probe in {TOOLCHAIN}")
+        raise AssertionError(f"the production sampler found nothing to probe in {directory}")
     return binary, runtime
 
 
-def _probes(binary: pathlib.Path, runtime: pathlib.Path) -> dict[str, bool]:
+def _probes(
+    binary: pathlib.Path,
+    runtime: pathlib.Path,
+    linked_binary: pathlib.Path,
+    linked_runtime: pathlib.Path,
+) -> dict[str, object]:
+    from agent_isolation.check import HOME_PROBE_FILES
+
     return {
         "traverse_home": _can("x", HOME),
-        "read_home_file": _can("r", HOME / ".gitconfig"),
+        # EVERY representative file in the home, not one of them: a grant that
+        # closes one dotfile and leaves the others open is not a closed home.
+        "read_home_files": {name: _can("r", HOME / name) for name in HOME_PROBE_FILES},
         "list_shared_root": _can("r", SHARED),
         "execute_tool": _can("x", binary),
         "read_runtime_file": _can("r", runtime),
+        # The toolchain reached THROUGH THE SYMLINK: the kernel resolves the
+        # link, so the agent uses the toolchain the way the operator declared it.
+        "execute_linked_tool": _can("x", linked_binary),
+        "read_linked_runtime_file": _can("r", linked_runtime),
     }
 
 
@@ -241,11 +283,13 @@ def _driver() -> int:
     try:
         _mount_tmpfs()
         _build_tree()
-        binary, runtime = _sample()
-        before = _probes(binary, runtime)
+        binary, runtime = _sample(TOOLCHAIN)
+        linked_binary, linked_runtime = _sample(LINKED)
+        before = _probes(binary, runtime, linked_binary, linked_runtime)
         applied = _apply(_grants())
-        after = _probes(binary, runtime)
+        after = _probes(binary, runtime, linked_binary, linked_runtime)
         tool_output = _run_tool(binary)
+        linked_tool_output = _run_tool(linked_binary)
     except Unsupported as reason:
         # The host cannot run the scenario at all. That is a SKIP, not a failure —
         # but it is reported, so a run cannot look like a verified boundary.
@@ -257,8 +301,10 @@ def _driver() -> int:
                 "before": before,
                 "after": after,
                 "tool_output": tool_output,
+                "linked_tool_output": linked_tool_output,
                 "binary": str(binary),
                 "runtime": str(runtime),
+                "linked_binary": str(linked_binary),
                 "grants": applied,
             }
         )
@@ -342,17 +388,38 @@ class KernelAclTest(unittest.TestCase):
         # The scenario has to start from a host that really WAS open, or the
         # closing below would be a fact about a mode and not about the grant.
         self.assertTrue(before["traverse_home"], "the pre-apply state should let the agent traverse the home")
-        self.assertTrue(before["read_home_file"], "the pre-apply state should let the agent read the home file")
+        for name, readable in before["read_home_files"].items():
+            self.assertTrue(readable, f"the pre-apply state should let the agent read {name}")
         self.assertFalse(before["execute_tool"], "the shared root is not traversable yet")
+        self.assertFalse(before["execute_linked_tool"], "the shared root is not traversable yet")
 
         after = report["after"]
         self.assertFalse(after["traverse_home"], "the agent can still traverse the developer's home")
-        self.assertFalse(after["read_home_file"], "the agent can still read a known file in the home")
+        for name, readable in after["read_home_files"].items():
+            self.assertFalse(readable, f"the agent can still read {name} in the home")
         # The shared root is opened, never listed: `--x` on the intermediates.
         self.assertFalse(after["list_shared_root"], "the agent can list the shared root")
         self.assertTrue(after["execute_tool"], "the agent cannot execute the toolchain binary")
         self.assertTrue(after["read_runtime_file"], "the agent cannot read the toolchain runtime file")
         self.assertEqual("hi", report["tool_output"], "the toolchain binary did not run as the agent")
+        # The toolchain behind the SYMLINK: the ACL cannot live on the link, so
+        # the grant lands on the target — and the agent still reaches the
+        # toolchain through the link the operator declared.
+        self.assertTrue(
+            after["execute_linked_tool"], "the agent cannot execute the toolchain behind the symlink"
+        )
+        self.assertTrue(
+            after["read_linked_runtime_file"],
+            "the agent cannot read the runtime file behind the symlink",
+        )
+        self.assertEqual(
+            "hi-linked", report["linked_tool_output"], "the symlinked toolchain binary did not run as the agent"
+        )
+        # The grant was written on the REAL directory: a symlink holds no ACL,
+        # and `setfacl --physical` on one fails with ELOOP.
+        granted = "\n".join(report["grants"])
+        self.assertIn(str(LINKED_REAL), granted, "the grant should land on the target of the symlink")
+        self.assertNotIn(f"--physical {LINKED}", granted, "the grant should not name the symlink itself")
 
 
 if __name__ == "__main__":
