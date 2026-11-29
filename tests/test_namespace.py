@@ -20,7 +20,7 @@ import pytest
 from agent_isolation.acl import calculate_grants
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.git import Git
-from agent_isolation.namespace import BWRAP, MECHANISM, unavailable_reason
+from agent_isolation.namespace import BWRAP, MECHANISM, NAMESPACE_KNOBS, unavailable_reason
 from agent_isolation.policy import ExecutionPlan, read_manifest
 from agent_isolation.runner import Runner
 from support.builders import build_launcher, declared_grants, make_context
@@ -310,6 +310,23 @@ class TestTheWritableTrees:
             build_launcher(ctx, plan=plan).command(('true',))
         assert 'symlink' in str(caught.value), str(caught.value)
 
+    def test_a_tree_that_was_never_provisioned_is_bound_but_not_authorized(self, repository):
+        """The namespace does not know the provisioning state, and it must not
+        pretend to.
+
+        `run` is given no roots, so it cannot tell a provisioned tree from an
+        unprovisioned one: it binds the tree the policy named, and the KERNEL's
+        ACLs are what refuse the write. A writable mount is a mount flag, not a
+        grant.
+        """
+        host = host_for(repository)
+        plan = ExecutionPlan(read_write_paths=(repository.main,))
+        asked = mounts(
+            namespace_of(build_launcher(host, plan=plan, git=real_git(host)).command(('true',)))[0]
+        )
+
+        assert ('--bind', str(repository.main), str(repository.main)) in asked, asked
+
     def test_the_launch_says_which_tree_it_could_not_make_writable(self, tree, capsys):
         """A report that hid the dropped tree would be a report the agent cannot
         trust."""
@@ -427,6 +444,23 @@ class TestTheRefusal:
 
     def test_the_reason_names_the_missing_binary(self):
         assert 'bubblewrap' in unavailable_reason() or unavailable_reason() == ''
+
+    def test_a_knob_that_says_zero_refuses_the_launch(self, monkeypatch):
+        """Both knobs count: the general limit and the Debian-family switch
+        that turns unprivileged namespaces off for everybody but root."""
+        for knob in NAMESPACE_KNOBS:
+            monkeypatch.setattr(
+                'agent_isolation.namespace._knob', lambda path, knob=knob: '0' if path == knob else None
+            )
+            reason = unavailable_reason()
+            assert 'unprivileged user namespaces are disabled' in reason, reason
+            assert knob in reason, reason
+
+    def test_a_kernel_without_the_knobs_is_not_a_host_without_namespaces(self, monkeypatch):
+        """A knob this kernel does not have is not a refusal: the namespace may
+        well be buildable."""
+        monkeypatch.setattr('agent_isolation.namespace._knob', lambda path: None)
+        assert unavailable_reason() == ''
 
 
 class TestTheRealBoundary:

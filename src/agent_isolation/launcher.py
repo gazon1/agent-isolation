@@ -233,7 +233,7 @@ class Launcher:
         if dropped:
             eprint(
                 f"{SELF_NAME}: not writable: {', '.join(str(path) for path in dropped)} "
-                "(the ACL layer would not authorize it)"
+                "(the ACL layer's rules would not authorize it)"
             )
         try:
             self.execvp(command[0], command)

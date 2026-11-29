@@ -79,6 +79,23 @@ GIT_WRITABLE = ("objects", "refs", "logs", "worktrees")
 #: developer.
 GIT_PROTECTED = ("config", "hooks")
 
+#: The knobs a Linux kernel uses to refuse unprivileged user namespaces.
+#: `max_user_namespaces` is the general limit; `unprivileged_userns_clone` is
+#: the switch the Debian family sets to turn them off for everybody who is
+#: not root. A kernel without a knob is not a host without namespaces.
+NAMESPACE_KNOBS = (
+    "/proc/sys/user/max_user_namespaces",
+    "/proc/sys/kernel/unprivileged_userns_clone",
+)
+
+
+def _knob(path: str) -> str | None:
+    """What a kernel knob says, or None when this kernel has no such knob."""
+    try:
+        return Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
 
 def unavailable_reason() -> str:
     """Why the namespace cannot be built on this host, or "" when it can.
@@ -89,16 +106,12 @@ def unavailable_reason() -> str:
     """
     if not os.access(BWRAP, os.X_OK):
         return f"{BWRAP} is missing or not executable — install the bubblewrap package"
-    try:
-        limit = Path("/proc/sys/user/max_user_namespaces").read_text(encoding="utf-8").strip()
-    except OSError:
-        # A kernel without the knob is not a host without user namespaces.
-        return ""
-    if limit == "0":
-        return (
-            "unprivileged user namespaces are disabled on this host "
-            "(/proc/sys/user/max_user_namespaces is 0) — the namespace cannot be built"
-        )
+    for knob in NAMESPACE_KNOBS:
+        if _knob(knob) == "0":
+            return (
+                "unprivileged user namespaces are disabled on this host "
+                f"({knob} is 0) — the namespace cannot be built"
+            )
     return ""
 
 

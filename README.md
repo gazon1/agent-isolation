@@ -292,7 +292,7 @@ launcher built and not the developer's. `env -i` is what makes that last part tr
 secret in the developer's shell cannot reach a descendant that the agent started.
 
 The command runs inside a **mount namespace** in which the developer's home is empty and
-only the approved resources exist — see [Filesystem visibility](#filesystem-visibility). A
+only the approved resources exist inside it — see [Filesystem visibility](#filesystem-visibility). A
 launch that cannot be isolated is refused, never downgraded.
 
 A descendant cannot climb out of that either: the agent holds no sudo rule at all, so
@@ -316,7 +316,7 @@ The ACL layer decides what the agent may **access**. It does not decide what the
 **see**, and the difference is not academic: the developer's home is granted `--x` — path
 access, never a listing — so a mode-0644 dotfile in it is still *openable* by the agent
 today. `run` therefore builds a **mount namespace** for the agent: a view of the filesystem
-in which the developer's home is empty and only the approved resources exist.
+in which the developer's home is empty and only the approved resources exist inside it.
 
 | What the agent sees | How |
 |---|---|
@@ -391,15 +391,16 @@ the ACL layer is the authority on what the agent may change: it must be a git wo
 must not be the developer's home itself, and — inside the home — it needs the operator's
 `--allow-in-home` opt-in, which the ACL layer demands for the same reason. `run` takes that
 opt-in too, because `apply` refuses an in-home root without it. A tree the ACL
-layer would not authorize is **not mounted writable**: a plan that names the developer's
-home cannot bind it back over the tmpfs that hides it. Such a plan gets **no** writable tree
+layer's **rules** would refuse — one that is not a git worktree, the developer's home
+itself, or one inside the home without the opt-in — is **not mounted writable**: a plan
+that names the developer's home cannot bind it back over the tmpfs that hides it. Such a plan gets **no** writable tree
 at all — not the launch's own tree — because substituting another tree would hand the agent a
 write the resolved policy never named. `run` says so when it happens:
 
 ```console
 $ agent-account run --project ~/ -- sh -c 'id -u'
 agent-account: filesystem isolation: bubblewrap (mount namespace: the developer's home is hidden, the approved trees are bound)
-agent-account: not writable: /home/developer (the ACL layer would not authorize it)
+agent-account: not writable: /home/developer (the ACL layer's rules would not authorize it)
 ```
 
 The report names the launch's own tree as well as the plan's: a launch that silently mounted
@@ -470,7 +471,7 @@ silently skipped enforcement would report a success it did not deliver.
 | Requirement | Refusal |
 |---|---|
 | `/usr/bin/bwrap` is executable | `filesystem isolation is not available: /usr/bin/bwrap is missing or not executable — install the bubblewrap package` |
-| unprivileged user namespaces are allowed (`/proc/sys/user/max_user_namespaces` is not `0`) | `filesystem isolation is not available: unprivileged user namespaces are disabled on this host` |
+| unprivileged user namespaces are allowed (`/proc/sys/user/max_user_namespaces`, and where the kernel has it `/proc/sys/kernel/unprivileged_userns_clone`, are not `0`) | `filesystem isolation is not available: unprivileged user namespaces are disabled on this host` |
 
 The check is a **pre-flight**, not a proof: a host whose kernel or AppArmor policy refuses the
 namespace when Bubblewrap starts it fails inside Bubblewrap, before the agent's command runs.
