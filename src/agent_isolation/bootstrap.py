@@ -164,10 +164,20 @@ def project_plan(
     privileged half resolves it again for itself. That is deliberate: the plan
     says which grants the root half writes, so it must come from the documents,
     not from the unprivileged caller that asked for them.
+
+    The privileged half also checks that the host policy really is the trust
+    anchor — a real file, owned by root, that nobody else can write. The
+    unprivileged half does not demand it: it shapes the agent's own
+    environment, and it grants nothing.
     """
     if project is None:
         return None
-    return resolve_project(project, deps.host_policy_path, authorized_roots)
+    return resolve_project(
+        project,
+        deps.host_policy_path,
+        authorized_roots,
+        require_trusted_policy=deps.geteuid() == 0,
+    )
 
 
 def build_config(

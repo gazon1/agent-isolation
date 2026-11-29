@@ -27,6 +27,8 @@ the project directory, which is what makes it testable without root.
 from __future__ import annotations
 
 import json
+import os
+import stat
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -61,6 +63,7 @@ __all__ = [
     "HostResource",
     "HostResourcePath",
     "ProjectManifest",
+    "assert_trusted_host_policy",
     "read_host_policy",
     "read_manifest",
     "resolve",
@@ -337,12 +340,20 @@ def _resolve_path(raw: str, project_root: Path) -> Path:
 
     A relative path is relative to the PROJECT, never to the current directory
     and never to `$HOME`: the same manifest must mean the same thing whatever
-    directory the tool runs in. `_path_text` has already refused `..`, so the
-    result cannot leave the project.
+    directory the tool runs in. `_path_text` has already refused `..`, and the
+    RESOLVED path must still be inside the project: the project owns its own
+    tree, so it can put a symlink where a directory is expected, and a symlink
+    out of the tree would turn a read grant on `vendor/sdk` into a read grant
+    on `/etc`.
     """
     if raw.startswith("/"):
         return Path(raw)
-    return (project_root / raw).resolve()
+    resolved = (project_root / raw).resolve()
+    if resolved != project_root and not resolved.is_relative_to(project_root):
+        raise AgentAccountError(
+            f"the path {raw!r} resolves to {resolved}, which is outside the project {project_root}"
+        )
+    return resolved
 
 
 def _allowed(names: Iterable[str]) -> str:
@@ -364,6 +375,9 @@ def resolve(
     given, and a project that asks for a writable tree it was not authorized
     gets a refusal instead of a grant that silently is not there.
     """
+    # The canonical project root: the comparison of paths is about the tree the
+    # project really has, not about the spelling the caller used for it.
+    root = project_root.resolve()
     executables: list[str] = []
     devices: list[str] = []
     settings: dict[str, str] = {}
@@ -376,7 +390,16 @@ def resolve(
             )
         executables.extend(capability.executables)
         devices.extend(capability.devices)
-        settings.update(capability.settings)
+        for key, value in capability.settings.items():
+            if key in settings and settings[key] != value:
+                # Two capabilities that say different things about one setting
+                # have two meanings, and the order the manifest happens to list
+                # them in is not a precedence rule anybody wrote down.
+                raise AgentAccountError(
+                    f"the capabilities disagree about the setting {key}: "
+                    f"{settings[key]!r} and {value!r}"
+                )
+            settings[key] = value
 
     read_only: list[Path] = []
     read_write: list[Path] = []
@@ -388,8 +411,8 @@ def resolve(
                 f"the manifest asks for the resource '{name}', which the host policy does not define"
                 + _allowed(policy.resources)
             )
-        paths = [_resolve_path(entry.path, project_root) for entry in resource.paths]
-        if resource.git_common_dir is not None and project_root not in paths:
+        paths = [_resolve_path(entry.path, root) for entry in resource.paths]
+        if resource.git_common_dir is not None and root not in paths:
             raise AgentAccountError(
                 f"the resource '{name}' declares the Git common-dir boundary but does not cover the project tree; "
                 "that boundary belongs to the tree itself"
@@ -402,7 +425,7 @@ def resolve(
             # project tree and nothing else. A policy that named a writable host
             # path would be asking for a grant this tool has no mechanism for,
             # and saying so is better than granting half of it.
-            if resolved != project_root:
+            if resolved != root:
                 raise AgentAccountError(
                     f"the resource '{name}' asks for write access to {resolved}; "
                     "only the project tree may be written"
@@ -411,10 +434,12 @@ def resolve(
         if resource.git_common_dir is not None:
             git_common_dir = resource.git_common_dir
 
-    if read_write and authorized_roots is not None and project_root not in set(authorized_roots):
-        raise AgentAccountError(
-            f"the project tree {project_root} is not an authorized root; pass it to apply as a root"
-        )
+    if read_write and authorized_roots is not None:
+        allowed = {authorized.resolve() for authorized in authorized_roots}
+        if root not in allowed:
+            raise AgentAccountError(
+                f"the project tree {root} is not an authorized root; pass it to apply as a root"
+            )
 
     return ExecutionPlan(
         capabilities=tuple(sorted(set(manifest.capabilities))),
@@ -428,10 +453,49 @@ def resolve(
     )
 
 
+def assert_trusted_host_policy(path: Path, owner_uid: int = 0) -> None:
+    """The trust anchor must be a real file that only root can change.
+
+    The policy says what a name means, so a policy that an unprivileged user can
+    rewrite says whatever that user wants. The privileged half checks this
+    before it writes a single grant: a policy that is a symlink, that is
+    group- or world-writable, that belongs to somebody else, or that sits in a
+    directory somebody else can write is refused instead of being obeyed.
+    """
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise AgentAccountError(f"cannot stat the host policy {path}: {error}") from None
+    if stat.S_ISLNK(info.st_mode):
+        raise AgentAccountError(f"the host policy {path} is a symlink; the trust anchor must be a real file")
+    if not stat.S_ISREG(info.st_mode):
+        raise AgentAccountError(f"the host policy {path} is not a regular file")
+    if info.st_uid != owner_uid:
+        raise AgentAccountError(
+            f"the host policy {path} is owned by uid {info.st_uid}, not by uid {owner_uid}"
+        )
+    if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise AgentAccountError(f"the host policy {path} is writable by group or other")
+    try:
+        directory = os.lstat(path.parent)
+    except OSError as error:
+        raise AgentAccountError(f"cannot stat the directory of the host policy {path}: {error}") from None
+    if stat.S_ISLNK(directory.st_mode):
+        raise AgentAccountError(f"the directory {path.parent} of the host policy is a symlink")
+    if directory.st_uid != owner_uid:
+        raise AgentAccountError(
+            f"the directory {path.parent} of the host policy is owned by uid {directory.st_uid}, "
+            f"not by uid {owner_uid}"
+        )
+    if directory.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise AgentAccountError(f"the directory {path.parent} of the host policy is writable by group or other")
+
+
 def resolve_project(
     project_root: Path,
     host_policy_path: Path = DEFAULT_HOST_POLICY_PATH,
     authorized_roots: Sequence[Path] | None = None,
+    require_trusted_policy: bool = False,
 ) -> ExecutionPlan:
     """The plan for a project directory, read from the two documents.
 
@@ -439,12 +503,20 @@ def resolve_project(
     exactly as it did before manifests existed. A host with no policy file
     allows nothing, so a manifest that asks for anything is refused — the
     policy is the authority, and its absence is not permission.
+
+    `require_trusted_policy` is what the privileged half sets: there the
+    policy is the trust anchor the grants are written from, so its ownership
+    and permissions are checked before it is read. The unprivileged half only
+    shapes the agent's own environment, so it does not demand it.
     """
     manifest_path = project_root / MANIFEST_NAME
     manifest = read_manifest(manifest_path) if manifest_path.is_file() else ProjectManifest(version=1)
-    policy = (
-        read_host_policy(host_policy_path)
-        if host_policy_path.is_file()
-        else HostPolicy(version=1)
-    )
+    if host_policy_path.is_file():
+        # The trust anchor is checked BEFORE it is read: a policy that fails the
+        # check must never reach the parser, let alone the grants.
+        if require_trusted_policy:
+            assert_trusted_host_policy(host_policy_path)
+        policy = read_host_policy(host_policy_path)
+    else:
+        policy = HostPolicy(version=1)
     return resolve(manifest, policy, project_root, authorized_roots)

@@ -9,6 +9,7 @@ host granted.
 """
 
 import json
+import os
 
 import pytest
 from click.testing import CliRunner
@@ -16,7 +17,13 @@ from click.testing import CliRunner
 from agent_isolation.bootstrap import Deps, build_config, project_plan
 from agent_isolation.cli import cli
 from agent_isolation.errors import AgentAccountError
-from agent_isolation.policy import MANIFEST_NAME, ExecutionPlan, read_manifest, resolve_project
+from agent_isolation.policy import (
+    MANIFEST_NAME,
+    ExecutionPlan,
+    assert_trusted_host_policy,
+    read_manifest,
+    resolve_project,
+)
 from support.builders import AGENT, DEV, SEAM, build_launcher
 
 POLICY = """\
@@ -111,6 +118,17 @@ capabilities:
             resolve_project(root, policy_path)
         assert 'out of its own directory' in str(caught.value), str(caught.value)
 
+    def test_a_relative_path_that_leaves_the_project_through_a_symlink_is_refused(self, tmp_path):
+        """The project owns its tree, so it can put a symlink where a directory
+        is expected. `..` is refused lexically; the symlink is refused by the
+        resolved path, so a read grant cannot follow one out of the tree."""
+        policy = 'version: 1\nresources:\n  sdk:\n    paths:\n      - path: vendor\n        mode: read-only\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [sdk]\n', policy=policy)
+        (root / 'vendor').symlink_to('/etc')
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'outside the project' in str(caught.value), str(caught.value)
+
 
 class TestTheValidators:
     """The bounds that keep a name from becoming a path to somewhere else."""
@@ -173,6 +191,58 @@ class TestTheValidators:
         with pytest.raises(AgentAccountError) as caught:
             read_manifest(tmp_path / 'absent.yaml')
         assert 'cannot read' in str(caught.value), str(caught.value)
+
+
+class TestTheTrustAnchor:
+    """The policy says what a name means, so only root may change it."""
+
+    def test_a_policy_nobody_else_can_change_is_trusted(self, tmp_path):
+        """The positive case: the file and its directory belong to the owner and
+        are not writable by group or other."""
+        _, policy_path = project(tmp_path, manifest='version: 1\n')
+        assert_trusted_host_policy(policy_path, owner_uid=os.geteuid())
+
+    def test_a_host_policy_that_is_a_symlink_is_refused(self, tmp_path):
+        """A symlink is a way to make the path point somewhere else later."""
+        _, policy_path = project(tmp_path, manifest='version: 1\n')
+        real = write(tmp_path / 'real.yaml', POLICY)
+        policy_path.unlink()
+        policy_path.symlink_to(real)
+        with pytest.raises(AgentAccountError) as caught:
+            assert_trusted_host_policy(policy_path, owner_uid=os.geteuid())
+        assert 'symlink' in str(caught.value), str(caught.value)
+
+    def test_a_world_writable_host_policy_is_refused(self, tmp_path):
+        """Somebody who can write the policy decides what the agent may run."""
+        _, policy_path = project(tmp_path, manifest='version: 1\n')
+        policy_path.chmod(0o666)
+        with pytest.raises(AgentAccountError) as caught:
+            assert_trusted_host_policy(policy_path, owner_uid=os.geteuid())
+        assert 'writable by group or other' in str(caught.value), str(caught.value)
+
+    def test_a_host_policy_owned_by_somebody_else_is_refused(self, tmp_path):
+        """The owner of the policy is the one whose word it is."""
+        _, policy_path = project(tmp_path, manifest='version: 1\n')
+        with pytest.raises(AgentAccountError) as caught:
+            assert_trusted_host_policy(policy_path, owner_uid=os.geteuid() + 1)
+        assert 'not by uid' in str(caught.value), str(caught.value)
+
+    def test_the_privileged_half_demands_the_trust_anchor(self, tmp_path):
+        """The half that writes the grants is the half that must check the
+        document they come from."""
+        root, policy_path = project(tmp_path, manifest='version: 1\n')
+        policy_path.chmod(0o666)
+        deps = Deps(geteuid=lambda: 0, host_policy_path=policy_path)
+        with pytest.raises(AgentAccountError) as caught:
+            project_plan(deps, root)
+        assert 'host policy' in str(caught.value), str(caught.value)
+
+    def test_the_unprivileged_half_does_not_demand_it(self, tmp_path):
+        """It grants nothing, so it only shapes the agent's own environment."""
+        root, policy_path = project(tmp_path, manifest='version: 1\n')
+        policy_path.chmod(0o666)
+        deps = Deps(geteuid=lambda: 1000, host_policy_path=policy_path)
+        assert project_plan(deps, root) is not None
 
 
 class TestThePlan:
@@ -248,6 +318,45 @@ resources:
         second = resolve_project(root, policy_path)
         assert first.as_json() == second.as_json()
         assert list(first.executables) == sorted(first.executables), first.executables
+
+    def test_two_capabilities_that_disagree_about_a_setting_are_refused(self, tmp_path):
+        """The order the manifest lists them in is not a precedence rule anybody
+        wrote down, so two meanings are a refusal rather than a coin toss."""
+        policy = """\
+version: 1
+capabilities:
+  git:
+    settings:
+      GIT_CONFIG_NOSYSTEM: "1"
+  build:
+    settings:
+      GIT_CONFIG_NOSYSTEM: "0"
+"""
+        root, policy_path = project(tmp_path, manifest='version: 1\ncapabilities: [git, build]\n', policy=policy)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'disagree' in str(caught.value), str(caught.value)
+
+    def test_an_empty_plan_leaves_the_operator_grant_alone(self, tmp_path, tree):
+        """The roots the operator named are their own grant: no manifest and no
+        host policy do not take them away, and the plan does not carry them."""
+        ctx = tree.context()
+        root, policy_path = project(tmp_path, policy=None)
+        plan = resolve_project(root, policy_path)
+        cfg, _ = build_config(
+            Deps(accounts=ctx.accounts),
+            dev=DEV,
+            agent_user=AGENT,
+            agent_group=SEAM,
+            sdk_dir_rel=None,
+            toolchain_rels=(),
+            roots=(root,),
+            needs_ansible=False,
+            project=root,
+            plan=plan,
+        )
+        assert plan == ExecutionPlan(), plan
+        assert cfg.roots == (root,), cfg.roots
 
     def test_a_project_without_a_manifest_resolves_to_nothing(self, tmp_path):
         """A tool that was not given a manifest behaves exactly as it did

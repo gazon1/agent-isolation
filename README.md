@@ -87,7 +87,8 @@ project can write it, and being in git is not a grant. The host policy is the tr
 anchor — root-owned, outside every checkout, and the only thing that says what a name
 means. Its path is **fixed**, not an option: a caller that could name its own policy
 would own the authority. A host with no policy file allows nothing, so its absence is
-not permission.
+not permission. And root-owned is not a wish: the privileged half **checks** it (see
+below).
 
 ### The manifest
 
@@ -132,15 +133,30 @@ resources:
 
 | Field | Meaning |
 |---|---|
-| `capabilities.<name>.executables` | absolute paths of commands the agent may run |
+| `capabilities.<name>.executables` | absolute paths of the commands the agent may **find on its `PATH`** — not an execution allowlist, see below |
 | `capabilities.<name>.devices` | absolute device nodes under `/dev` the agent may open |
 | `capabilities.<name>.settings` | environment variables the host fixes for the agent (a name and a literal, never an expansion) |
-| `resources.<name>.paths[].path` | an absolute path, or one relative to the project (`..` is refused) |
+| `resources.<name>.paths[].path` | an absolute path, or one relative to the project (`..` is refused, and the resolved path must still be inside the project) |
 | `resources.<name>.paths[].mode` | `read-only` or `read-write` |
 | `resources.<name>.git_common_dir` | `read-write` — the shared Git directory, for a profile that covers the project tree |
 
 The mode lives in the host policy because the host policy is the authority: the manifest
 may neither widen a grant nor narrow one. Two modes, and no third.
+
+Two capabilities that say **different** things about one setting are a refusal: the
+order the manifest happens to list them in is not a precedence rule anybody wrote down.
+The same value twice is the same meaning, and is accepted.
+
+### The trust anchor is checked, not assumed
+
+`/etc/agent-isolation/policy.yaml` is only the trust anchor while it really is root's
+own file. The privileged half — the half that writes the grants — therefore refuses a
+policy that is a symlink, that is group- or world-writable, that belongs to somebody
+else, or that sits in a directory somebody else can write. A policy that fails the
+check is refused before it is read; it is never parsed and then obeyed.
+
+The unprivileged half does not demand this: it grants nothing and only shapes the
+agent's own environment.
 
 ### What the resolved plan does
 
@@ -150,14 +166,27 @@ that plan is what both halves of the tool use:
 | Plan half | What it changes |
 |---|---|
 | read-only paths | granted like an SDK: `rX` on the tree, probed by the kernel in `check` |
-| the project tree | the only path that may be written; granted by the existing worktree mechanism, and only when the tree is one of the roots `apply` was given |
+| the project tree | the only path the manifest may have written; the write itself comes from the operator's own roots, see below |
 | executables | the agent's `PATH` becomes the directories of the approved executables (plus the operator's own toolchain directories), and the system directories are gone |
 | settings | appended **last** to the environment, so the root-owned policy wins over what the tool would have chosen on its own |
 | devices | recorded in the plan; the ACL layer does not enforce them — device access is host-enforced, and the plan documents it rather than pretending to grant it |
 
+**`PATH` is not an execution boundary.** The approved executables narrow what the agent
+*finds*; the filesystem ACL is what decides what it may *run*, and a command the agent
+knows the path of is still reachable if the ACL allows it. An empty executable list is
+not a deny-all either: it means the manifest named no capability, and the system `PATH`
+stays as it was.
+
+**The roots on the command line are the operator's grant, not the manifest's.** `apply
+ROOT…` writes the agent's write access to those roots, and it does so whether or not a
+manifest exists — the operator names them, and the operator is the one who runs the
+tool with `sudo`. The plan can add read-only grants, and it can refuse to make a
+project writable, but it can neither take away nor widen the operator's own grant. A
+project that asks for a writable tree nobody authorized is a refusal, not a silent
+absence.
+
 A project with no manifest resolves to an empty plan, and the tool then behaves exactly
-as it did before manifests existed. A plan that approves no executable leaves the system
-`PATH` alone for the same reason.
+as it did before manifests existed.
 
 The privileged half **re-resolves** the plan for itself, from the manifest and the
 root-owned policy, instead of taking it from the caller: the plan says which grants
