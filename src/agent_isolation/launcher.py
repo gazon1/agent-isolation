@@ -10,7 +10,7 @@ from .accounts import SystemAccounts, agent_home
 from .config import SUDO_COMMAND, Config
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
-from .namespace import BWRAP, MECHANISM, namespace_argv, unavailable_reason
+from .namespace import BWRAP, MECHANISM, namespace_argv, unavailable_reason, writable_paths
 from .policy import ExecutionPlan
 
 
@@ -69,8 +69,13 @@ class Launcher:
         #: has bubblewrap to exercise anything else.
         self.isolation = isolation if isolation is not None else unavailable_reason
 
+    def _writable(self) -> list[Path]:
+        """The trees this launch may write: the plan's, or — without a plan —
+        the tree it starts in."""
+        return writable_paths(self.cfg, self.plan, self._cwd())
+
     def _common_dirs(self) -> dict[Path, Path]:
-        """The Git common directory of every project tree the plan makes writable.
+        """The Git common directory of every tree this launch may write.
 
         Found with the SAME `Git` the ACL layer used, so the namespace and the
         grants agree about where git writes. A tree that is not a repository
@@ -78,10 +83,10 @@ class Launcher:
         refusal, because a namespace that quietly dropped the Git boundary
         would be a boundary nobody has.
         """
-        if not self.plan or not self.git:
+        if not self.git:
             return {}
         found: dict[Path, Path] = {}
-        for root in self.plan.read_write_paths:
+        for root in self._writable():
             if not (root / ".git").exists():
                 continue
             found[root] = self.git.common_dir(root)
@@ -99,8 +104,7 @@ class Launcher:
         environment is the only place to put it.
         """
         directories = set()
-        if self.plan:
-            directories.update(str(path) for path in self.plan.read_write_paths)
+        directories.update(str(path) for path in self._writable())
         directories.update(str(common) for common in common_dirs.values())
         return sorted(directories)
 

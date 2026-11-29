@@ -12,13 +12,19 @@ a host where the namespace cannot be built at all.
 """
 
 import subprocess
+from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
+from agent_isolation.acl import calculate_grants
 from agent_isolation.errors import AgentAccountError
+from agent_isolation.git import Git
 from agent_isolation.namespace import BWRAP, MECHANISM, unavailable_reason
 from agent_isolation.policy import ExecutionPlan, read_manifest
-from support.builders import build_launcher
+from agent_isolation.runner import Runner
+from support.builders import build_launcher, declared_grants, make_context
+from support.fakes import AGENT
 
 
 def _namespace_works() -> bool:
@@ -94,6 +100,58 @@ def plan_for(tree):
     return ExecutionPlan(read_write_paths=(tree.wt,))
 
 
+def _git(cwd, *args):
+    subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True)
+
+
+@dataclass
+class Repository:
+    """A real repository: a plain worktree with a commit, and a linked one."""
+
+    tmp: Path
+    main: Path
+    linked: Path
+    common: Path
+
+
+@pytest.fixture
+def repository(tmp_path):
+    """A real git repository.
+
+    The Git boundary is only measurable against a real one: a plain worktree
+    keeps its index in `.git/` itself, a linked one in `.git/worktrees/<name>/`,
+    and that difference decides what git can do inside the namespace.
+    """
+    main = tmp_path / 'main'
+    main.mkdir()
+    _git(main, 'init', '-b', 'main')
+    _git(main, 'config', 'user.email', 'developer@example.com')
+    _git(main, 'config', 'user.name', 'Developer')
+    (main / 'file.txt').write_text('work\n', encoding='utf-8')
+    _git(main, 'add', 'file.txt')
+    _git(main, 'commit', '-m', 'first')
+    linked = tmp_path / 'linked'
+    _git(main, 'worktree', 'add', '-b', 'feature', str(linked))
+    return Repository(tmp=tmp_path, main=main, linked=linked, common=main / '.git')
+
+
+def host_for(repository, roots=()):
+    """A host around a real repository: the developer's home, the agent's home
+    and the toolchain the operator configured."""
+    home = repository.tmp / 'home'
+    agent_home = repository.tmp / 'agent'
+    for relative in ('Android/Sdk', '.local/share/mise', '.local/bin'):
+        (home / relative).mkdir(parents=True)
+    agent_home.mkdir(mode=0o700)
+    return make_context(dev_home=home, agent_home=str(agent_home), roots=roots)
+
+
+def real_git(host):
+    """The Git that asks this host, not the fake one: a repository's common
+    directory is a fact about the repository."""
+    return Git(Runner(), accounts=host.accounts, agent_user=AGENT)
+
+
 class TestTheShapeOfTheNamespace:
     """What the launcher asks bubblewrap for."""
 
@@ -142,6 +200,56 @@ class TestTheShapeOfTheNamespace:
         assert MECHANISM in capsys.readouterr().err
 
 
+class TestTheWritableTrees:
+    """What the launch may write — with a plan and without one."""
+
+    def test_a_launch_without_a_plan_may_still_write_the_worktree_it_starts_in(self, tree, monkeypatch):
+        """Without a project manifest there is no resolved policy to say which
+        tree may be written, and a namespace that made the whole host
+        read-only would take away the write the ACL layer grants the roots it
+        was applied to. The tree the developer launched from is that tree."""
+        monkeypatch.chdir(tree.wt)
+        ctx = tree.context()
+        asked = mounts(namespace_of(build_launcher(ctx).command(('true',)))[0])
+
+        assert ('--bind', str(tree.wt), str(tree.wt)) in asked, asked
+
+    def test_a_worktree_inside_the_developers_home_is_not_bound_writable(self, tree, monkeypatch):
+        """The home is hidden by default, and a piece of it does not come back
+        writable behind the operator's back: the ACL layer refuses such a root
+        without the opt-in, and the namespace refuses it the same way."""
+        project = tree.home / 'project'
+        project.mkdir()
+        (project / '.git').mkdir()
+        monkeypatch.chdir(project)
+        ctx = tree.context()
+        asked = mounts(namespace_of(build_launcher(ctx).command(('true',)))[0])
+
+        assert ('--bind', str(project), str(project)) not in asked, asked
+
+    def test_the_opt_in_brings_the_worktree_back(self, tree, monkeypatch):
+        """`--allow-in-home` is the operator's word, and the namespace honours
+        it exactly as the ACL layer does."""
+        project = tree.home / 'project'
+        project.mkdir()
+        (project / '.git').mkdir()
+        monkeypatch.chdir(project)
+        ctx = tree.context(allow_in_home=True)
+        asked = mounts(namespace_of(build_launcher(ctx).command(('true',)))[0])
+
+        assert ('--bind', str(project), str(project)) in asked, asked
+
+    def test_the_git_boundary_is_the_one_the_acl_layer_grants(self, tree):
+        """The common directory is `r-x` for the ACL layer, and the namespace
+        binds it read-only for the same reason: the namespace mirrors the
+        layer, it never narrows it and never widens it."""
+        ctx = tree.context(roots=(tree.wt,))
+        grants = declared_grants(ctx)
+        common = [g for g in grants if g['path'] == str(tree.common) and not g['recursive']]
+
+        assert [g['permissions'] for g in common] == ['r-x'], common
+
+
 class TestTheRefusal:
     """A launch that cannot be isolated is not a launch."""
 
@@ -156,6 +264,7 @@ class TestTheRefusal:
 
     def test_a_host_without_bubblewrap_refuses_instead_of_launching(self, tree, monkeypatch):
         monkeypatch.setattr('agent_isolation.namespace.BWRAP', '/usr/bin/there-is-no-bwrap-here')
+        monkeypatch.chdir(tree.wt)
         ctx = tree.context()
         calls = []
         launcher = build_launcher(
@@ -228,3 +337,119 @@ class TestTheRealBoundary:
         assert result.returncode == 0, result.stderr
         assert not (tree.home / 'newfile').exists(), 'the developer home was modified'
         assert (tree.home / 'secret').read_text(encoding='utf-8') == 'the developer token\n'
+
+
+class TestTheGitWorkflow:
+    """Git, inside the namespace, against a real repository.
+
+    The boundary the ACL layer draws is the boundary git feels: git writes its
+    metadata by lock-and-rename, and a rename needs write on the DIRECTORY.
+    So what the agent can do with git is decided by one directory — `.git/`
+    itself — and by the four subdirectories the layer grants `rwX`.
+    """
+
+    @needs_bubblewrap
+    def test_a_linked_worktree_does_the_whole_git_workflow(self, repository, monkeypatch):
+        """Where the ACL layer grants the whole workflow, the namespace grants
+        it too.
+
+        A LINKED worktree keeps its index under `.git/worktrees/<name>/` —
+        one of the four directories the layer grants `rwX` — so git's writes
+        land where the layer says they may.
+        """
+        monkeypatch.chdir(repository.linked)
+        host = host_for(repository)
+        plan = ExecutionPlan(read_write_paths=(repository.linked,))
+        command = build_launcher(host, plan=plan, git=real_git(host)).command(('true',))
+        result = inside(
+            command,
+            f"""
+            cd {repository.linked}
+            echo changed >> file.txt
+            git add file.txt; echo "add=$?"
+            git -c user.email=developer@example.com -c user.name=Developer commit -m second; echo "commit=$?"
+            git checkout -b another; echo "branch=$?"
+            """,
+        )
+        printed = dict(
+            line.split("=", 1) for line in result.stdout.strip().splitlines() if "=" in line
+        )
+
+        assert printed['add'] == '0', result.stdout + result.stderr
+        assert printed['commit'] == '0', result.stdout + result.stderr
+        assert printed['branch'] == '0', result.stdout + result.stderr
+        # And the writes reached the developer's repository, not a copy of it.
+        assert 'another' in _git_out(repository.main, 'branch', '--list', 'another')
+        assert len(_git_out(repository.main, 'log', '--oneline', '--all').strip().splitlines()) == 2
+
+    @needs_bubblewrap
+    def test_a_plain_worktree_cannot_stage_and_the_acl_layer_denies_it_too(self, repository, monkeypatch):
+        """`.git/` is `r-x` for the ACL layer, so the index lock cannot be
+        created there EITHER: the namespace denies the operation the layer
+        denies, and the layer's own grant says so."""
+        monkeypatch.chdir(repository.main)
+        host = host_for(repository, roots=(repository.main,))
+        plan = ExecutionPlan(read_write_paths=(repository.main,))
+        command = build_launcher(host, plan=plan, git=real_git(host)).command(('true',))
+        result = inside(
+            command,
+            f"""
+            cd {repository.main}
+            echo changed >> file.txt
+            git status --porcelain > /dev/null; echo "status=$?"
+            git add file.txt 2> /tmp/err; echo "add=$?"
+            tail -1 /tmp/err
+            """,
+        )
+        printed = dict(
+            line.split("=", 1) for line in result.stdout.strip().splitlines() if "=" in line
+        )
+
+        # Reading the repository works; writing its index does not.
+        assert printed['status'] == '0', result.stdout + result.stderr
+        assert printed['add'] != '0', result.stdout + result.stderr
+        assert 'index.lock' in result.stdout, result.stdout
+        # And the layer draws the same line: `.git/` is `r-x`, so there is no
+        # write on the directory a lock file needs.
+        grants = calculate_grants(
+            host.cfg,
+            common_dirs={repository.main: repository.common},
+            covered=lambda path, needed, default: False,
+        )
+        common = [
+            grant
+            for grant in grants
+            if grant['path'] == str(repository.common) and not grant['recursive']
+        ]
+        assert [grant['permissions'] for grant in common] == ['r-x'], common
+
+    @needs_bubblewrap
+    def test_a_launch_without_a_plan_writes_the_worktree_it_starts_in(self, repository, monkeypatch):
+        """Without a manifest there is no resolved policy to say which tree may
+        be written — and the tree the developer launched from is the one the
+        ACL layer was applied to."""
+        monkeypatch.chdir(repository.linked)
+        host = host_for(repository)
+        command = build_launcher(host, git=real_git(host)).command(('true',))
+        result = inside(
+            command,
+            f"""
+            echo x >> {repository.linked}/file.txt; echo "write=$?"
+            echo x >> {repository.main}/file.txt; echo "next=$?"
+            """,
+        )
+        printed = dict(
+            line.split("=", 1) for line in result.stdout.strip().splitlines() if "=" in line
+        )
+
+        assert printed['write'] == '0', result.stdout + result.stderr
+        # The write reached the developer's worktree.
+        assert (repository.linked / 'file.txt').read_text(encoding='utf-8').endswith('x\n')
+        # And the tree NEXT to it did not: it is not the developer's to write,
+        # so the namespace did not carry it.
+        assert (repository.main / 'file.txt').read_text(encoding='utf-8') == 'work\n'
+
+
+def _git_out(cwd, *args):
+    result = subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True)
+    return result.stdout

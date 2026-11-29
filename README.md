@@ -324,23 +324,49 @@ in which the developer's home is empty and only the approved resources exist.
 | a private `/tmp` | `--tmpfs /tmp` |
 | the developer's home, **empty** | `--tmpfs <dev home>` |
 | the SDK and the toolchains, **read-only** | `--ro-bind` of every approved read-only path |
-| the project tree, **read-write** | `--bind` of every path the plan grants for writing |
+| the project tree, **read-write** | `--bind` of every path the plan grants for writing; without a plan, of the tree the launch starts in |
 | the Git common directory, **read-only** | `--ro-bind` — the same `r-x` the ACL layer grants it |
 | `objects`, `refs`, `logs`, `worktrees` | `--bind` — the four directories git genuinely writes |
 | `config` and `hooks` | `--ro-bind` — writing `config` picks `core.hooksPath` |
 | the agent's own home, **read-write** | `--bind` |
 | `/dev`, and the devices the plan names | `--dev /dev`, `--dev-bind` |
 
-The mounts come from the **resolved plan** and the operator's own configuration. A project
+The mounts come from the **resolved plan** and the operator's own configuration — and, when
+there is no plan, from the tree the launch starts in. A project
 manifest cannot reach them: it may only *name* things (see `policy.py`), and the schema
 forbids every key it does not define — a manifest carrying `bwrap_args`, `paths` or
 `systemd_properties` is a refusal, not a default.
 
 The Git boundary is the one the ACL layer already draws, so the two cannot disagree about
-where git may write. Measured on this host with the tool's own grants applied to a plain
-worktree: the agent may write the worktree and `objects/`, and may create **nothing** in
-`.git/` itself — `git config --local`, and the `index.lock` git writes beside it, fail
-there under the ACLs exactly as they fail under the mounts.
+where git may write. The ACL layer grants `.git/` itself `r-x` — no write on the
+*directory* — and grants `objects/`, `refs/`, `logs/` and `worktrees/` `rwX`; the namespace
+binds the same four read-write and the common directory read-only. The directory is the
+whole boundary, because git writes its metadata by **lock-and-rename**, and a rename needs
+write on the directory, not on the target: a fresh `config.lock` renamed over `config` is
+how a `core.hooksPath` gets in.
+
+So what the agent can do with git follows from where its index lives:
+
+| Worktree | The index | What git can do inside the namespace |
+|---|---|---|
+| plain (`.git/` is a directory) | `.git/index` | read: `status`, `log`, `diff`. Not write: `git add` needs `.git/index.lock`, and `.git/` is `r-x` |
+| linked (`.git` is a pointer file) | `.git/worktrees/<name>/index` | the whole workflow: `add`, `commit`, `checkout -b` — the index is under `worktrees/`, which the ACL layer grants `rwX` |
+
+Measured on this host, inside the namespace the launcher builds: in a linked worktree
+`git add`, `git commit` and `git checkout -b` all succeed, and the commit reaches the
+developer's own repository. In a plain worktree `git status` succeeds and `git add` fails
+with `Unable to create '…/.git/index.lock': Read-only file system` — the same operation
+the ACL layer refuses, with the same outcome: the layer's error is `Permission denied`,
+the namespace's is `EROFS`, and both mean "not yours". `git config --local` fails in both
+(`could not lock config file .git/config`).
+
+The writable trees are the **plan's** trees when there is a plan: the plan is the resolved
+policy, and a launch may not widen it. Without a plan — `run` without `--project` — there
+is no resolved policy to say which tree may be written, and a namespace that made the
+whole host read-only would take away the write the ACL layer grants the roots it was
+applied to. So the tree the launch **starts in** is the writable one: when it is a git
+worktree, when it is not the developer's home itself, and — inside the home — only with the
+operator's `--allow-in-home` opt-in, which the ACL layer demands for the same reason.
 
 Git's own ownership guard is handled in the environment the launcher builds
 (`GIT_CONFIG_COUNT` / `safe.directory`), because inside the namespace the agent owns

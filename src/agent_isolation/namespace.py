@@ -37,7 +37,9 @@ WHAT THE NAMESPACE CONTAINS
 * a private `/tmp`;
 * the developer's home as an empty tmpfs, with the approved read-only
   resources bound back into it at their own paths;
-* the approved project trees, read-write;
+* the approved project trees, read-write — the plan's trees, or, when there is
+  no plan, the tree the launch starts in, when it is a worktree the ACL layer
+  would authorize;
 * the agent's own home, read-write;
 * the Git metadata boundary of every project tree: the common directory is
   read-only — the same `r-x` the ACL layer grants it — its four writable
@@ -55,7 +57,7 @@ operator's.
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from .config import Config
@@ -121,20 +123,65 @@ def read_write_paths(plan: ExecutionPlan | None) -> list[Path]:
     return [Path(path) for path in plan.read_write_paths]
 
 
-def start_directory(plan: ExecutionPlan | None, cwd: Path | None) -> Path:
+def launch_tree(cfg: Config, cwd: Path | None) -> Path | None:
+    """The worktree the launch happens in, when the ACL layer would authorize it.
+
+    Two conditions, and both of them come from the ACL layer, because the
+    namespace mirrors it and must not take a write away that the ACL granted:
+
+    * a root must be a git worktree — `validate_roots` refuses anything else;
+    * a root inside the developer's home needs the operator's opt-in —
+      `in_home_guard` refuses it, because the traverse grant it needs opens
+      the home's world-readable files.
+
+    The developer's home itself is never a tree: it is the tmpfs the namespace
+    hides behind, and a bind would put the home back.
+    """
+    if cwd is None:
+        return None
+    tree = Path(os.path.realpath(cwd))
+    if not (tree / ".git").exists():
+        return None
+    home = Path(os.path.realpath(cfg.dev_home))
+    if tree != home and tree.is_relative_to(home) and not cfg.allow_in_home:
+        return None
+    return tree
+
+
+def writable_paths(cfg: Config, plan: ExecutionPlan | None, cwd: Path | None) -> list[Path]:
+    """The trees THIS launch may write.
+
+    The plan's trees when there is a plan: the plan is the resolved policy, and
+    a launch may not widen it by adding a tree the project did not ask for.
+
+    Without a plan there is no resolved policy to say which tree may be
+    written, and a namespace that made the whole host read-only would take
+    away the write the ACL layer grants the roots it was applied to. The tree
+    the developer launched from is that tree — and the ACL is the authority on
+    what the agent may actually change; the namespace only decides what it may
+    SEE.
+    """
+    trees = list(read_write_paths(plan))
+    if trees:
+        return trees
+    tree = launch_tree(cfg, cwd)
+    return [tree] if tree is not None else []
+
+
+def start_directory(writable: Sequence[Path], cwd: Path | None) -> Path:
     """Where the agent starts.
 
-    The caller's own directory when it is inside an approved project tree —
-    that is where the developer was working, and an agent that starts in `/`
-    cannot find the project. Otherwise the first approved tree, and `/` when
-    there is none.
+    The caller's own directory when it is inside a writable tree — that is
+    where the developer was working, and an agent that starts in `/` cannot
+    find the project. Otherwise the first writable tree, and `/` when there is
+    none.
     """
-    writable = read_write_paths(plan)
     for candidate in (cwd, *writable):
         if candidate is None:
             continue
-        if any(candidate == tree or candidate.is_relative_to(tree) for tree in writable):
-            return candidate
+        resolved = Path(os.path.realpath(candidate))
+        if any(resolved == tree or resolved.is_relative_to(tree) for tree in writable):
+            return resolved
     return Path("/")
 
 
@@ -160,7 +207,7 @@ def namespace_argv(
       developer's home.
     """
     dev_home = Path(cfg.dev_home)
-    writable = read_write_paths(plan)
+    writable = writable_paths(cfg, plan, cwd)
     approved = read_only_paths(cfg, plan)
     argv = [
         # The namespace is the agent's own: no root, no setuid binary.
@@ -181,9 +228,10 @@ def namespace_argv(
         str(dev_home),
     ]
     for path in approved:
-        if path.is_relative_to(dev_home) and path.is_dir():
+        if path.is_relative_to(dev_home) and path.exists():
             # The tmpfs hid it; only the approved resource comes back, and it
-            # comes back read-only.
+            # comes back read-only. A FILE is approved resource too: the tmpfs
+            # hides it exactly as it hides a directory.
             argv += ["--ro-bind", str(path), str(path)]
     for path in writable:
         argv += ["--bind", str(path), str(path)]
@@ -193,6 +241,14 @@ def namespace_argv(
             # made it writable, and the ACL layer grants it `rX` — so it is
             # carved back out.
             argv += ["--ro-bind", str(path), str(path)]
+    for path in writable:
+        pointer = path / ".git"
+        if pointer.is_file() and not pointer.is_symlink():
+            # A LINKED worktree's `.git` is a file naming the common dir, and
+            # the ACL layer denies the group on it: a recursive grant on the
+            # root would make it writable, and a rewritten pointer would point
+            # the worktree at another git metadata directory.
+            argv += ["--ro-bind", str(pointer), str(pointer)]
     for common in sorted(set(common_dirs.values())):
         # The Git common directory: read-only, exactly like the `r-x` the ACL
         # layer grants it. A write there is what lets a fresh `config.lock`
@@ -213,5 +269,5 @@ def namespace_argv(
     argv += ["--dev", "/dev"]
     for device in plan.devices if plan else ():
         argv += ["--dev-bind", device, device]
-    argv += ["--chdir", str(start_directory(plan, cwd))]
+    argv += ["--chdir", str(start_directory(writable, cwd))]
     return argv
