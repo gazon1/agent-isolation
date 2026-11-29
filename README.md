@@ -138,7 +138,7 @@ resources:
 | `capabilities.<name>.settings` | environment variables the host fixes for the agent (a name and a literal, never an expansion) |
 | `resources.<name>.paths[].path` | an absolute path, or one relative to the project (`..` is refused, and the resolved path must still be inside the project) |
 | `resources.<name>.paths[].mode` | `read-only` or `read-write` |
-| `resources.<name>.git_common_dir` | `read-write` — the shared Git directory, for a profile that covers the project tree |
+| `resources.<name>.git_common_dir` | `read-write` — a **declaration** that this profile covers the project tree and the shared Git directory that serves it. The ACL layer grants that directory for every authorized root anyway, so the field records the boundary; it does not control the grant |
 
 The mode lives in the host policy because the host policy is the authority: the manifest
 may neither widen a grant nor narrow one. Two modes, and no third.
@@ -174,8 +174,8 @@ that plan is what both halves of the tool use:
 **`PATH` is not an execution boundary.** The approved executables narrow what the agent
 *finds*; the filesystem ACL is what decides what it may *run*, and a command the agent
 knows the path of is still reachable if the ACL allows it. An empty executable list is
-not a deny-all either: it means the manifest named no capability, and the system `PATH`
-stays as it was.
+not a deny-all either: it means the resolved plan carries no executables — the manifest
+named no capability that has any — and the system `PATH` stays as it was.
 
 **The roots on the command line are the operator's grant, not the manifest's.** `apply
 ROOT…` writes the agent's write access to those roots, and it does so whether or not a
@@ -205,6 +205,8 @@ Every refusal is exit code `2`, and every one of them says why:
 | a duplicate key in the host policy | PyYAML keeps the **last** of two identical keys and says nothing, so the trust anchor would have two meanings |
 | a path that walks out of the project (`..`) | the project would reach a host directory |
 | a path that leaves the project through a symlink | the project owns its tree, so it can put a symlink where a directory is expected |
+| a path that cannot be resolved (a symlink loop, a dangling symlink) | the manifest is untrusted input, so a malformed path is a refusal and never a traceback |
+| a resource path that is a file, not a directory | the ACL layer grants directories; a file would be listed in the plan as authorized and never granted |
 | a host policy that is a symlink, is writable by others, or is not root's own | the trust anchor is checked, not assumed |
 | write access to anything but the project tree | a writable host path is a grant this tool has no mechanism for |
 | a read-only path that overlaps an authorized root | a named-user `rX` wins over the group `rwX`, so the plan would silently take the operator's write grant away |

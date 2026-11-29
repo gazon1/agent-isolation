@@ -163,6 +163,14 @@ class TestTheValidators:
         )
         assert 'newline' in message, message
 
+    def test_a_setting_name_that_is_not_a_string_is_refused(self, tmp_path):
+        """YAML keys are not always strings, and a numeric one would be an
+        AttributeError rather than a refusal."""
+        message = self._refusal(
+            tmp_path, 'version: 1\ncapabilities:\n  git:\n    settings:\n      123: "x"\n'
+        )
+        assert 'must be a string' in message, message
+
     def test_two_spellings_of_one_setting_are_refused(self, tmp_path):
         """`Path` and `PATH` would be two settings, and the last one would win."""
         message = self._refusal(
@@ -237,6 +245,15 @@ class TestTheTrustAnchor:
         with pytest.raises(AgentAccountError) as caught:
             assert_trusted_host_policy(policy_path, owner_uid=os.geteuid())
         assert 'writable by group or other' in str(caught.value), str(caught.value)
+
+    def test_a_sticky_ancestor_is_trusted(self, tmp_path):
+        """A sticky directory is the one writable ancestor that is not a way in:
+        there, only the owner of an entry may replace that entry."""
+        directory = tmp_path / 'sticky'
+        directory.mkdir()
+        policy_path = write(directory / 'policy.yaml', POLICY)
+        directory.chmod(0o1777)
+        assert_trusted_host_policy(policy_path, owner_uid=os.geteuid())
 
     def test_the_privileged_half_demands_the_trust_anchor(self, tmp_path):
         """The half that writes the grants is the half that must check the
@@ -352,6 +369,26 @@ resources:
         with pytest.raises(AgentAccountError) as caught:
             resolve_project(root, policy_path, authorized_roots=[root])
         assert 'overlaps the authorized root' in str(caught.value), str(caught.value)
+
+    def test_a_symlink_loop_is_a_refusal_and_not_a_traceback(self, tmp_path):
+        """The manifest is untrusted input, so even a loop in the filesystem
+        has to come out as a refusal with exit code 2."""
+        policy = 'version: 1\nresources:\n  vendor:\n    paths:\n      - path: vendor\n        mode: read-only\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [vendor]\n', policy=policy)
+        (root / 'vendor').symlink_to(root / 'vendor')
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'cannot resolve' in str(caught.value), str(caught.value)
+
+    def test_a_resource_path_that_is_a_file_is_refused(self, tmp_path):
+        """The ACL layer grants directories; a file would be listed in the
+        plan as authorized and never granted."""
+        policy = 'version: 1\nresources:\n  vendor:\n    paths:\n      - path: vendor\n        mode: read-only\n'
+        root, policy_path = project(tmp_path, manifest='version: 1\nresources: [vendor]\n', policy=policy)
+        write(root / 'vendor', 'not a directory')
+        with pytest.raises(AgentAccountError) as caught:
+            resolve_project(root, policy_path)
+        assert 'not a directory' in str(caught.value), str(caught.value)
 
     def test_the_same_documents_produce_the_same_plan(self, tmp_path):
         """Two runs over one pair of documents must agree byte for byte, or

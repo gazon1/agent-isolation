@@ -149,6 +149,10 @@ class HostCapability(BaseModel):
             return value
         normalized: dict[str, object] = {}
         for name, item in value.items():
+            if not isinstance(name, str):
+                # YAML keys are not always strings, and `_setting_name` assumes
+                # one: a numeric key would be an AttributeError, not a refusal.
+                raise ValueError(f"a setting name must be a string, not {name!r}")
             key = _setting_name(name)
             if key in normalized:
                 raise ValueError(f"the setting {key} is declared twice")
@@ -193,6 +197,11 @@ class HostResource(BaseModel):
     because write on a directory is what lets a fresh `config.lock` be renamed
     over `config`. A profile that covers the project tree declares that
     boundary; a profile that does not touch the tree may not claim it.
+
+    The field is a DECLARATION and not a control: the ACL layer grants the
+    shared Git directory for every authorized root, because that grant belongs
+    to the tree it serves. Changing it changes what the plan says, not what
+    the host grants.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -335,6 +344,24 @@ def read_host_policy(path: Path) -> HostPolicy:
     return _validate(HostPolicy, _load(path), path)
 
 
+def _canonical(path: Path) -> Path:
+    """The canonical form of a path, or a refusal.
+
+    `Path.resolve()` cannot be trusted with what the manifest can provoke: a
+    symlink loop raises `RuntimeError` on Python 3.12 and is silently left
+    unresolved on 3.13+, and a path that cannot be read raises `OSError`.
+    `os.path.realpath(strict=True)` refuses both on every supported version.
+    The manifest is untrusted input, so a malformed path is a refusal like any
+    other: exit code 2, never a traceback.
+    """
+    try:
+        if os.path.lexists(path):
+            return Path(os.path.realpath(path, strict=True))
+        return Path(os.path.realpath(path))
+    except (OSError, RuntimeError) as error:
+        raise AgentAccountError(f"cannot resolve the path {path}: {error}") from None
+
+
 def _resolve_path(raw: str, project_root: Path) -> Path:
     """A path of a resource profile, resolved against the project.
 
@@ -350,8 +377,8 @@ def _resolve_path(raw: str, project_root: Path) -> Path:
         # The canonical form of an absolute path too: a symlink in the host
         # policy would otherwise hide an overlap with an authorized root, and
         # the ACL would follow it to a place nobody checked.
-        return Path(raw).resolve()
-    resolved = (project_root / raw).resolve()
+        return _canonical(Path(raw))
+    resolved = _canonical(project_root / raw)
     if resolved != project_root and not resolved.is_relative_to(project_root):
         raise AgentAccountError(
             f"the path {raw!r} resolves to {resolved}, which is outside the project {project_root}"
@@ -380,7 +407,7 @@ def resolve(
     """
     # The canonical project root: the comparison of paths is about the tree the
     # project really has, not about the spelling the caller used for it.
-    root = project_root.resolve()
+    root = _canonical(project_root)
     executables: list[str] = []
     devices: list[str] = []
     settings: dict[str, str] = {}
@@ -421,6 +448,14 @@ def resolve(
                 "that boundary belongs to the tree itself"
             )
         for entry, resolved in zip(resource.paths, paths, strict=True):
+            if resolved.exists() and not resolved.is_dir():
+                # The ACL layer grants directories; a file would be listed in
+                # the plan as authorized and never granted, which is a plan
+                # that lies about what the agent may read.
+                raise AgentAccountError(
+                    f"the resource '{name}' names {resolved}, which is not a directory; "
+                    "the ACL layer grants directories only"
+                )
             if entry.mode is AccessMode.READ_ONLY:
                 read_only.append(resolved)
                 continue
@@ -438,7 +473,7 @@ def resolve(
             git_common_dir = resource.git_common_dir
 
     if read_write and authorized_roots is not None:
-        allowed = {authorized.resolve() for authorized in authorized_roots}
+        allowed = {_canonical(authorized) for authorized in authorized_roots}
         if root not in allowed:
             raise AgentAccountError(
                 f"the project tree {root} is not an authorized root; pass it to apply as a root"
@@ -451,7 +486,7 @@ def resolve(
         # (`group:agent-dev:rwX`), so the agent would lose the write the
         # operator authorized. The plan may not narrow a grant either, so the
         # overlap is a refusal that names both sides.
-        granted = {authorized.resolve() for authorized in authorized_roots}
+        granted = {_canonical(authorized) for authorized in authorized_roots}
         for path in read_only:
             for other in granted:
                 if path == other or path.is_relative_to(other) or other.is_relative_to(path):
