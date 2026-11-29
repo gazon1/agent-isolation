@@ -94,6 +94,13 @@ ignore = [
 # third-party.
 known-first-party = ["agent_isolation", "support"]
 
+[tool.coverage.report]
+# The floor sits BELOW the measured coverage on purpose: it catches a change
+# that quietly drops real coverage, without turning a fluctuation into a red
+# build. The number itself lives in one place, so the CI run and the local run
+# agree on what "enough" means.
+fail_under = 85
+
 [tool.importlinter]
 root_package = "agent_isolation"
 # `click` is an external package and one contract forbids it, so the check has to

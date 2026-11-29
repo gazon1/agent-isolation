@@ -4,7 +4,7 @@
 The VM suite (`test_vm_install.py`) is the authority: real modes, real package
 metadata, a real boot. It also costs minutes and a KVM device. This suite is the
 filter that runs first: a Fedora container with real root, real `chown`, real
-`runuser` and a real network, in about a minute.
+`runuser` and a real network.
 
 Both are needed because a container cannot answer everything, and one specific
 example is on record: the Fedora Cloud image ships `/` at 0775 while the container
@@ -12,6 +12,15 @@ image has it at 0755, so the "install is impossible on a stock image" bug was
 invisible here and only the VM caught it. This suite therefore asserts layout,
 ownership, the console script, the upgrade path and uninstall — and explicitly
 NOT the host's own directory modes.
+
+ISOLATION. Every case gets its own container and its own install. The installed
+tree is the only mutable thing this suite touches, and sharing it between cases
+is what makes a suite order-dependent: an upgrade case needs a tree an earlier
+case installed, and an uninstall case destroys one. Paying one install per case
+— the install builds a wheel over the network, so it costs a few minutes — buys
+cases that pass alone, in any order, with nothing left over for the next one.
+The packages and the checkout are the same for every case, so they are prepared
+once and committed to a throwaway image (`prepared_image`).
 
 What a container needs before `install.sh` can run is part of the fixture, and it
 is recorded because it was measured:
@@ -32,6 +41,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import uuid
 
 import pytest
 
@@ -62,19 +72,16 @@ def _skip_reason() -> str:
 
 
 class Container:
-    """One throwaway container, kept alive between cases.
-
-    A single container is what makes this the fast suite: the install takes about a
-    minute, and re-creating the container per case would multiply that by the number
-    of cases.
-    """
+    """One throwaway container, kept alive for the length of one case."""
 
     def __init__(self, image: str = DEFAULT_IMAGE):
         self.image = image
         self.name = ''
 
     def start(self) -> 'Container':
-        self.name = f'aa-ct-{os.getpid()}'
+        # The name carries a random suffix: every case gets its own container, so
+        # two of them must never collide — not even when one was left behind.
+        self.name = f'aa-ct-{os.getpid()}-{uuid.uuid4().hex[:8]}'
         # The checkout is mounted READ-ONLY and copied in: `install.sh` builds from
         # a tree the build user owns, and a bind mount of the host tree would carry
         # the host's ownership, which root in the container cannot reconcile.
@@ -128,22 +135,46 @@ class Container:
 
 
 @pytest.fixture(scope='module')
-def container():
-    """One container for the whole module; every case reuses the installed tree.
+def prepared_image():
+    """An image with the prerequisites and the checkout, built once for the suite.
 
-    The install takes about a minute, so re-creating the container per case would
-    multiply that by the number of cases.
-
-    Sharing the guest is deliberate, and the cases are numbered `test_01…`
-    because they run against one install in a fixed order — the same shape the
-    suite had before the migration (one `setUpClass` per class).
+    `dnf` in a fresh container costs minutes and pulls metadata from the mirrors
+    every time. The packages and the checkout do not change between cases, so
+    they are installed ONCE and the result is committed to a throwaway image.
+    Every case then starts from that image — a fresh container with the same
+    prerequisites — without paying for the packages again.
     """
     reason = _skip_reason()
     if reason:
         pytest.skip(reason)
-    running = Container().start()
+    tag = f'aa-prepared-{os.getpid()}'
+    builder = Container().start()
     try:
-        running.prepare()
+        builder.prepare()
+        committed = subprocess.run(['docker', 'commit', builder.name, tag],
+                                   capture_output=True, text=True, check=False)
+        if committed.returncode != 0:
+            raise pytest.skip.Exception(
+                f'cannot prepare the image: {committed.stderr.strip()[:200]}'
+            )
+    finally:
+        builder.stop()
+    try:
+        yield tag
+    finally:
+        subprocess.run(['docker', 'rmi', '-f', tag], capture_output=True, text=True, check=False)
+
+
+@pytest.fixture
+def container(prepared_image):
+    """A fresh container per case: the prepared image, with nothing installed.
+
+    Function scope on purpose. The install tree is mutable state, and a suite that
+    shares it is a suite whose cases depend on each other; a container is cheap
+    enough to hand every case its own.
+    """
+    running = Container(image=prepared_image).start()
+    try:
         yield running
     finally:
         running.stop()
@@ -155,20 +186,25 @@ def text(container, script: str, *, check: bool = True) -> str:
 
 
 class TestContainerInstall:
-    """`install.sh` end to end in a container."""
+    """`install.sh` end to end in a container.
+
+    Every case installs for itself, so the cases are independent: each one can be
+    run alone, in any order, and each starts from a container with no install in it.
+    """
 
     # -- the install ------------------------------------------------------
 
-    def test_01_a_fresh_install_succeeds_and_is_root_owned(self, container):
+    def test_a_fresh_install_succeeds_and_is_root_owned(self, container):
         """The single hardest thing for the shimmed suite to guarantee: that the
         shipped script completes at all, as root, over a real network."""
         result = container.install()
         assert 'Installed:' in result.stdout
         assert text(container, f'stat -c "%u:%g" {LIB}') == '0:0', f'{LIB} is not root-owned'
 
-    def test_02_the_dependencies_came_from_the_lock(self, container):
+    def test_the_dependencies_came_from_the_lock(self, container):
         """`--require-hashes` with `--no-deps`/`--no-build` is only meaningful if the
         lock actually produced the versions that are present."""
+        container.install()
         exported = text(container, 'cd /src && uv export --format requirements-txt '
                              '--frozen --no-emit-project 2>/dev/null | grep -E "^(click|pydantic)==" | head -2')
         assert exported, 'the lock exported no pinned click/pydantic'
@@ -178,42 +214,50 @@ class TestContainerInstall:
             version = pin.split('==', 1)[1].split()[0]
             assert version in installed, f'{pin} is not what got installed'
 
-    def test_03_the_ansible_entry_points_actually_run(self, container):
+    def test_the_ansible_entry_points_actually_run(self, container):
         """The bug that motivated the version work: a Python too new for the pinned
         Ansible installs cleanly and leaves `ansible-galaxy` dead."""
+        container.install()
         assert (container.sh(
             f'{LIB}/agent-isolation/bin/ansible-galaxy --version', check=False).returncode == 0), 'ansible-galaxy does not run — the Ansible/Python pair is broken'
         assert (container.sh(
             f'{LIB}/agent-isolation/bin/ansible-playbook --version', check=False).returncode == 0), 'ansible-playbook does not run'
         assert ('ansible' in text(container, f'{LIB}/agent-isolation/bin/ansible-galaxy --version'))
 
-    def test_04_the_collections_are_where_resolve_ansible_looks(self, container):
+    def test_the_collections_are_where_resolve_ansible_looks(self, container):
+        container.install()
         assert (container.sh(
             f'test -d {LIB}/collections/ansible_collections/ansible/posix', check=False).returncode == 0), 'the collections are not where resolve_ansible looks'
 
-    def test_05_the_console_script_runs_for_an_unprivileged_user(self, container):
+    def test_the_console_script_runs_for_an_unprivileged_user(self, container):
+        container.install()
         assert (container.sh(f'test -L {BIN}', check=False).returncode == 0
                          or 0)  # a symlink or a regular file both count
         assert 'agent-account' in text(container, f'{BIN} --help')
 
-    def test_06_the_installed_code_is_not_the_checkout(self, container):
+    def test_the_installed_code_is_not_the_checkout(self, container):
         """The promise that makes the install meaningful: editing the checkout
         afterwards changes nothing about what runs as root."""
+        container.install()
         installed = text(container,
             f'{LIB}/agent-isolation/bin/python -I -c '
             f'"import agent_isolation, os; print(os.path.dirname(agent_isolation.__file__))"')
         assert installed.startswith(LIB), installed
         assert GUEST_SOURCE not in installed
 
-    def test_07_an_upgrade_keeps_working_and_leaves_no_staging_dir(self, container):
-        assert 'Installed:' in container.install().stdout
+    def test_an_upgrade_keeps_working_and_leaves_no_staging_dir(self, container):
+        # The first install creates the tree, the second one is the upgrade.
+        container.install()
+        upgraded = container.install()
+        assert 'Installed:' in upgraded.stdout
         assert 'agent-account' in text(container, f'{BIN} --help')
         leftovers = text(container, 'find /var/lib/agent-isolation -maxdepth 1 '
                               '-name "install-tmp.*" -print 2>/dev/null', check=False)
         assert leftovers == '', f'staging roots left behind: {leftovers}'
 
-    def test_08_a_broken_lock_fails_the_install_and_keeps_the_old_tree(self, container):
+    def test_a_broken_lock_fails_the_install_and_keeps_the_old_tree(self, container):
         """A failed upgrade must leave a working install, not a half-upgraded one."""
+        container.install()
         marker = f'{LIB}/agent-isolation/MARKER'
         # LIB is root-owned — that is the invariant — so the marker is written as root.
         container.sh(f'sudo tee {marker} >/dev/null <<"EOF"\nprevious\nEOF')
@@ -228,7 +272,8 @@ class TestContainerInstall:
         assert container.sh(f'test -f {marker}', check=False).returncode == 0, 'the previous install was destroyed by a failed upgrade'
         assert 'agent-account' in text(container, f'{BIN} --help')
 
-    def test_09_uninstall_removes_code_and_leaves_no_staging_dirs(self, container):
+    def test_uninstall_removes_code_and_leaves_no_staging_dirs(self, container):
+        container.install()
         result = container.install('--uninstall')
         assert 'Removed' in result.stdout
         assert container.sh(f'test -e {LIB}', check=False).returncode != 0, 'the install tree survived --uninstall'
@@ -236,7 +281,7 @@ class TestContainerInstall:
 
     # -- what this suite must NOT be trusted for --------------------------
 
-    def test_10_the_host_directory_modes_are_out_of_scope_here(self, container):
+    def test_the_host_directory_modes_are_out_of_scope_here(self, container):
         """Recorded explicitly, so nobody reads a green run as more than it is.
 
         A container's `/` is 0755 while Fedora Cloud ships 0775 — the difference that

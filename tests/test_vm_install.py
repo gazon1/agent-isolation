@@ -17,6 +17,13 @@ the questions an operator actually asks before `sudo ./install.sh`:
 So this boots Fedora Cloud under KVM and runs the shipped script as root, with
 nothing shimmed inside the guest.
 
+ISOLATION. The BOOT is the expensive part, so one guest serves the module — but the
+guest is the environment, not the state under test. Every case asks for the
+`ready` fixture, which guarantees an installed tree whether this is the first
+case of the run or the last, and the cases that need a provisioned host build it
+themselves. So the cases are independent: each one passes when it is selected
+alone, and none of them inherits what another one did.
+
 Opt-in by design — it needs KVM, ~600 MB of image, and a few minutes:
 
     AGENT_ISOLATION_VM_TEST=1 pytest tests/test_vm_install.py -v
@@ -40,6 +47,7 @@ BUILDER = 'fedora'
 GUEST_SOURCE = f'/home/{BUILDER}/agent-isolation'
 LIB = '/usr/local/lib/agent-isolation'
 BIN = '/usr/local/bin/agent-account'
+WORKTREE = '/srv/agent-work/wt'
 
 
 def _opt_in() -> str:
@@ -51,11 +59,10 @@ def _opt_in() -> str:
 
 @pytest.fixture(scope='module')
 def vm():
-    """One booted VM, shared by the cases, torn down whatever happens.
+    """One booted guest for the module, torn down whatever happens.
 
-    Sharing the guest is deliberate, and the cases are numbered `test_01…`
-    because they run against one install in a fixed order — the same shape the
-    suite had before the migration (one `setUpClass` per class).
+    Booting a VM costs minutes, so the guest is shared — but it is prepared and
+    nothing is installed in it, so no case inherits an install from another one.
     """
     reason = _opt_in()
     if reason:
@@ -66,6 +73,21 @@ def vm():
         yield booted
     finally:
         booted.stop()
+
+
+@pytest.fixture
+def ready(vm):
+    """The guest with an installed tree — the precondition every case starts from.
+
+    Installing takes minutes, so the tree is installed once and reused. The
+    fixture makes the state deterministic rather than inherited: if a case removed
+    the tree (`--uninstall`), the next one installs it again. A case that wants a
+    FRESH install uninstalls first, on purpose.
+    """
+    if vm.ssh('test', '-x', BIN, check=False).returncode != 0:
+        result = install(vm)
+        assert 'Installed:' in result.stdout, result.stdout + result.stderr
+    return vm
 
 
 def _prepare_guest(vm: vm_harness.VM) -> None:
@@ -127,12 +149,47 @@ def guest_text(vm, *argv: str, check: bool = True) -> str:
     return vm.ssh(*argv, check=check).stdout
 
 
+def worktree(vm) -> str:
+    """A fresh git worktree for the builder, outside the developer's home.
+
+    Outside `$HOME` on purpose: a root inside `$HOME` needs `--allow-in-home`,
+    a separate deliberate opt-in that these cases are not about.
+    """
+    for argv in (
+        ('sudo', 'rm', '-rf', '/srv/agent-work'),
+        ('sudo', 'install', '-d', '-m', '0755', '-o', BUILDER, '-g', BUILDER, '/srv/agent-work'),
+        ('git', 'init', '-q', WORKTREE),
+        ('chown', '-R', f'{BUILDER}:{BUILDER}', WORKTREE),
+        ('git', '-C', WORKTREE, 'config', 'user.email', 'a@b'),
+        ('git', '-C', WORKTREE, 'config', 'user.name', 'a'),
+        ('sh', '-c', f'echo x > {WORKTREE}/f && git -C {WORKTREE} add f '
+                     f'&& git -C {WORKTREE} commit -qm one'),
+    ):
+        vm.ssh(*argv)
+    return WORKTREE
+
+
+def provision(vm, wt: str) -> None:
+    """Make sure the host carries an agent account, provisioning it if it does not.
+
+    A case that judges what `--uninstall` does to the ACCOUNT needs one to exist,
+    and must not depend on an earlier case having applied it.
+    """
+    if vm.ssh('getent', 'passwd', 'agent', check=False).returncode == 0:
+        return
+    applied = vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+
+
 class TestVMInstall:
     """End-to-end `install.sh` on a real, booted VM."""
 
     # -- the install ------------------------------------------------------
 
-    def test_01_fresh_install_creates_a_root_owned_tree(self, vm):
+    def test_a_fresh_install_creates_a_root_owned_tree(self, vm):
+        """A FRESH install: whatever was there before is removed first, so this
+        case means the same thing whether it runs first or last."""
+        install(vm, '--uninstall', check=False)
         result = install(vm)
         assert 'Installed:' in result.stdout
 
@@ -152,52 +209,52 @@ class TestVMInstall:
         strangers = guest_text(vm, 'sudo', 'find', LIB, '!', '-user', 'root', '-print')
         assert strangers.strip() == '', f'non-root-owned files in {LIB}: {strangers}'
 
-    def test_02_installed_code_is_the_installed_copy_not_the_checkout(self, vm):
+    def test_installed_code_is_the_installed_copy_not_the_checkout(self, ready):
         """`install.sh` promises that editing the checkout afterwards changes
         nothing about what runs as root."""
-        installed = guest_text(vm,
+        installed_path = guest_text(ready,
             'sudo', f'{LIB}/agent-isolation/bin/python', '-I', '-c',
             'import agent_isolation, os; print(os.path.dirname(agent_isolation.__file__))',
         ).strip()
-        assert installed.startswith(LIB), installed
-        assert GUEST_SOURCE not in installed
+        assert installed_path.startswith(LIB), installed_path
+        assert GUEST_SOURCE not in installed_path
 
         # Now change the checkout and prove the installed copy is unaffected.
         init = f'{GUEST_SOURCE}/src/agent_isolation/__init__.py'
-        saved = guest_text(vm, 'sudo', 'cat', init)
+        saved = guest_text(ready, 'sudo', 'cat', init)
         try:
-            vm.ssh('sudo', 'sh', '-c', f'printf "raise SystemExit(99)\\n" > {init}')
-            still = guest_text(vm,
+            ready.ssh('sudo', 'sh', '-c', f'printf "raise SystemExit(99)\\n" > {init}')
+            still = guest_text(ready,
                 'sudo', f'{LIB}/agent-isolation/bin/python', '-I', '-c',
                 'import agent_isolation, os; print(os.path.dirname(agent_isolation.__file__))',
             ).strip()
             assert still.startswith(LIB), still
             # And the installed CLI still answers.
-            assert 'agent-account' in guest_text(vm, BIN, '--help')
+            assert 'agent-account' in guest_text(ready, BIN, '--help')
         finally:
             # The checkout was uploaded WITHOUT .git, so restore the bytes rather
             # than asking git for them.
-            vm.ssh('sudo', 'sh', '-c',
+            ready.ssh('sudo', 'sh', '-c',
                         f'cat > {init} <<"__AA_EOF__"\n{saved}\n__AA_EOF__')
 
-    def test_03_the_collections_are_where_resolve_ansible_looks(self, vm):
-        assert (vm.ssh('test', '-d', f'{LIB}/collections/ansible_collections/ansible/posix',
+    def test_the_collections_are_where_resolve_ansible_looks(self, ready):
+        assert (ready.ssh('test', '-d', f'{LIB}/collections/ansible_collections/ansible/posix',
                         check=False).returncode == 0), 'the collections are not where resolve_ansible looks'
 
-    def test_04_the_console_script_works_for_an_unprivileged_caller(self, vm):
+    def test_the_console_script_works_for_an_unprivileged_caller(self, ready):
         """`$BIN` is a symlink into the venv; a non-root login must be able to run it,
         and its shebang must point at the installed interpreter."""
-        target = guest_text(vm, 'readlink', '-f', BIN).strip()
+        target = guest_text(ready, 'readlink', '-f', BIN).strip()
         assert target.startswith(LIB), target
-        help_text = guest_text(vm, BIN, '--help')
+        help_text = guest_text(ready, BIN, '--help')
         assert 'agent-account' in help_text
 
-    def test_05_the_build_ran_as_the_builder_not_as_root(self, vm):
+    def test_the_build_ran_as_the_builder_not_as_root(self, ready):
         """The escalation the installer exists to prevent: a build hook running as
         root. The wheel must be owned by the builder, and no root-owned artifact may
         be left in the builder's home."""
         home = f'/home/{BUILDER}'
-        owned_by_root = guest_text(vm,
+        owned_by_root = guest_text(ready,
             'sudo', 'find', home, '-user', 'root', '-print', check=False,
         ).strip()
         # `~/.cache/uv` may legitimately be root-owned if uv was ever run as root,
@@ -208,29 +265,16 @@ class TestVMInstall:
         ]
         assert offending == [], f'root-owned files in the builder home: {offending}'
 
-    def test_06_apply_and_check_work_through_the_installed_tool(self, vm):
+    def test_apply_and_check_work_through_the_installed_tool(self, ready):
         """The install is only useful if the thing it installed provisions a host."""
-        wt = '/srv/agent-work/wt'
-        for argv in (
-            ('rm', '-rf', '/srv/agent-work'),
-            # Outside the developer's home on purpose: a root inside $HOME needs
-            # `--allow-in-home`, a separate deliberate opt-in this case is not about.
-            ('sudo', 'install', '-d', '-m', '0755', '-o', BUILDER, '-g', BUILDER, '/srv/agent-work'),
-            ('git', 'init', '-q', wt),
-            ('chown', '-R', f'{BUILDER}:{BUILDER}', wt),
-            ('git', '-C', wt, 'config', 'user.email', 'a@b'),
-            ('git', '-C', wt, 'config', 'user.name', 'a'),
-            ('sh', '-c', f'echo x > {wt}/f && git -C {wt} add f && git -C {wt} commit -qm one'),
-        ):
-            vm.ssh(*argv)
-
-        applied = vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False)
+        wt = worktree(ready)
+        applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False)
         assert applied.returncode == 0, applied.stdout + applied.stderr
-        checked = vm.ssh(BIN, 'check', '--dev', BUILDER, wt, check=False)
+        checked = ready.ssh(BIN, 'check', '--dev', BUILDER, wt, check=False)
         assert checked.returncode == 0, f'{checked.stdout}\n{checked.stderr}'
         assert 'every invariant holds' in checked.stdout
 
-    def test_06b_run_works_for_the_documented_narrow_rule_developer(self, vm):
+    def test_run_works_for_the_documented_narrow_rule_developer(self, ready):
         """`run` must work for the caller the CLI documents — not for a sudoer.
 
         The cloud image's account has `ALL=(ALL) NOPASSWD:ALL`, and that is exactly
@@ -251,44 +295,29 @@ class TestVMInstall:
           2. a command-scoped NOPASSWD rule is DETECTED and refused;
           3. the refused launch is not permanent — removing the rule restores it.
         """
-        wt = '/srv/agent-work/wt'
+        wt = worktree(ready)
         dev = 'devuser'
-
-        # Self-contained: selecting this case alone skips the install and apply.
-        if vm.ssh('test', '-x', BIN, check=False).returncode != 0:
-            installed = install(vm)
-            assert 'Installed:' in installed.stdout
 
         # The developer exists before apply (so apply can name it), but holds NO
         # sudo rule yet: `apply` writes /etc/sudoers.d/50-agent-account itself and
         # refuses a file it did not author, which is its own contract.
-        vm.ssh('sudo', 'sh', '-c',
+        ready.ssh('sudo', 'sh', '-c',
                     f'id {dev} >/dev/null 2>&1 || useradd -m -s /bin/bash {dev}')
 
-        if vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0:
-            for argv in (
-                ('sudo', 'rm', '-rf', '/srv/agent-work'),
-                ('sudo', 'install', '-d', '-m', '0755', '-o', BUILDER, '-g', BUILDER, '/srv/agent-work'),
-                ('git', 'init', '-q', wt),
-                ('chown', '-R', f'{BUILDER}:{BUILDER}', wt),
-                ('git', '-C', wt, 'config', 'user.email', 'a@b'),
-                ('git', '-C', wt, 'config', 'user.name', 'a'),
-                ('sh', '-c', f'echo x > {wt}/f && git -C {wt} add f && git -C {wt} commit -qm one'),
-            ):
-                vm.ssh(*argv)
-            applied = vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        if ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0:
+            applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
             assert applied.returncode == 0, applied.stdout + applied.stderr
 
         # NOW the documented world: the developer holds exactly the rule this tool
         # writes for it, and nothing else.
-        vm.ssh('sudo', 'sh', '-c', (
+        ready.ssh('sudo', 'sh', '-c', (
             f'printf "{dev} ALL=(agent) NOPASSWD: /usr/bin/env\\n" > /etc/sudoers.d/50-agent-account; '
             'chmod 0440 /etc/sudoers.d/50-agent-account; '
             'visudo -c -f /etc/sudoers.d/50-agent-account'
         ))
 
         # The premise: this developer genuinely cannot inspect the agent's policy.
-        cannot_list = vm.ssh('sudo', '-u', dev, 'sudo', '-n', '-l', '-U', 'agent', check=False)
+        cannot_list = ready.ssh('sudo', '-u', dev, 'sudo', '-n', '-l', '-U', 'agent', check=False)
         assert cannot_list.returncode != 0, (
             'the fixture developer can list the agent policy, so this case '
             'does not test the documented caller at all'
@@ -297,7 +326,7 @@ class TestVMInstall:
 
         def run_as_the_developer(*command):
             # The documented invocation: the developer, ~no sudo beyond its one rule.
-            return vm.ssh('sudo', '-u', dev, BIN, 'run', '--dev', dev, '--', *command,
+            return ready.ssh('sudo', '-u', dev, BIN, 'run', '--dev', dev, '--', *command,
                                check=False)
 
         # 1. The documented path launches.
@@ -306,20 +335,20 @@ class TestVMInstall:
             'the documented narrow-rule developer could not launch the agent:\n'
             + launched.stdout + launched.stderr
         )
-        agent_uid = guest_text(vm, 'getent', 'passwd', 'agent').split(':')[2].strip()
+        agent_uid = guest_text(ready, 'getent', 'passwd', 'agent').split(':')[2].strip()
         assert agent_uid == launched.stdout.strip(), f'run produced the wrong identity: {launched.stdout!r}'
 
         # 2. A command-scoped grant is detected — INVISIBLE to `sudo -n true`.
         planted = '/etc/sudoers.d/99-agent-scoped'
         try:
-            vm.ssh('sudo', 'sh', '-c',
+            ready.ssh('sudo', 'sh', '-c',
                         f'printf "agent ALL=(root) NOPASSWD: /usr/bin/bash\\n" > {planted} '
                         f'&& chmod 0440 {planted} && visudo -c -f {planted}')
             refused = run_as_the_developer('id', '-u')
             assert refused.returncode != 0, 'run launched an agent holding a command-scoped root rule'
             assert '/usr/bin/bash' in refused.stderr, f'the refusal did not name the rule: {refused.stderr}'
         finally:
-            vm.ssh('sudo', 'rm', '-f', planted, check=False)
+            ready.ssh('sudo', 'rm', '-f', planted, check=False)
 
         # 3. And the refusal was about the rule, not a broken host.
         again = run_as_the_developer('id', '-u')
@@ -328,44 +357,44 @@ class TestVMInstall:
             + again.stdout + again.stderr
         )
 
-        vm.ssh('sudo', 'rm', '-f', '/etc/sudoers.d/50-agent-account', check=False)
+        ready.ssh('sudo', 'rm', '-f', '/etc/sudoers.d/50-agent-account', check=False)
 
-    def test_07_an_upgrade_replaces_the_tree_and_keeps_it_working(self, vm):
+    def test_an_upgrade_replaces_the_tree_and_keeps_it_working(self, ready):
         # The tree that is about to be replaced: captured so the upgrade has a
         # 'before' to be measured against.
-        _before = guest_text(vm, 'sudo', 'cat', f'{LIB}/agent-isolation/pyvenv.cfg', check=False)
-        result = install(vm)
+        _before = guest_text(ready, 'sudo', 'cat', f'{LIB}/agent-isolation/pyvenv.cfg', check=False)
+        result = install(ready)
         assert 'Installed:' in result.stdout
-        assert (vm.ssh('test', '-d', f'{LIB}/agent-isolation', check=False).returncode == 0)
-        assert 'agent-account' in guest_text(vm, BIN, '--help')
+        assert (ready.ssh('test', '-d', f'{LIB}/agent-isolation', check=False).returncode == 0)
+        assert 'agent-account' in guest_text(ready, BIN, '--help')
         # No staging root left behind: the cleanup trap must have run.
-        leftovers = guest_text(vm, 'sudo', 'find', '/var/lib/agent-isolation',
+        leftovers = guest_text(ready, 'sudo', 'find', '/var/lib/agent-isolation',
                                     '-maxdepth', '1', '-name', 'install-tmp.*', '-print',
                                     check=False).strip()
         assert leftovers == '', f'staging roots left behind: {leftovers}'
 
-    def test_08_a_failed_install_leaves_the_previous_tree_in_place(self, vm):
+    def test_a_failed_install_leaves_the_previous_tree_in_place(self, ready):
         """A build failure must not leave the host without a working install."""
         marker = f'{LIB}/agent-isolation/MARKER'
-        vm.ssh('sudo', 'sh', '-c', f'printf "previous\\n" > {marker}')
+        ready.ssh('sudo', 'sh', '-c', f'printf "previous\\n" > {marker}')
 
         # Break the build the way a real one breaks: an unusable lock. It is copied
         # INSIDE the guest for the restore — uv.lock is 132 KB and cannot travel
         # through an ssh argv (`Argument list too long`, measured).
         lock = f'{GUEST_SOURCE}/uv.lock'
-        vm.ssh('sudo', 'cp', '-a', lock, '/tmp/uv.lock.saved')
+        ready.ssh('sudo', 'cp', '-a', lock, '/tmp/uv.lock.saved')
         try:
-            vm.ssh('sudo', 'sh', '-c', f'printf "not a lock\\n" > {lock}')
-            result = install(vm, check=False)
+            ready.ssh('sudo', 'sh', '-c', f'printf "not a lock\\n" > {lock}')
+            result = install(ready, check=False)
             assert result.returncode != 0, 'install.sh accepted a broken lock'
         finally:
-            vm.ssh('sudo', 'cp', '-a', '/tmp/uv.lock.saved', lock)
+            ready.ssh('sudo', 'cp', '-a', '/tmp/uv.lock.saved', lock)
 
-        assert vm.ssh('test', '-f', marker, check=False).returncode == 0, 'the previous install was destroyed by a failed upgrade'
-        assert 'previous' in guest_text(vm, 'sudo', 'cat', marker)
-        assert 'agent-account' in guest_text(vm, BIN, '--help')
+        assert ready.ssh('test', '-f', marker, check=False).returncode == 0, 'the previous install was destroyed by a failed upgrade'
+        assert 'previous' in guest_text(ready, 'sudo', 'cat', marker)
+        assert 'agent-account' in guest_text(ready, BIN, '--help')
 
-    def test_09_a_sigkill_during_apply_leaves_a_journal_rollback_can_use(self, vm, request):
+    def test_a_sigkill_during_apply_leaves_a_journal_rollback_can_use(self, ready, request):
         """`kill -9` mid-provisioning: the one interruption no `finally` can see.
 
         The in-process tests can fail the playbook at a seam, and the process then
@@ -391,38 +420,21 @@ class TestVMInstall:
         still — it matched the shell that issued it and SIGKILLed the test itself.
         `systemctl kill` on the unit's cgroup takes the whole tree, deterministically.
         """
-        wt = '/srv/agent-work/wt'
         state = '/var/lib/agent-account/state.json'
         unit = 'aa-kill-apply'
 
-        # Self-contained: in a full run `test_01` installed and `test_06` provisioned,
-        # but this case must also pass when selected alone (`-k test_09`), and the
-        # kill is meaningless without something to kill.
-        if vm.ssh('test', '-x', BIN, check=False).returncode != 0:
-            installed = install(vm)
-            assert 'Installed:' in installed.stdout
-        for argv in (
-            # Root-owned since `test_06` made it with `sudo install -d`.
-            ('sudo', 'rm', '-rf', '/srv/agent-work'),
-            ('sudo', 'install', '-d', '-m', '0755', '-o', BUILDER, '-g', BUILDER, '/srv/agent-work'),
-            ('git', 'init', '-q', wt),
-            ('chown', '-R', f'{BUILDER}:{BUILDER}', wt),
-            ('git', '-C', wt, 'config', 'user.email', 'a@b'),
-            ('git', '-C', wt, 'config', 'user.name', 'a'),
-            ('sh', '-c', f'echo x > {wt}/f && git -C {wt} add f && git -C {wt} commit -qm one'),
-        ):
-            vm.ssh(*argv)
+        wt = worktree(ready)
 
-        # Start from an empty journal: in a full run `test_06` provisioned this host,
-        # and its records would make "recovered from the journal" mean nothing — the
-        # journal would be the earlier, successful one.
-        cleared = vm.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        # Start from an empty journal: an earlier case may have provisioned this
+        # host, and its records would make "recovered from the journal" mean
+        # nothing — the journal would be the earlier, successful one.
+        cleared = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
         assert cleared.returncode == 0, cleared.stdout + cleared.stderr
-        assert vm.ssh('test', '-e', state, check=False).returncode != 0, (
+        assert ready.ssh('test', '-e', state, check=False).returncode != 0, (
             'rollback left the journal behind, so the kill would be tested '
             'against stale records'
         )
-        assert vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
+        assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
             'rollback left the account behind, so the kill would land on '
             'a host that was already provisioned'
         )
@@ -430,20 +442,22 @@ class TestVMInstall:
         def restore_the_host():
             """Leave the host provisioned, whatever happened here.
 
-            `test_10` observes that `--uninstall` keeps the account, which is only
-            meaningful if the account exists when it runs.
+            `test_uninstall_removes_code_and_leaves_the_account` observes that
+            `--uninstall` keeps the account, which is only meaningful if the
+            account exists when it runs — and it provisions one itself, so this is
+            only about leaving the host usable.
             """
-            vm.ssh('sudo', 'systemctl', 'kill', '--signal=KILL', unit, check=False)
-            vm.ssh('sudo', 'systemctl', 'reset-failed', unit, check=False)
-            if vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0:
-                vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+            ready.ssh('sudo', 'systemctl', 'kill', '--signal=KILL', unit, check=False)
+            ready.ssh('sudo', 'systemctl', 'reset-failed', unit, check=False)
+            if ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0:
+                ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
 
         request.addfinalizer(restore_the_host)
 
         # A transient unit of its own, so the kill takes the whole tree: the CLI, the
         # re-executed root half, and the `ansible-playbook` it is driving.
-        vm.ssh('sudo', 'systemctl', 'reset-failed', unit, check=False)
-        vm.ssh('sudo', 'systemd-run', '--unit', unit, '--collect', '--quiet',
+        ready.ssh('sudo', 'systemctl', 'reset-failed', unit, check=False)
+        ready.ssh('sudo', 'systemd-run', '--unit', unit, '--collect', '--quiet',
                     BIN, 'apply', '--dev', BUILDER, wt)
 
         # Wait for real system change, not for the first line: a journal AND the
@@ -464,31 +478,31 @@ while [ "$i" -lt 2400 ]; do
 done
 exit 3
 '''
-        waited = vm.ssh('sh', '-c', script, check=False, timeout=900)
+        waited = ready.ssh('sh', '-c', script, check=False, timeout=900)
         assert waited.returncode == 0, (
             'apply never reached the account-creation phase, so the kill tested '
             'nothing (journal present: '
-            f'{vm.ssh("test", "-s", state, check=False).returncode == 0}, '
+            f'{ready.ssh("test", "-s", state, check=False).returncode == 0}, '
             'account present: '
-            f'{vm.ssh("getent", "passwd", "agent", check=False).returncode == 0}):\n'
+            f'{ready.ssh("getent", "passwd", "agent", check=False).returncode == 0}):\n'
             + waited.stdout + waited.stderr
         )
 
-        killed = vm.ssh('sudo', 'systemctl', 'kill', '--signal=KILL', unit, check=False)
+        killed = ready.ssh('sudo', 'systemctl', 'kill', '--signal=KILL', unit, check=False)
         assert killed.returncode == 0, f'could not kill the unit: {killed.stderr}'
 
         # Let the kernel finish reaping, then confirm the run really stopped.
         deadline = 60
         while deadline:
-            if vm.ssh('systemctl', 'is-active', '--quiet', unit, check=False).returncode != 0:
+            if ready.ssh('systemctl', 'is-active', '--quiet', unit, check=False).returncode != 0:
                 break
             time.sleep(1)
             deadline -= 1
-        assert (vm.ssh('systemctl', 'is-active', '--quiet', unit, check=False).returncode != 0), 'the killed unit is still running, so nothing was interrupted'
+        assert (ready.ssh('systemctl', 'is-active', '--quiet', unit, check=False).returncode != 0), 'the killed unit is still running, so nothing was interrupted'
 
         # Sanity: `apply` did not reach its final line. The journal existing and the
         # account existing only says it got past the identity phase.
-        finished = vm.ssh('sudo', 'journalctl', '-u', unit, '--no-pager', check=False)
+        finished = ready.ssh('sudo', 'journalctl', '-u', unit, '--no-pager', check=False)
         assert '=== done;' not in finished.stdout
 
         # THE ASSERTION THIS TEST EXISTS FOR: the journal survived a SIGKILL and is
@@ -500,36 +514,39 @@ exit 3
             'print("sudoers=" + str(s.owns("sudoers"))); '
             'print("targets=" + str(len(s.targets)))'
         )
-        journal = guest_text(vm, 'sudo', f'{LIB}/agent-isolation/bin/python', '-I', '-c', probe)
+        journal = guest_text(ready, 'sudo', f'{LIB}/agent-isolation/bin/python', '-I', '-c', probe)
         assert 'user=created' in journal, 'the journal lost the account record across the kill: ' + journal
         assert 'sudoers=True' in journal, 'the journal lost the sudoers record across the kill: ' + journal
         assert 'targets=0' not in journal, 'the journal lost its snapshots across the kill: ' + journal
 
         # RECOVERY: rollback acts on that journal and undoes the half-made account.
-        rolled = vm.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
         assert rolled.returncode == 0, (
             'rollback could not recover from the killed apply:\n'
             + rolled.stdout + rolled.stderr
         )
         assert 'rolled back' in rolled.stdout
-        assert vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, 'rollback left the half-created account behind'
-        assert vm.ssh('test', '-e', state, check=False).returncode != 0, 'rollback left the journal behind'
+        assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, 'rollback left the half-created account behind'
+        assert ready.ssh('test', '-e', state, check=False).returncode != 0, 'rollback left the journal behind'
 
         # And the host is not wedged: a clean apply still works afterwards.
-        final = vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        final = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
         assert final.returncode == 0, final.stdout + final.stderr
-        assert vm.ssh('getent', 'passwd', 'agent', check=False).returncode == 0, 'the host could not be re-provisioned after the kill'
+        assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode == 0, 'the host could not be re-provisioned after the kill'
 
-    def test_10_uninstall_removes_code_and_leaves_the_account(self, vm):
+    def test_uninstall_removes_code_and_leaves_the_account(self, ready):
         """The account, its ACLs and its journal belong to `agent-account`, not to
         the installer: `--uninstall` removes code only."""
-        result = install(vm, '--uninstall')
+        wt = worktree(ready)
+        # The account has to exist for this case to judge anything: it is the
+        # thing `--uninstall` must NOT remove.
+        provision(ready, wt)
+        result = install(ready, '--uninstall')
         assert 'Removed' in result.stdout
-        assert vm.ssh('test', '-e', LIB, check=False).returncode != 0, 'the install tree survived --uninstall'
-        assert vm.ssh('test', '-e', BIN, check=False).returncode != 0, 'the console script survived --uninstall'
-        account = vm.ssh('getent', 'passwd', 'agent', check=False)
+        assert ready.ssh('test', '-e', LIB, check=False).returncode != 0, 'the install tree survived --uninstall'
+        assert ready.ssh('test', '-e', BIN, check=False).returncode != 0, 'the console script survived --uninstall'
+        account = ready.ssh('getent', 'passwd', 'agent', check=False)
         assert account.returncode == 0, (
-            'no agent account exists at all — the apply in test_06 did not run; '
-            'this case cannot judge whether uninstall removed it'
+            'no agent account exists at all — this case cannot judge whether '
+            'uninstall removed it'
         )
-

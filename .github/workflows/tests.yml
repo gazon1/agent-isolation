@@ -19,5 +19,9 @@ jobs:
         run: sudo install -m 0755 "$(command -v uv)" /usr/bin/uv
       - name: Install the project and its dev dependencies
         run: uv sync --locked --group dev
+      - name: Run the linter
+        run: uv run ruff check tests/ src/
+      - name: Check the architecture contracts
+        run: uv run lint-imports
       - name: Run the test suite
         run: uv run pytest -q --cov=agent_isolation --cov-report=term-missing

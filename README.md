@@ -285,16 +285,20 @@ the lock resolve over the network". So there is a second suite that boots Fedora
 under KVM and runs the shipped script as root, with nothing stubbed in the guest:
 
 ```console
-$ AGENT_ISOLATION_CONTAINER_TEST=1 pytest tests/test_container_install.py -v   # ~2 min
-$ AGENT_ISOLATION_VM_TEST=1        pytest tests/test_vm_install.py -v          # ~5 min
+$ AGENT_ISOLATION_CONTAINER_TEST=1 pytest tests/test_container_install.py -v   # ~17 min
+$ AGENT_ISOLATION_VM_TEST=1        pytest tests/test_vm_install.py -v          # ~10 min
 ```
 
 These are a pair, and the split is not arbitrary. The **container** suite is the filter:
-real root, real `chown`, real `runuser`, a real network, one throwaway container reused by
-every case. The **VM** suite is the authority. A container cannot answer what the VM can —
+real root, real `chown`, real `runuser`, a real network, one throwaway container per case.
+The **VM** suite is the authority. A container cannot answer what the VM can —
 recorded example: Fedora Cloud ships `/` at 0775 while the container image has 0755, so the
 "install is impossible on a stock image" bug was invisible in the container and only the VM
 caught it. Run the container one first, the VM one before release.
+
+Both suites are order-independent: every case establishes the state it needs — an
+installed tree, a provisioned host — instead of inheriting it from the case before, so a
+case can be selected on its own and means the same thing.
 
 It is opt-in and skips without that variable, so the ordinary suite stays fast and
 offline. It needs `/dev/kvm`, `qemu-system-x86_64`, `genisoimage` and `ssh`, and downloads
