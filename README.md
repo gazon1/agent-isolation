@@ -391,6 +391,12 @@ The report names the launch's own tree as well as the plan's: a launch that sile
 nothing writable would look like a working one — the agent would start, and every write would
 fail.
 
+The launch does not check a tree against the operator's own roots, because `run` is given
+none: it grants nothing and asks for no roots. The ACL layer stays the authority on what
+the agent may change — a writable bind is a **mount flag, not a grant**, and the kernel
+still refuses a write the ACLs do not cover (measured: the agent could not write in a
+tree the ACL layer never covered).
+
 Git's own ownership guard is handled in the environment the launcher builds
 (`GIT_CONFIG_COUNT` / `safe.directory`), because inside the namespace the agent owns
 nothing and the developer's worktree is the developer's: measured on Fedora 44 / git
