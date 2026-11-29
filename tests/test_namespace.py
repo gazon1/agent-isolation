@@ -214,6 +214,29 @@ class TestTheWritableTrees:
 
         assert ('--bind', str(tree.wt), str(tree.wt)) in asked, asked
 
+    def test_the_tree_the_launch_is_for_is_written_and_not_the_one_it_starts_in(self, tree, tmp_path, monkeypatch):
+        """The project the launch names is the writable tree.
+
+        The directory the developer happens to sit in is not it, and it must
+        not become writable behind the plan's back: `run --project tree` from
+        another worktree is a launch FOR `tree`, and the plan decides what it
+        may write.
+        """
+        other = tmp_path / 'other'
+        (other / '.git').mkdir(parents=True)
+        monkeypatch.chdir(other)
+        ctx = tree.context(project=str(tree.wt))
+
+        asked = mounts(namespace_of(build_launcher(ctx, plan=plan_for(tree)).command(('true',)))[0])
+        assert ('--bind', str(tree.wt), str(tree.wt)) in asked, asked
+        assert ('--bind', str(other), str(other)) not in asked, asked
+
+        # A plan that names NO writable tree still has one: the project the
+        # launch is for — the tree the ACL layer was applied to.
+        asked = mounts(namespace_of(build_launcher(ctx, plan=ExecutionPlan()).command(('true',)))[0])
+        assert ('--bind', str(tree.wt), str(tree.wt)) in asked, asked
+        assert ('--bind', str(other), str(other)) not in asked, asked
+
     def test_a_worktree_inside_the_developers_home_is_not_bound_writable(self, tree, monkeypatch):
         """The home is hidden by default, and a piece of it does not come back
         writable behind the operator's back: the ACL layer refuses such a root

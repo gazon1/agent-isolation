@@ -37,9 +37,9 @@ WHAT THE NAMESPACE CONTAINS
 * a private `/tmp`;
 * the developer's home as an empty tmpfs, with the approved read-only
   resources bound back into it at their own paths;
-* the approved project trees, read-write — the plan's trees, or, when there is
-  no plan, the tree the launch starts in, when it is a worktree the ACL layer
-  would authorize;
+* the approved project trees, read-write — the plan's trees, or, when the plan
+  names none, the tree the launch is for: the project when one was named, and
+  the tree the launch starts in when none was;
 * the agent's own home, read-write;
 * the Git metadata boundary of every project tree: the common directory is
   read-only — the same `r-x` the ACL layer grants it — its four writable
@@ -123,8 +123,8 @@ def read_write_paths(plan: ExecutionPlan | None) -> list[Path]:
     return [Path(path) for path in plan.read_write_paths]
 
 
-def launch_tree(cfg: Config, cwd: Path | None) -> Path | None:
-    """The worktree the launch happens in, when the ACL layer would authorize it.
+def launch_tree(cfg: Config, candidate: Path | None) -> Path | None:
+    """A tree the launch may write, when the ACL layer would authorize it.
 
     Two conditions, and both of them come from the ACL layer, because the
     namespace mirrors it and must not take a write away that the ACL granted:
@@ -137,9 +137,9 @@ def launch_tree(cfg: Config, cwd: Path | None) -> Path | None:
     The developer's home itself is never a tree: it is the tmpfs the namespace
     hides behind, and a bind would put the home back.
     """
-    if cwd is None:
+    if candidate is None:
         return None
-    tree = Path(os.path.realpath(cwd))
+    tree = Path(os.path.realpath(candidate))
     if not (tree / ".git").exists():
         return None
     home = Path(os.path.realpath(cfg.dev_home))
@@ -151,20 +151,30 @@ def launch_tree(cfg: Config, cwd: Path | None) -> Path | None:
 def writable_paths(cfg: Config, plan: ExecutionPlan | None, cwd: Path | None) -> list[Path]:
     """The trees THIS launch may write.
 
-    The plan's trees when there is a plan: the plan is the resolved policy, and
-    a launch may not widen it by adding a tree the project did not ask for.
+    The plan's trees when the plan names any: the plan is the resolved policy,
+    and a launch may not widen it by adding a tree the project did not ask for.
 
-    Without a plan there is no resolved policy to say which tree may be
-    written, and a namespace that made the whole host read-only would take
-    away the write the ACL layer grants the roots it was applied to. The tree
-    the developer launched from is that tree — and the ACL is the authority on
-    what the agent may actually change; the namespace only decides what it may
-    SEE.
+    A plan that names NO writable tree still has one tree: the project the
+    launch is FOR. The ACL layer grants the agent write there — `apply` was run
+    with that root — and a namespace that made the host read-only would take
+    that write away. The plan's silence about the project tree is not a
+    refusal to write it: the manifest may only NAME resources, and the tree the
+    agent works in is not one of them.
+
+    The directory the developer happens to sit in is NOT that tree, and it is
+    never a fallback for a launch that names one: `run --project tree` from
+    another worktree must not hand the agent a write in the worktree it is
+    sitting in. Without a project there is no resolved policy at all, and the
+    tree the developer launched from is the tree the ACL layer was applied to.
     """
     trees = list(read_write_paths(plan))
     if trees:
         return trees
-    tree = launch_tree(cfg, cwd)
+    if plan is not None:
+        candidate = Path(cfg.project) if cfg.project is not None else None
+    else:
+        candidate = cwd
+    tree = launch_tree(cfg, candidate)
     return [tree] if tree is not None else []
 
 

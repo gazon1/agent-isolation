@@ -324,7 +324,7 @@ in which the developer's home is empty and only the approved resources exist.
 | a private `/tmp` | `--tmpfs /tmp` |
 | the developer's home, **empty** | `--tmpfs <dev home>` |
 | the SDK and the toolchains, **read-only** | `--ro-bind` of every approved read-only path |
-| the project tree, **read-write** | `--bind` of every path the plan grants for writing; without a plan, of the tree the launch starts in |
+| the project tree, **read-write** | `--bind` of every path the plan grants for writing; otherwise of the tree the launch is for |
 | the Git common directory, **read-only** | `--ro-bind` — the same `r-x` the ACL layer grants it |
 | `objects`, `refs`, `logs`, `worktrees` | `--bind` — the four directories git genuinely writes |
 | `config` and `hooks` | `--ro-bind` — writing `config` picks `core.hooksPath` |
@@ -360,13 +360,18 @@ the ACL layer refuses, with the same outcome: the layer's error is `Permission d
 the namespace's is `EROFS`, and both mean "not yours". `git config --local` fails in both
 (`could not lock config file .git/config`).
 
-The writable trees are the **plan's** trees when there is a plan: the plan is the resolved
-policy, and a launch may not widen it. Without a plan — `run` without `--project` — there
-is no resolved policy to say which tree may be written, and a namespace that made the
-whole host read-only would take away the write the ACL layer grants the roots it was
-applied to. So the tree the launch **starts in** is the writable one: when it is a git
-worktree, when it is not the developer's home itself, and — inside the home — only with the
-operator's `--allow-in-home` opt-in, which the ACL layer demands for the same reason.
+The writable trees are the **plan's** trees when the plan names any: the plan is the resolved
+policy, and a launch may not widen it. A plan that names none still has one tree — the
+project the launch is **for**. `run --project tree` writes `tree`: the write the ACL layer
+grants the roots it was applied to stays, and the manifest's silence about the project
+tree is not a refusal to write it (the manifest may only *name* resources, and the tree
+the agent works in is not one of them). The directory the developer happens to sit in is
+never that tree: `run --project tree` from another worktree does not hand the agent a
+write in the worktree it is sitting in. Without a project — `run` without `--project` —
+there is no resolved policy at all, and the tree the launch **starts in** is the writable
+one. In every case the tree must be a git worktree, must not be the developer's home
+itself, and — inside the home — needs the operator's `--allow-in-home` opt-in, which the
+ACL layer demands for the same reason.
 
 Git's own ownership guard is handled in the environment the launcher builds
 (`GIT_CONFIG_COUNT` / `safe.directory`), because inside the namespace the agent owns
