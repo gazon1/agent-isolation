@@ -331,6 +331,15 @@ in which the developer's home is empty and only the approved resources exist.
 | the agent's own home, **read-write** | `--bind` |
 | `/dev`, and the devices the plan names | `--dev /dev`, `--dev-bind` |
 
+Outside the developer's home the host filesystem stays **visible, read-only**: this is a
+filesystem *view*, not an allowlist of paths. The issue asks for the developer's home to be
+hidden and for the approved resources and the **required runtime paths** — the toolchain, the
+libraries, `/etc` — to keep working, so the host's own directories stay where they are and
+lose only the right to be changed. What the agent may *change* there is still the ACL
+layer's business: a read-only mount is a mount flag, not a grant, and the kernel refuses a
+write the ACLs do not cover (measured: the agent could not write in a tree the ACL layer
+never covered).
+
 The mounts come from the **resolved plan** and the operator's own configuration — and, when
 there is no plan, from the tree the launch starts in. A project
 manifest cannot reach them: it may only *name* things (see `policy.py`), and the schema
@@ -351,6 +360,12 @@ So what the agent can do with git follows from where its index lives:
 |---|---|---|
 | plain (`.git/` is a directory) | `.git/index` | read: `status`, `log`, `diff`. Not write: `git add` needs `.git/index.lock`, and `.git/` is `r-x` |
 | linked (`.git` is a pointer file) | `.git/worktrees/<name>/index` | the whole workflow: `add`, `commit`, `checkout -b` — the index is under `worktrees/`, which the ACL layer grants `rwX` |
+
+A `.git` that is a **symlink** is refused, exactly as the ACL layer refuses it: the ACL
+layer applies its grants physically, so a symlinked metadata path carries no grant, and a
+launch that trusted one would hand the agent a write the layer never granted. A `.git` that
+names nothing is not a worktree, and the launch is refused rather than mounting a tree whose
+Git boundary would be a guess.
 
 Measured on this host, inside the namespace the launcher builds: in a linked worktree
 `git add`, `git commit` and `git checkout -b` all succeed, and the commit reaches the

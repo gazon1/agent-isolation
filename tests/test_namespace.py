@@ -282,6 +282,34 @@ class TestTheWritableTrees:
 
         assert ('--bind', str(plain), str(plain)) not in asked, asked
 
+    def test_a_symlinked_git_metadata_directory_cannot_become_a_writable_mount(self, tree, tmp_path):
+        """A `.git` that is a symlink is refused, exactly as the ACL layer
+        refuses it.
+
+        The ACL layer applies its grants physically, so a symlinked metadata
+        path carries no grant — and the namespace must not hand the agent one
+        either: the launch is refused, and no mount is made.
+        """
+        target = tmp_path / 'elsewhere'
+        (target / 'objects').mkdir(parents=True)
+        (target / 'config').write_text('[core]\n', encoding='utf-8')
+        worktree = tmp_path / 'wt2'
+        worktree.mkdir()
+        (worktree / '.git').symlink_to(target)
+
+        ctx = make_context(
+            dev_home=tree.home,
+            agent_home=str(tree.agent_home),
+            common_dir=target,
+            state_dir=str(tmp_path / 'state'),
+            sudoers_path=str(tmp_path / 'sudoers'),
+        )
+        plan = ExecutionPlan(read_write_paths=(worktree,))
+
+        with pytest.raises(AgentAccountError) as caught:
+            build_launcher(ctx, plan=plan).command(('true',))
+        assert 'symlink' in str(caught.value), str(caught.value)
+
     def test_the_launch_says_which_tree_it_could_not_make_writable(self, tree, capsys):
         """A report that hid the dropped tree would be a report the agent cannot
         trust."""
@@ -460,6 +488,46 @@ class TestTheRealBoundary:
         assert 'No such file' in result.stdout, result.stdout
 
     @needs_bubblewrap
+    def test_the_host_outside_the_developers_home_is_visible_but_read_only(self, tree):
+        """Visibility is not an allowlist of paths.
+
+        The developer's home is hidden; the rest of the host stays where it is,
+        because the required runtime paths have to keep working. What it may not
+        do is CHANGE anything there: the host root is read-only, so the write
+        fails — a mount flag, not the DAC.
+        """
+        home = Path.home()
+        if str(home).startswith('/tmp'):
+            pytest.skip(f'the home of this test run is inside the namespace\'s private /tmp: {home}')
+        probe = home / '.agent-isolation-visibility-probe'
+        try:
+            probe.write_text('host\n', encoding='utf-8')
+        except OSError:
+            pytest.skip(f'cannot write a probe file in {home}')
+        try:
+            ctx = tree.context()
+            command = build_launcher(ctx, plan=plan_for(tree)).command(('true',))
+            result = inside(
+                command,
+                f"""
+                echo "read=$(cat {probe} 2>&1)"
+                echo "write=$( (echo x >> {probe}) 2>&1 && echo ok)"
+                echo "host=$(cat /etc/passwd 2>&1)"
+                """,
+            )
+            assert result.returncode == 0, result.stderr
+            printed = dict(
+                line.split("=", 1) for line in result.stdout.strip().splitlines() if "=" in line
+            )
+            # Visible: the host's own files are still there to be read.
+            assert printed['read'].strip() == 'host', printed
+            assert printed['host'].strip(), printed
+            # Not changeable: the host root is bound read-only.
+            assert 'ok' not in printed['write'], printed
+        finally:
+            probe.unlink(missing_ok=True)
+
+    @needs_bubblewrap
     def test_a_write_to_the_hidden_home_never_reaches_the_developers_home(self, tree):
         """The developer's home is a tmpfs of the namespace's own: what the
         agent writes there is its own, and the developer never sees it."""
@@ -480,6 +548,22 @@ class TestTheGitWorkflow:
     So what the agent can do with git is decided by one directory — `.git/`
     itself — and by the four subdirectories the layer grants `rwX`.
     """
+
+    def test_a_malformed_git_metadata_path_cannot_become_a_writable_mount(self, repository, tmp_path):
+        """A `.git` that names nothing is not a worktree.
+
+        The launch is refused rather than mounting a tree whose Git boundary
+        would be a guess.
+        """
+        broken = tmp_path / 'broken'
+        broken.mkdir()
+        (broken / '.git').write_text('gitdir: /nowhere\n', encoding='utf-8')
+        host = host_for(repository)
+        plan = ExecutionPlan(read_write_paths=(broken,))
+
+        with pytest.raises(AgentAccountError) as caught:
+            build_launcher(host, plan=plan, git=real_git(host)).command(('true',))
+        assert 'worktree' in str(caught.value), str(caught.value)
 
     @needs_bubblewrap
     def test_a_linked_worktree_does_the_whole_git_workflow(self, repository, monkeypatch):
