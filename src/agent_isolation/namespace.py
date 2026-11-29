@@ -134,8 +134,9 @@ def launch_tree(cfg: Config, candidate: Path | None) -> Path | None:
       `in_home_guard` refuses it, because the traverse grant it needs opens
       the home's world-readable files.
 
-    The developer's home itself is never a tree: it is the tmpfs the namespace
-    hides behind, and a bind would put the home back.
+    The developer's home itself is never a tree, whatever the plan says: it is
+    the tmpfs the namespace hides behind, and a bind would put the home back —
+    the very view this tool exists to take away.
     """
     if candidate is None:
         return None
@@ -143,7 +144,7 @@ def launch_tree(cfg: Config, candidate: Path | None) -> Path | None:
     if not (tree / ".git").exists():
         return None
     home = Path(os.path.realpath(cfg.dev_home))
-    if tree != home and tree.is_relative_to(home) and not cfg.allow_in_home:
+    if tree == home or (tree.is_relative_to(home) and not cfg.allow_in_home):
         return None
     return tree
 
@@ -153,6 +154,11 @@ def writable_paths(cfg: Config, plan: ExecutionPlan | None, cwd: Path | None) ->
 
     The plan's trees when the plan names any: the plan is the resolved policy,
     and a launch may not widen it by adding a tree the project did not ask for.
+    They are still subject to the ACL layer's own rules — `launch_tree` — so a
+    plan cannot bind the developer's home writable and undo the hiding this
+    namespace exists for. A tree the ACL layer would not authorize is not
+    mounted writable at all: the ACL is the authority on what the agent may
+    change, and it never granted that tree.
 
     A plan that names NO writable tree still has one tree: the project the
     launch is FOR. The ACL layer grants the agent write there — `apply` was run
@@ -167,7 +173,7 @@ def writable_paths(cfg: Config, plan: ExecutionPlan | None, cwd: Path | None) ->
     sitting in. Without a project there is no resolved policy at all, and the
     tree the developer launched from is the tree the ACL layer was applied to.
     """
-    trees = list(read_write_paths(plan))
+    trees = [tree for tree in (launch_tree(cfg, path) for path in read_write_paths(plan)) if tree is not None]
     if trees:
         return trees
     if plan is not None:

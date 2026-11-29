@@ -369,9 +369,20 @@ the agent works in is not one of them). The directory the developer happens to s
 never that tree: `run --project tree` from another worktree does not hand the agent a
 write in the worktree it is sitting in. Without a project — `run` without `--project` —
 there is no resolved policy at all, and the tree the launch **starts in** is the writable
-one. In every case the tree must be a git worktree, must not be the developer's home
-itself, and — inside the home — needs the operator's `--allow-in-home` opt-in, which the
-ACL layer demands for the same reason.
+one.
+
+Every writable tree — the plan's or the launch's — answers to the same rules, because
+the ACL layer is the authority on what the agent may change: it must be a git worktree, it
+must not be the developer's home itself, and — inside the home — it needs the operator's
+`--allow-in-home` opt-in, which the ACL layer demands for the same reason. A tree the ACL
+layer would not authorize is **not mounted writable**: a plan that names the developer's
+home cannot bind it back over the tmpfs that hides it. `run` says so when it happens:
+
+```console
+$ agent-account run --project ~/ -- sh -c 'id -u'
+agent-account: filesystem isolation: bubblewrap (mount namespace: the developer's home is hidden, the approved trees are bound)
+agent-account: not writable: /home/developer (the ACL layer would not authorize it)
+```
 
 Git's own ownership guard is handled in the environment the launcher builds
 (`GIT_CONFIG_COUNT` / `safe.directory`), because inside the namespace the agent owns
@@ -406,6 +417,11 @@ silently skipped enforcement would report a success it did not deliver.
 |---|---|
 | `/usr/bin/bwrap` is executable | `filesystem isolation is not available: /usr/bin/bwrap is missing or not executable — install the bubblewrap package` |
 | unprivileged user namespaces are allowed (`/proc/sys/user/max_user_namespaces` is not `0`) | `filesystem isolation is not available: unprivileged user namespaces are disabled on this host` |
+
+The check is a **pre-flight**, not a proof: a host whose kernel or AppArmor policy refuses the
+namespace when Bubblewrap starts it fails inside Bubblewrap, before the agent's command runs.
+The launch is refused either way — there is no unsandboxed fallback — but the refusal comes
+from Bubblewrap, not from `run`.
 
 `run` reports the mechanism before the hand-over:
 

@@ -237,6 +237,61 @@ class TestTheWritableTrees:
         assert ('--bind', str(tree.wt), str(tree.wt)) in asked, asked
         assert ('--bind', str(other), str(other)) not in asked, asked
 
+    def test_a_plan_cannot_bind_the_developers_home_writable(self, tree):
+        """The home is the tmpfs the namespace hides behind.
+
+        A plan that names it is not enough: the ACL layer never authorizes the
+        home as a root, and a bind would put the home back — the very view this
+        tool exists to take away.
+        """
+        (tree.home / '.git').mkdir()
+        ctx = tree.context()
+        plan = ExecutionPlan(read_write_paths=(tree.home,))
+        asked = mounts(namespace_of(build_launcher(ctx, plan=plan).command(('true',)))[0])
+
+        assert ('--bind', str(tree.home), str(tree.home)) not in asked, asked
+        assert ('--tmpfs', str(tree.home), str(tree.home)) in asked, asked
+
+    def test_a_plan_cannot_bind_a_piece_of_the_home_writable(self, tree):
+        """A tree inside the home needs the operator's opt-in — from the plan
+        exactly as from the launch's own directory."""
+        project = tree.home / 'project'
+        project.mkdir()
+        (project / '.git').mkdir()
+        ctx = tree.context()
+        plan = ExecutionPlan(read_write_paths=(project,))
+        asked = mounts(namespace_of(build_launcher(ctx, plan=plan).command(('true',)))[0])
+
+        assert ('--bind', str(project), str(project)) not in asked, asked
+
+        # With the opt-in, the same tree comes back — writable, and only it.
+        ctx = tree.context(allow_in_home=True)
+        asked = mounts(namespace_of(build_launcher(ctx, plan=plan).command(('true',)))[0])
+
+        assert ('--bind', str(project), str(project)) in asked, asked
+        assert ('--bind', str(tree.home), str(tree.home)) not in asked, asked
+
+    def test_a_plan_cannot_bind_a_tree_that_is_not_a_worktree(self, tree, tmp_path):
+        """A root must be a git worktree — `validate_roots` refuses anything
+        else, and the namespace refuses it the same way."""
+        plain = tmp_path / 'plain'
+        plain.mkdir()
+        ctx = tree.context()
+        plan = ExecutionPlan(read_write_paths=(plain,))
+        asked = mounts(namespace_of(build_launcher(ctx, plan=plan).command(('true',)))[0])
+
+        assert ('--bind', str(plain), str(plain)) not in asked, asked
+
+    def test_the_launch_says_which_tree_it_could_not_make_writable(self, tree, capsys):
+        """A report that hid the dropped tree would be a report the agent cannot
+        trust."""
+        (tree.home / '.git').mkdir()
+        ctx = tree.context()
+        plan = ExecutionPlan(read_write_paths=(tree.home,))
+        build_launcher(ctx, execvp=lambda name, argv: None, plan=plan).run(('true',))
+
+        assert str(tree.home) in capsys.readouterr().err
+
     def test_a_worktree_inside_the_developers_home_is_not_bound_writable(self, tree, monkeypatch):
         """The home is hidden by default, and a piece of it does not come back
         writable behind the operator's back: the ACL layer refuses such a root
@@ -348,6 +403,20 @@ class TestTheRealBoundary:
         assert 'ok' not in printed['write-config'], printed
         # The agent's own home keeps working.
         assert printed['write-agent-home'] == 'ok', printed
+
+    @needs_bubblewrap
+    def test_a_plan_that_names_the_developers_home_does_not_bring_it_back(self, tree):
+        """The plan cannot undo the hiding: the home stays invisible even when
+        the plan asks for it by name."""
+        (tree.home / 'secret').write_text('the developer token\n', encoding='utf-8')
+        (tree.home / '.git').mkdir()
+        ctx = tree.context()
+        plan = ExecutionPlan(read_write_paths=(tree.home,))
+        command = build_launcher(ctx, plan=plan).command(('true',))
+        result = inside(command, f'echo "secret=$(cat {tree.home}/secret 2>&1)"')
+
+        assert result.returncode == 0, result.stderr
+        assert 'No such file' in result.stdout, result.stdout
 
     @needs_bubblewrap
     def test_a_write_to_the_hidden_home_never_reaches_the_developers_home(self, tree):

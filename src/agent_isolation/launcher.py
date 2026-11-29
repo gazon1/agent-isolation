@@ -10,7 +10,7 @@ from .accounts import SystemAccounts, agent_home
 from .config import SUDO_COMMAND, Config
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
-from .namespace import BWRAP, MECHANISM, namespace_argv, unavailable_reason, writable_paths
+from .namespace import BWRAP, MECHANISM, namespace_argv, read_write_paths, unavailable_reason, writable_paths
 from .policy import ExecutionPlan
 
 
@@ -73,6 +73,19 @@ class Launcher:
         """The trees this launch may write: the plan's, or — without a plan —
         the tree it starts in."""
         return writable_paths(self.cfg, self.plan, self._cwd())
+
+    def _unauthorized(self) -> list[Path]:
+        """The plan's trees the ACL layer would not let the agent write.
+
+        A plan cannot bind the developer's home writable, and it cannot bind a
+        tree the ACL layer never authorized. Such a tree is simply not
+        mounted writable — and the launch says so, because a report that hid
+        it would be a report the agent cannot trust.
+        """
+        if not self.plan:
+            return []
+        allowed = {os.path.realpath(path) for path in self._writable()}
+        return [path for path in read_write_paths(self.plan) if os.path.realpath(path) not in allowed]
 
     def _common_dirs(self) -> dict[Path, Path]:
         """The Git common directory of every tree this launch may write.
@@ -218,6 +231,12 @@ class Launcher:
             f"{SELF_NAME}: filesystem isolation: {MECHANISM} "
             "(mount namespace: the developer's home is hidden, the approved trees are bound)"
         )
+        dropped = self._unauthorized()
+        if dropped:
+            eprint(
+                f"{SELF_NAME}: not writable: {', '.join(str(path) for path in dropped)} "
+                "(the ACL layer would not authorize it)"
+            )
         try:
             self.execvp(command[0], command)
         except OSError as error:
