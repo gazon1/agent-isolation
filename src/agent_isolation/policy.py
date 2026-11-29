@@ -407,7 +407,12 @@ def _allowed(names: Iterable[str]) -> str:
     return f" (the host policy allows: {', '.join(known)})" if known else " (the host policy allows nothing)"
 
 
-def _assert_stable_path(path: Path, owners: frozenset[int], project_root: Path | None = None) -> None:
+def _assert_stable_path(
+    path: Path,
+    owners: frozenset[int],
+    project_root: Path | None = None,
+    project_owners: frozenset[int] | None = None,
+) -> None:
     """The grant has to land on the directory the plan named.
 
     The ACL layer applies a grant BY PATHNAME, and root writes it, so every
@@ -422,12 +427,18 @@ def _assert_stable_path(path: Path, owners: frozenset[int], project_root: Path |
     in it, only the owner of an entry may replace that entry, and the agent
     owns no entry of the chain.
 
-    Inside the project tree (`project_root`) a group-writable directory is the
-    exception instead: it is the operator's team at work, and the agent is in
-    none of those groups. Above the project tree the host rule applies — that
-    part is not the operator's tree — and a world-writable directory is refused
-    everywhere, because anybody may replace an entry in it and the agent is
-    anybody.
+    Inside the project tree (`project_root`) the rule is the operator's: the
+    owner of the project tree counts as well (`project_owners`), and a
+    group-writable directory is the exception — it is the operator's team at
+    work, and the agent is in none of those groups.
+
+    Above the project tree the host rule applies — that part is not the
+    operator's tree, and the owner of the project tree is not trusted there:
+    the project owner may rename an entry of it, and the grant is written by
+    root, so a rename between the resolution and the write would point the
+    grant at a directory of the host the operator cannot read. A
+    world-writable directory is refused everywhere, because anybody may replace
+    an entry in it and the agent is anybody.
     """
     for directory in (path, *path.parents):
         try:
@@ -438,8 +449,10 @@ def _assert_stable_path(path: Path, owners: frozenset[int], project_root: Path |
             raise AgentAccountError(f"the directory {directory} of the resource path {path} is a symlink")
         if not stat.S_ISDIR(info.st_mode):
             raise AgentAccountError(f"the directory {directory} of the resource path {path} is not a directory")
-        if info.st_uid not in owners:
-            allowed = " or ".join(f"uid {uid}" for uid in sorted(owners))
+        shared = project_root is not None and directory.is_relative_to(project_root)
+        allowed_owners = (project_owners or owners) if shared else owners
+        if info.st_uid not in allowed_owners:
+            allowed = " or ".join(f"uid {uid}" for uid in sorted(allowed_owners))
             raise AgentAccountError(
                 f"the directory {directory} of the resource path {path} is owned by uid {info.st_uid}, "
                 f"not by {allowed}; somebody else could point the grant at another directory"
@@ -447,7 +460,6 @@ def _assert_stable_path(path: Path, owners: frozenset[int], project_root: Path |
         writable_by_group = info.st_mode & stat.S_IWGRP
         writable_by_other = info.st_mode & stat.S_IWOTH
         sticky = info.st_mode & stat.S_ISVTX
-        shared = project_root is not None and directory.is_relative_to(project_root)
         if not sticky and (writable_by_other or (writable_by_group and not shared)):
             raise AgentAccountError(
                 f"the directory {directory} of the resource path {path} is writable by group or other; "
@@ -474,15 +486,18 @@ def resolve(
     what a name means owns the paths it grants, so a resource path outside the
     project must be a path that uid (or root) can change and nobody else. A
     path inside the project is the operator's tree, so its owner counts as
-    well — the chain above the project tree still belongs to the host.
+    well — inside the tree only. Above the tree the host rule applies: the
+    operator may rename an entry there, and the grant is written by root, so
+    it would land on a directory of the host that the operator cannot read.
     """
     # The canonical project root: the comparison of paths is about the tree the
     # project really has, not about the spelling the caller used for it.
     root = _canonical(project_root)
     # The owner of the project tree: the operator's tree, and the operator is
     # trusted, so the directories of it count as the host's for the ownership
-    # rule. The chain ABOVE the project tree is the host's, and the operator
-    # owns those too when they are the operator's own directories.
+    # rule. The chain ABOVE the project tree is the host's, and the operator is
+    # not trusted there — they may rename an entry of it, and the grant is
+    # written by root.
     try:
         project_owner = os.lstat(root).st_uid
     except OSError as error:
@@ -550,15 +565,18 @@ def resolve(
                 # all the same. The grant is written by root and applied by
                 # pathname, so an ancestor somebody else may rename is a way to
                 # point the grant at another directory, and the project tree
-                # may sit under such an ancestor. A group-writable directory
-                # INSIDE the tree is the operator's team at work; above the
-                # tree the host rule applies, that part is not the operator's.
-                # A world-writable one is never allowed — anybody may replace
-                # an entry in it, and the agent is anybody.
+                # may sit under such an ancestor. Inside the tree a
+                # group-writable directory is the operator's team at work;
+                # above it the host rule applies, and there the owner of the
+                # project tree is not trusted either — the operator may rename
+                # an entry there and the grant would land on a directory of the
+                # host. A world-writable one is never allowed — anybody may
+                # replace an entry in it, and the agent is anybody.
                 _assert_stable_path(
                     resolved,
-                    frozenset({0, trusted_uid, project_owner}),
+                    frozenset({0, trusted_uid}),
                     project_root=root,
+                    project_owners=frozenset({0, trusted_uid, project_owner}),
                 )
             else:
                 # A path of the host, and the host policy is the authority for

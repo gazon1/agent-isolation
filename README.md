@@ -189,13 +189,19 @@ included, must be owned by root (or by the owner of the host policy) and must no
 writable by group or other, so there is nobody who can swap it between the
 resolution and the write. A path *inside* the project is checked as well, because
 the project tree may sit **under** a directory anybody may rename: every directory
-of the chain must be owned by root, by the owner of the host policy, or by the
-owner of the project tree, and must not be writable by group or other. Inside the
-project *tree* a group-writable directory is the one exception — it is the
-operator's team at work, and the agent is in none of those groups — but that
-exception stops at the tree: above it the host rule applies, because a
-group-writable directory there may be renamed by one of its members and the
-grant would land somewhere else. A world-writable directory is refused
+of the chain must be owned by root, by the owner of the host policy, or — **inside
+the tree only** — by the owner of the project tree, and must not be writable by
+group or other. Inside the project *tree* a group-writable directory is the one
+exception — it is the operator's team at work, and the agent is in none of those
+groups — but that exception stops at the tree: above it the host rule applies,
+because a group-writable directory there may be renamed by one of its members and
+the grant would land somewhere else. The ownership exception stops at the tree as
+well: above it the owner of the project tree is not trusted either — the operator
+may rename an entry there, the grant is written by root, and it would land on a
+directory of the host that the operator cannot read. So a resource path *inside*
+the project is granted only when the project tree itself sits under a directory
+the host owns (`/srv/...`, `/opt/...`); under a developer home it is refused, and
+the refusal names the directory. A world-writable directory is refused
 anywhere, because anybody may replace an entry in it. And a read-only path
 **inside** the project can only be granted while the
 project is *not* one of the operator's authorized roots — that overlap is a refusal —

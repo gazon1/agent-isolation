@@ -524,6 +524,28 @@ resources:
             resolve_project(root, policy_path)
         assert 'writable by group or other' in str(caught.value), str(caught.value)
 
+    def test_an_ancestor_of_the_project_tree_owned_by_the_project_owner_is_refused(self, tmp_path):
+        """Above the project tree the host rule applies, and the owner of the
+        project tree is not trusted there: they may rename an entry of it, and
+        the grant is written by root, so it would land on a directory of the
+        host that they cannot read. The trusted uid is not the owner here, so
+        the ancestor belongs to somebody the host does not trust."""
+        shared = tmp_path / 'shared'
+        root = shared / 'project'
+        (root / 'vendor').mkdir(parents=True)
+        policy = 'version: 1\nresources:\n  vendor:\n    paths:\n      - path: vendor\n        mode: read-only\n'
+        write(root / MANIFEST_NAME, 'version: 1\nresources: [vendor]\n')
+        policy_path = write(tmp_path / 'policy.yaml', policy)
+        with pytest.raises(AgentAccountError) as caught:
+            resolve(
+                read_manifest(root / MANIFEST_NAME),
+                read_host_policy(policy_path),
+                root,
+                trusted_uid=os.geteuid() + 1,
+            )
+        assert 'owned by uid' in str(caught.value), str(caught.value)
+        assert str(shared) in str(caught.value), str(caught.value)
+
     def test_a_project_tree_inside_an_authorized_root_is_refused(self, tmp_path):
         """The agent may write inside an authorized root, so it can rename the
         project tree out of the way and let the grant land somewhere else."""
