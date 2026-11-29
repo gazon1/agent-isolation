@@ -31,6 +31,7 @@ from .acl import (
     AclReader,
     PathFacts,
     calculate_grants,
+    default_write_grants,
     mask_covers_grant,
     parse_getfacl,
     path_facts,
@@ -291,6 +292,14 @@ class Provisioner:
                     )
             for entry in write_grants(self._acl_entries(path), cfg.agent_user, agent_groups):
                 problems.append(f"{path} has an ACL entry that lets {cfg.agent_user} write: {entry}")
+            # A DEFAULT entry hands write to the files created in this directory
+            # NEXT: the toolchain the host installs in the shared root would be
+            # writable by the agent, while the tree reads as read-only now.
+            for entry in default_write_grants(self._acl_entries(path), cfg.agent_user, agent_groups):
+                problems.append(
+                    f"{path} has a default ACL entry that lets {cfg.agent_user} write the files "
+                    f"created in it: {entry}"
+                )
         # The grant on a shared resource is RECURSIVE: the agent reaches
         # everything under it. A grant cannot TAKE AWAY a write bit that was
         # already there, so a world-writable file INSIDE the toolchain stays

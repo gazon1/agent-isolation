@@ -504,6 +504,32 @@ class Checker:
                     "so whether the agent can write inside it is unverified"
                 )
                 continue
+            # The ROOT's own facts: the tree audit walks what is UNDER the shared
+            # root, and the root's own entries are weighed by `apply` — a
+            # default entry there says what the toolchain the host installs in
+            # it NEXT will carry. A check that skipped the root would read the
+            # very tree `apply` refuses as clean.
+            target = cfg.grant_target(directory)
+            try:
+                root_status = target.stat()
+                root_entries = self.read_acl(target)
+            except (OSError, AgentAccountError) as error:
+                report.unverified(
+                    f"{target}: the ACL of the shared toolchain could not be read ({error}), "
+                    "so whether the agent can write inside it is unverified"
+                )
+                continue
+            facts = [
+                PathFacts(
+                    path=str(target),
+                    uid=root_status.st_uid,
+                    gid=root_status.st_gid,
+                    mode=root_status.st_mode,
+                    group_name=self._group_name(root_status.st_gid),
+                    entries=tuple(root_entries),
+                ),
+                *facts,
+            ]
             agent_account = self.accounts.passwd(agent)
             agent_groups = sorted({*self.accounts.groups_of(agent), group})
             for path, reason in writable_paths(

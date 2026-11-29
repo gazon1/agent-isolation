@@ -134,6 +134,32 @@ class TestCheck:
         assert 'CAN write' in out, out
         assert str(tool) in out, out
 
+    def test_a_default_acl_entry_that_gives_the_agent_write_is_reported(self, tree, quiet):
+        """The toolchain the host installs NEXT would be writable by the agent.
+
+        `default:group:agent-dev:rwx` on a shared resource says what every
+        file created in it will carry, so the tree is not the read-only tree
+        `check` would otherwise certify. The ROOT's own entry counts, because
+        that is where the host puts the toolchain — and the tree audit walks
+        what is UNDER the root, so the root has to be asked on its own.
+        """
+        ctx = tree.context()
+        root = tree.shared / 'mise'
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                f'user::rwx\ngroup::r-x\ndefault:group:{SEAM}:rwx\ndefault:mask::rwx\n'
+                'default:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert f'CAN write {root}' in out, out
+        assert f'default:group:{SEAM}:rwx' in out, out
+
     def test_an_acl_the_kernel_refuses_is_reported_as_a_failure(self, tree, quiet):
         """The ACL text is not the kernel's answer.
 

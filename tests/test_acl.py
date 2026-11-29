@@ -227,6 +227,37 @@ class TestAclParsing:
         assert len(defaults) == 1
         assert (defaults[0].tag, defaults[0].qualifier, defaults[0].perms) == ('user', 'agent', 'r-x')
 
+    def test_a_default_entry_that_hands_the_agent_write_is_refused(self, tmp_path):
+        """The files the host installs NEXT would be writable by the agent.
+
+        `default:user:agent:rwx` on a directory of the shared tree says what
+        every file created in it will carry: the toolchain the developer puts
+        there afterwards is writable by the agent, while the tree reads as
+        read-only until those files exist. The EFFECTIVE bits count: a default
+        entry the default mask caps grants nothing.
+        """
+        root = tmp_path / 'shared'
+        sdk = root / 'sdk'
+        sdk.mkdir(parents=True)
+        subprocess.run(['setfacl', '-d', '-m', 'u:2001:rwx', str(sdk)], check=True)
+        reader = AclReader(user_name=lambda uid: 'agent')
+        facts = acl.path_facts(root, lambda gid: 'root', reader)
+        problems = acl.writable_paths(facts, 'agent', 2001, ())
+        assert [path for path, _reason in problems] == [str(sdk)]
+
+    def test_a_default_entry_the_mask_caps_is_not_a_write_grant(self, tmp_path):
+        """`default:mask::r-x` takes the write bit away again — the entry is
+        there, and it grants nothing."""
+        root = tmp_path / 'shared'
+        sdk = root / 'sdk'
+        sdk.mkdir(parents=True)
+        subprocess.run(
+            ['setfacl', '-d', '-m', 'u:2001:rwx', '-d', '-m', 'm::r-x', str(sdk)], check=True
+        )
+        reader = AclReader(user_name=lambda uid: 'agent')
+        facts = acl.path_facts(root, lambda gid: 'root', reader)
+        assert acl.writable_paths(facts, 'agent', 2001, ()) == []
+
     def test_the_reader_weighs_a_symlink_by_its_target(self, tmp_path):
         """The reader opens ONE descriptor and reads the mode, the owner and the
         ACL through it, so a link can never describe its target with the LINK's

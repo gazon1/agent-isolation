@@ -499,6 +499,36 @@ def write_grants(entries: Sequence[AclEntry], agent: str, agent_groups: Sequence
     return grants
 
 
+def default_write_grants(
+    entries: Sequence[AclEntry], agent: str, agent_groups: Sequence[str]
+) -> list[str]:
+    """The DEFAULT entries by which the agent could WRITE a file created here.
+
+    A `default:` entry says what a NEW file in this directory would carry, so
+    it does not say what the agent may write into the directory ITSELF — but
+    it says what the agent may write into the files the host installs in it
+    NEXT. `default:group:agent-dev:rwx` on the shared root makes every
+    toolchain file the host puts there writable by the agent, while the
+    preflight and the recursive audit read the same tree as read-only: the
+    grant is invisible until the file exists.
+
+    The EFFECTIVE permissions count here too: a default entry capped by
+    `default:mask::r-x` grants nothing.
+    """
+    grants: list[str] = []
+    for entry in entries:
+        if not entry.default:
+            continue
+        if not (
+            (entry.tag == "user" and entry.qualifier == agent)
+            or (entry.tag == "group" and entry.qualifier and entry.qualifier in agent_groups)
+        ):
+            continue
+        if "w" in entry.effective_perms:
+            grants.append(str(entry))
+    return grants
+
+
 @dataclass(frozen=True)
 class AclSpec:
     """A grant the check looks for, written the way `getfacl` prints it."""
@@ -570,6 +600,13 @@ def write_reason(
     * the path is OWNED by the agent, which writes it as its owner;
     * a NAMED entry hands write to the agent or to one of its groups.
 
+    and one way that is about the files that come NEXT:
+
+    * a DEFAULT entry hands write to the agent or to one of its groups — the
+      files created in this directory afterwards carry it, so the tree is
+      writable for whatever the host installs in it, however read-only it
+      reads at this moment.
+
     The MASK decides the last one: a named entry capped by `mask::r--` grants
     nothing, and `getfacl` prints the cap as `#effective:`.
 
@@ -602,7 +639,8 @@ def write_reason(
     for entry in facts.entries:
         if entry.default:
             # A `default:` entry says what a NEW file would carry, not what the
-            # agent may write into this path.
+            # agent may write into this path — it is weighed below, where the
+            # files that come next are weighed.
             continue
         if entry.tag == "user" and entry.qualifier == agent:
             if "w" in entry.effective_perms:
@@ -610,6 +648,11 @@ def write_reason(
         elif entry.tag == "group" and entry.qualifier and entry.qualifier in groups:
             if "w" in entry.effective_perms:
                 return f"{subject}has an ACL entry that lets {entry.qualifier} write: {entry}"
+    # A DEFAULT entry that hands the agent write says what the files created in
+    # this directory will carry: the toolchain the host installs in this tree
+    # NEXT is writable by the agent, however read-only the tree reads now.
+    for grant in default_write_grants(facts.entries, agent, agent_groups):
+        return f"{subject}has a default ACL entry that lets the agent write the files created in it: {grant}"
     return None
 
 

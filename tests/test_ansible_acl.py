@@ -167,6 +167,62 @@ def _getfacl(path: pathlib.Path) -> str:
     ).stdout
 
 
+#: The playbook the tool really runs.
+PLAYBOOK = REPO_ROOT / "src" / "agent_isolation" / "ansible" / "agent-account.yml"
+
+
+def _acl_task() -> dict:
+    """The ACL task of the PRODUCTION playbook, as Ansible reads it.
+
+    The task is TAKEN from the file, not re-typed here: the other tests in
+    this file call the module with parameters this file builds by hand, so
+    they prove what the module does — not what the playbook asks it to do.
+    """
+    import yaml
+
+    plays = yaml.safe_load(PLAYBOOK.read_text(encoding="utf-8"))
+    for play in plays:
+        for task in play.get("tasks") or []:
+            if "ansible.posix.acl" in task:
+                return task
+    raise AssertionError(f"{PLAYBOOK} declares no ACL task")
+
+
+def _run_production_task(task: dict, grants: list) -> subprocess.CompletedProcess:
+    """RUN the production task, over the grants the tool declares.
+
+    The task is played exactly as the playbook plays it — same module, same
+    parameters, same loop — so a `follow` that came back as `true`, a
+    `recalculate_mask` that ignored `preserve_mask`, or a `state` that was
+    not passed on would leave the ACLs on the disk different.
+    """
+    import yaml
+
+    play = {
+        "hosts": "localhost",
+        "connection": "local",
+        "gather_facts": False,
+        "vars": {"agent_user_exists": True, "agent_acl_grants": grants},
+        "tasks": [task],
+    }
+    with tempfile.TemporaryDirectory(prefix="aa-ansible-task-") as td:
+        path = pathlib.Path(td) / "play.yml"
+        path.write_text(yaml.safe_dump([play], sort_keys=False), encoding="utf-8")
+        env = dict(os.environ)
+        env["ANSIBLE_LOCAL_TEMP"] = td
+        env["ANSIBLE_REMOTE_TEMP"] = td
+        env["ANSIBLE_NOCOLOR"] = "1"
+        env["ANSIBLE_DEPRECATION_WARNINGS"] = "False"
+        return subprocess.run(
+            ["ansible-playbook", "-i", "localhost,", "-c", "local", str(path)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=300,
+        )
+
+
+
 class AnsibleAclTest(unittest.TestCase):
     """The real module, on a host an earlier version left open."""
 
@@ -388,6 +444,134 @@ class AnsibleAclTest(unittest.TestCase):
                 f"user:{other}:rwx\t#effective:r-x",
                 after,
                 f"the unrelated entry was widened:\n{after}",
+            )
+
+
+    def test_the_production_task_writes_and_removes_what_the_declaration_says(self):
+        """The task the PLAYBOOK runs, on the grants the tool declares.
+
+        The other tests here call the module with parameters this file builds
+        by hand, so they prove what the module does — not what the playbook
+        asks it to do. A `follow` that came back as `true`, a
+        `recalculate_mask` that ignored `preserve_mask`, a `state` that was
+        not passed on, or a `default`/`recursive` that were swapped would
+        leave the host different while this file stayed green.
+
+        So the task is taken from the production playbook and RUN: the stale
+        grant on the home is taken back, the toolchain gets its `rX` grant
+        (access and default, recursively), and the intermediate keeps the
+        mask that caps an unrelated entry.
+        """
+        self._skip_without_the_module()
+
+        entity = _entity_name()
+        other = _another_user()
+        with tempfile.TemporaryDirectory(prefix="aa-ansible-") as td:
+            root = pathlib.Path(td)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            shared = root / "shared"
+            middle = shared / "mid"
+            toolchain = middle / "toolchain"
+            (toolchain / "bin").mkdir(parents=True)
+            tool = toolchain / "bin" / "tool"
+            tool.write_text("#!/bin/sh\n", encoding="utf-8")
+            tool.chmod(0o755)
+            # The stale grant an earlier version of this tool left on the home.
+            for flag in ([], ["-d"]):
+                subprocess.run(
+                    ["setfacl", *flag, "-m", f"u:{entity}:--x", str(home)],
+                    check=True,
+                )
+            # The unrelated entry the mask caps.
+            subprocess.run(
+                ["setfacl", "-m", f"u:{other}:rwx", "-m", "m::r-x", str(middle)],
+                check=True,
+            )
+
+            cfg = config_module.Config(
+                dev_name="devel",
+                dev_home=home,
+                agent_user=entity,
+                agent_group="agent-dev",
+                shared_root=shared,
+                sdk_dir_spec=None,
+                toolchain_specs=("mid/toolchain",),
+            )
+
+            def covered(path, needed, default):
+                """The production question, answered for this scenario: the mask
+                on the intermediate ALREADY covers the traverse grant."""
+                return path == middle and needed == "--x" and not default
+
+            grants = acl_module.calculate_grants(cfg, common_dirs={}, covered=covered)
+            home_grants = [
+                grant
+                for grant in grants
+                if grant["path"] == str(home) and grant.get("state") == "absent"
+            ]
+            leaf_grants = [grant for grant in grants if grant["path"] == str(toolchain)]
+            mid_grants = [
+                grant
+                for grant in grants
+                if grant["path"] == str(middle) and grant.get("permissions") == "--x"
+            ]
+            self.assertTrue(home_grants, "the declaration takes the old entry on the home back")
+            self.assertEqual(2, len(leaf_grants), "the leaf carries an access and a default entry")
+            self.assertEqual(1, len(mid_grants), "the intermediate directory carries one `--x` grant")
+            self.assertTrue(
+                mid_grants[0].get("preserve_mask"),
+                "the mask already covers `--x`, so the grant must not grow it",
+            )
+
+            task = _acl_task()
+            # `follow: false` is the one parameter the scenarios above cannot
+            # observe — every declared path is already the RESOLVED one, so the
+            # module would write the same ACL either way. It is what keeps a
+            # symlink swapped in from being written THROUGH, so it is pinned.
+            self.assertIs(
+                False,
+                task["ansible.posix.acl"]["follow"],
+                "the task must not follow a symlink it was given",
+            )
+
+            result = _run_production_task(
+                task, [*home_grants, *leaf_grants, *mid_grants]
+            )
+            self.assertEqual(
+                0,
+                result.returncode,
+                f"the production task failed:\n{result.stdout}\n{result.stderr}",
+            )
+
+            after_home = _getfacl(home)
+            self.assertNotIn(
+                f"user:{entity}:",
+                after_home,
+                f"the stale grant is still on the home:\n{after_home}",
+            )
+            after_toolchain = _getfacl(toolchain)
+            self.assertIn(
+                f"user:{entity}:r-x",
+                after_toolchain,
+                f"the grant is not on the toolchain:\n{after_toolchain}",
+            )
+            self.assertIn(
+                f"default:user:{entity}:r-x",
+                after_toolchain,
+                f"the default entry is not on the toolchain:\n{after_toolchain}",
+            )
+            after_middle = _getfacl(middle)
+            self.assertIn(
+                f"user:{entity}:--x",
+                after_middle,
+                f"the traverse grant is missing:\n{after_middle}",
+            )
+            self.assertIn("mask::r-x", after_middle, f"the mask was widened:\n{after_middle}")
+            self.assertIn(
+                f"user:{other}:rwx\t#effective:r-x",
+                after_middle,
+                f"the unrelated entry was widened:\n{after_middle}",
             )
 
 

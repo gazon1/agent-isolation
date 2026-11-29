@@ -97,6 +97,12 @@ a grant cannot take a write bit away, so a world-writable file below the root st
 writable and is a binary the agent can replace even when the root itself is `0755`.
 `apply` names the file, and `check` fails on it.
 
+A **default** ACL entry counts as well, because it says what the files created in a
+directory will carry: `default:group:agent-dev:rwx` on the shared root makes every
+toolchain file the host installs there writable by the agent, while the tree reads as
+read-only until those files exist. `apply` refuses such a shared path, and `check`
+fails on it.
+
 A **symlink inside** the toolchain is weighed by its **target**: the agent writes
 through the link, so the target's mode, owner and ACL are the facts that count. A
 target outside the toolchain is read on its own, and `apply` refuses when it cannot be

@@ -443,6 +443,32 @@ class TestSharedRefusal:
         assert 'must not be writable by the agent' in message, message
         assert f'user:{AGENT}:rw-' in message, message
 
+    def test_a_default_acl_entry_that_gives_the_agent_write_is_refused(self, tree, quiet):
+        """The toolchain the host installs NEXT would be writable by the agent.
+
+        `default:group:agent-dev:rwx` on a shared resource says what every
+        file created in it will carry: the developer installs a toolchain
+        there afterwards and the agent may rewrite it, while the tree reads
+        as read-only until those files exist.
+        """
+        ctx, store = self._provision(tree)
+        root = tree.shared / 'mise'
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                f'user::rwx\ngroup::r-x\ndefault:group:{SEAM}:rwx\ndefault:mask::rwx\n'
+                'default:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert f'default:group:{SEAM}:rwx' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
     def test_a_world_writable_file_inside_the_toolchain_is_refused(self, tree, quiet):
         """The grant on a shared toolchain is RECURSIVE: the agent reaches
         everything under it. A grant cannot take a write bit away, so a
