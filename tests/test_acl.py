@@ -258,6 +258,25 @@ class TestAclParsing:
         facts = acl.path_facts(root, lambda gid: 'root', reader)
         assert acl.writable_paths(facts, 'agent', 2001, ()) == []
 
+    def test_a_sticky_directory_still_refuses_a_default_entry_that_gives_write(self, tmp_path):
+        """The sticky bit protects the ENTRIES of a directory, not the CONTENTS
+        of a file.
+
+        The agent cannot remove or rename what it does not own there, so the
+        directory itself is exempt — but the toolchain the host installs in it
+        afterwards carries the default ACL, and the agent may write into that
+        file.
+        """
+        root = tmp_path / 'shared'
+        sdk = root / 'sdk'
+        sdk.mkdir(parents=True)
+        sdk.chmod(0o1777)
+        subprocess.run(['setfacl', '-d', '-m', 'u:2001:rwx', str(sdk)], check=True)
+        reader = AclReader(user_name=lambda uid: 'agent')
+        facts = acl.path_facts(root, lambda gid: 'root', reader)
+        problems = acl.writable_paths(facts, 'agent', 2001, ())
+        assert [path for path, _reason in problems] == [str(sdk)]
+
     def test_the_reader_weighs_a_symlink_by_its_target(self, tmp_path):
         """The reader opens ONE descriptor and reads the mode, the owner and the
         ACL through it, so a link can never describe its target with the LINK's

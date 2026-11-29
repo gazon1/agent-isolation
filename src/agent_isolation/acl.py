@@ -612,8 +612,11 @@ def write_reason(
 
     A sticky DIRECTORY the agent does NOT own is exempt: there an entry may
     only be removed or renamed by its owner, so the agent cannot replace the
-    host's toolchain whatever the write bits say. The exemption is narrow on
-    purpose, because the sticky bit is narrower than it looks:
+    host's toolchain whatever the write bits say. The DEFAULT entry is still
+    weighed there — the sticky bit says nothing about the CONTENTS of a file,
+    and a file the host installs in that directory is writable by the agent
+    when the default ACL says so. The exemption is narrow on purpose, because
+    the sticky bit is narrower than it looks:
 
       - it protects the ENTRIES of a DIRECTORY, so it says NOTHING about a
         regular file — a sticky file is still a file the agent can rewrite;
@@ -627,8 +630,23 @@ def write_reason(
     """
     subject = f"it is a symlink to {facts.target}, which " if facts.target else "it "
     owned_by_agent = agent_uid is not None and facts.uid == agent_uid
+    # A DEFAULT entry that hands the agent write says what the files created in
+    # this directory will carry: the toolchain the host installs in this tree
+    # NEXT is writable by the agent, however read-only the tree reads now.
+    default_reason = next(
+        (
+            f"{subject}has a default ACL entry that lets the agent write the files created in it: {grant}"
+            for grant in default_write_grants(facts.entries, agent, agent_groups)
+        ),
+        None,
+    )
     if not owned_by_agent and facts.mode & 0o1000 and stat.S_ISDIR(facts.mode):
-        return None
+        # A sticky DIRECTORY the agent does not own: an entry there may only be
+        # removed or renamed by its owner, so the agent cannot REPLACE what it
+        # does not own. It may still WRITE INTO the files created there — the
+        # sticky bit says nothing about the contents of a file — so the default
+        # entry is weighed even here.
+        return default_reason
     if owned_by_agent:
         return f"{subject}is owned by {agent}"
     if facts.mode & 0o002:
@@ -639,7 +657,7 @@ def write_reason(
     for entry in facts.entries:
         if entry.default:
             # A `default:` entry says what a NEW file would carry, not what the
-            # agent may write into this path — it is weighed below, where the
+            # agent may write into this path — it is weighed above, where the
             # files that come next are weighed.
             continue
         if entry.tag == "user" and entry.qualifier == agent:
@@ -648,12 +666,7 @@ def write_reason(
         elif entry.tag == "group" and entry.qualifier and entry.qualifier in groups:
             if "w" in entry.effective_perms:
                 return f"{subject}has an ACL entry that lets {entry.qualifier} write: {entry}"
-    # A DEFAULT entry that hands the agent write says what the files created in
-    # this directory will carry: the toolchain the host installs in this tree
-    # NEXT is writable by the agent, however read-only the tree reads now.
-    for grant in default_write_grants(facts.entries, agent, agent_groups):
-        return f"{subject}has a default ACL entry that lets the agent write the files created in it: {grant}"
-    return None
+    return default_reason
 
 
 def path_facts(
