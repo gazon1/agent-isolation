@@ -406,51 +406,143 @@ def holds_open(pid: int, path: Path) -> bool:
     return str(path) in paths
 
 
-def held_slots(cfg: Config) -> dict[int, int] | None:
-    """The slots of this pool that a participant holds RIGHT NOW: {slot: pid}.
+def slot_files(cfg: Config) -> list[Path]:
+    """The slot files of this pool — the files that carry the admission lock.
 
-    A slot is held when somebody holds the exclusive `flock` on its file AND
-    still has that file open — the two facts together, because the inode alone
-    does not identify a file.
+    ONLY the slot files: the budget file next to them is read by both
+    identities and carries no lock, and a file that is merely being read is
+    not a participant. Taking the budget file away would refuse a rollback
+    because somebody read a number.
 
-    It is what tells `apply` that a pool cannot shrink under a running build,
-    and `rollback` that a pool cannot be removed under one: removing a slot
-    file that somebody holds does not take the lock away from them, and the
-    next pool with a fresh file of the same name is a second lock for one
-    logical slot — which is exactly how a pool oversubscribes.
-
-    None means the kernel's answer is NOT available: `/proc/locks` could not
-    be read. That is not an empty answer — it is no answer at all — and a
-    caller that would remove a pool on an empty answer would remove a BUSY
-    one. An unverifiable pool is a pool that is not touched.
+    A pool that is not on the disk has no slot files, and that is not a
+    reason to refuse anything: the journal says this tool made the pool, and
+    the directory it made is gone.
     """
-    locks = flock_holders()
-    if locks is None:
-        return None
-    if not locks:
-        return {}
-    held: dict[int, int] = {}
+    directory = pool_dir(cfg)
+    paths: list[Path] = []
     for number in existing_slots(cfg):
-        slot = pool_dir(cfg) / f"slot-{number}"
+        path = directory / f"slot-{number}"
+        if path.is_file() and not path.is_symlink():
+            paths.append(path)
+    return paths
+
+
+def _holds_one_of(pid: int, targets: set[tuple[int, int]]) -> bool | None:
+    """Whether the process holds one of these files open — or None when the
+    kernel will not say.
+
+    The files are compared by DEVICE and INODE together: an inode number
+    repeats across filesystems, so the inode alone does not identify a file.
+    """
+    try:
+        entries = list(os.scandir(f"/proc/{pid}/fd"))
+    except OSError:
+        return None
+    for entry in entries:
         try:
-            inode = os.lstat(slot).st_ino
+            info = os.stat(entry.path)
         except OSError:
             continue
-        for pid, locked in locks:
-            if locked != inode:
-                continue
-            paths = _descriptor_paths(pid)
-            if paths is None:
-                # The kernel will not say what this holder has open, so the
-                # file cannot be proven free: it is treated as held. A
-                # removal that cannot prove a slot is free is a removal that
-                # must not happen.
-                held[number] = pid
-                break
-            if str(slot) in paths:
-                held[number] = pid
-                break
-    return held
+        if (info.st_dev, info.st_ino) in targets:
+            return True
+    return False
+
+
+def prove_the_kernel_has_no_claim(paths: Sequence[Path], action: str) -> None:
+    """The kernel's lock table names no holder and no waiter for our files.
+
+    `/proc/locks` is world-readable, so this half of the proof works for
+    every user on the host — a participant of another uid is named by it
+    exactly like one of ours.
+
+    A WAITER is refused as firmly as a holder: it holds the file open and
+    takes the lock the moment it is released, so a pool that is taken away
+    under a waiter is a pool with a participant nobody counted.
+
+    THE INODE IS A FILTER, NOT AN IDENTIFICATION. The kernel's line names the
+    inode of the locked file and the SUPERBLOCK's device, not the file's own
+    `st_dev` — so the inode is matched first, and the match is then CONFIRMED
+    by the claimant's own open descriptor: a claim is believed only when the
+    process holds one of OUR files (device and inode) open. A claim on another
+    filesystem's file that happens to have the same inode number is not our
+    participant, and a claimant whose descriptors cannot be inspected is
+    believed — "I could not look" is not "it is somebody else's file".
+    """
+    claims = flock_claims()
+    if claims is None:
+        raise AgentAccountError(
+            "the kernel will not say which locks are held, so it cannot be proven that no "
+            "participant holds or waits for a slot of this pool. Run this on a host whose "
+            "/proc/locks can be read, and try again."
+        )
+    own = os.getpid()
+    inodes: set[int] = set()
+    targets: set[tuple[int, int]] = set()
+    for path in paths:
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        inodes.add(info.st_ino)
+        targets.add((info.st_dev, info.st_ino))
+    for pid, inode, waiting in claims:
+        if pid == own or inode not in inodes:
+            continue
+        if _holds_one_of(pid, targets) is False:
+            # Another filesystem's file that happens to share the inode
+            # number: it is not a participant of this pool.
+            continue
+        state = "waits for" if waiting else "holds"
+        raise AgentAccountError(
+            f"the shared pool cannot {action} now: pid {pid} {state} a lock on one of its "
+            "files. A participant that is waiting for the lock holds the file open and takes it "
+            "the moment it is released. Stop the builds that use the pool and try again."
+        )
+
+
+def prove_the_pool_is_free(paths: Sequence[Path], action: str = "be removed") -> None:
+    """Nobody holds one of these files, nobody waits for one, and nobody has
+    one of them open.
+
+    THE ONE OCCUPANCY PREDICATE of this module, and it is asked with TWO
+    INSTRUMENTS, because one instrument cannot see the whole picture:
+
+    * the kernel's lock table (`/proc/locks`) — it names every holder of an
+      exclusive `flock` and every process BLOCKED for one, for every user on
+      the host, and it is world-readable. A waiter is the case a lock does
+      not stop: it holds the file open and it takes the lock the moment it is
+      released;
+    * the open descriptors (`/proc/<pid>/fd`) — the holder of a `flock` holds
+      the file open, and so does a process that has opened it and is about to
+      take the lock. This is the only proof that covers that window, and it
+      is the reason the operations that take a slot away run as root: a
+      reader that may not look into another user's process cannot say that the
+      file is free.
+
+    A question that cannot be answered is a REFUSAL, never a green light:
+    "I could not look" and "nobody is in there" are different facts, and only
+    the second one may take a pool away.
+
+    This is the READ-ONLY half of a retirement: it asks the same two
+    questions a retirement asks, and it changes nothing. A dry run cannot
+    close the pool to new participants, so it asks this instead — with the
+    SAME predicate, so the preflight and the removal cannot disagree.
+    """
+    prove_the_kernel_has_no_claim(paths, action)
+    holders = open_holders(paths)
+    if holders is None:
+        raise AgentAccountError(
+            "the kernel will not say which processes have the pool's files open, so it cannot be "
+            "proven that no participant is inside them. Run this as root, or stop the agent "
+            "sessions and the developer builds that use the pool, and try again."
+        )
+    if holders:
+        listed = ", ".join(str(pid) for pid in sorted(set(holders)))
+        raise AgentAccountError(
+            f"the shared pool cannot {action} now: pid {listed} still has a pool file open, so "
+            "it may take the lock the moment it is released. Stop the builds that use the pool and "
+            "try again."
+        )
 
 
 #: The mode a slot file is put into while it is being retired: the owner may
@@ -605,66 +697,11 @@ class Retirement:
     def _prove_it_is_empty(self) -> None:
         """Nobody has any of the files open, and nobody is waiting for one.
 
-        TWO INSTRUMENTS, and both of them have to answer:
-
-        * the kernel's lock table (`/proc/locks`) — it names every holder of an
-          exclusive `flock` and every process BLOCKED for one, for every user
-          on the host, and it is world-readable. A waiter is the case a lock
-          does not stop: it holds the file open and it takes the lock the
-          moment it is released;
-        * the open descriptors (`/proc/<pid>/fd`) — the holder of a `flock`
-          holds the file open, and so does a process that has opened it and is
-          about to take the lock. This is the only proof that covers that
-          window, and it is the reason the retirement runs as root: a reader
-          that may not look into another user's process cannot say that the
-          file is free.
+        The SAME predicate the read-only preflight asks — `prove_the_pool_is_free`
+        — so the question a rollback asks before it changes anything and the
+        question the removal asks are literally the same question.
         """
-        self._prove_the_kernel_has_no_claim()
-        holders = open_holders(self.paths)
-        if holders is None:
-            raise AgentAccountError(
-                "the kernel will not say which processes have the pool's files open, so it cannot be "
-                "proven that no participant is inside them. Run this as root, or stop the agent "
-                "sessions and the developer builds that use the pool, and try again."
-            )
-        if holders:
-            listed = ", ".join(str(pid) for pid in sorted(set(holders)))
-            raise AgentAccountError(
-                f"the shared pool cannot {self.action} now: pid {listed} still has a pool file open, so "
-                "it may take the lock the moment it is released. Stop the builds that use the pool and "
-                "try again."
-            )
-
-    def _prove_the_kernel_has_no_claim(self) -> None:
-        """The kernel's lock table names no holder and no waiter for our files.
-
-        `/proc/locks` is world-readable, so this half of the proof works for
-        every user on the host — a participant of another uid is named by it
-        exactly like one of ours.
-        """
-        claims = flock_claims()
-        if claims is None:
-            raise AgentAccountError(
-                "the kernel will not say which locks are held, so it cannot be proven that no "
-                "participant holds or waits for a slot of this pool. Run this on a host whose "
-                "/proc/locks can be read, and try again."
-            )
-        own = os.getpid()
-        inodes = set()
-        for path in self.paths:
-            try:
-                inodes.add(os.stat(path).st_ino)
-            except OSError:
-                continue
-        for pid, inode, waiting in claims:
-            if pid == own or inode not in inodes:
-                continue
-            state = "waits for" if waiting else "holds"
-            raise AgentAccountError(
-                f"the shared pool cannot {self.action} now: pid {pid} {state} a lock on one of its "
-                "files. A participant that is waiting for the lock holds the file open and takes it "
-                "the moment it is released. Stop the builds that use the pool and try again."
-            )
+        prove_the_pool_is_free(self.paths, self.action)
 
     def release(self) -> None:
         """Let go of the files, and put their modes back.

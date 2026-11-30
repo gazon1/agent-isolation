@@ -368,25 +368,32 @@ class TestTheHeldSlots:
     environment, which is only a claim.
     """
 
-    def test_a_slot_that_is_locked_is_reported_as_held(self, tmp_path):
-        """A real `flock` on the slot file, taken by this process."""
+    def test_a_slot_that_is_locked_is_not_a_free_pool(self, tmp_path, monkeypatch):
+        """A real `flock` on the slot file, taken by this process.
+
+        The holder of a `flock` holds the file OPEN, so the open-descriptor
+        scan is what names it — the kernel's lock table names the holder too,
+        but the retirement skips its own pid there, because the retirement
+        holds the locks itself.
+        """
         cfg = _cfg(tmp_path)
         pool = make_pool(cfg, slots=2)
         handle = open(pool / 'slot-1', 'r+')  # noqa: SIM115
+        monkeypatch.setattr('agent_isolation.heavy.open_holders', lambda paths: [os.getpid()])
         try:
             fcntl.flock(handle, fcntl.LOCK_EX)
-            held = heavy.held_slots(cfg)
-            assert held.get(1) == os.getpid(), held
-            assert 0 not in held, 'the other slot is free'
+            with pytest.raises(AgentAccountError) as caught:
+                heavy.prove_the_pool_is_free(heavy.slot_files(cfg), 'be removed')
+            assert 'still has a pool file open' in str(caught.value), str(caught.value)
         finally:
             handle.close()
 
-    def test_a_free_slot_is_not_reported_as_held(self, tmp_path):
+    def test_a_free_slot_is_a_free_pool(self, tmp_path, the_kernel_sees_every_process):
         cfg = _cfg(tmp_path)
         make_pool(cfg, slots=2)
-        assert heavy.held_slots(cfg) == {}
+        heavy.prove_the_pool_is_free(heavy.slot_files(cfg), 'be removed')
 
-    def test_a_lock_on_another_file_is_not_a_held_slot(self, tmp_path):
+    def test_a_lock_on_another_file_does_not_make_the_pool_busy(self, tmp_path, the_kernel_sees_every_process):
         """The inode alone does not identify a file, so the holder has to hold
         THIS file open."""
         cfg = _cfg(tmp_path)
@@ -396,9 +403,19 @@ class TestTheHeldSlots:
         handle = open(other, 'r+')  # noqa: SIM115
         try:
             fcntl.flock(handle, fcntl.LOCK_EX)
-            assert heavy.held_slots(cfg) == {}
+            heavy.prove_the_pool_is_free(heavy.slot_files(cfg), 'be removed')
         finally:
             handle.close()
+
+    def test_the_budget_file_is_not_a_participant(self, tmp_path):
+        """Only the SLOT files carry the admission lock. The budget file next
+        to them is read by both identities, and a file that is merely being
+        read is not a participant — so it is not in the proof."""
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=2)
+        files = heavy.slot_files(cfg)
+        assert heavy.budget_path(cfg) not in files, files
+        assert all(path.name.startswith('slot-') for path in files), files
 
     def test_the_surplus_is_the_files_a_smaller_budget_no_longer_covers(self, tmp_path):
         """The ceiling is the number of FILES: a pool of four slot files with a
@@ -566,6 +583,48 @@ class TestTheAdmission:
             waiter.wait()
             handle.close()
 
+    def test_a_claim_on_another_file_with_the_same_inode_is_not_our_participant(
+        self, tmp_path, monkeypatch
+    ):
+        """The inode is a FILTER, not an identification: inode numbers repeat
+        across filesystems, so a claim that names our inode is only believed
+        when the claimant holds one of OUR files open.
+
+        The claim here is the kernel's own line for a file that is NOT ours,
+        with the inode number of ours — the collision the kernel's table
+        cannot rule out on its own."""
+        slot = self._slot(tmp_path)
+        other = tmp_path / 'elsewhere'
+        other.write_text('', encoding='utf-8')
+        holder = subprocess.Popen([sys.executable, '-c', HOLDS_IT_OPEN, str(other)])
+        try:
+            for _ in range(50):
+                if heavy._holds_one_of(holder.pid, {(other.stat().st_dev, other.stat().st_ino)}):
+                    break
+                time.sleep(0.1)
+            monkeypatch.setattr(
+                'agent_isolation.heavy.flock_claims',
+                lambda: [(holder.pid, slot.stat().st_ino, False)],
+            )
+            heavy.prove_the_kernel_has_no_claim([slot], 'be removed')
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_a_claim_the_kernel_will_not_let_us_inspect_is_believed(self, tmp_path, monkeypatch):
+        """"I could not look" is not "it is somebody else's file": a claimant
+        whose descriptors cannot be read is a claim that may be ours, and a
+        claim that may be ours is a refusal."""
+        slot = self._slot(tmp_path)
+        monkeypatch.setattr(
+            'agent_isolation.heavy.flock_claims',
+            lambda: [(4242, slot.stat().st_ino, False)],
+        )
+        monkeypatch.setattr('agent_isolation.heavy._holds_one_of', lambda pid, targets: None)
+        with pytest.raises(AgentAccountError) as caught:
+            heavy.prove_the_kernel_has_no_claim([slot], 'be removed')
+        assert 'holds' in str(caught.value), str(caught.value)
+
     def test_a_retirement_refuses_when_the_kernel_names_a_waiter(self, tmp_path):
         """A participant that is waiting for the lock holds the file open and
         takes it the moment it is released — so the kernel's own table has to
@@ -581,9 +640,8 @@ class TestTheAdmission:
                 if any(pid == waiter.pid and ino == inode and waiting for pid, ino, waiting in claims):
                     break
                 time.sleep(0.1)
-            retirement = heavy.Retirement([slot])
             with pytest.raises(AgentAccountError) as caught:
-                retirement._prove_the_kernel_has_no_claim()
+                heavy.prove_the_kernel_has_no_claim([slot], 'be removed')
             assert 'waits for' in str(caught.value), str(caught.value)
         finally:
             waiter.kill()
@@ -639,4 +697,5 @@ class TestTheAdmission:
         )
         assert heavy.flock_claims() is None
         assert heavy.flock_holders() is None
-        assert heavy.held_slots(_cfg(tmp_path)) is None
+        with pytest.raises(AgentAccountError):
+            heavy.prove_the_kernel_has_no_claim([_cfg(tmp_path).state_dir / 'slot-0'], 'be removed')

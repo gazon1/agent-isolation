@@ -412,10 +412,17 @@ def namespace_argv(
         # read-only `/` would still SHOW the agent everything the developer
         # keeps.
         *runtime_baseline(),
-        # The process tree's own `/proc`. Without the host root there is no
-        # `/proc` to inherit, and a program that cannot read `/proc` cannot
-        # find its own pid, its limits or its cgroup — which is what the
-        # systemd scope is read back through.
+        # A FRESH procfs MOUNT — not a PID namespace. Without the host root
+        # there is no `/proc` to inherit, and a program that cannot read
+        # `/proc` cannot find its own pid, its limits or its cgroup — which is
+        # what the systemd scope is read back through.
+        #
+        # MEASURED on this host: the mount is the sandbox's own, but the
+        # PROCESS LIST is the host's — without `--unshare-pid` every process on
+        # the host stays visible, and `/proc/sys` is not separately mounted.
+        # The PID namespace is deliberately NOT unshared: the `heavy` slot
+        # holder record names a pid, and a pid that only means something inside
+        # the namespace is a pid the operator cannot use.
         "--proc",
         "/proc",
         # A private /tmp: the host's temporary files are nobody else's

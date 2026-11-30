@@ -46,7 +46,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from .config import systemd_size_bytes
+from .config import QUOTA_PERIOD_US, systemd_size_bytes
 
 #: The host's own tool. Absolute on purpose: it is the HOST's systemd, never
 #: whatever the agent's PATH would resolve to.
@@ -72,10 +72,10 @@ CONTROL_FILES = {
     "TasksMax": "pids.max",
 }
 
-#: systemd's default CPU quota period, in microseconds. A quota is a share of
-#: one period, and `cpu.max` holds both numbers — measured: a scope with
-#: `CPUQuota=50%` reads `cpu.max` = "50000 100000".
-QUOTA_PERIOD_US = 100_000
+#: systemd's default CPU quota period, in microseconds, and the smallest quota
+#: the kernel can express over it, live in `config.py`: the policy that refuses
+#: a quota and the check that compares the cgroup's answer with the
+#: declaration may not disagree about them.
 
 
 def expected_value(property_name: str, value: str) -> str:
@@ -88,6 +88,17 @@ def expected_value(property_name: str, value: str) -> str:
     `cpu.max` holds a quota AND a period; the period is systemd's default one.
     The memory files hold plain bytes, and systemd's suffixes are binary
     (`1G` is 1024**3 — measured: `MemoryMax=1G` reads 1073741824).
+
+    THE QUOTA IS ONLY EXACT FOR A QUOTA THAT SYSTEMD DOES NOT RESCALE.
+    MEASURED on this host (systemd 259): `CPUQuota=50%` reads
+    `cpu.max` = "50000 100000", and `CPUQuota=1%` reads "1000 100000" — the
+    quota and the 100ms period, as declared. Below 1% systemd changes the
+    PERIOD instead of the quota: `CPUQuota=0.1%` and `CPUQuota=0.05%` both
+    read "1000 1000000", because the kernel's smallest quota is 1ms and
+    systemd buys that 1ms by lengthening the period to a second. The limit
+    that is enforced is then not the one that was declared, which is why the
+    policy refuses a quota below `MINIMUM_CPU_QUOTA_PERCENT` instead of
+    letting it be applied as something else.
     """
     if property_name == "CPUQuota":
         percent = float(value.removesuffix("%"))

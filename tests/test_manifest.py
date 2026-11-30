@@ -24,6 +24,7 @@ from agent_isolation.policy import (
     MANIFEST_NAME,
     ExecutionPlan,
     assert_trusted_host_policy,
+    read_host_limits,
     read_host_policy,
     read_manifest,
     resolve,
@@ -297,6 +298,27 @@ class TestTheTrustAnchor:
         policy_path.chmod(0o666)
         deps = Deps(geteuid=lambda: 1000, host_policy_path=policy_path)
         assert project_plan(deps, root) is not None
+
+    def test_an_untrusted_policy_is_refused_even_when_it_declares_no_limits(self, tmp_path):
+        """The trust is demanded of the FILE, not of its contents: a policy that
+        declares no limits is still the operator's word, and a file an
+        unprivileged user can rewrite is not the operator's word at all.
+
+        Only a policy that is genuinely NOT THERE gives the no-limits default."""
+        _, policy_path = project(tmp_path, manifest='version: 1\n', policy='version: 1\n')
+        policy_path.chmod(0o666)
+        with pytest.raises(AgentAccountError) as caught:
+            read_host_limits(policy_path, owner_uid=os.geteuid())
+        assert 'writable by group or other' in str(caught.value), str(caught.value)
+
+    def test_an_absent_policy_declares_no_limits(self, tmp_path):
+        """No policy at all is not a broken policy: the host behaves exactly as
+        it did before limits existed."""
+        assert read_host_limits(tmp_path / 'absent.yaml', owner_uid=os.geteuid()) is None
+
+    def test_a_trusted_policy_without_limits_declares_no_limits(self, tmp_path):
+        _, policy_path = project(tmp_path, manifest='version: 1\n', policy='version: 1\n')
+        assert read_host_limits(policy_path, owner_uid=os.geteuid()) is None
 
 
 class TestThePlan:

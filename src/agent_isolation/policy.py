@@ -47,7 +47,7 @@ from pydantic import (
     model_validator,
 )
 
-from .config import DEFAULT_HOST_POLICY_PATH, systemd_size_bytes
+from .config import DEFAULT_HOST_POLICY_PATH, MINIMUM_CPU_QUOTA_PERCENT, systemd_size_bytes
 from .errors import AgentAccountError, describe_validation_error
 
 #: The manifest's name inside a project. It is the project's own file, so it is
@@ -260,15 +260,33 @@ class HostLimits(BaseModel):
     @field_validator("cpu_quota")
     @classmethod
     def _the_quota_is_a_share_of_one_cpu(cls, value: str | None) -> str | None:
-        """`50%`, `200%` — a percentage of one cpu, and nothing else."""
+        """`50%`, `200%` — a percentage of one cpu, and nothing else.
+
+        AND NOT SMALLER THAN THE KERNEL CAN EXPRESS. MEASURED on this host
+        (systemd 259): the kernel's smallest quota is 1ms, and systemd enforces
+        it over its 100ms period, so 1% is the smallest share of one cpu that
+        is applied as declared. Below that systemd lengthens the PERIOD
+        instead of the quota — `CPUQuota=0.1%` reads `cpu.max` = "1000
+        1000000", not "100 100000" — and the limit that is then enforced is
+        not the one that was declared. A policy that asks for a quota the
+        kernel cannot express is a refusal, not a limit that silently means
+        something else.
+        """
         if value is None:
             return None
         if not re.fullmatch(r"\d+(\.\d+)?%", value):
             raise ValueError(
                 f"a CPU quota is a percentage of one cpu, like '50%' or '200%', not {value!r}"
             )
-        if float(value.removesuffix("%")) <= 0:
+        percent = float(value.removesuffix("%"))
+        if percent <= 0:
             raise ValueError("a CPU quota of zero would stop the session dead")
+        if percent < MINIMUM_CPU_QUOTA_PERCENT:
+            raise ValueError(
+                f"a CPU quota of {value} is smaller than the {MINIMUM_CPU_QUOTA_PERCENT:g}% the kernel "
+                "can express: the smallest quota is 1ms, and systemd would lengthen its period instead "
+                "of the quota, so the limit that is enforced would not be the one declared here"
+            )
         return value
 
     @field_validator("memory_high", "memory_max")
@@ -489,18 +507,25 @@ def read_host_limits(path: Path, owner_uid: int = 0) -> HostLimits | None:
     """The limits the host policy declares, or None when it declares none.
 
     A host with no policy file has no limits: the tool then behaves exactly as
-    it did before limits existed. A policy that DOES declare limits is checked
-    for trust before its limits are read, because a limit is a promise about
-    what the host may consume — a policy an unprivileged user can rewrite would
-    be a promise the user can raise, and the launcher has to refuse that rather
-    than obey it.
+    it did before limits existed. A policy that IS there is checked for trust
+    BEFORE anything in it is read, because a limit is a promise about what the
+    host may consume — a policy an unprivileged user can rewrite is a promise
+    the user can raise, and the launcher has to refuse that rather than obey
+    it.
+
+    The trust is demanded of the FILE, not of its contents: a policy that
+    declares NO limits is refused just as a policy that declares them is,
+    because "this file is not the operator's" is not the same thing as "the
+    operator declared no ceiling". A file that is not a regular file — a
+    symlink, a directory — is not an absent policy either; only a policy that
+    is genuinely NOT THERE produces the no-limits default.
     """
-    if not path.is_file():
+    if not os.path.lexists(path):
         return None
+    assert_trusted_host_policy(path, owner_uid)
     policy = read_host_policy(path)
     if policy.limits is None:
         return None
-    assert_trusted_host_policy(path, owner_uid)
     return policy.limits
 
 

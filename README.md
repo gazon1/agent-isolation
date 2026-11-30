@@ -548,7 +548,7 @@ is an empty tmpfs, and nothing of it comes back — the approved resources live 
 | What the agent sees | How |
 |---|---|
 | the **runtime baseline** — the executables, the libraries, and the named host files | `--ro-bind` of every path in the baseline, resolved through its symlinks |
-| the process tree's own `/proc` | `--proc /proc` |
+| a **fresh procfs mount** — the files are the sandbox's own, the process list is still the host's | `--proc /proc` (a new procfs **mount**, *not* a PID namespace — every host process stays visible) |
 | a private `/tmp` | `--tmpfs /tmp` |
 | the developer's home, **empty** | `--tmpfs <dev home>` |
 | the SDK and the toolchains, **read-only** | `--ro-bind` of every approved read-only path |
@@ -770,7 +770,7 @@ agent-account: filesystem isolation: bubblewrap (mount namespace: the developer'
 | **the agent uid is shared** | the namespace is per *launch*, so two agents are two namespaces — but the ACL layer does **not** isolate two processes of the agent uid **from each other**. A second process of that uid can read what the first wrote wherever the ACLs allow it. The dedicated uid is the isolation from the *developer*; it was never isolation between agents |
 | **Unix sockets and inherited descriptors** | a mount namespace touches neither. A socket inside an approved tree is still reachable, and a descriptor the developer held open is still open — `sudo` closes what it does not need (everything above stderr), but a socket passed *in* by the caller is not closed by the namespace |
 | **the network is not isolated** | this is a filesystem view. Nothing here filters traffic, and an application that expects to be filtered by a proxy is not filtered by it |
-| **`/proc` is the host's** | the developer's process list is visible, exactly as it was before. The namespace hides *files*, not processes |
+| **`/proc` is a fresh mount, not a private process list** | `--proc /proc` mounts a procfs of the sandbox's own, but the PID namespace is **not** unshared (deliberately: the `heavy` slot holder record names a pid, and a pid that only means something inside the sandbox is a pid the operator cannot use). The developer's process list is visible, exactly as it was before. The namespace hides *files*, not processes |
 | **it is a visibility mechanism, not a privilege boundary** | inside the namespace the agent is exactly as powerful as its uid allows. The ACL layer remains the authority on what it may *access*; the namespace only removes what it may *see* |
 
 ## The shared `heavy` pool
@@ -851,9 +851,15 @@ ask for it as root — which they already are.
 
 `rollback` treats the two directories as **separate ownership units**: a base directory that
 predated `apply` is the host's own and stays, while a pool this tool created inside it goes.
-A pool that is **in use** is not removed at all: `rollback` reads the kernel first and
-refuses, changing nothing, when a participant holds a slot — and it takes the pool away with
-the same three steps, so nobody can arrive in the gap between the check and the removal.
+And the pool is taken away **before** anything else is changed — the retirement *is* the
+preflight, so there is no separate "is the pool busy?" question whose answer could drift
+away from the question the removal asks. A pool that is **in use** is not removed at all: the
+three steps above run first, and a refusal there happens before a single ACL is restored and
+before the account is touched. The pool stays closed and locked until the playbook has
+removed it, and a rollback that failed puts the modes back — a pool that was not removed is
+a pool that still works. A **dry run** changes nothing, so it cannot close the pool; it asks
+the same question read-only (the kernel's lock table and the open descriptors) and refuses
+the same pools.
 
 `check` verifies all of it: the ownership, the modes, the slot numbering, the budget, and —
 with the kernel rather than with the modes — that the agent can really open a slot read/write
@@ -903,11 +909,17 @@ policy:
 # /etc/agent-isolation/policy.yaml
 version: 1
 limits:
-  cpu_quota: "50%"       # a share of ONE cpu (200% is two)
+  cpu_quota: "50%"       # a share of ONE cpu (200% is two); 1% is the floor
   memory_high: "512M"    # soft: above it the cgroup is throttled and reclaimed
   memory_max: "1G"       # hard: above it the kernel kills a process
   tasks_max: 64          # how many processes the session may have
 ```
+
+A `cpu_quota` below **1%** is refused at the policy. MEASURED on this host
+(systemd 259): the kernel's smallest quota is 1ms over systemd's 100ms period,
+and below that systemd lengthens the *period* instead of the quota —
+`CPUQuota=0.1%` reads `cpu.max` = `1000 1000000`, not `100 100000` — so the
+limit that would be enforced is not the one that was declared.
 
 `run` puts the whole session — the `sudo` transition, the namespace, the agent — into **one
 systemd scope** in the developer's own user manager:

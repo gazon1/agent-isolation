@@ -121,6 +121,24 @@ def systemd_size_bytes(value: str) -> int:
     return int(float(text))
 
 
+#: systemd's default CPU quota period, in microseconds. A quota is a share of
+#: ONE period, and `cpu.max` holds both numbers — MEASURED on this host
+#: (systemd 259): a scope with `CPUQuota=50%` reads `cpu.max` = "50000 100000".
+QUOTA_PERIOD_US = 100_000
+
+#: The smallest CPU quota that survives systemd's own arithmetic, in percent.
+#:
+#: MEASURED on this host: the kernel's smallest quota is 1ms, and systemd
+#: enforces it over a 100ms period — so 1% is the smallest share of one cpu
+#: that is expressed as declared. Below that, systemd RESCALES the period
+#: instead of the quota: `CPUQuota=0.1%` reads `cpu.max` = "1000 1000000"
+#: (the period grew to a second), and `CPUQuota=0.05%` reads the same. The
+#: limit that is then enforced is NOT the one that was declared, so a quota
+#: below this floor is refused at the policy rather than quietly applied as
+#: something else.
+MINIMUM_CPU_QUOTA_PERCENT = 1.0
+
+
 SystemName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")]
 AbsolutePath = Annotated[Path, AfterValidator(_absolute_utf8)]
 SharedPath = Annotated[str, AfterValidator(_shared_path)]

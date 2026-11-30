@@ -38,12 +38,24 @@ class TestTheCgroupSpelling:
             ('50%', '50000 100000'),
             ('12.5%', '12500 100000'),
             ('200%', '200000 100000'),
+            ('1%', '1000 100000'),
         ),
     )
     def test_a_quota_is_a_share_of_one_period(self, value, expected):
         """`cpu.max` holds a quota AND a period, and the period is systemd's
         default one."""
         assert systemd.expected_value('CPUQuota', value) == expected
+
+    def test_a_quota_the_kernel_cannot_express_is_refused(self):
+        """MEASURED on this host (systemd 259): below 1% systemd does not
+        shorten the quota, it LENGTHENS the period — `CPUQuota=0.1%` reads
+        `cpu.max` = "1000 1000000", not "100 100000". The limit that is then
+        enforced is not the one that was declared, so the policy refuses it
+        rather than the check comparing two different numbers."""
+        with pytest.raises(ValueError) as caught:
+            HostLimits(cpu_quota='0.5%')
+        assert 'the kernel can express' in str(caught.value), str(caught.value)
+        assert HostLimits(cpu_quota='1%').cpu_quota == '1%'
 
     def test_the_memory_sizes_are_binary(self):
         """systemd's suffixes are binary: `1G` is 1024**3, measured."""
