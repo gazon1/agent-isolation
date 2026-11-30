@@ -1688,3 +1688,109 @@ class TestStaleGrants:
         quiet(build_provisioner(ctx, store).apply)
         saved = State.from_json(store.path.read_text())
         assert saved.grants == [], 'the plan recorded grants it never wrote'
+
+
+class TestObservationsBeforeMutation:
+    """The grant observations are taken BEFORE the host is touched.
+
+    The declaration is a calculation over the host's own facts, and a fact that
+    cannot be read is a REFUSAL, not a guess. Taken after the first mutation the
+    refusal came too late: the account, the groups and the private directories
+    were already in place, and the apply stopped with the host half
+    provisioned. So the declaration is computed once, up front, and the same
+    immutable answer is what both playbook phases are given.
+    """
+
+    def test_an_unreadable_worktree_acl_stops_the_apply_before_the_playbook(self, tree, quiet):
+        """A root whose ACL cannot be read has NO facts, and a declaration cannot
+        be calculated on a guess. The host must be untouched: no account, no
+        group, no playbook phase."""
+        ctx = tree.context(roots=(tree.wt,))
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(tree.wt)), Result(1, '', 'permission denied')),
+        )
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError):
+            quiet(build_provisioner(ctx, store).apply)
+        assert ctx.ansible.calls == [], 'the playbook ran on a host whose facts could not be read'
+
+    def test_the_declaration_is_computed_before_the_first_playbook_phase(self, tree, quiet):
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        seen = []
+        original = provisioner._grant_facts
+
+        def spy(common_dirs):
+            seen.append(len(ctx.ansible.calls))
+            return original(common_dirs)
+
+        provisioner._grant_facts = spy
+        quiet(provisioner.apply)
+        assert seen == [0], 'the facts were read after the playbook had already run'
+
+    def test_the_declaration_is_computed_once_and_both_phases_share_it(self, tree, quiet):
+        """One declaration, computed once: the identity phase carries none of it,
+        and the ACL phase carries exactly the one that was computed."""
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        assert len(ctx.ansible.calls) == 2, ctx.ansible.calls
+        identity, acl_phase = ctx.ansible.calls
+        assert identity['variables']['agent_acl_grants'] == []
+        assert acl_phase['variables']['agent_acl_grants'], 'the ACL phase carries no grants'
+
+    def test_the_common_git_directory_is_resolved_once_per_root(self, tree, quiet):
+        """Git is asked ONCE per root.
+
+        The facts and the declaration must name the SAME store: a linked
+        worktree's `.git` pointer that moves between the two questions would
+        otherwise make them name two different ones — and the writable
+        metadata grants would be written for a store nothing was read from.
+        """
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        asked = [command for command in ctx.runner.commands() if '--git-common-dir' in command]
+        assert len(asked) == 1, asked
+
+
+class TestSymlinkedRoot:
+    """A root named through a symlink is ONE worktree, and the tools must agree.
+
+    Git reports the common directory of the REAL path. A tool that compared the
+    typed path with it would answer about a worktree that does not exist: the
+    default entry on the common directory would be skipped, `apply` would write
+    no entry, and `check` would then ask for one nobody wrote. So the root is
+    resolved once — when the configuration is validated — and everything
+    downstream names the same real path: the grants, the journal, and the
+    snapshots a rollback restores.
+    """
+
+    def test_apply_check_and_rollback_agree_on_a_symlinked_root(self, tree, tmp_path, quiet):
+        link = tmp_path / 'link'
+        link.symlink_to(tree.wt, target_is_directory=True)
+        store = StateStore(tree.tmp / 'state')
+        ctx = tree.context(roots=(link,))
+        assert ctx.cfg.roots == (tree.wt,), 'the root is resolved once, at the configuration'
+        quiet(build_provisioner(ctx, store).apply)
+
+        # The journal names the REAL path: a rollback restores that path, and a
+        # later apply compares that path with what it declares.
+        saved = State.from_json(store.path.read_text())
+        paths = {record.path for record in saved.grants}
+        assert str(tree.wt) in paths, saved.grants
+        assert str(link) not in paths, 'the journal must name the real path'
+
+        # `check` compares the journal with what it declares: the same worktree,
+        # so nothing is stale.
+        checker = build_checker(tree.context(roots=(link,)))
+        _, out, _ = quiet(checker._stale_grants)
+        assert 'FAIL' not in out, out
+        assert 'UNVERIFIED' not in out, out
+
+        # And a rollback finds the snapshot it took.
+        restore_ctx = tree.context(roots=(link,))
+        _, out, _ = quiet(build_rollback(restore_ctx, store).run)
+        restored = [c for c in restore_ctx.runner.commands() if c.startswith('setfacl --restore')]
+        assert restored, 'rollback did not restore any snapshot'

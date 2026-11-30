@@ -13,6 +13,7 @@ import os
 import shlex
 import stat
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import NamedTuple
 
@@ -91,6 +92,12 @@ class Provisioner:
         # between what the last apply wrote and what this one writes, and the
         # journal is updated with the result.
         self._grant_list: tuple[AclGrant, ...] | None = None
+        # The common git directory of every authorized root, resolved ONCE: the
+        # facts are read from the same store the declaration is written for.
+        self._common_dirs: dict[Path, Path] = {}
+        # The groups the agent will be in AFTER this apply — the identity the
+        # declaration is calculated for. See `_planned_agent_groups`.
+        self._planned_groups: list[str] | None = None
         # The ACLs are read from the kernel's own xattr. The agent's uid is
         # mapped to the agent's name even when the account is not in the passwd
         # database yet, so a grant to it is recognised as a grant to it.
@@ -159,6 +166,15 @@ class Provisioner:
         # refused host is untouched and rollback has a record to work from.
         removed = self._record_account(account)
         updates = self._record_memberships(account, removed)
+        # The DECLARATION is computed ONCE, BEFORE the first thing that touches
+        # the host. The observations it needs are the host's own, so a host that
+        # cannot be observed — a git metadata directory that cannot be read, a
+        # mask that would grow over somebody else's entry — is refused while the
+        # host is still untouched, instead of after the account, the groups and
+        # the private directories are already in place. The same immutable
+        # declaration is what both playbook phases are given.
+        self._planned_groups = self._planned_agent_groups(account, updates)
+        self._grants()
         # Sudo preflight before provisioning: adopted accounts are checked before
         # any write. Newly created accounts are checked after identity/group setup
         # but before granting worktree access.
@@ -235,6 +251,42 @@ class Provisioner:
         """The agent's uid on this host, or None when the account is not there yet."""
         agent = self.accounts.passwd(self.cfg.agent_user)
         return agent.uid if agent is not None else None
+
+    def _planned_agent_groups(
+        self, account: PasswdEntry | None, updates: list[dict[str, object]]
+    ) -> list[str]:
+        """The groups the agent WILL be in once this apply is done.
+
+        The declaration is calculated for the identity this apply leaves behind,
+        not the one it found: the playbook reconciles the agent's groups — the
+        privileged ones go, the seam comes — and `check`, which runs afterwards,
+        reads the identity that is left. Calculating for the OLD identity would
+        declare grants `check` does not expect, and withhold the ones it does.
+
+        The PRIMARY group counts too: `check` reads it as part of the agent's
+        groups, and a directory owned by it opens the way for the agent. A NEW
+        account gets the private group `useradd` makes for it, named after the
+        user; an account whose primary group is privileged is given one here too.
+        """
+        cfg = self.cfg
+        primary = self.accounts.primary_group(cfg.agent_user) if account is not None else cfg.agent_user
+        supplementary: set[str] = set()
+        for update in updates:
+            if update.get("name") != cfg.agent_user:
+                continue
+            if "primary_group" in update:
+                primary = str(update["primary_group"])
+            if "groups" in update:
+                groups = {str(group) for group in update["groups"]}
+                # `append: false` REPLACES the list, `append: true` adds to it.
+                supplementary = groups if not update.get("append") else supplementary | groups
+        return sorted({primary, *supplementary})
+
+    def _declared_agent_groups(self) -> list[str]:
+        """The groups the declaration is calculated for."""
+        if self._planned_groups is not None:
+            return list(self._planned_groups)
+        return self._agent_groups()
 
     def _refuse_traversable_home(self) -> None:
         """The developer's home must not be traversable by the agent.
@@ -518,13 +570,34 @@ class Provisioner:
                 targets.append(target)
         return targets
 
-    def _grant_facts(self) -> dict[str, PathFacts]:
+    def _common_dir(self, root: Path) -> Path:
+        """The common git directory of ONE root, resolved ONCE.
+
+        Git reports it, and the facts below are read from the very store the
+        declaration is written for: resolved twice, the two answers could be two
+        different stores — a linked worktree's pointer moved in between — and the
+        declaration would then name one while the facts came from the other.
+        """
+        cached = self._common_dirs.get(root)
+        if cached is None:
+            cached = self.git.common_dir(root)
+            self._common_dirs[root] = cached
+        return cached
+
+    def _common_dir_map(self) -> dict[Path, Path]:
+        """The common git directory of every authorized root."""
+        return {root: self._common_dir(root) for root in self.cfg.roots}
+
+    def _grant_facts(self, common_dirs: Mapping[Path, Path]) -> dict[str, PathFacts]:
         """The host observations the grant calculation asks about, keyed by path.
 
         Collected here — at the infrastructure boundary, before the first write — so
         the calculation itself stays a pure function of what it is given. A path that
         cannot be read is a REFUSAL, not an absence: the answer is surfaced, and the
         apply stops rather than grant on a guess.
+
+        `common_dirs` is the map the calculation is given, so the facts come from
+        the same git store the declaration names.
         """
         facts: dict[str, PathFacts] = {}
 
@@ -540,12 +613,15 @@ class Provisioner:
             observe(target)
         for root in self.cfg.roots:
             observe(root)
+            common = common_dirs.get(root)
+            if common is None:
+                continue
             for writable in ("objects", "refs", "logs", "worktrees"):
-                observe(self.git.common_dir(root) / writable)
+                observe(common / writable)
             dot_git = root / ".git"
             if dot_git.is_file() and not dot_git.is_symlink():
                 observe(dot_git)
-            for denied in (self.git.common_dir(root) / "config", self.git.common_dir(root) / "hooks"):
+            for denied in (common / "config", common / "hooks"):
                 observe(denied)
         return facts
 
@@ -591,6 +667,10 @@ class Provisioner:
         and the journal is updated with the result — so the second call has to
         see the same list, not a recomputed one. It is kept as it was computed:
         an immutable collection cannot be re-ordered on the way out.
+
+        It is computed BEFORE the first mutation — `apply` asks for it while the
+        host is still untouched — and both playbook phases are given this same
+        answer.
         """
         if self._grant_list is None:
             self._grant_list = self._compute_grants()
@@ -614,12 +694,12 @@ class Provisioner:
         """
         current = calculate_grants(
             self.cfg,
-            common_dirs={root: self.git.common_dir(root) for root in self.cfg.roots},
+            common_dirs=self._common_dir_map(),
             toolchain_parents=tuple(self.cfg.toolchain_parents),
             shared=self._shared_grant_targets(),
-            facts=self._grant_facts(),
+            facts=self._grant_facts(self._common_dir_map()),
             agent_uid=self._agent_uid(),
-            agent_groups=self._agent_groups(),
+            agent_groups=self._declared_agent_groups(),
             missing_required=self.cfg.missing_required,
         )
         revoked = [
@@ -842,7 +922,7 @@ class Provisioner:
                 # so the snapshot has to be of the target.
                 targets.append(SnapshotTarget(cfg.grant_target(directory), "tree"))
         for root in cfg.roots:
-            for target in (root, self.git.common_dir(root)):
+            for target in (root, self._common_dir(root)):
                 if SnapshotTarget(target, "tree") not in targets:
                     targets.append(SnapshotTarget(target, "tree"))
         for snapshot in targets:

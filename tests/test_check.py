@@ -1711,3 +1711,19 @@ class TestStaleGrants:
         _, out, _ = quiet(checker._stale_grants)
         assert 'UNVERIFIED' in out, out
         assert 'KeyError' not in out, out
+
+    def test_an_absent_git_metadata_directory_is_not_unverified(self, tree, quiet):
+        """An ordinary repository has no `worktrees/` — and no `logs/` either.
+
+        The absence is not a failure to look. Reporting it UNVERIFIED failed a
+        host that is exactly as it should be: a correctly provisioned repository
+        came back with exit 3, with nothing wrong on it. The git metadata
+        directories are optional; only a directory that IS there and cannot be
+        read is unverified.
+        """
+        self._applied(tree, quiet, ('mise',))
+        ctx = tree.context(toolchain_specs=('bin',), roots=(tree.wt,))
+        assert not (tree.common / 'worktrees').exists(), 'the fixture must not carry one'
+        checker = build_checker(ctx)
+        _, out, _ = quiet(checker._stale_grants)
+        assert 'UNVERIFIED' not in out, out

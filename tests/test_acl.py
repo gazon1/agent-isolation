@@ -17,6 +17,7 @@ from agent_isolation.acl import (
     getfacl_unescape,
     mask_covers,
     parse_getfacl,
+    playbook_grants,
     revoked_grants,
     unrelated_would_widen,
 )
@@ -161,6 +162,46 @@ class TestAclGrant:
                 missing_required=(),
             )
         assert 'could not be read' in str(caught.value), str(caught.value)
+
+    def test_the_playbook_payload_carries_every_field_of_the_grant(self):
+        """The typed grant is the policy's answer; the payload is that same
+        answer in the shape the playbook reads.
+
+        A field lost on the way is a grant written differently than it was
+        decided: a dropped `preserve_mask` grows a mask over somebody else's
+        entry, a dropped `default` writes the wrong kind of entry, a dropped
+        `state` writes a grant that was meant to be taken back.
+        """
+        grant = AclGrant(
+            path='/x',
+            entity=SEAM,
+            etype='group',
+            permissions='rwX',
+            recursive=True,
+            default=True,
+            preserve_mask=True,
+            state='present',
+        )
+        payload = playbook_grants([grant])
+        assert isinstance(payload, tuple), 'the payload is immutable, like the grant it comes from'
+        (entry,) = payload
+        assert entry['path'] == '/x'
+        assert entry['entity'] == SEAM
+        assert entry['etype'] == 'group'
+        assert entry['permissions'] == 'rwX'
+        assert entry['recursive'] is True
+        assert entry['default'] is True
+        assert entry['preserve_mask'] is True
+        assert entry['recalculate_mask'] == 'no_mask'
+        assert entry['state'] == 'present'
+        assert entry['follow'] is False
+
+        # A removal carries no permissions: the module refuses the two together.
+        (removal,) = playbook_grants(
+            [AclGrant(path='/x', entity=SEAM, etype='group', state='absent')]
+        )
+        assert removal['state'] == 'absent'
+        assert 'permissions' not in removal
 
 
 class TestAclParsing:
