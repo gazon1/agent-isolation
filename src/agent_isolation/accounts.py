@@ -125,6 +125,9 @@ def parse_password_status(result: Result, name: str) -> str:
     * `NP` — NO password at all. This is NOT "already safe": on a PAM stack that
       permits empty passwords (`nullok`) it is a login, and the account is reachable
       without a secret. It is locked like `P`.
+    * Locking `NP` is therefore the conservative policy: it takes the account out of
+      the usable-credential set whatever the host's active PAM configuration does with
+      empty passwords.
     * `L` — locked. Left alone, because re-locking is a no-op that would overwrite
       the journal's record of the ORIGINAL state.
 
