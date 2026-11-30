@@ -529,6 +529,13 @@ def unrelated_would_widen(
     widened: list[str] = []
     entities = set(our_entities)
     for entry in entries:
+        if entry.default != default:
+            # One widening question is asked per ACL FACE: the access mask and the
+            # default mask are two ceilings over two namespaces, and weighing an
+            # access entry against a default mask (and the other way round) mixes
+            # what the kernel keeps apart. The mask itself is found namespace-aware,
+            # so only the entries under test have to be filtered here.
+            continue
         if entry.tag == "mask":
             continue
         # Our own two identities are the point of the grant, not third parties.

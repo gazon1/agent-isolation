@@ -715,6 +715,32 @@ class TestMaskPreservation:
         assert 'widen permissions nobody asked about' in message, message
         assert 'nobody' in message, message
 
+    def test_the_widening_check_asks_one_acl_face_at_a_time(self):
+        """The access and default masks are two ceilings over two namespaces.
+
+        The widening question must be asked per face: an access entry that would
+        widen under an ACCESS mask must not be weighed against a DEFAULT mask (and
+        the other way round), or a clean default face would refuse on an entry that
+        is nobody's business. The face is the `default` flag of the entry.
+        """
+        entries = parse_getfacl(
+            'user::rwx\n'
+            'user:nobody:rwx\t#effective:r--\n'
+            'group:agent:rwx\n'
+            'mask::r--\n'
+            'other::---\n'
+            'default:user::rw-\n'
+            'default:group:agent:rw-\n'
+            'default:mask::r-x\n'
+            'default:other::---\n'
+        )
+        # The DEFAULT face is clean: nothing in it would widen, so no refusal.
+        assert unrelated_would_widen(entries, ('agent',), 'rwX', is_dir=True, default=True) == []
+        # The ACCESS face is the dirty one, and it is the face being asked about.
+        assert unrelated_would_widen(entries, ('agent',), 'rwX', is_dir=True, default=False), (
+            'the widening IS real for the access face and must be reported there'
+        )
+
     def test_no_mask_at_all_lets_it_be_created(self, tree):
         ctx = tree.context(roots=(tree.wt,))
         ctx.runner.responses = ((('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nother::r-x\n')),)
