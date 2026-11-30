@@ -52,64 +52,12 @@ from __future__ import annotations
 import os
 import shutil
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 
 from . import heavy
 from .accounts import SystemAccounts
 from .config import Config
 from .errors import SELF_NAME, AgentAccountError
-from .heavy import existing_slots, pool_dir, shared_environment
-
-
-def _parent_pid(pid: int) -> int:
-    """The parent of `pid`, read from the kernel.
-
-    `/proc/<pid>/stat` puts the command name in brackets, and that name may
-    contain spaces and parentheses of its own, so the fields that count start
-    after the LAST bracket.
-    """
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except OSError:
-        return 1
-    fields = stat.rsplit(")", 1)[-1].split()
-    if len(fields) < 2:
-        return 1
-    try:
-        return int(fields[1])
-    except ValueError:
-        return 1
-
-
-def _ancestor_pids() -> set[int]:
-    """The pids this process descends from, itself included."""
-    pids: set[int] = set()
-    pid = os.getpid()
-    for _ in range(64):
-        if pid <= 1 or pid in pids:
-            break
-        pids.add(pid)
-        pid = _parent_pid(pid)
-    return pids
-
-
-def _flock_holders() -> list[tuple[int, int]] | None:
-    """Every exclusive `flock` the kernel knows about: (pid, inode).
-
-    See `heavy.flock_holders`: the kernel's own answer to "who holds this
-    file", the proof a claim in the environment cannot give — and None when
-    the kernel could not be asked at all.
-    """
-    return heavy.flock_holders()
-
-
-def _holds_open(pid: int, path: Path) -> bool:
-    """Does `pid` hold an open descriptor on `path`?
-
-    See `heavy.holds_open`: the inode alone does not identify a file.
-    """
-    return heavy.holds_open(pid, path)
-
+from .heavy import pool_dir, shared_environment
 
 
 class Pool:
@@ -203,31 +151,12 @@ class Pool:
         OUR ancestors, the reservation is real and the command is covered by
         it; when it is not, the marker is a bare claim and the command would
         run unaccounted.
+
+        The proof itself lives in `heavy`, because the LAUNCHER asks the same
+        question about the same pool: one answer, asked the same way, in one
+        place.
         """
-        ancestors = _ancestor_pids()
-        if not ancestors:
-            return False
-        locks = _flock_holders()
-        if locks is None:
-            # The kernel could not be asked, so nothing is proven: the marker
-            # stays a bare claim, and a command that runs unaccounted is
-            # refused rather than allowed.
-            return False
-        locks = set(locks)
-        if not locks:
-            return False
-        for number in existing_slots(self.cfg):
-            slot = pool_dir(self.cfg) / f"slot-{number}"
-            try:
-                inode = os.lstat(slot).st_ino
-            except OSError:
-                continue
-            for pid in ancestors:
-                if (pid, inode) not in locks:
-                    continue
-                if _holds_open(pid, slot):
-                    return True
-        return False
+        return heavy.reserved_by_our_ancestors(self.cfg)
 
     def _not_skipped(self, shared: Mapping[str, str]) -> None:
         """The command must not be one `heavy` will run WITHOUT a slot.

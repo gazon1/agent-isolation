@@ -8,6 +8,7 @@ because the whole design rests on the manifest being unable to widen what the
 host granted.
 """
 
+import errno
 import json
 import os
 import shutil
@@ -315,6 +316,28 @@ class TestTheTrustAnchor:
         """No policy at all is not a broken policy: the host behaves exactly as
         it did before limits existed."""
         assert read_host_limits(tmp_path / 'absent.yaml', owner_uid=os.geteuid()) is None
+
+    def test_a_policy_this_reader_cannot_inspect_is_not_an_absent_policy(self, tmp_path, monkeypatch):
+        """"I could not look" is not "it is not there".
+
+        The question used to be asked with `os.path.lexists`, which answers
+        False for every error but ENOENT — so a policy under a directory the
+        developer may not traverse looked exactly like a host that declares no
+        limits, and the agent ran UNCAPPED. A cap that cannot be read is a cap
+        that cannot be applied, so the launch is refused.
+        """
+        _, policy_path = project(tmp_path, manifest='version: 1\n', policy='version: 1\n')
+        real_lstat = os.lstat
+
+        def refusing_lstat(path, *args, **kwargs):
+            if os.fspath(path) == os.fspath(policy_path):
+                raise PermissionError(errno.EACCES, 'Permission denied', os.fspath(path))
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'lstat', refusing_lstat)
+        with pytest.raises(AgentAccountError) as caught:
+            read_host_limits(policy_path, owner_uid=os.geteuid())
+        assert 'cannot inspect the host policy' in str(caught.value), str(caught.value)
 
     def test_a_trusted_policy_without_limits_declares_no_limits(self, tmp_path):
         _, policy_path = project(tmp_path, manifest='version: 1\n', policy='version: 1\n')

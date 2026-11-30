@@ -83,6 +83,12 @@ class Launcher:
         #: The shared `heavy` pool this launch counts against, or None when the
         #: host has none. Set by `command()`, read by `run()` to report it.
         self.pool: Path | None = None
+        #: The shared environment that names that pool, or None when there is
+        #: no pool to name.
+        self.shared: dict[str, str] | None = None
+        #: Whether one of OUR ancestors already holds a slot of the shared pool,
+        #: so the agent's command is covered by it and takes no second one.
+        self.covered: bool = False
         #: The unit the session runs in, or "" when it runs in none.
         self.unit: str = ""
 
@@ -170,9 +176,131 @@ class Launcher:
         shared = heavy.shared_environment(cfg)
         if shared is None:
             self.pool = None
+            self.shared = None
             return [f"HEAVY_DIR={heavy.private_dir(self._agent_home())}"]
         self.pool = heavy.pool_dir(cfg)
+        self.shared = shared
         return [f"{name}={value}" for name, value in shared.items()]
+
+    def _heavy_binary(self) -> str | None:
+        """The REAL `heavy` the agent can run, or None when there is none.
+
+        The AGENT's PATH, not the developer's: the developer's `heavy` may
+        live in a directory the agent cannot reach — the developer's home is
+        closed to the agent (issue #9) — and a binary the agent cannot open is
+        not a binary the agent can run.
+
+        And not a SHIM: MEASURED on this host, the mise shim answered "heavy
+        is not a valid shim" for the agent, because a shim is a launcher that
+        needs the developer's mise environment, and `run` drops the environment
+        on purpose. The real install tree comes FIRST in the agent's PATH, so
+        a shim is only reached when there is no real binary to find — and then
+        there is nothing to run.
+        """
+        for directory in self._path().split(":"):
+            if not directory:
+                continue
+            candidate = Path(directory) / "heavy"
+            if candidate.parent.name == "shims":
+                continue
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        return None
+
+    def _reservation(self) -> bool:
+        """Does one of OUR ancestors really hold a slot of the shared pool?
+
+        The kernel is the proof: the holder of a slot holds an exclusive
+        `flock` on the slot file, and `/proc/locks` names it. `HEAVY_HELD` in
+        the environment is only a CLAIM — a developer can set it by hand — so
+        it is believed only when the kernel agrees.
+        """
+        if self.pool is None:
+            return False
+        return heavy.reserved_by_our_ancestors(self.cfg)
+
+    def _counted(self) -> list[str]:
+        """The environment entries that keep the agent's command COUNTED.
+
+        The claim and the proof are told apart, exactly as the developer's own
+        verb tells them apart: `HEAVY_HELD` names the pool it is about to use,
+        and a command that sees its OWN pool named there runs at once WITHOUT
+        taking a second slot — that is how a nested command never deadlocks.
+        A marker nobody can prove is a bare claim, and the agent's command
+        under it would run uncounted.
+
+        So a claim without a proof is a REFUSAL, and a proof carries the
+        marker in, so that a command inside the sandbox that knows about
+        `heavy` takes no second slot either.
+        """
+        if self.shared is None:
+            return []
+        claimed = self.environ.get("HEAVY_HELD") == self.shared["HEAVY_POOL"]
+        reserved = self._reservation()
+        if claimed and not reserved:
+            raise AgentAccountError(
+                f"HEAVY_HELD names the shared pool ({self.shared['HEAVY_POOL']}) but no ancestor of "
+                "this process holds a slot of it — the agent's command would not count against the "
+                "shared pool. Unset HEAVY_HELD, or run the command inside the `heavy` run that "
+                "holds the slot."
+            )
+        self.covered = reserved
+        if not reserved:
+            return []
+        return [f"HEAVY_HELD={self.shared['HEAVY_POOL']}"]
+
+    def _agent_command(self, argv: Sequence[str]) -> list[str]:
+        """The agent's command, and the slot it holds while it runs.
+
+        The shared pool is a promise between two identities, and the launcher
+        is the only place the AGENT's side of it can be kept. The environment
+        configures `heavy` for the commands that RUN it — and the agent's
+        command is `./gradlew build`, not `heavy ./gradlew build`, so the
+        environment alone leaves the agent's build uncounted, and an uncounted
+        build is a build that runs on top of the developer's.
+
+        So the agent's command runs UNDER `heavy`, inside the sandbox, against
+        the shared pool: it holds a slot of the same budget the developer
+        counts against, for as long as it runs. The slot files are root-owned
+        and group read/write, so the agent may open one and take the `flock`;
+        the pool directory is not group-writable, so the agent cannot add a
+        slot of its own.
+
+        A command that is already COVERED — an ancestor of this process holds
+        a slot of the shared pool — takes no second one: a second wait for a
+        pool that is already ours is how a nested command deadlocks.
+
+        A host with NO shared pool is left as it was: there is no budget to
+        keep, and the agent's own commands count against its private pool.
+        """
+        if self.pool is None:
+            return list(argv)
+        if self.covered:
+            return list(argv)
+        binary = self._heavy_binary()
+        if binary is None:
+            raise AgentAccountError(
+                f"this host has a shared heavy pool at {self.pool}, but no `heavy` the agent can run "
+                "is on its PATH — the agent's command would not count against the shared budget, and "
+                "a command that does not count is worse than a command that never started. Install "
+                "`heavy` in one of the shared toolchains, or remove the pool."
+            )
+        assert self.shared is not None
+        return [
+            binary,
+            "--dir",
+            self.shared["HEAVY_DIR"],
+            "--pool",
+            self.shared["HEAVY_POOL"],
+            "--slots",
+            self.shared["HEAVY_SLOTS"],
+            # The agent's command takes a slot even when the environment says
+            # `CI`: an unattended build that nobody counts is exactly the
+            # oversubscription the pool exists to prevent.
+            "--no-skip-ci",
+            "--",
+            *argv,
+        ]
 
     def _agent_home(self) -> Path:
         return Path(agent_home(self.cfg, self.accounts))
@@ -204,6 +332,7 @@ class Launcher:
             f"ANDROID_USER_HOME={home}/.android",
         ]
         env += self._heavy_environment()
+        env += self._counted()
         # Only when a consumer configured an SDK: an agent with no Android work must
         # not be handed `ANDROID_HOME=None`.
         #
@@ -229,7 +358,7 @@ class Launcher:
                 env.append(f"GIT_CONFIG_VALUE_{index}={directory}")
         # The namespace is the LAST thing between the transition and the agent:
         # bubblewrap builds the view, and the command runs INSIDE it.
-        sandbox = namespace_argv(cfg, self.plan, home, common_dirs, self._cwd(), self.pool)
+        sandbox = namespace_argv(cfg, self.plan, home, common_dirs, self._cwd(), self._shared_base())
         command = [
             "sudo",
             "--non-interactive",
@@ -241,9 +370,25 @@ class Launcher:
             BWRAP,
             *sandbox,
             "--",
-            *argv,
+            *self._agent_command(argv),
         ]
         return self._in_scope(command)
+
+    def _shared_base(self) -> Path | None:
+        """The shared pool's BASE directory, or None when there is no pool.
+
+        The BASE, and not the pool directory: `heavy` looks for the pool at
+        `$HEAVY_DIR/$HEAVY_POOL`, so the agent needs the directory that HOLDS
+        the pool inside the namespace — a pool bound on its own would leave
+        `heavy` unable to find the slot files under it.
+
+        The mount is read-write, and the PERMISSIONS are what protect it: the
+        base is not group-writable, so the agent cannot put a pool of its own
+        beside the shared one.
+        """
+        if self.pool is None:
+            return None
+        return heavy.base_dir(self.cfg)
 
     def _in_scope(self, command: list[str]) -> list[str]:
         """The launch, in a systemd scope. Always.
@@ -310,10 +455,15 @@ class Launcher:
                 f"{SELF_NAME}: heavy: this host has no shared pool, so the agent counts "
                 "against its own private one"
             )
+        elif self.covered:
+            eprint(
+                f"{SELF_NAME}: heavy: shared pool {self.pool} — the agent's command is covered by a "
+                "slot this session already holds, so it takes no second one"
+            )
         else:
             eprint(
-                f"{SELF_NAME}: heavy: shared pool {self.pool} — the developer and the agent "
-                "count against the same budget"
+                f"{SELF_NAME}: heavy: shared pool {self.pool} — the agent's command holds a slot of "
+                "it, and the developer counts against the same budget"
             )
         dropped = self._unauthorized()
         if dropped:

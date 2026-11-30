@@ -53,6 +53,62 @@ def fake_heavy(tmp_path):
     return binary
 
 
+#: `heavy`'s admission, as MEASURED on v0.1.2: open the slot files read/write,
+#: take an exclusive `flock` on the first free one, and write the holder record
+#: INTO it. A pool whose slots are all busy is refused with 75 — the status
+#: `heavy` exits with when it gives up waiting for one.
+#:
+#: It is a stand-in because `heavy` is a third-party binary and the test suite
+#: cannot assume it is installed; the ADMISSION it performs — the `flock` on a
+#: slot file — is the real one, and the kernel is the judge.
+HEAVY_STAND_IN = '''#!/usr/bin/env python3
+import fcntl
+import os
+import subprocess
+import sys
+
+args = sys.argv[1:]
+directory = args[args.index('--dir') + 1]
+pool = args[args.index('--pool') + 1]
+slots = int(args[args.index('--slots') + 1])
+command = args[args.index('--') + 1:]
+for number in range(slots):
+    path = os.path.join(directory, pool, 'slot-%d' % number)
+    handle = os.open(path, os.O_RDWR)
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(handle)
+        continue
+    os.ftruncate(handle, 0)
+    os.write(handle, ('%d\\n' % os.getpid()).encode())
+    # The lock is held by THIS process while the command runs: that is what
+    # `heavy` does, and what the budget counts.
+    sys.exit(subprocess.run(command).returncode)
+print("all %d slots of pool '%s' are busy" % (slots, pool), file=sys.stderr)
+sys.exit(75)
+'''
+
+
+def heavy_for_the_agent(tree, script=HEAVY_STAND_IN):
+    """A `heavy` the AGENT can run, in the shared toolchain the agent sees.
+
+    The real install tree, not a shim: the agent's PATH lists the install
+    trees before the shims, and a shim needs the developer's mise environment,
+    which `run` drops on purpose.
+    """
+    binary = tree.shared / 'mise' / 'installs' / 'github-mokevnin-heavy' / 'latest' / 'heavy'
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_text(script, encoding='utf-8')
+    binary.chmod(0o755)
+    return binary
+
+
+def the_heavy_command(command, binary):
+    """The `heavy` part of a launch: the binary and everything after it."""
+    return command[command.index(str(binary)):]
+
+
 class TestTheLayout:
     """What the pool is made of."""
 
@@ -122,6 +178,35 @@ class TestTheLayout:
         make_pool(cfg, slots=4)
         heavy.budget_path(cfg).write_text(content, encoding='utf-8')
         assert heavy.read_budget(cfg) is None
+
+    def test_a_dangling_link_at_the_budgets_path_is_not_an_absent_budget(self, tmp_path):
+        """The budget's path is asked about, not its target.
+
+        `Path.exists()` follows links, and a link to nothing is a link that
+        exists — so a DANGLING link at the budget's path used to read as "no
+        budget", and the operator's broken declaration was answered with four
+        slots of somebody else's choosing. Two identities that disagree about
+        the size of the pool oversubscribe it, so the broken declaration is
+        refused instead.
+        """
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=4)
+        heavy.budget_path(cfg).unlink()
+        heavy.budget_path(cfg).symlink_to(tmp_path / 'gone')
+        with pytest.raises(AgentAccountError, match='not a plain file'):
+            heavy.effective_slots(cfg)
+        with pytest.raises(AgentAccountError, match='not a plain file'):
+            heavy.shared_environment(cfg)
+
+    def test_a_budget_that_is_a_directory_is_not_a_budget(self, tmp_path):
+        """A directory at the budget's path is not a number, and a number the
+        two identities can both read has to live in a plain file."""
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=4)
+        heavy.budget_path(cfg).unlink()
+        heavy.budget_path(cfg).mkdir()
+        with pytest.raises(AgentAccountError, match='not a plain file'):
+            heavy.effective_slots(cfg)
 
     def test_a_host_without_a_pool_has_no_shared_environment(self, tmp_path):
         """Nothing to share: the caller falls back to a private pool and says
@@ -345,6 +430,7 @@ class TestTheAgentsSide:
         """The same budget, named the same way, from the other side."""
         ctx = tree.context()
         make_pool(ctx.cfg, slots=3)
+        heavy_for_the_agent(tree)
         command = build_launcher(ctx).command(('make',))
         env = {entry.split('=', 1)[0]: entry.split('=', 1)[1] for entry in command if entry.startswith('HEAVY_')}
         assert env == {
@@ -365,12 +451,149 @@ class TestTheAgentsSide:
     def test_the_pool_is_bound_read_write_into_the_namespace(self, tree):
         """A participant has to WRITE its holder record INTO the slot file it
         locked; a read-only bind would answer `EROFS` instead of taking the
-        slot."""
+        slot.
+
+        The BASE is bound, and not the pool directory: `heavy` looks for the
+        pool at `$HEAVY_DIR/$HEAVY_POOL`, so the directory that HOLDS the pool
+        is the one that has to be inside the namespace.
+        """
         ctx = tree.context()
         pool = make_pool(ctx.cfg)
+        heavy_for_the_agent(tree)
         command = build_launcher(ctx).command(('make',))
         binds = [tuple(command[i:i + 3]) for i in range(len(command) - 2)]
-        assert ('--bind', str(pool), str(pool)) in binds, command
+        assert ('--bind', str(heavy.base_dir(ctx.cfg)), str(heavy.base_dir(ctx.cfg))) in binds, command
+        assert pool.is_relative_to(heavy.base_dir(ctx.cfg)), pool
+
+
+class TestTheAgentsSlot:
+    """The agent's command takes a slot of the shared pool.
+
+    The environment alone does not do it: `HEAVY_DIR` configures `heavy` for
+    the commands that RUN it, and the agent's command is `./gradlew build`.
+    So the launcher hands the command to `heavy` inside the sandbox, and the
+    agent holds a slot of the same budget the developer counts against.
+    """
+
+    def test_the_agents_command_runs_under_heavy(self, tree):
+        """The pool is named by flags, so the command cannot lose it."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=3)
+        binary = heavy_for_the_agent(tree)
+        command = build_launcher(ctx).command(('make', 'all'))
+        assert the_heavy_command(command, binary) == [
+            str(binary),
+            '--dir', str(heavy.base_dir(ctx.cfg)),
+            '--pool', 'default',
+            '--slots', '3',
+            '--no-skip-ci',
+            '--',
+            'make', 'all',
+        ], command
+
+    def test_the_agents_command_takes_a_slot_even_with_ci_set(self, tree):
+        """MEASURED on `heavy` v0.1.2: it takes NO slot when `CI` is set to a
+        non-empty value. The agent's command has to count anyway, so the skip
+        is turned off."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        binary = heavy_for_the_agent(tree)
+        command = build_launcher(ctx, environ={'CI': '1'}).command(('make',))
+        assert '--no-skip-ci' in the_heavy_command(command, binary), command
+
+    def test_a_host_without_a_shared_pool_leaves_the_command_alone(self, tree):
+        """There is no budget to keep, and the agent's own commands count
+        against its private pool."""
+        ctx = tree.context()
+        heavy_for_the_agent(tree)
+        command = build_launcher(ctx).command(('make',))
+        assert command[-1] == 'make', command
+        assert 'heavy' not in [entry.rsplit('/', 1)[-1] for entry in command], command
+
+    def test_a_shared_pool_without_a_heavy_the_agent_can_run_is_refused(self, tree):
+        """A command that does not count is worse than a command that never
+        started: the launch would leave the agent's build outside the budget
+        the developer believes is shared."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        with pytest.raises(AgentAccountError, match='no `heavy` the agent can run'):
+            build_launcher(ctx).command(('make',))
+
+    def test_a_shim_is_not_a_heavy_the_agent_can_run(self, tree):
+        """MEASURED on this host: the mise shim answered "heavy is not a valid
+        shim" for the agent, because a shim needs the developer's mise
+        environment and `run` drops it on purpose."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        shim = tree.shared / 'mise' / 'shims' / 'heavy'
+        shim.parent.mkdir(parents=True, exist_ok=True)
+        shim.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        shim.chmod(0o755)
+        with pytest.raises(AgentAccountError, match='no `heavy` the agent can run'):
+            build_launcher(ctx).command(('make',))
+
+    def test_a_command_covered_by_a_slot_we_hold_takes_no_second_one(self, tree):
+        """`agent-account heavy -- agent-account run -- CMD` nests: the outer
+        run holds a slot, and the agent's command is covered by it. A second
+        wait for a pool that is already ours is how a nested command
+        deadlocks."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=1)
+        binary = heavy_for_the_agent(tree)
+        slot = heavy.pool_dir(ctx.cfg) / 'slot-0'
+        handle = os.open(slot, os.O_RDWR)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            command = build_launcher(ctx, environ={'HEAVY_HELD': 'default'}).command(('make',))
+        finally:
+            os.close(handle)
+        assert str(binary) not in command, command
+        assert command[-1] == 'make', command
+        assert 'HEAVY_HELD=default' in command, command
+
+    def test_a_claimed_slot_nobody_holds_is_refused(self, tree):
+        """`HEAVY_HELD` is a claim, and a claim the kernel does not back is a
+        command that would run unaccounted."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=1)
+        heavy_for_the_agent(tree)
+        with pytest.raises(AgentAccountError, match='HEAVY_HELD names the shared pool'):
+            build_launcher(ctx, environ={'HEAVY_HELD': 'default'}).command(('make',))
+
+
+class TestTheAgentsSlotAndTheDevelopers:
+    """The two identities against ONE budget, with the kernel as the judge."""
+
+    def test_a_slot_the_developer_holds_is_a_slot_the_agent_cannot_take(self, tree):
+        """The acceptance criterion of the issue, with the real `flock` on a
+        real slot file: the developer's slot is the agent's slot, and the
+        agent waits for it."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=1)
+        binary = heavy_for_the_agent(tree)
+        command = build_launcher(ctx).command(('true',))
+        admission = the_heavy_command(command, binary)
+        slot = heavy.pool_dir(ctx.cfg) / 'slot-0'
+        handle = os.open(slot, os.O_RDWR)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            busy = subprocess.run(admission, capture_output=True, text=True)
+        finally:
+            os.close(handle)
+        assert busy.returncode == 75, busy
+        assert 'busy' in busy.stderr, busy
+
+    def test_a_free_slot_is_a_slot_the_agent_takes(self, tree):
+        """And the other half: with the pool free, the agent's command runs."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=1)
+        binary = heavy_for_the_agent(tree)
+        command = build_launcher(ctx).command(('true',))
+        admission = the_heavy_command(command, binary)
+        taken = subprocess.run(admission, capture_output=True, text=True)
+        assert taken.returncode == 0, taken
+        record = (heavy.pool_dir(ctx.cfg) / 'slot-0').read_text(encoding='utf-8').strip()
+        assert record.isdigit(), record
 
 
 def _cfg(tmp_path):

@@ -528,9 +528,29 @@ def read_host_limits(path: Path, owner_uid: int = 0) -> HostLimits | None:
     operator declared no ceiling". A file that is not a regular file — a
     symlink, a directory — is not an absent policy either; only a policy that
     is genuinely NOT THERE produces the no-limits default.
+
+    And a policy this reader cannot INSPECT is not an absent policy: the
+    question is asked with `lstat`, and every error but "it is not there" is
+    a refusal. A policy nobody may read is a limit that cannot be applied,
+    and an agent that runs without one is an agent that runs uncapped.
     """
-    if not os.path.lexists(path):
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        # NOT THERE: a host with no policy has no limits, and that is the
+        # tool's behaviour from before limits existed.
         return None
+    except OSError as error:
+        # "I COULD NOT LOOK" is not "it is not there". `os.path.lexists`
+        # answers False for every error but ENOENT, so an unreadable path —
+        # a policy under a directory the developer may not traverse — used to
+        # look like a host that declares no limits, and the agent ran
+        # uncapped. A cap that cannot be read is a cap that cannot be
+        # applied, and the agent is not launched without one.
+        raise AgentAccountError(
+            f"cannot inspect the host policy {path}: {error.strerror or error}. A policy that cannot "
+            "be read is a policy that cannot be obeyed — fix its permissions, or move it aside."
+        ) from None
     assert_trusted_host_policy(path, owner_uid)
     policy = read_host_policy(path)
     if policy.limits is None:
@@ -549,9 +569,16 @@ def _canonical(path: Path) -> Path:
     other: exit code 2, never a traceback.
     """
     try:
-        if os.path.lexists(path):
-            return Path(os.path.realpath(path, strict=True))
+        os.lstat(path)
+    except FileNotFoundError:
         return Path(os.path.realpath(path))
+    except OSError as error:
+        # "I could not look" is not "it is not there": `os.path.lexists`
+        # swallows every error but ENOENT, and a path this reader may not
+        # inspect used to be resolved as if it did not exist.
+        raise AgentAccountError(f"cannot inspect the path {path}: {error.strerror or error}") from None
+    try:
+        return Path(os.path.realpath(path, strict=True))
     except (OSError, RuntimeError) as error:
         raise AgentAccountError(f"cannot resolve the path {path}: {error}") from None
 

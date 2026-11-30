@@ -384,6 +384,14 @@ fails the check is refused before it is read; it is never parsed and then obeyed
 The unprivileged half does not demand this: it grants nothing and only shapes the
 agent's own environment.
 
+**A policy this reader cannot INSPECT is not an absent policy.** The question "is there a
+policy here?" is asked with `lstat`, and only a file that is genuinely **not there** is the
+no-limits default. Every other error means "I could not look", and the answer to "what do
+the host limits say?" is then "I cannot be told" — which is a **refusal**, never a green
+light: a policy under a directory the developer may not traverse used to look exactly like a
+host that declares no limits, and the agent ran **uncapped**. A cap that cannot be read is a
+cap that cannot be applied, and the agent is not launched without one.
+
 ### What the resolved plan does
 
 `agent-account plan --project DIR` prints the plan the two documents resolve to, and
@@ -476,6 +484,7 @@ Every refusal is exit code `2`, and every one of them says why:
 | an entry below a sticky directory that the host does not own | the sticky bit stops anybody from replacing an entry that is not theirs, but the owner of an entry may replace it — so the grant would land on another directory |
 | a project tree inside an authorized root | the agent may write there, so it can rename the project tree and let the grant land elsewhere |
 | a host policy that is a symlink, is writable by others, or is not root's own | the trust anchor is checked, not assumed |
+| a host policy this reader cannot inspect (a path it may not look at) | "I could not look" is not "it is not there" — an unreadable policy is a refusal, and the agent is not launched uncapped |
 | write access to anything but the project tree | a writable host path is a grant this tool has no mechanism for |
 | a read-only path that overlaps an authorized root | a named-user `rX` wins over the group `rwX`, so the plan would silently take the operator's write grant away |
 | two capabilities that say different things about one setting | the order the manifest lists them in is not a precedence rule |
@@ -788,6 +797,23 @@ $ agent-account heavy -- ./gradlew build     # the developer counts against the 
 $ agent-account run -- ./gradlew build       # the agent counts against the SAME budget
 ```
 
+**The agent's command runs UNDER `heavy`, and that is the point.** The environment
+(`HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`) only configures the commands that RUN `heavy` — and
+the agent's command is `./gradlew build`, not `heavy ./gradlew build`. With the environment
+alone the agent's build takes **no slot** and runs on top of the developer's, which is exactly
+the oversubscription the pool exists to prevent. So `run` hands the command to the real `heavy`
+binary, inside the sandbox, against the shared pool:
+
+```
+heavy --dir <base> --pool default --slots N --no-skip-ci -- <the agent's command>
+```
+
+`--no-skip-ci` is not optional: `heavy` skips the slot when `CI` is set to a non-empty value,
+so without it the agent's own unattended build would be the one command nobody counts. The
+pool's **BASE** directory is bound read-write into the namespace — `heavy` looks for the pool
+at `$HEAVY_DIR/$HEAVY_POOL`, so the directory that HOLDS the pool has to be the one inside the
+namespace — and the pool directory's own mode keeps the budget the filesystem enforces.
+
 | Path | Owner | Mode | Why it is what it is |
 |---|---|---|---|
 | `<state_dir>/heavy/` | root:agent-dev | 2750 | the BASE: not group-writable, so neither identity can put a pool of its own beside the shared one |
@@ -818,6 +844,14 @@ that **is there and does not carry a usable number** is a **refusal**: `apply` w
 replace it with a number of its own, because the developer and the agent would then count
 against a budget neither of them chose. Put the slot count back into it, or remove it and
 re-run `apply`.
+
+**"Not there" is asked about the ENTRY, never about the target.** The budget's path is
+inspected with `lstat`, so a **dangling symlink** at it is not an absent budget: a link to
+nothing is a link that exists, and answering "four slots" to a broken declaration is a number
+nobody chose. A link is not a budget either — the number has to live in the file both
+identities read — so a budget that is a link, a directory or a device is a **refusal**, as is
+a budget this reader may not **inspect** at all: "I could not look" is not "it is not there",
+and a cap that cannot be read is a cap that cannot be applied.
 
 **A budget that shrinks retires the slot files it no longer covers.** The ceiling is the
 number of slot *files*, so a pool of four slot files with a budget of two can still hand out
@@ -903,7 +937,7 @@ broken budget.
 |---|---|
 | **it is not a resource boundary** | `heavy` counts; it does not cap. A process that ignores it, or one whose wrapper dies while its child keeps working, is not counted at all. The enforceable cap is a cgroup — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
 | **the wrapper's death is not the work's death** | `heavy` holds the lock in the wrapper. If the wrapper is killed and its child keeps running, the slot is given back while the work still runs — a participant that frees the pool early is a participant that broke the budget for everybody else |
-| **`CI` disables it** | `heavy` takes no slot when `CI` is set to a **non-empty** value in the environment, so an unattended build runs unaccounted. An empty `CI=` still takes a slot |
+| **`CI` disables it** | `heavy` takes no slot when `CI` is set to a **non-empty** value in the environment, so an unattended build runs unaccounted. An empty `CI=` still takes a slot. The agent's side does not leave that to chance: `run` passes `--no-skip-ci`, so the agent's build is counted whatever `CI` says |
 | **`--on-timeout run` runs without a slot** | and a command already inside one (`HEAVY_HELD`) takes no second slot |
 
 ### The developer's side, and what it refuses
@@ -922,6 +956,27 @@ silently does not count is worse than a command that never started:
 
 The membership is worth stating because it is easy to get wrong: measured on this host, the
 developer was in `agent-dev` in NSS and **not** in the running session.
+
+### The agent's side, and what it refuses
+
+`agent-account run -- CMD` hands the command to `heavy` against the same pool, inside the
+sandbox. It **refuses** (exit code `2`) in the same cases the developer's side does, and for
+the same reason — a command that silently does not count is worse than a command that never
+started:
+
+| Refusal | Why |
+|---|---|
+| the host has a shared pool, but no `heavy` the AGENT can run | the agent's command would run uncounted. The **agent's** `PATH` is the question, not the developer's: the developer's home is closed to the agent, and a *shim* is not a binary — measured on this host, the mise shim answered "heavy is not a valid shim" for the agent, so a shim on the `PATH` is skipped and the real install tree is used instead |
+| `HEAVY_HELD` names the shared pool, but no ancestor really holds a slot of it | the marker is a claim in the environment, and a developer can set it by hand. It is believed only when the kernel shows one of our ancestors holding the `flock` on a slot of that pool — the same proof the developer's verb demands |
+
+A host with **no shared pool** is not a refusal: there is no budget to keep, the agent counts
+against its own private pool under its own home, and the launch says so on the way out.
+
+A command that is already **covered** — `agent-account heavy -- agent-account run -- CMD`,
+where the outer `heavy` holds a slot of the shared pool — takes no second one: a second wait
+for a pool that is already ours is how a nested command deadlocks. The proof is the kernel's,
+and `HEAVY_HELD` is carried into the sandbox so that a command inside it that knows about
+`heavy` does not take a second slot either.
 
 ## Resource limits: systemd, cgroups and the scope
 

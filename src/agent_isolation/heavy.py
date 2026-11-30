@@ -146,6 +146,36 @@ def read_budget(cfg: Config) -> int | None:
     return slots if slots > 0 else None
 
 
+def budget_entry(cfg: Config) -> os.stat_result | None:
+    """The budget's own ENTRY, or None when it is genuinely not there.
+
+    The question is asked about the entry, with `lstat`, never about the
+    target: `Path.exists()` follows links, and a link to nothing is a link
+    that exists — so a DANGLING link at the budget's path used to read as "no
+    budget", and the operator's broken declaration was answered with four
+    slots of somebody else's choosing.
+
+    A link is not a budget either, for the same reason a link is not a slot:
+    the number has to live in the file itself, where both identities read it.
+    """
+    try:
+        entry = os.lstat(budget_path(cfg))
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise AgentAccountError(
+            f"cannot inspect the slot budget {budget_path(cfg)}: {error.strerror or error}. A budget "
+            "this reader cannot inspect is a budget the two identities would disagree about."
+        ) from None
+    if not stat.S_ISREG(entry.st_mode):
+        raise AgentAccountError(
+            f"the slot budget {budget_path(cfg)} is not a plain file — a link, a directory or a device "
+            "is not a budget, and the number has to live in the file both identities read. Remove it "
+            "and re-run apply, or put the slot count back into a plain file."
+        )
+    return entry
+
+
 def shared_environment(cfg: Config) -> dict[str, str] | None:
     """The `heavy` environment both identities use, or None when there is no
     shared pool to use.
@@ -158,6 +188,11 @@ def shared_environment(cfg: Config) -> dict[str, str] | None:
     """
     if not pool_dir(cfg).is_dir():
         return None
+    if budget_entry(cfg) is None:
+        raise AgentAccountError(
+            f"{budget_path(cfg)} does not carry a usable slot budget — the shared pool is broken. "
+            "Remove the pool and re-run apply, or put the slot count back into the file."
+        )
     slots = read_budget(cfg)
     if slots is None:
         raise AgentAccountError(
@@ -187,8 +222,16 @@ def effective_slots(cfg: Config) -> int:
     nobody agreed on is worse than a command that never started. The way out is
     the one `check` names: put the slot count back into the file, or remove it
     and re-run `apply`.
+
+    The question is asked about the ENTRY, with `lstat`: only a file that is
+    genuinely NOT THERE is the default. A DANGLING LINK at the budget's path
+    used to look absent — `Path.exists()` follows links, and a link to
+    nothing is a link that exists — and the operator's broken declaration was
+    answered with four slots of somebody else's choosing. A link is not a
+    budget either, for the same reason a link is not a slot: the number has to
+    live in the file itself, where both identities read it.
     """
-    if not budget_path(cfg).exists():
+    if budget_entry(cfg) is None:
         return DEFAULT_SLOTS
     slots = read_budget(cfg)
     if slots is None:
@@ -455,6 +498,82 @@ def holds_open(pid: int, path: Path) -> bool:
     if paths is None:
         return False
     return str(path) in paths
+
+
+def ancestor_pids() -> set[int]:
+    """The pids this process descends from, itself included.
+
+    `/proc/<pid>/stat` puts the command name in brackets, and that name may
+    contain spaces and parentheses of its own, so the fields that count start
+    after the LAST bracket.
+    """
+    pids: set[int] = set()
+    pid = os.getpid()
+    for _ in range(64):
+        if pid <= 1 or pid in pids:
+            break
+        pids.add(pid)
+        pid = _parent_pid(pid)
+    return pids
+
+
+def _parent_pid(pid: int) -> int:
+    """The parent of `pid`, read from the kernel."""
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return 1
+    fields = text.rsplit(")", 1)[-1].split()
+    if len(fields) < 2:
+        return 1
+    try:
+        return int(fields[1])
+    except ValueError:
+        return 1
+
+
+def reserved_by_our_ancestors(cfg: Config) -> bool:
+    """Does one of OUR ancestors really hold a slot of the shared pool?
+
+    `heavy` names the pool it holds in `HEAVY_HELD`, and a command that sees
+    its OWN pool named there runs at once WITHOUT taking a second slot: that
+    is how a nested command never deadlocks.
+
+    So `HEAVY_HELD` is a CLAIM, not a proof — an environment variable, and a
+    developer can set it by hand. The proof is in the kernel: the holder of a
+    slot holds an exclusive `flock` on the slot file, and `/proc/locks` names
+    that holder. When the holder is one of OUR ancestors, the reservation is
+    real and the command is covered by it; when it is not, the marker is a
+    bare claim and the command would run unaccounted.
+
+    False when the kernel cannot be asked: an unanswerable question is not a
+    yes, and a reservation nobody can prove is a reservation nobody may rely
+    on.
+    """
+    ancestors = ancestor_pids()
+    if not ancestors:
+        return False
+    locks = flock_holders()
+    if locks is None:
+        # The kernel could not be asked, so nothing is proven: the marker
+        # stays a bare claim, and a command that runs unaccounted is
+        # refused rather than allowed.
+        return False
+    locks = set(locks)
+    if not locks:
+        return False
+    for number in existing_slots(cfg):
+        slot = pool_dir(cfg) / f"slot-{number}"
+        try:
+            inode = os.lstat(slot).st_ino
+        except OSError:
+            continue
+        for pid in ancestors:
+            if (pid, inode) not in locks:
+                continue
+            if holds_open(pid, slot):
+                return True
+    return False
 
 
 def slot_files(cfg: Config) -> list[Path]:
