@@ -10,7 +10,7 @@ from agent_isolation.accounts import PasswdEntry
 from agent_isolation.config import require_storable
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.runner import Result
-from agent_isolation.state import State, StateStore, TargetRecord
+from agent_isolation.state import GrantRecord, Journal, State, StateStore, TargetRecord
 from support.builders import AGENT, DEV, SEAM, build_provisioner
 
 #: The `passwd --status` answers that cannot be read as a state.
@@ -361,3 +361,36 @@ class TestPasswordState:
             quiet(build_provisioner(ctx, store).apply)
         assert ctx.ansible.calls == [], 'the playbook ran before the state was known'
         assert not ((tree.tmp / 'sudoers').exists())
+
+
+class TestGrantRecords:
+    """The journal keeps the grants it wrote, so the next apply can take them back.
+
+    The record is the IDENTITY of an entry — where, who, which kind, and the
+    two shapes an entry can have — and not its permissions: a grant whose rights
+    changed is still the same entry.
+    """
+
+    def test_a_record_survives_the_round_trip(self, tree):
+        store = StateStore(tree.tmp / 'state')
+        journal = Journal(store, State())
+        journal.grants(
+            [
+                GrantRecord(path='/opt/agent-toolchains/mise', entity=AGENT, etype='user', recursive=True),
+                GrantRecord(path='/opt/agent-toolchains', entity=AGENT, etype='user'),
+            ]
+        )
+        saved = State.from_json(store.path.read_text())
+        assert [record.path for record in saved.grants] == [
+            '/opt/agent-toolchains/mise',
+            '/opt/agent-toolchains',
+        ]
+        assert saved.grants[0].recursive is True
+        assert saved.grants[1].recursive is False
+
+    def test_a_relative_path_is_refused(self):
+        """A path that cannot be recorded exactly is refused up front."""
+        with pytest.raises(AgentAccountError):
+            State.from_json(
+                '{"version": 1, "grants": [{"path": "relative/path", "entity": "agent", "etype": "user"}]}'
+            )

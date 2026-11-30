@@ -38,6 +38,7 @@ from .acl import (
     mask_covers_grant,
     parse_getfacl,
     path_facts,
+    revoked_grants,
     symlink_targets,
     system_user_name,
     traverses_without_ours,
@@ -50,7 +51,7 @@ from .config import SUDO_COMMAND, Config, is_inside_home, require_storable
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
 from .runner import Runner
-from .state import Journal, RemovedGroup, StateStore
+from .state import GrantRecord, Journal, RemovedGroup, StateStore
 
 
 class SnapshotTarget(NamedTuple):
@@ -85,6 +86,10 @@ class Provisioner:
         self.store = store
         self.state = store.load()
         self.journal = Journal(store, self.state)
+        # The grants are computed once and kept: the removals are the difference
+        # between what the last apply wrote and what this one writes, and the
+        # journal is updated with the result.
+        self._grant_list: list[dict[str, object]] | None = None
         # The ACLs are read from the kernel's own xattr. The agent's uid is
         # mapped to the agent's name even when the account is not in the passwd
         # database yet, so a grant to it is recognised as a grant to it.
@@ -203,6 +208,11 @@ class Provisioner:
             self._variables(agent_home_dir, self.accounts.passwd(cfg.agent_user), updates, include_acl_grants=True),
             check=False,
         )
+        # The journal remembers what was granted — AFTER the playbook ran, so a
+        # failed apply leaves the previous record in place and the next apply
+        # reconciles against it. A record written before the run would claim
+        # grants that were never written and forget the ones that were.
+        self._record_grants()
         # Defense in depth: final audit after all provisioning.
         self.audit_sudo()
         roots = " ".join(shlex.quote(str(r)) for r in cfg.roots)
@@ -484,14 +494,83 @@ class Provisioner:
 
         `common_dirs` is resolved for every authorized root ONCE: the calculation
         needs what git reports and must not run git itself.
+
+        The list is computed ONCE and kept: the removals below are the
+        difference between what the last apply wrote and what this one writes,
+        and the journal is updated with the result — so the second call has to
+        see the same list, not a recomputed one.
         """
-        return calculate_grants(
+        if self._grant_list is None:
+            self._grant_list = self._compute_grants()
+        return self._grant_list
+
+    def _compute_grants(self) -> list[dict[str, object]]:
+        """What this apply writes, and what it takes back.
+
+        A resource the operator drops from the configuration must not keep the
+        agent's entry: the entry IS the way the agent reaches it, so a resource
+        nobody authorizes any more would still be reachable — the agent keeps
+        capabilities the configuration no longer declares. The journal says what
+        the last apply wrote, and the difference is written FIRST: a tree
+        removal takes the entry off the tree's root as well, and a grant written
+        afterwards puts back what the configuration still declares.
+        """
+        current = calculate_grants(
             self.cfg,
             common_dirs={root: self.git.common_dir(root) for root in self.cfg.roots},
             covered=lambda path, needed, default: mask_covers_grant(
                 self._acl_of, self.cfg, path, needed, default
             ),
             traversable=self._traversable,
+        )
+        revoked = [
+            grant
+            for grant in revoked_grants(self._granted_before(), current)
+            # A path that is not there has nothing to revoke, and Ansible would
+            # fail the whole task on a path that does not exist.
+            if Path(str(grant["path"])).exists()
+        ]
+        for grant in revoked:
+            print(
+                f"revoking a grant this tool wrote earlier: "
+                f"{'default:' if grant['default'] else ''}{grant['etype']}:{grant['entity']} "
+                f"on {grant['path']}"
+            )
+        return [*revoked, *current]
+
+    def _granted_before(self) -> list[dict[str, object]]:
+        """The entries the last apply wrote, as the journal kept them."""
+        return [
+            {
+                "path": record.path,
+                "entity": record.entity,
+                "etype": record.etype,
+                "recursive": record.recursive,
+                "default": record.default,
+            }
+            for record in self.state.grants
+        ]
+
+    def _record_grants(self) -> None:
+        """The journal remembers what this apply granted.
+
+        Only the entries that were GRANTED are recorded: a removal is not a
+        grant, and a repair entry (`state: absent`) says the entry must not be
+        there. The next apply compares this list with what it declares and
+        takes back what is no longer declared.
+        """
+        self.journal.grants(
+            [
+                GrantRecord(
+                    path=str(grant["path"]),
+                    entity=str(grant["entity"]),
+                    etype=str(grant["etype"]),
+                    recursive=bool(grant["recursive"]),
+                    default=bool(grant["default"]),
+                )
+                for grant in self._grants()
+                if grant.get("state") != "absent"
+            ]
         )
 
     def _traversable(self, path: Path) -> bool:

@@ -28,11 +28,13 @@ from .acl import (
     AclSpec,
     PathFacts,
     bits_cover,
+    calculate_grants,
     find_entry,
     hard_linked_paths,
     home_read_grant,
     owner_group_of,
     path_facts,
+    revoked_grants,
     symlink_targets,
     system_user_name,
     traverses_without_ours,
@@ -43,6 +45,7 @@ from .config import Config, is_inside_home
 from .errors import SELF_NAME, AgentAccountError
 from .git import Git
 from .runner import Result, Runner
+from .state import StateStore
 
 #: Representative files in the developer's home that are world-readable on an
 #: ordinary host. They are the EVIDENCE for "the agent cannot open a known file in
@@ -234,6 +237,7 @@ class Checker:
         self._seam()
         self._sudo_rules()
         self._acls()
+        self._stale_grants()
         self._transition()
         # And now ask the KERNEL, not `getfacl`: access(2) also weighs SELinux, the
         # modes of every parent directory and the mount options.
@@ -479,6 +483,88 @@ class Checker:
             )
         else:
             self.report.ok(f"{target}: no write grant for '{grant.tag}:{grant.qualifier}'")
+
+    def _stale_grants(self) -> None:
+        """A grant this tool wrote earlier that the configuration no longer declares.
+
+        The tool remembers what it granted: a toolchain the operator moves or
+        drops must not keep the agent's entry, because the entry IS the way the
+        agent reaches it. `apply` takes those entries back; this is the READ
+        side of the same question — a host where one is still there is a host
+        where the agent keeps capabilities nobody authorized any more.
+
+        The journal says what was written, and the current declaration says
+        what is declared now. Without the journal there is nothing to compare,
+        and the check says nothing rather than certifying a host it cannot see.
+        """
+        try:
+            state = StateStore(self.cfg.state_dir).load()
+        except (OSError, AgentAccountError) as error:
+            self.report.unverified(
+                f"the journal in {self.cfg.state_dir} could not be read ({error}), so whether a grant "
+                "from an earlier configuration is still in place is unverified"
+            )
+            return
+        if not state.grants:
+            return
+        current = self._declared_grants()
+        if current is None:
+            return
+        history = [
+            {
+                "path": record.path,
+                "entity": record.entity,
+                "etype": record.etype,
+                "recursive": record.recursive,
+                "default": record.default,
+            }
+            for record in state.grants
+        ]
+        for grant in revoked_grants(history, current):
+            path = Path(str(grant["path"]))
+            if not path.exists():
+                # Nothing there, nothing to revoke.
+                continue
+            try:
+                entries = self.read_acl(path)
+            except AgentAccountError as error:
+                self.report.unverified(
+                    f"{path}: the ACL could not be read ({error}), so whether the grant of an earlier "
+                    "configuration is still in place is unverified"
+                )
+                continue
+            spec = AclSpec(str(grant["etype"]), str(grant["entity"]), "", bool(grant["default"]))
+            entry = find_entry(entries, spec)
+            if entry is None:
+                continue
+            self.report.fail(
+                f"{path}: '{entry}' is a grant from an earlier configuration that is no longer declared "
+                f"— {self.cfg.agent_user} keeps access nobody authorized; run '{SELF_NAME} apply' to "
+                "take it back"
+            )
+
+    def _declared_grants(self) -> list[dict[str, object]] | None:
+        """The ACL entries the current configuration declares.
+
+        Only their IDENTITY matters here — where, who, which kind, and the two
+        shapes an entry can have — so the two host questions `calculate_grants`
+        asks (does a mask already cover the grant, does the host open the way
+        by itself) are answered with constants: neither of them changes the
+        identity of an entry.
+        """
+        try:
+            return calculate_grants(
+                self.cfg,
+                common_dirs={root: self.git.common_dir(root) for root in self.cfg.roots},
+                covered=lambda path, needed, default: True,
+                traversable=lambda path: False,
+            )
+        except AgentAccountError as error:
+            self.report.unverified(
+                f"the current configuration could not be turned into its ACL declarations ({error}), "
+                "so a grant from an earlier configuration cannot be told apart from a current one"
+            )
+            return None
 
     def _acls(self) -> None:
         cfg, report = self.cfg, self.report

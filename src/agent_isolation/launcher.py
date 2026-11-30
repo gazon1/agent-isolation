@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from .accounts import SystemAccounts, agent_home
-from .config import SUDO_COMMAND, Config, is_inside_home
+from .config import SUDO_COMMAND, Config
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
 from .namespace import BWRAP, MECHANISM, namespace_argv, unauthorized_trees, unavailable_reason, writable_paths
@@ -172,26 +172,15 @@ class Launcher:
             f"GRADLE_USER_HOME={home}/.gradle",
             f"ANDROID_USER_HOME={home}/.android",
         ]
-        # The SDK the agent gets is the one that was GRANTED: the configured
-        # shared SDK. The developer's own ANDROID_HOME points into their home —
-        # closed to the agent since issue #9 — and it used to win the race
-        # against the configured one, handing the agent a path it cannot open.
-        # One line, and only that: the caller's SDK is still honoured when no
-        # SDK was configured, so a host that granted none keeps what it had.
-        #
         # Only when a consumer configured an SDK: an agent with no Android work must
         # not be handed `ANDROID_HOME=None`.
         #
-        # An INHERITED value that points into the closed home is not exported
-        # either: the agent cannot open that path, so handing it over hands over
-        # a broken build — the permission error the configured SDK was introduced
-        # to remove. The path is dropped rather than rewritten: the tool does not
-        # know which SDK the caller meant, and a wrong one is worse than none.
-        sdk = cfg.sdk_dir
-        if sdk is None:
-            inherited = self.environ.get("ANDROID_HOME")
-            if inherited and not is_inside_home(inherited, cfg.dev_home):
-                sdk = inherited
+        # The launcher's environment is NOT this issue's business: issue #9 moved
+        # the SDK out of the developer's home, and a caller whose inherited
+        # `ANDROID_HOME` still points there has to point it at the shared SDK
+        # itself. The README says so; the tool does not rewrite the caller's
+        # environment behind their back.
+        sdk = self.environ.get("ANDROID_HOME") or cfg.sdk_dir
         if sdk:
             env.append(f"ANDROID_HOME={sdk}")
         # The host policy's bounded settings come LAST, so what the root-owned

@@ -15,6 +15,7 @@ from agent_isolation.acl import (
     getfacl_unescape,
     mask_covers,
     parse_getfacl,
+    revoked_grants,
     unrelated_would_widen,
 )
 from agent_isolation.check import Report
@@ -917,3 +918,62 @@ class TestTheGrantedPath:
             ['getfacl', '-n', '-p', str(holder / 'sdk.real' / 'leaf')], capture_output=True, text=True
         ).stdout
         assert f'user:{os.getuid()}:r-x' not in missed, missed
+
+
+class TestRevokedGrants:
+    """A grant the configuration no longer declares is taken back.
+
+    The toolchain an operator drops must not keep the agent's entry: the entry
+    IS the way the agent reaches the resource, so a resource nobody authorizes
+    any more is still reachable — the agent keeps capabilities the
+    configuration no longer declares.
+    """
+
+    def _grant(self, **overrides):
+        grant = {
+            "path": "/opt/agent-toolchains/mise",
+            "entity": AGENT,
+            "etype": "user",
+            "permissions": "rX",
+            "recursive": True,
+            "default": False,
+            "state": "present",
+        }
+        grant.update(overrides)
+        return grant
+
+    def test_a_grant_that_is_still_declared_is_kept(self):
+        grant = self._grant()
+        assert revoked_grants([grant], [grant]) == []
+
+    def test_a_grant_that_is_no_longer_declared_is_removed(self):
+        revoked = revoked_grants([self._grant()], [])
+        assert len(revoked) == 1
+        assert revoked[0]["state"] == "absent"
+        assert revoked[0]["path"] == "/opt/agent-toolchains/mise"
+        assert revoked[0]["entity"] == AGENT
+        assert revoked[0]["recursive"] is True
+        # The mask must not be recalculated by a removal: that would change what
+        # the entries nobody asked about effectively allow.
+        assert revoked[0]["preserve_mask"] is True
+
+    def test_the_permissions_are_not_part_of_the_identity(self):
+        """An entry whose rights changed is still the same entry: the new grant
+        overwrites it, and removing it first would revoke what is declared."""
+        assert revoked_grants([self._grant(permissions="rX")], [self._grant(permissions="rwX")]) == []
+
+    def test_a_tree_entry_and_a_node_entry_are_different_entries(self):
+        """One path can carry both, and each of them is removed on its own."""
+        revoked = revoked_grants([self._grant(recursive=True)], [self._grant(recursive=False)])
+        assert len(revoked) == 1
+        assert revoked[0]["recursive"] is True
+
+    def test_a_default_entry_is_a_different_entry(self):
+        revoked = revoked_grants([self._grant(default=True)], [self._grant(default=False)])
+        assert len(revoked) == 1
+        assert revoked[0]["default"] is True
+
+    def test_a_repair_entry_counts_as_current(self):
+        """`state: absent` says the entry must NOT be there: the removal is
+        already declared, so it is not a stale grant to remove."""
+        assert revoked_grants([self._grant()], [self._grant(state="absent")]) == []

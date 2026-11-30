@@ -1561,3 +1561,77 @@ class TestSharedRoot:
         )
         assert 'agent_shared_dirs' not in playbook
         assert 'Ensure the shared toolchain root exists' not in playbook
+
+
+class TestStaleGrants:
+    """A toolchain the operator drops must not keep the agent's entry.
+
+    The entry IS the way the agent reaches the resource, so a resource nobody
+    authorizes any more is still reachable: the agent keeps capabilities the
+    configuration no longer declares. The journal remembers what was granted,
+    and the next apply takes back what is no longer declared.
+    """
+
+    def test_the_second_apply_takes_the_dropped_toolchain_back(self, tree, quiet):
+        store = StateStore(tree.tmp / 'state')
+        first = tree.context(toolchain_specs=('mise', 'bin'))
+        quiet(build_provisioner(first, store).apply)
+
+        second = tree.context(toolchain_specs=('mise',))
+        quiet(build_provisioner(second, store).apply)
+        grants = second.ansible.variables['agent_acl_grants']
+        removed = [
+            grant
+            for grant in grants
+            if grant.get('state') == 'absent' and grant['path'] == str(tree.shared / 'bin')
+        ]
+        assert removed, 'the dropped toolchain keeps the agent entry'
+        # And the toolchain that IS still declared is granted again, not removed.
+        kept = [
+            grant
+            for grant in grants
+            if grant.get('state') != 'absent' and grant['path'] == str(tree.shared / 'mise')
+        ]
+        assert kept, grants
+
+    def test_the_traverse_grant_on_a_dropped_way_is_taken_back(self, tree, quiet):
+        """The intermediate directory that is no longer on the way to anything
+        must not keep the `--x` the agent traversed it with."""
+        nested = tree.shared / 'nested'
+        deep = nested / 'deep'
+        (deep / 'bin').mkdir(parents=True)
+        (deep / 'bin' / 'tool').write_text('#!/bin/sh\n', encoding='utf-8')
+        (deep / 'bin' / 'tool').chmod(0o755)
+        # The host does NOT open the way itself, so the agent needs our `--x`.
+        nested.chmod(0o700)
+        store = StateStore(tree.tmp / 'state')
+        first = tree.context(toolchain_specs=('nested/deep',))
+        quiet(build_provisioner(first, store).apply)
+
+        second = tree.context(toolchain_specs=('mise',))
+        quiet(build_provisioner(second, store).apply)
+        grants = second.ansible.variables['agent_acl_grants']
+        removed = [
+            grant
+            for grant in grants
+            if grant.get('state') == 'absent' and grant['path'] == str(nested)
+        ]
+        assert removed, 'the dropped way keeps the traverse grant'
+
+    def test_the_journal_remembers_what_was_granted(self, tree, quiet):
+        store = StateStore(tree.tmp / 'state')
+        ctx = tree.context(toolchain_specs=('mise',))
+        quiet(build_provisioner(ctx, store).apply)
+        saved = State.from_json(store.path.read_text())
+        paths = {record.path for record in saved.grants}
+        assert str(tree.shared / 'mise') in paths, saved.grants
+        assert all(record.entity and record.etype for record in saved.grants)
+
+    def test_a_dry_run_records_no_grants(self, tree, quiet):
+        """A plan changes nothing, so it must not leave a record of grants that
+        were never written."""
+        store = StateStore(tree.tmp / 'state')
+        ctx = tree.context(toolchain_specs=('mise',), dry_run=True)
+        quiet(build_provisioner(ctx, store).apply)
+        saved = State.from_json(store.path.read_text())
+        assert saved.grants == [], 'the plan recorded grants it never wrote'

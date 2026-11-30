@@ -1193,6 +1193,72 @@ def mask_covers_grant(
     return False
 
 
+def grant_identity(grant: Mapping[str, object]) -> tuple[str, str, str, bool, bool]:
+    """What makes one ACL entry THE SAME entry as another.
+
+    The path, the entity, the kind, and the two shapes an entry can have: a
+    TREE entry (recursive) covers everything under the path, and a DEFAULT
+    entry is the one new files inherit. One path can carry a node entry, a tree
+    entry and two default entries at once, and each of them is removed on its
+    own — so all four words are part of the identity.
+
+    The PERMISSIONS are not: an entry whose rights changed is still the same
+    entry, and the new one overwrites it. Removing it first would be a
+    revocation of something the host still declares.
+    """
+    return (
+        str(grant["path"]),
+        str(grant["entity"]),
+        str(grant["etype"]),
+        bool(grant["recursive"]),
+        bool(grant["default"]),
+    )
+
+
+def revoked_grants(
+    previous: Sequence[Mapping[str, object]],
+    current: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]:
+    """The entries this tool wrote before and does not write now.
+
+    A toolchain the operator drops from the configuration leaves its ACL
+    behind: the entry IS what the agent reaches the resource by, so a resource
+    nobody authorizes any more is still reachable — the agent keeps capabilities
+    the configuration no longer declares. The journal remembers what was
+    written, and this is the difference between what was written and what is
+    written now.
+
+    `previous` is what the last apply WROTE; `current` is what this one
+    declares. A repair entry (`state: absent`) counts as CURRENT: it says the
+    entry must NOT be there, so it is not a stale grant to remove — the removal
+    is already declared, and removing it twice is pointless noise.
+
+    The removals come BEFORE the grants of this apply: a tree removal takes
+    the entry off the tree's root as well, and a grant written afterwards puts
+    back what the configuration still declares.
+    """
+    declared = {grant_identity(grant) for grant in current}
+    revoked: list[dict[str, object]] = []
+    for grant in previous:
+        if grant_identity(grant) in declared:
+            continue
+        revoked.append(
+            {
+                "path": str(grant["path"]),
+                "entity": str(grant["entity"]),
+                "etype": str(grant["etype"]),
+                "recursive": bool(grant["recursive"]),
+                "default": bool(grant["default"]),
+                # `--no-mask`: taking an entry away must not recalculate the
+                # mask, because that would change what the entries nobody
+                # asked about effectively allow.
+                "preserve_mask": True,
+                "state": "absent",
+            }
+        )
+    return revoked
+
+
 def calculate_grants(
     cfg: Config,
     *,

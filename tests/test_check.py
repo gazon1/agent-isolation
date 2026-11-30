@@ -1627,3 +1627,51 @@ class TestClosedHome:
         _, out, _ = quiet(checker._acls)
         assert 'optional shared path is absent, as declared' in out, out
         assert 'not a directory' not in out, out
+
+
+class TestStaleGrants:
+    """A grant from an earlier configuration that is still in place is a FAIL.
+
+    The tool remembers what it granted: a toolchain the operator moves or drops
+    must not keep the agent's entry, because the entry IS the way the agent
+    reaches it. `apply` takes those entries back; `check` asks the same
+    question from the other side — the host still carries the grant.
+    """
+
+    def _applied(self, tree, quiet, toolchains):
+        """A host that was provisioned with these toolchains, and the journal it left."""
+        from agent_isolation.state import StateStore
+        from support.builders import build_provisioner
+
+        store = StateStore(tree.tmp / 'state')
+        ctx = tree.context(toolchain_specs=toolchains)
+        quiet(build_provisioner(ctx, store).apply)
+        return store
+
+    def test_a_grant_that_is_still_in_place_is_a_failure(self, tree, quiet):
+        self._applied(tree, quiet, ('mise',))
+        ctx = tree.context(toolchain_specs=('bin',))
+        # The host still carries the entry of the toolchain that was dropped.
+        stale = tree.shared / 'mise'
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(stale)), Result(0, 'user:agent:r-x\n', '')),
+        )
+        checker = build_checker(ctx)
+        _, out, _ = quiet(checker._stale_grants)
+        assert 'FAIL' in out, out
+        assert str(stale) in out, out
+
+    def test_a_grant_that_was_taken_back_is_not_a_failure(self, tree, quiet):
+        self._applied(tree, quiet, ('mise',))
+        ctx = tree.context(toolchain_specs=('bin',))
+        checker = build_checker(ctx)
+        _, out, _ = quiet(checker._stale_grants)
+        assert 'FAIL' not in out, out
+
+    def test_a_host_without_a_journal_is_not_asked(self, tree, quiet):
+        """Nothing was granted by this tool, so there is nothing stale to find."""
+        ctx = tree.context(toolchain_specs=('mise',))
+        checker = build_checker(ctx)
+        _, out, _ = quiet(checker._stale_grants)
+        assert 'FAIL' not in out, out
+        assert 'UNVERIFIED' not in out, out

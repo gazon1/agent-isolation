@@ -339,7 +339,7 @@ def is_inside_home(path: str | Path, home: Path) -> bool:
     as-written form inside the home is enough to answer "yes".
 
     Used for the shared resources (which are refused inside the home) and for
-    the developer's inherited `ANDROID_HOME` (which the agent cannot open).
+    the symlinks that point into it.
     """
     homes = (Path(os.path.normpath(str(home))), _resolved(home))
     forms = (Path(os.path.normpath(str(path))), _resolved(Path(path)))

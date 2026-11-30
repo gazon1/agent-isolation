@@ -126,50 +126,28 @@ class TestRun:
 
 
 class TestAndroidHome:
-    """The SDK the agent gets is the GRANTED one.
+    """The launcher exports the caller's `ANDROID_HOME` — this issue does not change that.
 
-    The developer's home carries no grant for the agent at all (issue #9), so
-    their inherited `ANDROID_HOME` names a path the agent cannot open: the
-    Android build died with a permission error even though provisioning and the
-    ACL checks passed. The SDK the tool provisioned — the one named by
-    `--sdk-dir` under the shared root — is what the agent is handed instead.
+    Issue #9 moved the SDK out of the developer's home, so an inherited value
+    now names a path the agent cannot open. That is a MIGRATION for the caller
+    (`export ANDROID_HOME=/opt/agent-toolchains/Android/Sdk`), not a launcher
+    change: the issue says the agent launcher is out of scope, and a tool that
+    rewrites the caller's environment behind their back is a different tool.
     """
 
-    def test_the_configured_sdk_wins_over_the_developers_inherited_android_home(self, tree):
-        """The agent gets the SDK that was GRANTED, not the developer's.
-
-        The inherited `ANDROID_HOME` points into the developer's home, which
-        is closed to the agent (issue #9). Exporting it hands the agent a path
-        it cannot open: the Android build dies with a permission error even
-        though provisioning and the ACL checks passed.
-        """
+    def test_the_inherited_android_home_is_exported_as_it_is(self, tree):
+        """The caller's value wins, exactly as before this issue."""
         ctx = tree.context()
         launcher = build_launcher(ctx, environ={'ANDROID_HOME': str(tree.home / 'Android' / 'Sdk')})
         argv = launcher.command(('true',))
+        assert f'ANDROID_HOME={tree.home / "Android" / "Sdk"}' in argv, argv
+
+    def test_the_configured_sdk_is_exported_when_the_caller_has_none(self, tree):
+        """No inherited value: the SDK the configuration names is what the agent gets."""
+        ctx = tree.context()
+        launcher = build_launcher(ctx, environ={})
+        argv = launcher.command(('true',))
         assert f'ANDROID_HOME={tree.shared / "Android" / "Sdk"}' in argv, argv
-        assert f'ANDROID_HOME={tree.home}' not in argv, argv
-
-    def test_an_inherited_android_home_inside_the_closed_home_is_not_exported(self, tree):
-        """No SDK was configured, and the caller's value names a path the agent
-        cannot open.
-
-        The home is closed to the agent (issue #9), so exporting the value
-        hands the agent a broken build: the permission error the configured
-        SDK was introduced to remove, back again through the other door. The
-        value is dropped, not rewritten — the tool does not know which SDK
-        the caller meant.
-        """
-        ctx = tree.context(sdk_dir_spec=None)
-        launcher = build_launcher(ctx, environ={'ANDROID_HOME': str(tree.home / 'Android' / 'Sdk')})
-        argv = launcher.command(('true',))
-        assert not any(argument.startswith('ANDROID_HOME=') for argument in argv), argv
-
-    def test_an_inherited_android_home_outside_the_home_is_still_exported(self, tree):
-        """An SDK the agent CAN reach is left alone."""
-        ctx = tree.context(sdk_dir_spec=None)
-        launcher = build_launcher(ctx, environ={'ANDROID_HOME': '/opt/android-sdk'})
-        argv = launcher.command(('true',))
-        assert 'ANDROID_HOME=/opt/android-sdk' in argv, argv
 
 
 class TestRunPath:

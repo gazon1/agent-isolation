@@ -224,23 +224,40 @@ home: it names the path and the mode and stops. `check` asks the kernel as the a
 and fails when the home can be traversed anyway.
 
 `run` hands the agent the SDK this tool provisioned — the one named by `--sdk-dir` under
-the shared root. It wins over the developer's inherited `ANDROID_HOME`, which points
-into their own home: that path is closed to the agent since issue #9, so an inherited
-value would break the Android build with a permission error while provisioning and the
-ACL checks looked fine. A host that granted no SDK at all keeps the caller's
-`ANDROID_HOME` — unless it names a path inside the closed home, which the agent cannot
-open. Such a value is dropped, not rewritten: the tool does not know which SDK the
-caller meant, and a wrong one is worse than none. An inherited SDK the agent can
-reach is left alone.
+the shared root — but only when the caller has no `ANDROID_HOME` of their own: the
+caller's value wins, as it always has. Issue #9 moved the SDK out of the developer's
+home, so an inherited value that still points there names a path the agent cannot open,
+and the Android build dies with a permission error while provisioning and the ACL
+checks looked fine. **That is a migration for the caller, not a launcher change**: point
+the environment at the shared SDK —
+
+    export ANDROID_HOME=/opt/agent-toolchains/Android/Sdk
+
+— and the agent can open it. The launcher does not rewrite the caller's environment
+behind their back.
 
 **What this issue did not change about the launcher.** Issue #9 is about the filesystem,
-not about the command environment, and the launcher was not turned into a sandbox. It
-moved in exactly one respect, and only because the home was closed: the agent is handed
-the SDK that was **granted** — the shared one — and an inherited SDK that names the
-closed home is not handed over at all. The search path for the toolchain
-binaries is the same one it always was, derived from the configured toolchains; only the
-toolchains' location changed, because they had to leave the home. Nothing else about how
-the agent's command is built was touched.
+not about the command environment, and the launcher was not turned into a sandbox. The
+command the agent runs is built exactly as it was before: the caller's environment wins,
+`ANDROID_HOME` included. The search path for the toolchain binaries is the same one it
+always was, derived from the configured toolchains; only the toolchains' location
+changed, because they had to leave the home. Nothing else about how the agent's command
+is built was touched.
+
+**What a second `apply` does with the grants it wrote earlier.** The tool remembers
+what it granted: the journal keeps the identity of every ACL entry it wrote — where,
+who, which kind, and whether it covers the tree or the default entries. A toolchain
+the operator moves or drops from the configuration must not keep the agent's entry:
+the entry *is* the way the agent reaches it, so a resource nobody authorizes any more
+would still be reachable. The next `apply` therefore takes back the entries that are no
+longer declared — the recursive `rX` on the old toolchain and its default entries, and
+the `--x` traverse grant on an intermediate directory that is no longer on the way to
+anything. The removals are written **before** the new grants, so an entry the
+configuration still declares is in place again in the same run, and a removal never
+takes away what the run is about to grant. `check` asks the same question from the
+other side: a grant from an earlier configuration that is still in place is a **FAIL** —
+the agent keeps access nobody authorized — and the journal is what it compares the host
+against.
 
 ### What a worktree root may contain
 
