@@ -4,6 +4,7 @@ import fcntl
 import os
 import pathlib
 import shutil
+import stat
 
 import pytest
 
@@ -1365,7 +1366,7 @@ class TestInterruptedApply:
         assert saved.targets[str(tree.wt)].dump is not None
         assert store.dump_exists(saved.targets[str(tree.wt)].dump), 'the dump file is missing, so rollback cannot restore it'
 
-    def test_rollback_after_a_failed_apply_restores_what_was_snapshotted(self, tree, quiet):
+    def test_rollback_after_a_failed_apply_restores_what_was_snapshotted(self, tree, quiet, the_kernel_sees_every_process):
         """End to end: apply fails in the ACL phase, rollback runs and puts the
         recorded targets back rather than removing entries blind."""
         ctx = tree.context(roots=(tree.wt,))
@@ -1639,7 +1640,7 @@ class TestAShrinkingPool:
         (pool / 'slots').write_text('2\n', encoding='utf-8')
         return pool
 
-    def test_the_slot_files_the_budget_no_longer_covers_are_retired(self, tree, quiet):
+    def test_the_slot_files_the_budget_no_longer_covers_are_retired(self, tree, quiet, the_kernel_sees_every_process):
         pool = self._pool_of_four_with_a_budget_of_two(tree)
         ctx, _ = self._apply(tree, quiet)
         assert ctx.ansible.variables['agent_heavy_surplus_slots'] == [
@@ -1647,7 +1648,7 @@ class TestAShrinkingPool:
             str(pool / 'slot-3'),
         ]
 
-    def test_the_retirement_happens_before_the_budget_is_written(self, tree, quiet):
+    def test_the_retirement_happens_before_the_budget_is_written(self, tree, quiet, the_kernel_sees_every_process):
         """A pool that cannot shrink keeps the budget it had: the operator's
         number and the pool's capacity then still agree."""
         self._pool_of_four_with_a_budget_of_two(tree)
@@ -1656,7 +1657,7 @@ class TestAShrinkingPool:
         names = sorted(entry['path'].rsplit('/', 1)[-1] for entry in ctx.ansible.variables['agent_heavy_slot_files'])
         assert names == ['slot-0', 'slot-1'], names
 
-    def test_a_pool_that_cannot_shrink_is_refused_and_nothing_is_played(self, tree, quiet):
+    def test_a_pool_that_cannot_shrink_is_refused_and_nothing_is_played(self, tree, quiet, the_kernel_sees_every_process):
         pool = self._pool_of_four_with_a_budget_of_two(tree)
         handle = open(pool / 'slot-2', 'r+')  # noqa: SIM115
         try:
@@ -1670,7 +1671,46 @@ class TestAShrinkingPool:
         finally:
             handle.close()
 
-    def test_a_plan_only_says_what_it_would_retire_and_holds_nothing(self, tree, quiet):
+    def test_the_surplus_slots_are_closed_to_new_participants_while_they_are_retired(
+        self, tree, quiet, the_kernel_sees_every_process
+    ):
+        """The FILE is the admission point: a slot only its owner may open is a
+        slot no participant can enter.
+
+        A lock is not enough — a participant that opens the file and waits for
+        the lock is exactly the case a lock does not stop — so the retirement
+        closes the slot to everybody else and holds it that way until the
+        playbook has removed it.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        seen = {}
+        inner = ctx.ansible.run
+
+        def watched(variables, check=False):
+            seen['mode'] = stat.S_IMODE((pool / 'slot-2').stat().st_mode)
+            inner(variables, check=check)
+
+        ctx.ansible.run = watched
+        quiet(build_provisioner(ctx, store).apply)
+        assert seen.get('mode') == 0o600, seen
+
+    def test_a_shrinking_pool_that_cannot_be_proven_free_is_refused(
+        self, tree, quiet, the_kernel_cannot_see_every_process
+    ):
+        """A file that cannot be proven free is not a free file, and the
+        retirement that cannot prove it leaves the pool as it was."""
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        assert 'cannot be proven' in str(caught.value), str(caught.value)
+        assert ctx.ansible.calls == [], 'nothing was played: the host is untouched'
+        assert stat.S_IMODE((pool / 'slot-2').stat().st_mode) == 0o644, 'the slot must be as it was'
+
+    def test_a_plan_only_says_what_it_would_retire_and_holds_nothing(self, tree, quiet, the_kernel_sees_every_process):
         """A plan changes nothing, so it must not keep a participant out of the
         pool either."""
         pool = self._pool_of_four_with_a_budget_of_two(tree)

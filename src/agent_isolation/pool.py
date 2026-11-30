@@ -93,11 +93,12 @@ def _ancestor_pids() -> set[int]:
     return pids
 
 
-def _flock_holders() -> list[tuple[int, int]]:
+def _flock_holders() -> list[tuple[int, int]] | None:
     """Every exclusive `flock` the kernel knows about: (pid, inode).
 
     See `heavy.flock_holders`: the kernel's own answer to "who holds this
-    file", and the proof a claim in the environment cannot give.
+    file", the proof a claim in the environment cannot give — and None when
+    the kernel could not be asked at all.
     """
     return heavy.flock_holders()
 
@@ -206,7 +207,13 @@ class Pool:
         ancestors = _ancestor_pids()
         if not ancestors:
             return False
-        locks = set(_flock_holders())
+        locks = _flock_holders()
+        if locks is None:
+            # The kernel could not be asked, so nothing is proven: the marker
+            # stays a bare claim, and a command that runs unaccounted is
+            # refused rather than allowed.
+            return False
+        locks = set(locks)
         if not locks:
             return False
         for number in existing_slots(self.cfg):

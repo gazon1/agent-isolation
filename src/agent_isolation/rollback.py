@@ -6,9 +6,7 @@ What is removed is what the JOURNAL says this tool created. An account that pred
 
 from __future__ import annotations
 
-import fcntl
 import os
-from typing import IO
 
 from .accounts import (
     LOCKABLE_PASSWORD_STATES,
@@ -22,7 +20,7 @@ from .acl import dump_paths, walk_below
 from .ansible import Ansible
 from .config import Config
 from .errors import AgentAccountError, eprint
-from .heavy import base_dir, existing_slots, held_slots, pool_dir
+from .heavy import Retirement, base_dir, held_slots, pool_dir
 from .runner import Runner
 from .state import StateStore, TargetRecord
 
@@ -45,9 +43,9 @@ class Rollback:
         self.ansible = ansible
         self.store = store
         self.state = store.load()
-        #: The shared pool's slot files, held open (and locked) while the
+        #: The admission lock the pool's own maintenance takes while the
         #: playbook removes the pool.
-        self._pool_locks: list[IO[bytes]] = []
+        self._retirement: Retirement | None = None
 
     def run(self) -> None:
         cfg, state, accounts = self.cfg, self.state, self.accounts
@@ -112,8 +110,19 @@ class Rollback:
         So the pool is removed only when the kernel says no participant holds a
         slot of it. The kernel's answer is the one that counts, and it is read
         before anything is changed.
+
+        And when the kernel cannot be asked, there is no answer to read: the
+        pool is NOT removed. "I could not look" and "nobody is in there" are
+        different facts, and only the second one may remove a pool.
         """
         held = held_slots(self.cfg)
+        if held is None:
+            raise AgentAccountError(
+                "the kernel will not say whether the shared heavy pool is in use (/proc/locks cannot "
+                "be read), so it cannot be proven that no participant holds a slot of it. Run this as "
+                "root, or stop the agent sessions and the developer builds that use the pool, and "
+                "roll back again."
+            )
         if not held:
             return
         busy = ", ".join(f"slot-{number} (pid {pid})" for number, pid in sorted(held.items()))
@@ -124,42 +133,42 @@ class Rollback:
         )
 
     def _lock_the_pool(self) -> None:
-        """Take every slot file of the shared pool, so it cannot be removed under a participant.
+        """Close the shared pool to new participants, and prove nobody is in it.
 
         The check above reads the kernel; this asks the kernel to HOLD the
-        files, which closes the gap between the check and the removal: a
-        participant that arrives in that gap waits for the slot instead of
-        taking it. A file that is already locked is a REFUSAL — the same one,
-        asked of the kernel itself rather than of a reading of it.
+        files, and it also stops anybody from ENTERING them: every file of the
+        pool is closed to the participants before it is locked, so a
+        participant that arrives in the gap between the check and the removal
+        cannot open a slot and wait for the lock either.
 
-        The locks are held until the playbook has removed the pool.
+        And it proves the pool is empty: a lock says that nobody holds the
+        file NOW, which is not the same as "nobody can hold it". The open
+        descriptors are the proof, and a proof that cannot be obtained is a
+        refusal.
+
+        The pool stays closed until the playbook has removed it.
         """
         cfg = self.cfg
-        for number in existing_slots(cfg):
-            path = pool_dir(cfg) / f"slot-{number}"
-            try:
-                # Not a context manager: the file has to stay open (and
-                # locked) for the whole run.
-                handle = open(path, "r+")  # noqa: SIM115
-            except OSError as error:
-                self._release_pool()
-                raise AgentAccountError(f"cannot open {path} to check whether the pool is in use: {error}") from error
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as error:
-                handle.close()
-                self._release_pool()
-                raise AgentAccountError(
-                    f"the shared heavy pool is in use: slot-{number} is held by a participant. Removing "
-                    "the pool now would leave that build counting against a slot nobody can see. Stop "
-                    "the agent sessions and the developer builds that use the pool, and roll back again."
-                ) from error
-            self._pool_locks.append(handle)
+        # A pool that is not on the disk has nothing to close and nothing to
+        # prove: the journal says this tool made it, and the directory it made
+        # is gone. That is not a reason to refuse — the removal below removes
+        # what is there, which is nothing — and it is not a reason to crash with
+        # a FileNotFoundError, which says nothing about the pool at all.
+        directory = pool_dir(cfg)
+        paths = sorted(
+            path
+            for path in (directory.iterdir() if directory.is_dir() else [])
+            if path.is_file() and not path.is_symlink()
+        )
+        self._retirement = Retirement(paths, action="be removed")
+        self._retirement.close()
 
     def _release_pool(self) -> None:
-        """Let go of the shared pool's slot files."""
-        while self._pool_locks:
-            self._pool_locks.pop().close()
+        """Let go of the shared pool's files."""
+        if self._retirement is None:
+            return
+        self._retirement.release()
+        self._retirement = None
 
     def _restore(self, key: str, record: TargetRecord) -> bool:
         """Put a snapshot back. A path named in the dump may be gone by now — a file

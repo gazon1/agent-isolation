@@ -2,6 +2,7 @@
 
 import fcntl
 import pathlib
+import stat
 
 import pytest
 
@@ -265,7 +266,7 @@ class TestTheSharedPool:
     the account.
     """
 
-    def test_a_pool_this_tool_created_is_removed(self, tree, quiet):
+    def test_a_pool_this_tool_created_is_removed(self, tree, quiet, the_kernel_sees_every_process):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
@@ -276,7 +277,7 @@ class TestTheSharedPool:
         assert ctx.ansible.variables['agent_heavy_pool'] == str(pool_dir(ctx.cfg))
         assert ctx.ansible.variables['agent_heavy_base'] == str(base_dir(ctx.cfg))
 
-    def test_a_pool_that_predates_apply_is_kept(self, tree, quiet):
+    def test_a_pool_that_predates_apply_is_kept(self, tree, quiet, the_kernel_sees_every_process):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'heavy-pool': 'adopted', 'heavy-base': 'adopted'}))
@@ -286,7 +287,7 @@ class TestTheSharedPool:
         assert ctx.ansible.variables['agent_heavy_remove_base'] is False
         assert ctx.ansible.variables['agent_heavy_base'] == str(base_dir(ctx.cfg)), 'the path is still named: the removal is what is refused'
 
-    def test_a_pool_of_ours_under_a_base_that_is_not_ours_is_removed_alone(self, tree, quiet):
+    def test_a_pool_of_ours_under_a_base_that_is_not_ours_is_removed_alone(self, tree, quiet, the_kernel_sees_every_process):
         """The two directories have separate lifetimes, so they have separate
         ownership records: the base predated `apply`, the pool did not. The pool
         goes; the base stays exactly as it was found."""
@@ -298,7 +299,7 @@ class TestTheSharedPool:
         assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
         assert ctx.ansible.variables['agent_heavy_remove_base'] is False, 'the base is the host\'s own'
 
-    def test_the_pool_alone_is_enough_to_roll_back(self, tree, quiet):
+    def test_the_pool_alone_is_enough_to_roll_back(self, tree, quiet, the_kernel_sees_every_process):
         """The account is gone and nothing else was recorded — but the pool is
         still this tool's, so the rollback must not answer 'nothing to roll back'."""
         ctx = tree.context()
@@ -310,7 +311,7 @@ class TestTheSharedPool:
         assert 'nothing to roll back' not in out, out
         assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
 
-    def test_the_pool_is_removed_before_the_record_is_destroyed(self, tree, quiet):
+    def test_the_pool_is_removed_before_the_record_is_destroyed(self, tree, quiet, the_kernel_sees_every_process):
         """The record is the last thing to go: a failed removal must leave the
         journal behind, or the next rollback finds nothing to remove."""
         ctx = tree.context()
@@ -329,7 +330,7 @@ class TestTheSharedPool:
         assert seen == [True], 'the record must still be there when the playbook is asked to remove the pool'
         assert not store.exists(), 'and it is gone afterwards'
 
-    def test_a_pool_that_is_in_use_is_not_removed(self, tree, quiet):
+    def test_a_pool_that_is_in_use_is_not_removed(self, tree, quiet, the_kernel_sees_every_process):
         """Removing a slot file somebody holds does not take the lock away from
         them: their build keeps running against an inode nobody else can open,
         and the next pool with a fresh file of the same name is a second lock
@@ -356,7 +357,7 @@ class TestTheSharedPool:
         finally:
             handle.close()
 
-    def test_a_quiescent_pool_is_removed(self, tree, quiet):
+    def test_a_quiescent_pool_is_removed(self, tree, quiet, the_kernel_sees_every_process):
         """The refusal is about a pool that is IN USE: a pool nobody holds is
         removed as before, and its slot files are locked while the playbook
         removes them, so a participant cannot arrive in the gap."""
@@ -369,6 +370,52 @@ class TestTheSharedPool:
         rollback = build_rollback(ctx, store)
         quiet(rollback.run)
         assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
+
+    def test_the_pool_is_closed_to_new_participants_while_the_playbook_removes_it(
+        self, tree, quiet, the_kernel_sees_every_process
+    ):
+        """The FILE is the admission point, and the removal is one of the two
+        operations that need it: a slot only its owner may open is a slot no
+        participant can enter, so nobody can open a slot in the gap between
+        the check and the removal.
+
+        A lock alone does not do this: a participant that opens the file and
+        waits for the lock is exactly the case a lock does not stop.
+        """
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        (pool / 'slot-0').touch()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        seen = {}
+        inner = ctx.ansible.run
+
+        def watched(variables, check=False):
+            seen['mode'] = stat.S_IMODE((pool / 'slot-0').stat().st_mode)
+            inner(variables, check=check)
+
+        ctx.ansible.run = watched
+        rollback = build_rollback(ctx, store)
+        quiet(rollback.run)
+        assert seen.get('mode') == 0o600, seen
+
+    def test_a_pool_that_cannot_be_proven_free_is_not_removed(
+        self, tree, quiet, the_kernel_cannot_see_every_process
+    ):
+        """A file that cannot be proven free is not a free file, and a pool
+        that cannot be proven free is not removed."""
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        (pool / 'slot-0').touch()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        rollback = build_rollback(ctx, store)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(rollback.run)
+        assert 'cannot be proven' in str(caught.value), str(caught.value)
+        assert not ctx.ansible.calls, 'nothing was played: the host is untouched'
 
 
 class TestPasswordRollback:

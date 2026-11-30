@@ -14,6 +14,9 @@ root-owned files — so the ownership verdicts are asserted where root exists
 import fcntl
 import os
 import stat
+import subprocess
+import sys
+import time
 
 import pytest
 
@@ -429,3 +432,211 @@ class TestTheRefusals:
         pool = Pool(ctx.cfg, ctx.accounts, {'PATH': str(binary.parent)})
         with pytest.raises(AgentAccountError, match='needs a command'):
             pool.command(())
+
+
+#: A child that opens a slot file and takes the lock on it, and waits.
+#: It is the participant that arrived while the slot was busy.
+BLOCKS_ON_THE_LOCK = """
+import fcntl, sys, time
+handle = open(sys.argv[1], 'r+')
+fcntl.flock(handle, fcntl.LOCK_EX)
+time.sleep(60)
+"""
+
+#: A child that opens a file and keeps it open, without locking it.
+#: It is the participant that opened the slot and has not taken the lock yet.
+HOLDS_IT_OPEN = """
+import sys, time
+handle = open(sys.argv[1], 'r+')
+time.sleep(60)
+"""
+
+
+class TestTheAdmission:
+    """The pool's own maintenance takes a slot away from the participants.
+
+    A `flock` alone is not an admission mechanism: a participant that opens the
+    slot file and WAITS for the lock is not stopped by it, and when the lock is
+    released it takes one on an inode that is about to be unlinked. The next
+    pool with a fresh file of the same name is then a second lock for one
+    logical slot — which is exactly how a pool oversubscribes.
+
+    So the file is the admission point: it is CLOSED to new participants (only
+    its owner may open it), LOCKED, and PROVED to have no open descriptor
+    anywhere on the host. A proof that cannot be obtained is a refusal, and a
+    refusal leaves the host exactly as it found it.
+    """
+
+    @staticmethod
+    def _slot(tmp_path, mode=0o660):
+        """A slot file with the modes the playbook declares."""
+        path = tmp_path / 'slot-0'
+        path.write_text('', encoding='utf-8')
+        path.chmod(mode)
+        return path
+
+    @staticmethod
+    def _only_these_pids(monkeypatch, *pids):
+        """Narrow the kernel's process list to the pids this test names.
+
+        The scan reads `/proc` for EVERY process, and a reader that is not root
+        may not look into another user's process — so on an ordinary host the
+        scan says "I could not look" for every unprivileged reader. That is
+        the tool's real answer, and the tool refuses on it; the tests that
+        measure what the scan FINDS need a process list it is allowed to read,
+        so they name the processes they care about.
+        """
+        real_scandir = os.scandir
+        wanted = {str(pid) for pid in pids}
+
+        def scandir(path):
+            entries = list(real_scandir(path))
+            if str(path) == '/proc':
+                entries = [entry for entry in entries if entry.name in wanted]
+            return iter(entries)
+
+        monkeypatch.setattr(os, 'scandir', scandir)
+
+    def test_the_slot_is_closed_to_new_participants_while_it_is_retired(
+        self, tmp_path, the_kernel_sees_every_process
+    ):
+        """The FILE is the admission point: a slot only its owner may open is a
+        slot no participant can enter."""
+        slot = self._slot(tmp_path)
+        retirement = heavy.Retirement([slot])
+        retirement.close()
+        try:
+            assert stat.S_IMODE(slot.stat().st_mode) == heavy.RETIRED_MODE
+        finally:
+            retirement.release()
+
+    def test_the_modes_come_back_when_the_retirement_is_over(self, tmp_path, the_kernel_sees_every_process):
+        """A retirement that did not happen must not leave a slot closed: the
+        file is still there, and a closed file is a slot no participant may
+        take."""
+        slot = self._slot(tmp_path)
+        retirement = heavy.Retirement([slot])
+        retirement.close()
+        retirement.release()
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o660
+
+    def test_a_retirement_that_cannot_be_proven_is_refused_and_changes_nothing(
+        self, tmp_path, the_kernel_cannot_see_every_process
+    ):
+        """A file that cannot be proven free is not a free file, and a refusal
+        must leave the host as it found it."""
+        slot = self._slot(tmp_path)
+        with pytest.raises(AgentAccountError) as caught:
+            heavy.Retirement([slot]).close()
+        assert 'cannot be proven' in str(caught.value), str(caught.value)
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the slot must be as it was'
+
+    def test_a_retirement_refuses_while_a_process_still_has_the_file_open(
+        self, tmp_path, monkeypatch
+    ):
+        """The holder of a `flock` holds the file open, and so does a process
+        that has opened it and is about to take the lock. The second one is
+        the case a lock does not stop."""
+        slot = self._slot(tmp_path)
+        monkeypatch.setattr('agent_isolation.heavy.open_holders', lambda paths: [4242])
+        with pytest.raises(AgentAccountError) as caught:
+            heavy.Retirement([slot]).close()
+        assert 'still has a pool file open' in str(caught.value), str(caught.value)
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the slot must be as it was'
+
+    def test_a_waiting_participant_is_named_by_the_kernel(self, tmp_path):
+        """MEASURED: the kernel marks a blocked lock with `->`, and the pid
+        behind it is the participant that is waiting for the slot."""
+        slot = self._slot(tmp_path)
+        handle = open(slot, 'r+')  # noqa: SIM115
+        waiter = subprocess.Popen([sys.executable, '-c', BLOCKS_ON_THE_LOCK, str(slot)])
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            inode = slot.stat().st_ino
+            claims = None
+            for _ in range(50):
+                claims = heavy.flock_claims()
+                if any(pid == waiter.pid and ino == inode and waiting for pid, ino, waiting in claims or []):
+                    break
+                time.sleep(0.1)
+            assert claims is not None
+            assert (waiter.pid, inode, True) in claims, claims
+        finally:
+            waiter.kill()
+            waiter.wait()
+            handle.close()
+
+    def test_a_retirement_refuses_when_the_kernel_names_a_waiter(self, tmp_path):
+        """A participant that is waiting for the lock holds the file open and
+        takes it the moment it is released — so the kernel's own table has to
+        be read, not just the lock this process takes."""
+        slot = self._slot(tmp_path)
+        handle = open(slot, 'r+')  # noqa: SIM115
+        waiter = subprocess.Popen([sys.executable, '-c', BLOCKS_ON_THE_LOCK, str(slot)])
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            inode = slot.stat().st_ino
+            for _ in range(50):
+                claims = heavy.flock_claims() or []
+                if any(pid == waiter.pid and ino == inode and waiting for pid, ino, waiting in claims):
+                    break
+                time.sleep(0.1)
+            retirement = heavy.Retirement([slot])
+            with pytest.raises(AgentAccountError) as caught:
+                retirement._prove_the_kernel_has_no_claim()
+            assert 'waits for' in str(caught.value), str(caught.value)
+        finally:
+            waiter.kill()
+            waiter.wait()
+            handle.close()
+
+    def test_a_participant_that_opened_the_slot_is_found_by_its_inode(self, tmp_path, monkeypatch):
+        """The INODE is compared, not the path: a participant that opened the
+        file through another path holds the same file, and a path comparison
+        would call that slot free."""
+        slot = self._slot(tmp_path)
+        other = tmp_path / 'slot-0-alias'
+        os.link(slot, other)
+        holder = subprocess.Popen([sys.executable, '-c', HOLDS_IT_OPEN, str(other)])
+        try:
+            self._only_these_pids(monkeypatch, holder.pid)
+            holders = None
+            for _ in range(50):
+                holders = heavy.open_holders([slot])
+                if holders:
+                    break
+                time.sleep(0.1)
+            assert holders == [holder.pid], holders
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_the_scan_says_nobody_when_nobody_holds_the_file(self, tmp_path, monkeypatch):
+        slot = self._slot(tmp_path)
+        self._only_these_pids(monkeypatch, os.getpid())
+        assert heavy.open_holders([slot]) == []
+
+    def test_the_scan_says_nothing_when_the_kernel_will_not_look(self, tmp_path, monkeypatch):
+        """A process whose descriptors this reader may not look at makes the
+        file unprovable. An unprovable file is not a free file."""
+        slot = self._slot(tmp_path)
+
+        def refusing_scandir(path):
+            if str(path).endswith('/fd'):
+                raise PermissionError(path)
+            return real_scandir(path)
+
+        real_scandir = os.scandir
+        monkeypatch.setattr(os, 'scandir', refusing_scandir)
+        assert heavy.open_holders([slot]) is None
+
+    def test_the_lock_table_that_cannot_be_read_is_not_an_empty_table(self, tmp_path, monkeypatch):
+        """"I could not ask" is not "there are none": a caller that treats it as
+        an empty answer would conclude that a busy pool is free."""
+        monkeypatch.setattr(
+            'agent_isolation.heavy.Path.read_text',
+            lambda self, **kwargs: (_ for _ in ()).throw(OSError('nope')),
+        )
+        assert heavy.flock_claims() is None
+        assert heavy.flock_holders() is None
+        assert heavy.held_slots(_cfg(tmp_path)) is None

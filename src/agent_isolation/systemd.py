@@ -112,6 +112,56 @@ def scope_name(unit: str) -> str:
     return f"{unit}{SCOPE_SUFFIX}"
 
 
+def runtime_dir_for(uid: int) -> Path:
+    """The runtime directory of the session that belongs to UID.
+
+    systemd's user manager listens on `$XDG_RUNTIME_DIR/systemd/private`, and
+    for a login session that directory is `/run/user/<uid>`. A manager belongs
+    to ONE user: it answers that user and nobody else, which is why the
+    developer is asked about the developer's own manager.
+
+    For the user this process RUNS as, the session's own variable is the
+    answer — it is the manager the launcher will really reach, and a caller
+    whose `XDG_RUNTIME_DIR` points somewhere else must be answered by the
+    socket the launcher would use, not by the conventional path.
+
+    For anybody else the manager is ASKED where it lives: the processes of
+    that user carry the variable, and reading one of them is the difference
+    between a check that probes the manager the launch will use and one that
+    probes a directory that may hold nothing. The conventional path is the
+    fallback, because a user with no process at all has no manager to ask.
+    """
+    if uid == os.getuid():
+        return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}")
+    return _runtime_dir_of_a_process(uid) or Path(f"/run/user/{uid}")
+
+
+def _runtime_dir_of_a_process(uid: int) -> Path | None:
+    """The `XDG_RUNTIME_DIR` one of UID's own processes was started with.
+
+    None when the kernel will not say: the processes belong to another user,
+    and a reader that may not look is told nothing rather than guessing.
+    """
+    try:
+        entries = list(os.scandir("/proc"))
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            with open(f"/proc/{entry.name}/environ", encoding="utf-8", errors="replace") as handle:
+                for line in handle.read().split("\0"):
+                    name, _, value = line.partition("=")
+                    if name == "XDG_RUNTIME_DIR" and value:
+                        return Path(value)
+        except OSError:
+            continue
+    return None
+
+
 def manager_socket(uid: int) -> Path:
     """The private socket of the user manager that belongs to UID.
 
@@ -120,7 +170,7 @@ def manager_socket(uid: int) -> Path:
     to ONE user: it answers that user and nobody else, which is why the
     developer is asked about the developer's own manager.
     """
-    return Path(f"/run/user/{uid}/systemd/private")
+    return runtime_dir_for(uid) / "systemd" / "private"
 
 
 def scope_argv(unit: str, properties: Sequence[tuple[str, str]], command: Sequence[str]) -> list[str]:
@@ -147,8 +197,7 @@ def runtime_socket() -> Path:
     a manager has set the variable. Both are asked, because a container may
     have one without the other.
     """
-    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    return Path(runtime, "systemd", "private")
+    return manager_socket(os.getuid())
 
 
 def user_manager_available() -> bool:
@@ -178,13 +227,11 @@ def scope_creatable(uid: int) -> bool:
     the developer's own session and the developer's own manager are the same
     thing, and a caller whose `XDG_RUNTIME_DIR` points somewhere else is
     answered by the socket the launcher would really use. For anybody else the
-    manager's socket is at its conventional place, because a manager belongs to
-    ONE user.
+    manager is asked where it lives — a manager belongs to ONE user, and the
+    developer's own processes carry the directory it listens in.
     """
     if not Path(SYSTEMD_RUN).is_file():
         return False
-    if uid == os.getuid():
-        return runtime_socket().exists()
     return manager_socket(uid).exists()
 
 

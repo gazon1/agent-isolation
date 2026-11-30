@@ -1473,7 +1473,12 @@ class TestTheSharedPool:
 
     def test_every_slot_is_probed_against_the_kernel(self, tree, quiet):
         """Not just the first one: a slot the modes call group read/write can
-        still be unreachable while its neighbours are not."""
+        still be unreachable while its neighbours are not.
+
+        The BUDGET is probed too, and it is the file both identities count
+        against: a slot the agent can open but a budget it cannot read is a
+        pool the two identities disagree about.
+        """
         ctx = tree.context()
         self._pool(ctx, slots=3)
         checker = build_checker(ctx)
@@ -1487,8 +1492,9 @@ class TestTheSharedPool:
 
         checker.agent_can = agent_can
         _, out, _ = quiet(checker._shared_pool)
-        assert asked == ['slot-0', 'slot-1', 'slot-2'], asked
+        assert asked == ['slot-0', 'slot-1', 'slot-2', 'slots'], asked
         assert 'every one of the 3 slot(s)' in out, out
+        assert 'can read' in out, out
 
     def test_a_slot_the_kernel_refuses_is_a_failure_named_by_its_path(self, tree, quiet):
         """The kernel is the fact; a slot it will not open is a closed slot."""
@@ -1865,3 +1871,31 @@ class TestStaleGrants:
         _, out, _ = quiet(checker._stale_grants)
         assert 'FAIL' not in out, out
         assert 'UNVERIFIED' not in out, out
+
+
+class TestTheScopeProbe:
+    """The probe has to ask the manager the LAUNCH will ask.
+
+    The agent's scope is created in the DEVELOPER's user manager, so a probe
+    that asks a different manager is a verdict about a different host. The
+    manager of a session lives where that session says it lives — not always
+    at the conventional `/run/user/<uid>` — so the probe addresses it the way
+    the launcher addresses it.
+    """
+
+    def test_the_probe_addresses_the_developers_own_manager(self, tree, monkeypatch):
+        ctx = tree.context()
+        checker = build_checker(ctx)
+        asked = []
+
+        class Recorder:
+            def capture(self, *argv, **kwargs):
+                asked.append(argv)
+                return Result(rc=0, out='', err='')
+
+        checker.runner = Recorder()
+        monkeypatch.setattr('agent_isolation.check.runtime_dir_for', lambda uid: Path('/run/wherever'))
+        checker._scope_probe(())
+        assert asked, 'the probe asked nobody'
+        assert any('XDG_RUNTIME_DIR=/run/wherever' in part for part in asked[0]), asked[0]
+        assert any('/run/user/' in part for part in asked[0]) is False, asked[0]

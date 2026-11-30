@@ -282,6 +282,38 @@ class TestTheManager:
         developer's manager and not the caller's."""
         assert systemd.manager_socket(1000) == systemd.Path('/run/user/1000/systemd/private')
 
+    def test_the_manager_of_this_session_is_the_one_the_launcher_will_reach(self, tree, monkeypatch):
+        """The launch asks the manager of the session it runs in, so the
+        developer's own manager is the one that counts — and its socket is
+        where that session says it is, not where the convention says.
+
+        MEASURED on this host: the session's `XDG_RUNTIME_DIR` is
+        `/run/user/1000`, and a check that hard-codes that path answers about
+        a directory the launch may never use.
+        """
+        runtime = tree.tmp / 'run'
+        monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
+        assert systemd.runtime_dir_for(os.getuid()) == runtime
+        assert systemd.manager_socket(os.getuid()) == runtime / 'systemd' / 'private'
+
+    def test_the_manager_of_another_user_is_asked_where_it_lives(self, monkeypatch):
+        """A manager belongs to ONE user, and the developer is asked about the
+        developer's own manager: the directory that manager listens in is the
+        developer's own processes' `XDG_RUNTIME_DIR`, and the conventional path
+        may hold nothing at all.
+
+        The uid is one that is NOT this session's, because this session's own
+        manager is answered by this session's own variable.
+        """
+        monkeypatch.setattr(systemd, '_runtime_dir_of_a_process', lambda uid: systemd.Path('/run/elsewhere'))
+        assert systemd.manager_socket(4242) == systemd.Path('/run/elsewhere/systemd/private')
+
+    def test_a_user_with_no_process_has_no_manager_to_ask(self, monkeypatch):
+        """Nobody to ask is not a reason to guess: the conventional path is the
+        answer, and it is the only one left."""
+        monkeypatch.setattr(systemd, '_runtime_dir_of_a_process', lambda uid: None)
+        assert systemd.manager_socket(4242) == systemd.Path('/run/user/4242/systemd/private')
+
     def test_a_session_without_a_manager_cannot_hold_a_scope(self, tree, monkeypatch):
         """The answer has to be known BEFORE the launch: a limit that was
         promised and cannot be applied is a refusal, not a note."""

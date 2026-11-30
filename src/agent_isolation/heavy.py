@@ -60,8 +60,12 @@ Neither directory is writable by the group, and that is the whole design:
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
+from collections.abc import Sequence
 from pathlib import Path
+from typing import IO
 
 from .config import Config
 from .errors import AgentAccountError
@@ -293,25 +297,67 @@ def surplus_slots(cfg: Config, slots: int) -> list[int]:
 
 
 #: Every exclusive `flock` the kernel knows about, as (pid, inode).
-def flock_holders() -> list[tuple[int, int]]:
+def flock_holders() -> list[tuple[int, int]] | None:
     """Every exclusive `flock` the kernel knows about: (pid, inode).
 
     `/proc/locks` is the kernel's own answer to "who holds this file", so it is
     the proof a claim in the environment cannot give.
 
+    None means the kernel COULD NOT BE ASKED — and that is not the same as
+    "there are none". A reader that cannot open `/proc/locks` (a hardened
+    kernel, a container without it, a namespace that hides it) knows nothing
+    about the locks, and a caller that treats "I could not ask" as "there are
+    none" concludes that a busy pool is free. The difference is the whole
+    point: an unanswerable question is a refusal, never a green light.
+
     The inode is the one the kernel has for the file itself (`st_ino`), which
     is what makes it comparable with `stat`. The device in that line is the
     SUPERBLOCK's, not the file's — `st_dev` of a file on tmpfs or overlayfs is
     a different number entirely — so it is not compared here.
+
+    The WAITERS are not in this list: a process that is blocked for a lock is
+    not holding one, and `flock_claims` is where they are.
     """
-    holders: list[tuple[int, int]] = []
+    claims = flock_claims()
+    if claims is None:
+        return None
+    return [(pid, inode) for pid, inode, waiting in claims if not waiting]
+
+
+def flock_claims() -> list[tuple[int, int, bool]] | None:
+    """Every exclusive `flock` the kernel knows about: (pid, inode, waiting).
+
+    The WAITING flag is the `->` the kernel puts in front of a lock that is
+    blocked:
+
+        "137: FLOCK  ADVISORY  WRITE 2286544 00:24:148986341 0 EOF"
+        "137: -> FLOCK  ADVISORY  WRITE 2286551 00:24:148986341 0 EOF"
+
+    MEASURED on this host with `heavy` v0.1.2: a process that waits for a busy
+    pool does NOT block on the lock — it prints "all N slots are busy, waiting
+    for one" and polls — so it appears in neither list. A process that DOES
+    block on the lock appears here, waiting, and it holds the file open while
+    it waits.
+
+    None means the same thing it means everywhere else in this module: the
+    kernel could not be asked, so nothing is proven.
+    """
+    claims: list[tuple[int, int, bool]] = []
     try:
         lines = Path("/proc/locks").read_text(encoding="utf-8").splitlines()
     except OSError:
-        return holders
+        return None
     for line in lines:
-        # "137: FLOCK  ADVISORY  WRITE 2286544 00:24:148986341 0 EOF"
         fields = line.split()
+        # The `->` marks a lock that is blocked for another one. It is a
+        # SEPARATE token in front of the type, so it is removed as a token:
+        # shifting the whole line would move the type out of the field this
+        # parser reads, and every waiter would be dropped as a line that is
+        # not a FLOCK at all — which is exactly the line this function exists
+        # to name.
+        waiting = len(fields) > 1 and fields[1] == "->"
+        if waiting:
+            del fields[1]
         if len(fields) < 6 or fields[1] != "FLOCK":
             continue
         try:
@@ -319,8 +365,8 @@ def flock_holders() -> list[tuple[int, int]]:
             inode = int(fields[5].split(":")[-1])
         except ValueError:
             continue
-        holders.append((pid, inode))
-    return holders
+        claims.append((pid, inode, waiting))
+    return claims
 
 
 def _descriptor_paths(pid: int) -> list[str] | None:
@@ -360,7 +406,7 @@ def holds_open(pid: int, path: Path) -> bool:
     return str(path) in paths
 
 
-def held_slots(cfg: Config) -> dict[int, int]:
+def held_slots(cfg: Config) -> dict[int, int] | None:
     """The slots of this pool that a participant holds RIGHT NOW: {slot: pid}.
 
     A slot is held when somebody holds the exclusive `flock` on its file AND
@@ -372,8 +418,15 @@ def held_slots(cfg: Config) -> dict[int, int]:
     file that somebody holds does not take the lock away from them, and the
     next pool with a fresh file of the same name is a second lock for one
     logical slot — which is exactly how a pool oversubscribes.
+
+    None means the kernel's answer is NOT available: `/proc/locks` could not
+    be read. That is not an empty answer — it is no answer at all — and a
+    caller that would remove a pool on an empty answer would remove a BUSY
+    one. An unverifiable pool is a pool that is not touched.
     """
-    locks = set(flock_holders())
+    locks = flock_holders()
+    if locks is None:
+        return None
     if not locks:
         return {}
     held: dict[int, int] = {}
@@ -398,3 +451,231 @@ def held_slots(cfg: Config) -> dict[int, int]:
                 held[number] = pid
                 break
     return held
+
+
+#: The mode a slot file is put into while it is being retired: the owner may
+#: read and write it, nobody else may open it at all.
+#:
+#: The FILE is the admission point, not a lock on it: a participant opens the
+#: slot file to take the `flock`, so a slot file that only its owner may open
+#: is a slot no participant can enter. A lock is not enough — a participant
+#: that opens the file and waits for the lock is exactly the case a lock does
+#: not stop.
+RETIRED_MODE = 0o600
+
+
+def open_holders(paths: Sequence[Path]) -> list[int] | None:
+    """Every process that has one of these files OPEN, or None when the kernel
+    will not say.
+
+    A `flock` lives on an OPEN descriptor: a process that holds the lock
+    holds the file open, and a process that is WAITING for the lock is waiting
+    with the file open too. So the open descriptors are the whole story, and
+    they are what tells a retirement that no participant is inside the file
+    it is about to take away.
+
+    The inode is compared, not the path: a participant that opened the file
+    through another path still holds the same inode, and a path comparison
+    would call that file free.
+
+    None means the question could not be answered — a process whose
+    descriptors this reader may not look at (another user's, without root)
+    makes the file unprovable. An unprovable file is not a free file.
+    """
+    targets: set[tuple[int, int]] = set()
+    for path in paths:
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        targets.add((info.st_dev, info.st_ino))
+    if not targets:
+        return []
+    try:
+        entries = list(os.scandir("/proc"))
+    except OSError:
+        return None
+    holders: list[int] = []
+    own = os.getpid()
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == own:
+            continue
+        try:
+            descriptors = list(os.scandir(f"/proc/{pid}/fd"))
+        except PermissionError:
+            # This reader may not look into that process, so the file cannot
+            # be proven free.
+            return None
+        except OSError:
+            # The process is gone: it holds nothing.
+            continue
+        for descriptor in descriptors:
+            try:
+                info = os.stat(descriptor.path)
+            except OSError:
+                # A descriptor that cannot be stat'ed is a descriptor whose
+                # target is gone — not our file.
+                continue
+            if (info.st_dev, info.st_ino) in targets:
+                holders.append(pid)
+                break
+    return holders
+
+
+class Retirement:
+    """The admission lock the pool's own maintenance takes before it takes a
+    slot away.
+
+    THREE FACTS, and all three are needed:
+
+    * a `flock` proves that nobody holds the file NOW — and nothing more. A
+      participant that opens the file afterwards and waits for the lock is
+      not stopped by it, and when the lock is released it takes a lock on an
+      inode that is about to be unlinked. The next pool with a fresh file of
+      the same name is then a second lock for one logical slot, which is
+      exactly how a pool oversubscribes;
+    * closing the file to new participants stops that: the slot file becomes
+      owner-only, and a participant that has not opened it yet cannot;
+    * PROVING that nobody has it open any more closes the other half — the
+      participant that opened it before the file was closed, and is about to
+      flock it. The open descriptors are the proof, and a proof that cannot be
+      obtained is a refusal.
+
+    So the order is: close, lock, prove. And every refusal puts the modes
+    back, because a refusal must leave the host exactly as it found it.
+    """
+
+    def __init__(self, paths: Sequence[Path], action: str = "shrink"):
+        self.paths = list(paths)
+        #: What the maintenance is doing, in the words of the refusal: the pool
+        #: cannot "shrink", and it cannot "be removed". The same three facts,
+        #: said about the two operations that need them.
+        self.action = action
+        self._modes: list[tuple[Path, int]] = []
+        self._handles: list[IO[bytes]] = []
+
+    def close(self) -> None:
+        """Close every slot to new participants, and prove nobody is inside."""
+        self._close_the_files()
+        try:
+            self._lock_the_files()
+            self._prove_it_is_empty()
+        except BaseException:
+            self.release()
+            raise
+
+    def _close_the_files(self) -> None:
+        """Make the files owner-only, so no participant can open them."""
+        for path in self.paths:
+            try:
+                mode = os.stat(path).st_mode & 0o7777
+                os.chmod(path, RETIRED_MODE)
+            except OSError as error:
+                self.release()
+                raise AgentAccountError(
+                    f"cannot close {path} to new participants ({error.strerror or error}): the file "
+                    "has to be closed before it can be taken away, or a participant may open it in the "
+                    "gap and wait for a lock nobody will ever give it"
+                ) from error
+            self._modes.append((path, mode))
+
+    def _lock_the_files(self) -> None:
+        """Take the exclusive lock on every file: a held file is a refusal."""
+        for path in self.paths:
+            try:
+                # Not a context manager: the file has to stay open (and
+                # locked) until the playbook has removed it.
+                handle = open(path, "r+")  # noqa: SIM115
+            except OSError as error:
+                raise AgentAccountError(f"cannot open {path} to retire it: {error}") from error
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                handle.close()
+                raise AgentAccountError(
+                    f"the shared pool cannot {self.action} while {path.name} is in use — a participant "
+                    "holds it, and taking the file away now would leave that build counting against a "
+                    "slot nobody can see. Stop the builds that use the pool and try again."
+                ) from error
+            self._handles.append(handle)
+
+    def _prove_it_is_empty(self) -> None:
+        """Nobody has any of the files open, and nobody is waiting for one.
+
+        TWO INSTRUMENTS, and both of them have to answer:
+
+        * the kernel's lock table (`/proc/locks`) — it names every holder of an
+          exclusive `flock` and every process BLOCKED for one, for every user
+          on the host, and it is world-readable. A waiter is the case a lock
+          does not stop: it holds the file open and it takes the lock the
+          moment it is released;
+        * the open descriptors (`/proc/<pid>/fd`) — the holder of a `flock`
+          holds the file open, and so does a process that has opened it and is
+          about to take the lock. This is the only proof that covers that
+          window, and it is the reason the retirement runs as root: a reader
+          that may not look into another user's process cannot say that the
+          file is free.
+        """
+        self._prove_the_kernel_has_no_claim()
+        holders = open_holders(self.paths)
+        if holders is None:
+            raise AgentAccountError(
+                "the kernel will not say which processes have the pool's files open, so it cannot be "
+                "proven that no participant is inside them. Run this as root, or stop the agent "
+                "sessions and the developer builds that use the pool, and try again."
+            )
+        if holders:
+            listed = ", ".join(str(pid) for pid in sorted(set(holders)))
+            raise AgentAccountError(
+                f"the shared pool cannot {self.action} now: pid {listed} still has a pool file open, so "
+                "it may take the lock the moment it is released. Stop the builds that use the pool and "
+                "try again."
+            )
+
+    def _prove_the_kernel_has_no_claim(self) -> None:
+        """The kernel's lock table names no holder and no waiter for our files.
+
+        `/proc/locks` is world-readable, so this half of the proof works for
+        every user on the host — a participant of another uid is named by it
+        exactly like one of ours.
+        """
+        claims = flock_claims()
+        if claims is None:
+            raise AgentAccountError(
+                "the kernel will not say which locks are held, so it cannot be proven that no "
+                "participant holds or waits for a slot of this pool. Run this on a host whose "
+                "/proc/locks can be read, and try again."
+            )
+        own = os.getpid()
+        inodes = set()
+        for path in self.paths:
+            try:
+                inodes.add(os.stat(path).st_ino)
+            except OSError:
+                continue
+        for pid, inode, waiting in claims:
+            if pid == own or inode not in inodes:
+                continue
+            state = "waits for" if waiting else "holds"
+            raise AgentAccountError(
+                f"the shared pool cannot {self.action} now: pid {pid} {state} a lock on one of its "
+                "files. A participant that is waiting for the lock holds the file open and takes it "
+                "the moment it is released. Stop the builds that use the pool and try again."
+            )
+
+    def release(self) -> None:
+        """Let go of the files, and put their modes back.
+
+        The modes go back because a retirement that did not happen must not
+        leave a slot closed: the file is still there, and a closed file is a
+        slot no participant may take.
+        """
+        while self._handles:
+            self._handles.pop().close()
+        while self._modes:
+            path, mode = self._modes.pop()
+            with contextlib.suppress(OSError):
+                os.chmod(path, mode)

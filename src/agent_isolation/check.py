@@ -51,7 +51,7 @@ from .heavy import base_dir, budget_path, existing_slots, pool_dir, read_budget
 from .policy import read_host_limits
 from .runner import Result, Runner
 from .state import StateStore
-from .systemd import CONTROL_FILES, expected_value, probe_command, scope_argv, scope_creatable
+from .systemd import CONTROL_FILES, expected_value, probe_command, runtime_dir_for, scope_argv, scope_creatable
 
 #: Representative files in the developer's home that are world-readable on an
 #: ordinary host. They are the EVIDENCE for "the agent cannot open a known file in
@@ -1329,6 +1329,19 @@ class Checker:
                 f"{self.cfg.agent_user} can open every one of the {len(slots)} slot(s) read/write "
                 "(kernel, not modes)"
             )
+        # The budget is a file BOTH identities read: it is how the developer
+        # and the agent agree on how many slots there are. A budget the agent
+        # cannot read is a budget the two identities cannot agree on — one of
+        # them counts against a number the other never saw. The mode says
+        # 0644; the kernel is asked.
+        if not self.agent_can(budget_path(cfg), "r"):
+            report.fail(
+                f"{self.cfg.agent_user} cannot read {budget_path(cfg)} — the budget is the file both "
+                "identities count against, and a budget one of them cannot read is a budget they can "
+                "disagree about"
+            )
+        else:
+            report.ok(f"{self.cfg.agent_user} can read {budget_path(cfg)} (the shared budget)")
 
     # -- the resource limits ------------------------------------------------
 
@@ -1353,12 +1366,19 @@ class Checker:
         The probe runs in the developer's own user manager: that is the manager
         the launcher creates the agent's scope in, and a verdict about a
         different manager would be about a different host.
+
+        So the manager is ADDRESSED the way the launcher will address it: the
+        developer's own `XDG_RUNTIME_DIR` when this session is the developer's,
+        and the directory the developer's manager really listens in when it is
+        not. A probe that hard-codes `/run/user/<uid>` would answer about a
+        directory the launch may never use — and a check that answers about
+        the wrong manager certifies a host whose `run` refuses.
         """
         cfg = self.cfg
         dev = self.accounts.passwd(cfg.dev_name)
         if dev is None:
             return Result(rc=1, out="", err=f"no {cfg.dev_name} account")
-        runtime = f"/run/user/{dev.uid}"
+        runtime = str(runtime_dir_for(dev.uid))
         unit = f"agent-check-{os.getpid()}"
         scope = scope_argv(unit, properties, probe_command())
         if os.geteuid() == dev.uid:

@@ -9,13 +9,12 @@ which resources may be removed, what the ACLs were, and who wrote the sudoers fi
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import os
 import shlex
 import stat
 import tempfile
 from pathlib import Path
-from typing import IO, NamedTuple
+from typing import NamedTuple
 
 from .accounts import (
     LOCKABLE_PASSWORD_STATES,
@@ -52,6 +51,7 @@ from .config import SUDO_COMMAND, Config, is_absent, is_inside_home, require_sto
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
 from .heavy import (
+    Retirement,
     base_dir,
     declared_budget,
     declared_dirs,
@@ -96,9 +96,9 @@ class Provisioner:
         self.store = store
         self.state = store.load()
         self.journal = Journal(store, self.state)
-        #: The slot files a shrinking pool retires, held open (and locked) while
-        #: the playbook removes them.
-        self._surplus_locks: list[IO[bytes]] = []
+        #: The admission lock the pool's own maintenance takes while the
+        #: playbook retires the slot files the budget no longer covers.
+        self._retirement: Retirement | None = None
         # The grants are computed once and kept: the removals are the difference
         # between what the last apply wrote and what this one writes, and the
         # journal is updated with the result.
@@ -114,6 +114,19 @@ class Provisioner:
         )
 
     def apply(self) -> None:
+        """Run `apply`, and let go of the pool's admission lock whatever
+        happens.
+
+        The lock is held across the whole run — the slot files stay closed to
+        new participants until the playbook has removed them — so it has to be
+        released on every path out of here, including the ones that raise.
+        """
+        try:
+            self._apply()
+        finally:
+            self._release_surplus_slots()
+
+    def _apply(self) -> None:
         cfg = self.cfg
         agent_home_dir = agent_home(self.cfg, self.accounts)
         # Asked before the first write: `apply` chmods this path and installs the
@@ -172,9 +185,10 @@ class Provisioner:
         removed = self._record_account(account)
         self._record_heavy_pool()
         # The pool may have to SHRINK, and a slot file that a participant holds
-        # must not be retired under them: the lock is taken here and held until
-        # the playbook has removed the file.
-        self._lock_surplus_slots()
+        # must not be retired under them. The slot files are CLOSED to new
+        # participants here — and proved to be empty — and they stay closed
+        # until the playbook has removed them.
+        self._retire_surplus_slots()
         updates = self._record_memberships(account, removed)
         # Sudo preflight before provisioning: adopted accounts are checked before
         # any write. Newly created accounts are checked after identity/group setup
@@ -213,7 +227,6 @@ class Provisioner:
                     print(f"setfacl{mask} {recurse}--modify {entity}:{grant['permissions']} {grant['path']}")
             self.ansible.run(self._variables(agent_home_dir, account, updates), check=True)
             print("=== plan only; re-run without --dry-run as root to apply ===")
-            self._release_surplus_slots()
             return
 
         # Phase 1: identity/group/home/private dirs/memberships, no worktree ACL grants.
@@ -237,7 +250,6 @@ class Provisioner:
         self._record_grants()
         # Defense in depth: final audit after all provisioning.
         self.audit_sudo()
-        self._release_surplus_slots()
         roots = " ".join(shlex.quote(str(r)) for r in cfg.roots)
         print(f"=== done; verify with: {SELF_NAME} check {roots} ===")
 
@@ -676,55 +688,47 @@ class Provisioner:
             removed.append(RemovedGroup(group=group, gid=entry.gid if entry else None, primary=held_as_primary))
         return removed
 
-    def _lock_surplus_slots(self) -> None:
-        """Hold every slot file the budget no longer covers, while it is retired.
+    def _retire_surplus_slots(self) -> None:
+        """Take the slot files the budget no longer covers away from the pool.
 
         The pool's ceiling is the NUMBER OF SLOT FILES, so a budget that
         shrinks has to take the surplus files with it — a pool of four slot
         files with a budget of two can still hand out four slots, and the
         number the operator edited would be a number nobody enforces.
 
-        The file is LOCKED while the playbook removes it. Removing a file
-        somebody holds does not take the lock away from them: their build
-        would keep running against an inode nobody else can open, and the next
-        pool with a fresh file of the same name would be a second lock for one
-        logical slot — which is exactly how a pool oversubscribes. So a slot
-        that is in use is a REFUSAL, and the host is left untouched.
+        Removing a file somebody holds does not take the lock away from them:
+        their build would keep running against an inode nobody else can open,
+        and the next pool with a fresh file of the same name would be a second
+        lock for one logical slot — which is exactly how a pool oversubscribes.
 
-        The lock is held for the whole run, and released when it ends.
+        And taking the lock is not enough on its own: a participant that opens
+        the file and WAITS for the lock is not stopped by a lock, and when the
+        lock is released it takes one on an inode that is about to be unlinked.
+        So the file is CLOSED to new participants (owner-only), LOCKED, and
+        PROVED to have no open descriptor anywhere on the host — and it stays
+        closed until the playbook has removed it. A pool that cannot be
+        retired this way is a REFUSAL, and the host is left untouched.
         """
         cfg = self.cfg
+        surplus = surplus_slots(cfg, effective_slots(cfg))
+        if not surplus:
+            return
+        paths = [pool_dir(cfg) / f"slot-{number}" for number in surplus]
         if cfg.dry_run:
             # A plan changes nothing, so it holds nothing: a participant must
             # not be kept out of the pool by a plan.
-            for number in surplus_slots(cfg, effective_slots(cfg)):
-                print(f"rm {pool_dir(cfg) / f'slot-{number}'} (the budget no longer covers it)")
+            for path in paths:
+                print(f"rm {path} (the budget no longer covers it)")
             return
-        for number in surplus_slots(cfg, effective_slots(cfg)):
-            path = pool_dir(cfg) / f"slot-{number}"
-            try:
-                # Not a context manager: the file has to stay open (and
-                # locked) for the whole run.
-                handle = open(path, "r+")  # noqa: SIM115
-            except OSError as error:
-                self._release_surplus_slots()
-                raise AgentAccountError(f"cannot open {path} to retire it: {error}") from error
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as error:
-                handle.close()
-                self._release_surplus_slots()
-                raise AgentAccountError(
-                    f"the shared pool cannot shrink while slot-{number} is in use — a participant holds "
-                    "it, and retiring the file now would leave that build counting against a slot nobody "
-                    "can see. Stop the builds that use the pool and run apply again."
-                ) from error
-            self._surplus_locks.append(handle)
+        self._retirement = Retirement(paths)
+        self._retirement.close()
 
     def _release_surplus_slots(self) -> None:
         """Let go of the slot files this run retired."""
-        while self._surplus_locks:
-            self._surplus_locks.pop().close()
+        if self._retirement is None:
+            return
+        self._retirement.release()
+        self._retirement = None
 
     def _record_heavy_pool(self) -> None:
         """Whether the shared `heavy` pool, and the base that holds it, are ours.

@@ -547,7 +547,8 @@ is an empty tmpfs, and nothing of it comes back — the approved resources live 
 
 | What the agent sees | How |
 |---|---|
-| the whole host filesystem, **read-only** | `--ro-bind / /` |
+| the **runtime baseline** — the executables, the libraries, and the named host files | `--ro-bind` of every path in the baseline, resolved through its symlinks |
+| the process tree's own `/proc` | `--proc /proc` |
 | a private `/tmp` | `--tmpfs /tmp` |
 | the developer's home, **empty** | `--tmpfs <dev home>` |
 | the SDK and the toolchains, **read-only** | `--ro-bind` of every approved read-only path |
@@ -558,14 +559,22 @@ is an empty tmpfs, and nothing of it comes back — the approved resources live 
 | the agent's own home, **read-write** | `--bind` |
 | `/dev`, and the devices the plan names | `--dev /dev`, `--dev-bind` |
 
-Outside the developer's home the host filesystem stays **visible, read-only**: this is a
-filesystem *view*, not an allowlist of paths. The issue asks for the developer's home to be
-hidden and for the approved resources and the **required runtime paths** — the toolchain, the
-libraries, `/etc` — to keep working, so the host's own directories stay where they are and
-lose only the right to be changed. What the agent may *change* there is still the ACL
-layer's business: a read-only mount is a mount flag, not a grant, and the kernel refuses a
-write the ACLs do not cover (measured: the agent could not write in a tree the ACL layer
-never covered).
+Outside the developer's home the host filesystem is **not** visible: the namespace is the
+**system** the agent runs on, and nothing more. The runtime baseline is a list of named
+paths — the executables and the libraries they are linked against, the loader's cache and
+configuration, the name service's two databases and its configuration, the resolver's and the
+hosts' configuration, the time zone, the machine's identity, the certificate store, and the
+service and protocol names — and a path that is not named is not in the namespace at all.
+`/etc/shadow` is deliberately **not** among them: it holds the password hashes, and no
+program the agent runs needs them.
+
+A read-only `/` would have been the simpler thing to build, and it would have shown the
+agent everything the developer keeps: the issue asks for filesystem profiles that expose
+**only the declared paths**, and a read-only host root exposes every one of them. So the
+baseline is named, and the host's own directories are not bound into the namespace. What the
+agent may *change* in the paths that are bound is still the ACL layer's business: a
+read-only mount is a mount flag, not a grant, and the kernel refuses a write the ACLs do
+not cover (measured: the agent could not write in a tree the ACL layer never covered).
 
 ### What this issue changed in the namespace, and what it did not
 
@@ -711,9 +720,10 @@ same probe script inside each of them. The answers were the same on every probe 
 | **egress to the network** | **allowed** | **denied** |
 
 The unauthorized worktree in these probes sits **inside the developer's home**, and that is
-what the namespace hides. Outside the home the host filesystem stays visible and read-only,
-and the kernel's DAC decides what the agent may read: a world-readable file there is still
-readable, and only the write is taken away.
+what the namespace hides. Outside the home the namespace is the **system** the agent runs on:
+the named runtime baseline, the approved resources and the project's own trees — nothing
+else of the host. Where a path is bound, the kernel's DAC still decides what the agent may
+read: a world-readable file there is still readable, and only the write is taken away.
 
 The one difference is the network, and it is exactly the difference between a filesystem
 mechanism and a policy owner of its own: SRT filters traffic through its HTTP proxy, so
@@ -818,19 +828,37 @@ capacity still agree. A surplus slot that **a participant holds** is a **refusal
 code `2`), and the host is left untouched: removing a file somebody holds does not take the
 lock away from them, their build would keep running against an inode nobody else can open,
 and the next pool with a fresh file of the same name would be a second lock for one logical
-slot. `apply` locks every surplus file itself while the playbook removes it, and asks the
-**kernel** (`/proc/locks`) who holds what — a marker in the environment is a claim, not a
-proof.
+slot.
+
+**A lock is not an admission mechanism, so the file is.** A participant that opens the slot
+file and *waits* for the lock is not stopped by a lock: when the lock is released it takes
+one on an inode that is about to be unlinked, and the fresh file of the same name is then a
+second lock for one logical slot. So the retirement takes the slot away in three steps, and
+in this order:
+
+1. **close** the file to new participants — the slot file becomes owner-only (`0600`), and a
+   participant that has not opened it yet cannot;
+2. **lock** it — a file somebody holds is a refusal, and the refusal puts the modes back;
+3. **prove** it is empty — the kernel's own lock table (`/proc/locks`, which names every
+   holder *and* every process blocked for the lock) and the open descriptors of every
+   process on the host (`/proc/<pid>/fd`, compared by **inode**, so a participant that
+   opened the file through another path is still found).
+
+The slot stays closed to participants until the playbook has removed it, and a proof that
+cannot be obtained is a **refusal**: "I could not look" is not "nobody is in there". The
+descriptor scan needs a reader that may look into every process, so `apply` and `rollback`
+ask for it as root — which they already are.
 
 `rollback` treats the two directories as **separate ownership units**: a base directory that
 predated `apply` is the host's own and stays, while a pool this tool created inside it goes.
 A pool that is **in use** is not removed at all: `rollback` reads the kernel first and
-refuses, changing nothing, when a participant holds a slot — and it locks every slot file
-while the playbook removes the pool, so nobody can arrive in the gap between the check and
-the removal.
+refuses, changing nothing, when a participant holds a slot — and it takes the pool away with
+the same three steps, so nobody can arrive in the gap between the check and the removal.
 
 `check` verifies all of it: the ownership, the modes, the slot numbering, the budget, and —
-with the kernel rather than with the modes — that the agent can really open a slot read/write.
+with the kernel rather than with the modes — that the agent can really open a slot read/write
+and really **read the budget**: the budget is the file both identities count against, and a
+budget one of them cannot read is a budget they can disagree about.
 A host with **no pool at all** is a NOTE, not a failure: the
 agent then counts against its own private pool under its own home, and the launch says so on
 the way out. A pool that is *there* and is not what it has to be **is** a failure — that is a
