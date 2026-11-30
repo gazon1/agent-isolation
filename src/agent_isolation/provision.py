@@ -483,7 +483,9 @@ class Provisioner:
         verified is exactly the guess this code refuses to make. So is a scope
         that cannot be READ — `os.walk` skips a directory it may not list
         unless it is told otherwise, and a scan that silently skipped what it
-        could not see would call a leftover number FREE.
+        could not see would call a leftover number FREE. A scope that is GONE
+        is neither of those: there is nothing there to own anything, so it is
+        skipped — see `_scan_error`.
 
         The ROOT of a scope is part of the scope: a directory owned by a
         leftover number owns it just as much as the entries under it do, and
@@ -562,7 +564,21 @@ class Provisioner:
         hold the files of a DELETED account, and a number that owns them is
         exactly the number this reservation must not hand out. So the scan
         ends in a refusal instead of in a guess.
+
+        A directory that is GONE is a different answer, and it is the answer
+        the rest of the scan already gives: there is nothing there to own
+        anything, and the entry vanished between the listing and the read —
+        exactly what `_lstat_owner` sees when a path disappears under it. So
+        it is SKIPPED, like the vanished entries around it, and the scan goes
+        on. A refusal is for a scope that is THERE and cannot be read.
         """
+        if isinstance(error, FileNotFoundError):
+            eprint(
+                "note: the ownership scope "
+                f"{error.filename or 'an entry'} vanished while it was read; "
+                "there is nothing there to own anything, so it is skipped"
+            )
+            return
         raise AgentAccountError(
             f"cannot read the ownership scope: {error} — the uid/gid cannot be "
             "reserved safely; inspect the path, then run this again"
@@ -1394,6 +1410,10 @@ class Provisioner:
         installation has no refusal of its own left, and the ownership is
         recorded only AFTER the file is in place — a claim on a file that never
         landed is a claim `rollback` would act on.
+
+        The file and the claim are ONE operation: when the claim cannot be
+        persisted, the installation is taken back, so the host and the record
+        always agree about the file. See `_claim_the_installed_file`.
         """
         path, rule = self.cfg.sudoers_path, self.cfg.sudoers_rule
         if self.cfg.dry_run:
@@ -1431,7 +1451,7 @@ class Provisioner:
             # between the two leaves the file and the claim consistent, and no
             # installed file that the journal does not know about.
             if ownership is not None:
-                self.journal.owned("sudoers", ownership)
+                self._claim_the_installed_file(path, rule, ownership)
             # The rename is durable only once the DIRECTORY entry is, too.
             directory = os.open(path.parent, os.O_RDONLY)
             try:
@@ -1446,6 +1466,72 @@ class Provisioner:
                 with contextlib.suppress(OSError):
                     tmp.unlink()
             raise
+
+    def _claim_the_installed_file(self, path: Path, rule: str, ownership: str) -> None:
+        """The claim of a file that IS installed — or the installation is undone.
+
+        The file and the claim have to agree. A file nobody owns is a file a
+        `rollback` keeps, and a claim on a file that is not there is a claim
+        `rollback` would act on. The claim is written AFTER the rename — a
+        claim on a file that never landed is worse than no claim — so the two
+        can only disagree for one reason: the record itself could not be
+        persisted.
+
+        Then the operation is UNDONE, and the two agree again:
+
+        * this apply CREATED the file — it was not there a moment ago — so the
+          file is taken back and the host is what it was;
+        * this apply ADOPTED the file — it was already there, with exactly
+          these bytes — so there is nothing to take back: the file holds what
+          it held, and the next apply records it as adopted, which is what
+          `rollback` does with an adopted file anyway.
+
+        Either way there is never an installed file the journal knows nothing
+        about.
+        """
+        try:
+            self.journal.owned("sudoers", ownership)
+        except BaseException as error:
+            if ownership == "created":
+                problem = self._take_the_installed_file_back(path, rule)
+                if problem is not None:
+                    raise AgentAccountError(
+                        f"the sudoers rule was installed at {path} but its ownership "
+                        f"could not be recorded ({error}), and the file could not be "
+                        f"taken back ({problem}) — remove it by hand, then run this again"
+                    ) from error
+            raise
+
+    def _take_the_installed_file_back(self, path: Path, rule: str) -> str | None:
+        """Remove the file this apply installed — or say why it could not.
+
+        Only the file this apply wrote is removed: the bytes are read back
+        first, because a file somebody else put there in the meantime is not
+        this script's to delete. The removal is synced, so a crash does not
+        bring the file back.
+        """
+        try:
+            current = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            # Already gone: there is nothing to take back.
+            return None
+        except OSError as error:
+            return f"cannot read {path}: {error}"
+        if current.strip() != rule:
+            return f"{path} holds content this script did not write"
+        try:
+            path.unlink()
+        except OSError as error:
+            return f"cannot remove {path}: {error}"
+        try:
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError as error:
+            return f"cannot sync {path.parent}: {error}"
+        return None
 
     def _variables(
         self,

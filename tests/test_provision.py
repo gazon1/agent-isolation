@@ -2576,3 +2576,168 @@ class TestTheSudoersIsJournaledBeforeTheDirectorySync:
         assert ctx.cfg.sudoers_path.exists(), 'the file was installed and nobody owns it'
         saved = State.from_json(store.path.read_text())
         assert saved.owned.get('sudoers') == 'created', saved.owned
+
+
+class TestTheSudoersIsRecoverable:
+    """The file and the claim are ONE operation.
+
+    The claim is written after the rename, so the two can disagree for exactly
+    one reason: the record could not be persisted. Then the installation is
+    taken back — the file this apply created goes, and the host is what it was
+    — or, for a file this apply only adopted, the file stays and the next
+    apply records it as adopted. There is never an installed file the journal
+    knows nothing about.
+    """
+
+    def _host(self, tree, **kwargs):
+        kwargs.setdefault('roots', (tree.wt,))
+        return tree.context(**kwargs)
+
+    def _claim_that_cannot_be_recorded(self, provisioner, monkeypatch):
+        """The claim of the sudoers file fails; the other claims still land."""
+        original = provisioner.journal.owned
+
+        def failing_owned(key, how):
+            if key == 'sudoers':
+                raise OSError(28, 'No space left on device', 'the journal')
+            original(key, how)
+
+        monkeypatch.setattr(provisioner.journal, 'owned', failing_owned)
+
+    def test_the_installed_file_is_taken_back_when_the_claim_fails(self, tree, quiet, monkeypatch):
+        """The claim cannot be written: the file this apply created goes back."""
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
+        with pytest.raises(OSError):
+            quiet(provisioner.apply)
+        assert not ctx.cfg.sudoers_path.exists(), 'the file was installed and nobody owns it'
+        saved = State.from_json(store.path.read_text())
+        assert 'sudoers' not in saved.owned, saved.owned
+
+    def test_the_installed_file_is_taken_back_when_the_persist_fails(self, tree, quiet, monkeypatch):
+        """The claim is written, and the STATE FILE cannot be persisted."""
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        real_save = store.save
+
+        def failing_save(state):
+            if 'sudoers' in state.owned:
+                raise OSError(28, 'No space left on device', str(store.path))
+            return real_save(state)
+
+        monkeypatch.setattr(store, 'save', failing_save)
+        with pytest.raises(OSError):
+            quiet(provisioner.apply)
+        assert not ctx.cfg.sudoers_path.exists(), 'the file was installed and nobody owns it'
+        saved = State.from_json(store.path.read_text())
+        assert 'sudoers' not in saved.owned, saved.owned
+
+    def test_an_adopted_file_stays_and_the_next_apply_records_it(self, tree, quiet, monkeypatch):
+        """The file was there BEFORE: it is not this script's to take back.
+
+        The next apply finds the very same rule and records it as adopted —
+        which is what `rollback` does with an adopted file anyway.
+        """
+        ctx = self._host(tree)
+        path = ctx.cfg.sudoers_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(ctx.cfg.sudoers_rule + "\n", encoding='utf-8')
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
+        with pytest.raises(OSError):
+            quiet(provisioner.apply)
+        assert path.exists(), 'the file was there before the apply; it is not this script to remove'
+        assert path.read_text(encoding='utf-8').strip() == ctx.cfg.sudoers_rule
+        quiet(build_provisioner(ctx, store).apply)
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned.get('sudoers') == 'adopted', saved.owned
+
+
+class TestTheVanishedScopeIsSkipped:
+    """An entry that vanishes is not a failure to read.
+
+    The scope is read while the host runs, and the host does not wait. A
+    directory that disappears between the stat and the walk is GONE: there is
+    nothing left to own anything, and the documented answer for a scope that is
+    not there is "nothing to read" — not a refusal. A refusal is for a scope
+    that IS there and cannot be read.
+    """
+
+    def _host_with_its_own_homes(self, tree, **kwargs):
+        """The shared root is a SIBLING of the directory that holds the homes.
+
+        So the shared root is not among the entries of the homes scope, and
+        the only thing that reads its ownership is the root itself.
+        """
+        home = tree.tmp / 'homes' / 'devel'
+        home.mkdir(parents=True, mode=0o700)
+        home.chmod(0o700)
+        kwargs.setdefault('roots', (tree.wt,))
+        kwargs.setdefault('agent_exists', False)
+        return tree.context(dev_home=home, **kwargs)
+
+    def test_the_scope_that_vanished_is_skipped_and_not_refused(self, tree, quiet, monkeypatch):
+        """The shared root cannot be listed any more: it is GONE, not broken."""
+        ctx = self._host_with_its_own_homes(tree)
+        real_scandir = os.scandir
+        failing = {'on': True}
+
+        def vanished_scandir(path='.'):
+            if failing['on'] and os.fspath(path) == str(tree.shared):
+                # Only the ownership scan meets this: the audit of the toolchain
+                # that follows must still see the tree it is about to read.
+                failing['on'] = False
+                raise FileNotFoundError(2, 'No such file or directory', str(tree.shared))
+            return real_scandir(path)
+
+        monkeypatch.setattr(os, 'scandir', vanished_scandir)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        assert ctx.ansible.calls, 'the apply did not run'
+
+    def test_the_root_that_vanishes_between_the_stat_and_the_walk_is_skipped(self, tree, quiet, monkeypatch):
+        """The root is deleted after it was read: the walk finds nothing there."""
+        ctx = self._host_with_its_own_homes(tree)
+        shared = str(tree.shared.resolve())
+        real_lstat = os.lstat
+        vanished = {'done': False}
+
+        def vanishing_lstat(candidate, *args, **kwargs):
+            status = real_lstat(candidate, *args, **kwargs)
+            # `Path.lstat` asks with a Path; `os.path.realpath` asks with a
+            # string, and the scope is resolved before it is read.
+            if isinstance(candidate, pathlib.Path) and os.fspath(candidate) == shared:
+                if not vanished['done']:
+                    vanished['done'] = True
+                    shutil.rmtree(tree.shared)
+            return status
+
+        monkeypatch.setattr(os, 'lstat', vanishing_lstat)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        uids, gids = provisioner._stale_owner_ids()
+        assert vanished['done'], 'the shared root was never read'
+        assert isinstance(uids, frozenset) and isinstance(gids, frozenset)
+
+    def test_the_scope_that_cannot_be_read_is_still_refused(self, tree, quiet, monkeypatch):
+        """A scope that is THERE and cannot be read is a refusal."""
+        ctx = self._host_with_its_own_homes(tree)
+        real_scandir = os.scandir
+        failing = {'on': True}
+
+        def unreadable_scandir(path='.'):
+            if failing['on'] and os.fspath(path) == str(tree.shared):
+                failing['on'] = False
+                raise PermissionError(13, 'Permission denied', str(tree.shared))
+            return real_scandir(path)
+
+        monkeypatch.setattr(os, 'scandir', unreadable_scandir)
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        assert 'ownership scope' in str(caught.value), str(caught.value)
+        assert ctx.ansible.calls == [], 'the playbook ran on a host whose ownership could not be read'

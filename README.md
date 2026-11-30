@@ -25,6 +25,16 @@ $ sudo agent-account rollback                  # undo what apply wrote
 | ACLs | **nothing** on the developer home — no traverse bit, no read bit; `rX` + default `rX` on the shared SDK and the shared toolchains; `--x` on the explicitly approved directories on the way to them; `rwX` + default `rwX` on authorized worktree roots and the shared Git directory |
 | sudoers | one rule, and it is the **developer's**: re-execute `/usr/bin/env` AS `agent`. The agent holds no sudo right at all |
 
+The sudoers file and the **claim** the journal makes about it are one operation. The file
+is installed first, and the claim — whether this tool **created** the file or only
+**adopted** it — is written right after it, never before: a claim on a file that never
+landed is a claim `rollback` would act on. When the claim cannot be persisted at all — a
+full disk, a read-only state directory — the installation is **taken back**: the file this
+apply created is removed, and the host is what it was. A file that was already there, with
+exactly this rule, is **not** this tool's to remove: it stays, and the next `apply`
+records it as adopted, which is what `rollback` does with an adopted file anyway. Either
+way there is never an installed file the journal knows nothing about.
+
 The agent cannot write Git config or hooks: `.git/config` and `.git/hooks` are explicitly
 denied, and the grant is on the common Git directory (which a linked worktree does not
 carry) so commits still work.
@@ -299,6 +309,11 @@ account is created. A scope that is **not there** is nothing to read; a scope th
 there and **cannot be read** — an unreadable directory, a file whose ownership cannot
 be read — is a **refusal**, before the first write, and never a guess: a reservation
 made from a half-read scope would call a leftover number free.
+
+An entry that **vanishes** while the scope is read — a directory deleted between the
+moment it was stat'ed and the moment it was walked — gets the answer of a scope that is
+not there: it is **skipped**, not refused. There is nothing left there to own anything.
+The refusal is for a scope that is **there** and cannot be read.
 
 An **adopted** account keeps the uid it has, and a private group that already exists
 keeps its gid: nothing is reserved, and nothing is scanned, for a group this apply is
