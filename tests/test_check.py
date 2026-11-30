@@ -8,11 +8,15 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+from click.testing import CliRunner
 
+from agent_isolation import bootstrap
 from agent_isolation import check as check_module
 from agent_isolation.accounts import SUDO_COMMAND, GroupEntry, PasswdEntry, agent_uid
 from agent_isolation.acl import owner_group_of
+from agent_isolation.bootstrap import BuiltConfig, Deps
 from agent_isolation.check import Report, SharedSample, sample_shared_files
+from agent_isolation.cli import cli
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.git import Git, validate_roots
 from agent_isolation.runner import Result, Runner
@@ -804,6 +808,75 @@ class TestCheck:
         rc, out = self._run_full(checker, quiet)
         assert rc == 0, out
         assert f'both identities are in {SEAM}' in out, out
+
+    # -- the Click verb -----------------------------------------------------
+
+    def _invoke_check(self, monkeypatch, ctx, checker):
+        """The real `agent-account check` command, with the host faked at the seams.
+
+        The verdict logic has its own suite; this is the layer that maps it onto the
+        exit code the CLI promises — the acceptance criterion is about the COMMAND,
+        not about the checker in isolation.
+        """
+        monkeypatch.setattr(bootstrap, "project_plan", lambda *a, **k: None)
+        monkeypatch.setattr(bootstrap, "build_config", lambda *a, **k: BuiltConfig(ctx.cfg, ctx.runner))
+        monkeypatch.setattr(bootstrap, "checker", lambda *a, **k: checker)
+        return CliRunner().invoke(cli, ["check"], obj=Deps())
+
+    def test_the_check_command_exits_0_when_every_invariant_holds(self, tree, quiet, monkeypatch):
+        """The documented contract, through the command a caller actually runs."""
+        ctx = self._provisioned_context(tree, roots=(tree.wt,))
+        ctx.runner.responses = (
+            (('sudo', '--non-interactive', '--list'),
+             Result(0, 'User agent is not allowed to run sudo on host.\n', '')),
+        ) + tuple(ctx.runner.responses)
+        checker = self._checker(ctx)
+        self._stub_agent_probes(checker)
+        result = self._invoke_check(monkeypatch, ctx, checker)
+        assert result.exit_code == 0, result.output
+        assert 'every invariant holds' in result.output, result.output
+
+    def test_the_check_command_exits_1_when_an_invariant_fails(self, tree, quiet, monkeypatch):
+        """A definite failure is a failure through the command, not only through the
+        checker: the missing developer membership is a FAIL, and a FAIL exits 1."""
+        ctx = self._provisioned_context(tree, seam_members=(AGENT,), roots=(tree.wt,))
+        ctx.runner.responses = (
+            (('sudo', '--non-interactive', '--list'),
+             Result(0, 'User agent is not allowed to run sudo on host.\n', '')),
+        ) + tuple(ctx.runner.responses)
+        checker = self._checker(ctx)
+        self._stub_agent_probes(checker)
+        result = self._invoke_check(monkeypatch, ctx, checker)
+        assert result.exit_code == 1, result.output
+        assert 'DO NOT hold' in result.output, result.output
+        assert 'does not hold ' + DEV in result.output, result.output
+
+    def test_the_check_command_exits_3_when_a_boundary_could_not_be_verified(self, tree, quiet, monkeypatch):
+        """An UNVERIFIED boundary is not a pass, and the command must say so with the
+        non-zero code the contract reserves for an incomplete examination."""
+        ctx = self._provisioned_context(tree, roots=(tree.wt,))
+        ctx.runner.responses = (
+            (('sudo', '--non-interactive', '--list'),
+             Result(1, '', 'a password is required')),
+        ) + tuple(ctx.runner.responses)
+        checker = self._checker(ctx)
+        self._stub_agent_probes(checker)
+        result = self._invoke_check(monkeypatch, ctx, checker)
+        assert result.exit_code == 3, result.output
+        assert 'could NOT be verified' in result.output, result.output
+
+    def test_the_check_command_maps_a_missing_developer_membership_to_a_failure(self, tree, quiet, monkeypatch):
+        """The same FAIL the checker reports is the exit code the command returns."""
+        ctx = self._provisioned_context(tree, seam_members=(AGENT,), roots=(tree.wt,))
+        ctx.runner.responses = (
+            (('sudo', '--non-interactive', '--list'),
+             Result(0, 'User agent is not allowed to run sudo on host.\n', '')),
+        ) + tuple(ctx.runner.responses)
+        checker = self._checker(ctx)
+        self._stub_agent_probes(checker)
+        result = self._invoke_check(monkeypatch, ctx, checker)
+        assert result.exit_code == 1, result.output
+        assert 'FAIL' in result.output, result.output
 
     def test_a_sudo_rule_for_the_agent_is_a_failure(self, tree, quiet):
         ctx = tree.context()

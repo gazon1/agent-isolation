@@ -780,8 +780,8 @@ class Provisioner:
         if account.shell.endswith(("/nologin", "/false")):
             raise AgentAccountError(f"{cfg.agent_user} has no shell ({account.shell}); an agent cannot run in it")
 
-        # "No password, so no login" is the invariant, and a NEW account has it by
-        # construction — an existing one may not. The state before the lock is
+        # A locked password is the invariant, and a NEW account has to be locked to
+        # get it; an existing one may not. The state before the lock is
         # recorded, because a lock is not undone by symmetry either. An unreadable
         # or unknown state refuses here: this is the record rollback restores from,
         # and a guessed baseline would unlock an account that was never locked.

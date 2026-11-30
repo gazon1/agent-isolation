@@ -49,19 +49,25 @@ class Rollback:
         #: preflight: a refusal here happens before the first mutation.
         self._retirement: Retirement | None = None
 
-    def run(self) -> None:
+    def run(self) -> bool:
+        """Undo what apply did, from the record it left.
+
+        Returns True when the rollback ran to its end. Returns False — and keeps the
+        journal — when a step could not be completed honestly, so the recovery state
+        survives for a later attempt instead of being destroyed by a partial rollback.
+        """
         cfg, state, accounts = self.cfg, self.state, self.accounts
         existing = accounts.passwd(cfg.agent_user)
         # Without a record there is nothing that says what is this script's.
         if not self.store.exists():
             print(f"nothing to roll back: no record of an apply for {cfg.agent_user}")
-            return
+            return True
         # The ACCOUNT may be gone while this script's own writes are not: a failed
         # `apply` that created the group and then could not create the account left
         # both behind. The record decides what is rolled back — not the passwd database.
         if existing is None and not state.targets and not state.owns("group") and not state.owns("heavy-pool") and not state.owns("heavy-base"):
             print(f"nothing to roll back: no {cfg.agent_user}")
-            return
+            return True
         if existing is None:
             eprint(f"the {cfg.agent_user} account is already gone; undoing this script's remaining writes")
 
@@ -103,12 +109,18 @@ class Rollback:
                     self.runner.run("setfacl", "--recursive", "-x", f"g:{cfg.agent_group}", "-x", f"d:g:{cfg.agent_group}", key)
 
             self._sudoers()
-            self._account_and_groups(existing)
+            complete = self._account_and_groups(existing)
             # The record is removed LAST: a failed step above (`userdel` refuses an
             # account with running processes) must leave the snapshots in place, or the
             # next rollback falls back to REMOVING entries instead of restoring them.
-            self.store.destroy()
-            print("=== rolled back; the worktrees, their branches and their git data were not touched ===")
+            # An unresolvable step is the same shape: nothing is destroyed until every
+            # step that could run has run, and the journal is kept when one could not.
+            if complete:
+                self.store.destroy()
+                print("=== rolled back; the worktrees, their branches and their git data were not touched ===")
+            else:
+                eprint(f"the journal for {cfg.agent_user} was kept: its password state could not be restored, so the rollback is incomplete")
+            return complete
         finally:
             # The pool stays closed and locked until the playbook has removed it.
             # A rollback that failed restores the modes, so a pool that was NOT
@@ -217,17 +229,34 @@ class Rollback:
             return
         if not self.state.owns("sudoers"):
             eprint(f"kept {path}: this script adopted it rather than created it")
-        elif path.read_text(encoding="utf-8").strip() == self.cfg.sudoers_rule:
-            self.runner.do(f"rm --force {path}", lambda: path.unlink(missing_ok=True))
         else:
-            eprint(f"kept {path}: its content is not what this script wrote — inspect it by hand")
+            try:
+                current = path.read_text(encoding="utf-8").strip()
+            except PermissionError:
+                # The sudoers file this tool writes is root-owned, so reading it is a
+                # privileged step. A rootless `--dry-run` cannot read it and so cannot
+                # plan the removal — keep the rule and say so instead of failing.
+                if self.cfg.dry_run:
+                    eprint(f"[dry-run] kept {path}: cannot read the sudoers rule without root, so it could not be verified")
+                    return
+                raise
+            if current == self.cfg.sudoers_rule:
+                self.runner.do(f"rm --force {path}", lambda: path.unlink(missing_ok=True))
+            else:
+                eprint(f"kept {path}: its content is not what this script wrote — inspect it by hand")
 
-    def _account_and_groups(self, existing: PasswdEntry | None) -> None:
+    def _account_and_groups(self, existing: PasswdEntry | None) -> bool:
         """Removal of the account and the group, decided from the journal and
-        performed by the playbook — `state: absent` only for what this script created."""
+        performed by the playbook — `state: absent` only for what this script created.
+
+        Returns True when the rollback could be carried out to its end, and False when
+        a step could not be resolved honestly — the caller then keeps the journal
+        instead of destroying it as part of an incomplete rollback.
+        """
         cfg, state = self.cfg, self.state
         agent, group = cfg.agent_user, cfg.agent_group
         updates: list[dict[str, object]] = []
+        restorable = True
 
         if state.owns("user"):
             # The removal itself is the playbook's `Remove the agent account this
@@ -279,15 +308,45 @@ class Rollback:
             # passwordless account") because a passwordless `L` has no hash to bring
             # back. It is reproduced with an empty password instead, which is the
             # state `passwd -d` leaves behind.
-            if state.passwd in LOCKABLE_PASSWORD_STATES and self._password_state() == "L":
-                if state.passwd == "NP":
+            baseline = state.passwd
+            if existing is not None and baseline is None:
+                # No recorded original, and the account still in place: the step cannot
+                # be planned or performed honestly, and guessing would either leave a
+                # locked account in place or unlock one that was never locked. Report it
+                # and touch nothing rather than assume a baseline — and leave the record
+                # itself alone, because destroying it would make a still-locked account
+                # unrecoverable. An account that is ALREADY gone has no password state
+                # left to restore, so the cleanup is complete without a baseline.
+                restorable = False
+                eprint(
+                    f"note: the journal for {agent} records no password baseline — "
+                    f"the password state cannot be restored; it is left as it is"
+                )
+            elif existing is not None and baseline in LOCKABLE_PASSWORD_STATES and (self.cfg.dry_run or self._password_state() == "L"):
+                if baseline == "NP":
                     updates.append({"name": agent, "password_unlock_to_empty": True})
-                    print(f"removing the lock from {agent}'s password (it had NO password before apply)")
-                    eprint(f"note: {agent} is back to having no password — it was passwordless before apply,")
-                    eprint("      which a PAM stack with `nullok` treats as a login")
+                    if self.cfg.dry_run:
+                        # The plan is built from the journaled baseline; the host is
+                        # not asked for a password state it does not need to know.
+                        print(f"[dry-run] would remove the lock from {agent}'s password (it had NO password before apply)")
+                        eprint(f"[dry-run] note: {agent} would be back to having no password — it was passwordless before apply,")
+                        eprint("      which a PAM stack with `nullok` treats as a login")
+                    else:
+                        print(f"removing the lock from {agent}'s password (it had NO password before apply)")
+                        eprint(f"note: {agent} is back to having no password — it was passwordless before apply,")
+                        eprint("      which a PAM stack with `nullok` treats as a login")
                 else:
                     updates.append({"name": agent, "password_lock": False})
-                    print(f"unlocking {agent}'s password (it was usable before apply)")
+                    if self.cfg.dry_run:
+                        print(f"[dry-run] would unlock {agent}'s password (it was usable before apply)")
+                    else:
+                        print(f"unlocking {agent}'s password (it was usable before apply)")
+            elif existing is not None and baseline in LOCKABLE_PASSWORD_STATES and not self.cfg.dry_run and self._password_state() != baseline:
+                # The password state is neither the recorded baseline nor the lock this
+                # tool applied — it drifted externally — so restoring is no longer honest,
+                # and dropping the record would turn the mismatch into a silent success.
+                restorable = False
+                eprint(f"note: {agent}'s password state ({self._password_state()}) does not match the recorded baseline ({baseline}); the rollback is incomplete")
 
         if not state.owns("group"):
             eprint(f"kept the {group} group: this script adopted it rather than created it")
@@ -332,6 +391,7 @@ class Rollback:
         # pool away before it touched anything else, so the removal cannot
         # happen under a participant that arrives now.
         self.ansible.run(variables, check=cfg.dry_run)
+        return restorable
 
     def _password_state(self) -> str:
         """The CURRENT state, read the same fail-closed way `apply` reads it.

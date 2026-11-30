@@ -96,8 +96,12 @@ def _prepare_guest(vm: vm_harness.VM) -> None:
     `uv` comes from the distribution so `install.sh`'s `command -v uv` resolves
     through the safe PATH it sets, which is what the trust check then validates.
     """
+    # `bubblewrap` is a documented prerequisite of this host, not a test aid: `run`
+    # builds the agent's view of the filesystem with it and refuses to launch
+    # without it (`namespace.unavailable_reason`). The CI runner installs it as a
+    # package for the same reason; a Fedora guest has to be told.
     vm.ssh('sudo', 'dnf', '-y', 'install', 'uv', 'git', 'acl', 'tar', 'gzip',
-           'shadow-utils', 'sudo', timeout=1800)
+           'shadow-utils', 'sudo', 'bubblewrap', timeout=1800)
     vm.upload(REPO_ROOT, GUEST_SOURCE, exclude=(
         '.git/*', 'build/*', '.venv/*', '__pycache__/*', '*.pyc',
     ))
@@ -265,6 +269,21 @@ class TestVMInstall:
         ]
         assert offending == [], f'root-owned files in the builder home: {offending}'
 
+        # The identity question is answered where the build's privilege comes
+        # from: run the REAL artifact build through the builder seam and let its
+        # own euid check speak. A build that ran as root is refused before it
+        # starts, so a successful build proves it ran as the builder (issue #37).
+        built = ready.ssh(
+            'sudo', 'runuser', '-u', BUILDER, '--', '/usr/bin/python3', '-I',
+            f'{GUEST_SOURCE}/src/agent_isolation/artifact.py',
+            '--project', GUEST_SOURCE, '--out-dir', '/tmp', '--uv', '/usr/bin/uv',
+            check=False,
+        )
+        assert built.returncode == 0, (
+            'the artifact build did not run as the builder — the build refused to '
+            f'run as root:\n{built.stdout}{built.stderr}'
+        )
+
     def test_apply_and_check_work_through_the_installed_tool(self, ready):
         """The install is only useful if the thing it installed provisions a host."""
         wt = worktree(ready)
@@ -274,7 +293,76 @@ class TestVMInstall:
         assert checked.returncode == 0, f'{checked.stdout}\n{checked.stderr}'
         assert 'every invariant holds' in checked.stdout
 
-    def test_run_works_for_the_documented_narrow_rule_developer(self, ready):
+    def test_an_adopted_account_is_locked_by_apply_and_restored_by_rollback(self, ready, request):
+        """The password-lock contract, end to end on a real host: P → apply → L → rollback → P.
+
+        `apply` locks an adopted account whose password is usable, and `rollback`
+        puts the state it found back. The account SURVIVES the rollback — it was
+        adopted, not created by this tool — so the difference between "the
+        account is gone" and "the account is back as it was" is exactly what is
+        measured here.
+
+        The states are the ones `passwd --status` prints: `P` (usable password),
+        `L` (locked), `NP` (no password at all). They are read from the HOST, not
+        from the tool's own journal, so the assertion cannot be satisfied by the
+        tool merely recording what it did.
+        """
+        wt = worktree(ready)
+
+        def remove_the_adopted_account() -> None:
+            """Leave NO account behind, whether this case passed or failed.
+
+            This case is the only one that hands the rest of the module an
+            `agent` with a USABLE password: `rollback` restores the state it
+            adopted, and that state has `P`. A later case that finds the account
+            already present skips its own `apply` and then meets a `run` that
+            refuses — correctly — because a password prompt could be satisfied.
+            `rollback` cannot undo this one either: the account was adopted, so
+            no journal record exists to remove it. Deleting it is therefore this
+            case's own business, and the delete is idempotent so a failure before
+            `useradd` costs nothing.
+            """
+            ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+            ready.ssh('sudo', 'userdel', '-r', 'agent', check=False)
+            ready.ssh('sudo', 'rm', '-rf', '/var/lib/agent-account', check=False)
+            assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
+                'the adopted account survived the cleanup, so the next case would '
+                'inherit a password state it did not set up'
+            )
+
+        request.addfinalizer(remove_the_adopted_account)
+
+        # A clean slate: an account left behind by an earlier case would be
+        # CREATED by this tool, not adopted, and a journal left behind would
+        # carry a password baseline that is not the one this case sets up.
+        remove_the_adopted_account()
+
+        # The adopted account: it exists BEFORE apply, with a USABLE password.
+        ready.ssh('sudo', 'useradd', '-m', '-s', '/bin/bash', 'agent')
+        ready.ssh('sh', '-c', "echo 'agent:Agent-Password-1' | sudo chpasswd")
+        before = guest_text(ready, 'sudo', 'passwd', '--status', 'agent').split()
+        assert before[1] == 'P', f'the account does not start with a usable password: {before}'
+
+        applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        assert 'adopted, not created by this script' in applied.stdout, applied.stdout
+        during = guest_text(ready, 'sudo', 'passwd', '--status', 'agent').split()
+        assert during[1] == 'L', f'apply did not lock the usable password: {during}'
+
+        rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+        assert 'rolled back' in rolled.stdout, rolled.stdout
+        after = guest_text(ready, 'sudo', 'passwd', '--status', 'agent').split()
+        assert after[1] == 'P', f'rollback did not restore the usable password: {after}'
+        # Adopted, not created: the account is still there.
+        assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode == 0, (
+            'rollback removed an account it only adopted'
+        )
+        # The three readings, printed: the evidence of the cycle on the host.
+        for label, state in (('before apply', before), ('after apply', during), ('after rollback', after)):
+            print(f'password state {label}: agent {" ".join(state)}')
+
+    def test_run_works_for_the_documented_narrow_rule_developer(self, ready, request):
         """`run` must work for the caller the CLI documents — not for a sudoer.
 
         The cloud image's account has `ALL=(ALL) NOPASSWD:ALL`, and that is exactly
@@ -310,6 +398,19 @@ class TestVMInstall:
 
         # NOW the documented world: the developer holds exactly the rule this tool
         # writes for it, and nothing else.
+        #
+        # The drop-in must not survive this case however it ends (issue #36), so its
+        # removal is finalised BEFORE the write: a finalizer runs after both a
+        # successful and a failed test, and `rm -f` plus the assertion make it
+        # idempotent while still failing loudly when the file cannot be removed.
+        def drop_the_dropin() -> None:
+            gone = ready.ssh('sudo', 'rm', '-f', '/etc/sudoers.d/50-agent-account', check=False)
+            assert gone.returncode == 0, (
+                f'could not remove /etc/sudoers.d/50-agent-account: {gone.stdout}{gone.stderr}'
+            )
+
+        request.addfinalizer(drop_the_dropin)
+
         ready.ssh('sudo', 'sh', '-c', (
             f'printf "{dev} ALL=(agent) NOPASSWD: /usr/bin/env\\n" > /etc/sudoers.d/50-agent-account; '
             'chmod 0440 /etc/sudoers.d/50-agent-account; '
@@ -357,7 +458,8 @@ class TestVMInstall:
             + again.stdout + again.stderr
         )
 
-        ready.ssh('sudo', 'rm', '-f', '/etc/sudoers.d/50-agent-account', check=False)
+        # The finalizer registered above removes the drop-in on teardown, after
+        # both a successful and a failed run of this case.
 
     def test_a_shared_toolchain_is_usable_and_the_home_stays_closed(self, ready):
         """The shared toolchain, provisioned and USED — the case issue #9 introduced.
