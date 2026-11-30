@@ -66,6 +66,18 @@ def _resolved(path: Path) -> Path:
         return path
 
 
+def is_absent(path: Path) -> bool:
+    """True when the path is not there AT ALL.
+
+    `Path.exists()` FOLLOWS symlinks, so a DANGLING symlink — the link is
+    there, its target is not — reads as absent even though the filesystem
+    entry exists. An optional resource may be ABSENT; it may not be a broken
+    link, and reporting a broken installation as "absent, as declared" hides
+    it behind a successful run.
+    """
+    return not path.exists() and not path.is_symlink()
+
+
 def _shared_path(spec: str) -> str:
     """A shared resource: an absolute path, or one relative to the shared root.
 

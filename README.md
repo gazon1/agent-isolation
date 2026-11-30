@@ -564,6 +564,22 @@ layer's business: a read-only mount is a mount flag, not a grant, and the kernel
 write the ACLs do not cover (measured: the agent could not write in a tree the ACL layer
 never covered).
 
+### What this issue changed in the namespace, and what it did not
+
+The namespace is not a second enforcement layer, and this issue did not make it one. What
+changed here is the **mirror** of the ACL layer's decision, and nothing else:
+
+- the developer's home carries no grant for the agent any more, so nothing inside it comes
+  back into the namespace — the approved resources live under the shared root, outside the
+  home;
+- a root inside the developer's home is refused, because the opt-in that used to bring it
+  back (`--allow-in-home`) is gone together with the traverse grant it paid for.
+
+The mechanism is untouched: the same Bubblewrap mount namespace, the same `--ro-bind` of the
+approved read-only paths, the same `--bind` of the writable trees, and the same refusals.
+Runtime namespace *enforcement* — the sandbox itself, and the question of what else it should
+hide — is tracked separately and is not this issue's business.
+
 The namespace does not make the agent root, so the kernel's DAC and POSIX ACLs apply inside
 it exactly as outside — the mount flags decide what is *visible*, the ACL layer still
 decides what may be *changed*. Measured: with bubblewrap 0.12 the process inside keeps its

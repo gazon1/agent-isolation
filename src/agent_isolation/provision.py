@@ -47,7 +47,7 @@ from .acl import (
     write_grants,
 )
 from .ansible import Ansible
-from .config import SUDO_COMMAND, Config, is_inside_home, require_storable
+from .config import SUDO_COMMAND, Config, is_absent, is_inside_home, require_storable
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
 from .runner import Runner
@@ -122,12 +122,15 @@ class Provisioner:
                 "(move it there, or bind-mount it there), not in the developer's home"
             )
         for directory in cfg.optional_toolchain_dirs:
-            if not directory.exists():
+            if is_absent(directory):
                 print(f"note: optional shared path is absent, as declared: {directory}")
             elif not directory.is_dir():
                 # Present, but NOT a directory: a malformed declaration. An
                 # optional resource may be ABSENT; it may not be something else,
-                # and skipping it silently would hide the mistake.
+                # and skipping it silently would hide the mistake. A DANGLING
+                # symlink is such a mistake too: the link is there, the
+                # toolchain behind it is not, and `Path.exists()` follows the
+                # link — so absence is asked about the entry, not the target.
                 raise AgentAccountError(
                     f"optional shared path is not a directory: {directory} — a toolchain has to be a directory"
                 )

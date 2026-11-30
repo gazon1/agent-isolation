@@ -1534,6 +1534,22 @@ class TestSharedRoot:
         assert 'optional shared path is not a directory' in str(caught.value)
         assert ctx.ansible.calls == [], 'the playbook never ran'
 
+    def test_apply_refuses_a_dangling_optional_symlink(self, tree, quiet):
+        """A broken link is not an absent resource.
+
+        `Path.exists()` follows the link, so a dangling symlink reads as
+        absent. Skipping it as "absent, as declared" would report a broken
+        installation as a successful `apply`.
+        """
+        (tree.shared / 'private').mkdir()
+        (tree.shared / 'private' / 'tool').symlink_to(tree.shared / 'private' / 'nowhere')
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/tool',))
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        assert 'optional shared path is not a directory' in str(caught.value)
+        assert ctx.ansible.calls == [], 'the playbook never ran'
+
     def test_the_shared_root_is_granted_traversal_and_nothing_more(self, tree):
         """The container is the HOST's: the agent traverses it and never writes it.
 

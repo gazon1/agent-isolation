@@ -41,7 +41,7 @@ from .acl import (
     ungranted_directory_links,
     writable_paths,
 )
-from .config import Config, is_inside_home
+from .config import Config, is_absent, is_inside_home
 from .errors import SELF_NAME, AgentAccountError
 from .git import Git
 from .runner import Result, Runner
@@ -669,8 +669,12 @@ class Checker:
             # toolchain lives on its target, and that is the object to ask about.
             self.check_grant(cfg.grant_target(directory), read, read.as_default(), "read-only tool")
         for directory in cfg.optional_toolchain_dirs:
-            if not directory.exists():
+            if is_absent(directory):
                 # OPTIONAL: absent on purpose, so its absence is not a failure.
+                # `is_absent` asks about the ENTRY, not the target: a dangling
+                # symlink is present-but-broken, and `Path.exists()` follows
+                # the link — so it would be reported as absent and the broken
+                # installation would stay hidden.
                 report.ok(f"optional shared path is absent, as declared: {directory}")
                 continue
             if not directory.is_dir():

@@ -59,6 +59,14 @@ LINKED_REAL = SHARED / "real-linked"
 LINKED = SHARED / "linked"
 LINKED_TOOL = LINKED / "bin" / "tool2"
 LINKED_RUNTIME = LINKED / "bin" / "tool2.ini"
+#: The ANDROID SDK — a shared resource of its own, configured through its own
+#: option (`--sdk-dir`), so it has its own grant calculation and its own path
+#: to the agent. The toolchains above do not cover it: a regression in the
+#: SDK's grants, its intermediates or its resolution would leave `apply` and
+#: `check` reporting success while an Android build could not reach its SDK.
+SDK = SHARED / "Android" / "Sdk"
+SDK_TOOL = SDK / "bin" / "sdktool"
+SDK_RUNTIME = SDK / "bin" / "sdktool.ini"
 
 #: The uid the agent gets inside the namespace. `setfacl` names it NUMERICALLY
 #: because the namespace has no `agent` account: the name is the tool's business,
@@ -126,6 +134,9 @@ def _build_tree() -> None:
         (TOOLCHAIN / "bin", 0o755),
         (LINKED_REAL, 0o755),
         (LINKED_REAL / "bin", 0o755),
+        (SDK, 0o755),
+        (SDK / "bin", 0o755),
+        (SDK.parent, 0o700),
     ):
         directory.mkdir(parents=True, exist_ok=True)
         directory.chmod(mode)
@@ -148,6 +159,12 @@ def _build_tree() -> None:
     linked_runtime = LINKED_REAL / "bin" / "tool2.ini"
     linked_runtime.write_text("b=2\n", encoding="utf-8")
     linked_runtime.chmod(0o644)
+    sdk_tool = SDK_TOOL
+    sdk_tool.write_text("#!/bin/sh\necho sdk\n", encoding="utf-8")
+    sdk_tool.chmod(0o755)
+    sdk_runtime = SDK_RUNTIME
+    sdk_runtime.write_text("c=3\n", encoding="utf-8")
+    sdk_runtime.chmod(0o644)
     # The broad grant this issue removes: the agent could traverse the home, and
     # every world-readable file under it was then reachable.
     subprocess.run(["setfacl", "-m", f"u:{AGENT_UID}:--x", str(HOME)], check=True)
@@ -208,6 +225,7 @@ def _config():
         agent_user="agent",
         agent_group="agent-dev",
         shared_root=SHARED,
+        sdk_dir_spec="Android/Sdk",
         toolchain_specs=("tc", "linked"),
     )
 
@@ -447,6 +465,8 @@ def _probes(
     runtime: pathlib.Path,
     linked_binary: pathlib.Path,
     linked_runtime: pathlib.Path,
+    sdk_binary: pathlib.Path,
+    sdk_runtime: pathlib.Path,
 ) -> dict[str, object]:
     from agent_isolation.check import HOME_PROBE_FILES
 
@@ -462,6 +482,12 @@ def _probes(
         # link, so the agent uses the toolchain the way the operator declared it.
         "execute_linked_tool": _can("x", linked_binary),
         "read_linked_runtime_file": _can("r", linked_runtime),
+        # The SDK: a shared resource with its own configuration, its own
+        # intermediate directories and its own grants. Its parent is 0700 on
+        # purpose, so reaching the SDK needs the `--x` grant on the way to it —
+        # the question the ordinary toolchains above do not ask.
+        "execute_sdk_tool": _can("x", sdk_binary),
+        "read_sdk_runtime_file": _can("r", sdk_runtime),
     }
 
 
@@ -481,7 +507,8 @@ def _driver() -> int:
         cfg = _config()
         binary, runtime = _sample(TOOLCHAIN)
         linked_binary, linked_runtime = _sample(LINKED)
-        before = _probes(binary, runtime, linked_binary, linked_runtime)
+        sdk_binary, sdk_runtime = _sample(SDK)
+        before = _probes(binary, runtime, linked_binary, linked_runtime, sdk_binary, sdk_runtime)
         # The snapshots `apply` takes BEFORE it writes, and the ACL state they
         # record: this is what a rollback has to put back.
         targets = _snapshot_targets(cfg)
@@ -489,9 +516,10 @@ def _driver() -> int:
         other_before = _other_effective()
         applied = _apply(_grants(cfg))
         other_applied = _other_effective()
-        after = _probes(binary, runtime, linked_binary, linked_runtime)
+        after = _probes(binary, runtime, linked_binary, linked_runtime, sdk_binary, sdk_runtime)
         tool_output = _run_tool(binary)
         linked_tool_output = _run_tool(linked_binary)
+        sdk_tool_output = _run_tool(sdk_binary)
         # A file created AFTER the snapshot: the default entries this tool wrote
         # grant the agent access to it, and the rollback has to take that back —
         # a snapshot that does not mention a path says nothing about it.
@@ -533,9 +561,11 @@ def _driver() -> int:
                 "after": after,
                 "tool_output": tool_output,
                 "linked_tool_output": linked_tool_output,
+                "sdk_tool_output": sdk_tool_output,
                 "binary": str(binary),
                 "runtime": str(runtime),
                 "linked_binary": str(linked_binary),
+                "sdk_binary": str(sdk_binary),
                 "grants": applied,
                 "rollback": {
                     "mismatched": mismatched,
@@ -637,6 +667,7 @@ class KernelAclTest(unittest.TestCase):
             self.assertTrue(readable, f"the pre-apply state should let the agent read {name}")
         self.assertFalse(before["execute_tool"], "the shared root is not traversable yet")
         self.assertFalse(before["execute_linked_tool"], "the shared root is not traversable yet")
+        self.assertFalse(before["execute_sdk_tool"], "the shared root is not traversable yet")
 
         after = report["after"]
         self.assertFalse(after["traverse_home"], "the agent can still traverse the developer's home")
@@ -660,6 +691,12 @@ class KernelAclTest(unittest.TestCase):
         self.assertEqual(
             "hi-linked", report["linked_tool_output"], "the symlinked toolchain binary did not run as the agent"
         )
+        # The SDK: its own configuration, its own path and its own intermediates.
+        # The acceptance criterion is that the SDK stays usable under the agent
+        # UID, and only the kernel can say that.
+        self.assertTrue(after["execute_sdk_tool"], "the agent cannot execute the SDK binary")
+        self.assertTrue(after["read_sdk_runtime_file"], "the agent cannot read the SDK runtime file")
+        self.assertEqual("sdk", report["sdk_tool_output"], "the SDK binary did not run as the agent")
         # The grant was written on the REAL directory: a symlink holds no ACL,
         # and `setfacl --physical` on one fails with ELOOP.
         granted = "\n".join(report["grants"])

@@ -1628,6 +1628,21 @@ class TestClosedHome:
         assert 'optional shared path is absent, as declared' in out, out
         assert 'not a directory' not in out, out
 
+    def test_a_dangling_optional_symlink_is_not_an_absent_one(self, tree, quiet):
+        """A broken link is present-and-broken, not absent.
+
+        `Path.exists()` FOLLOWS the link, so a dangling symlink reads as
+        absent. Reporting it as "absent, as declared" hides a broken
+        installation behind a PASS.
+        """
+        (tree.shared / 'private').mkdir()
+        (tree.shared / 'private' / 'tool').symlink_to(tree.shared / 'private' / 'nowhere')
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/tool',))
+        checker = self._checker(tree, ctx)
+        _, out, _ = quiet(checker._acls)
+        assert 'optional shared path is not a directory' in out, out
+        assert 'absent, as declared' not in out, out
+
 
 class TestStaleGrants:
     """A grant from an earlier configuration that is still in place is a FAIL.
