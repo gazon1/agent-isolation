@@ -1493,45 +1493,111 @@ class Provisioner:
             self.journal.owned("sudoers", ownership)
         except BaseException as error:
             if ownership == "created":
-                problem = self._take_the_installed_file_back(path, rule)
-                if problem is not None:
+                removed, problem = self._take_the_installed_file_back(path, rule)
+                if not removed or problem:
                     raise AgentAccountError(
                         f"the sudoers rule was installed at {path} but its ownership "
-                        f"could not be recorded ({error}), and the file could not be "
-                        f"taken back ({problem}) — remove it by hand, then run this again"
+                        f"could not be recorded ({error}); {problem or 'the file was not removed'} "
+                        "— inspect the file, then run this again"
                     ) from error
             raise
 
-    def _take_the_installed_file_back(self, path: Path, rule: str) -> str | None:
-        """Remove the file this apply installed — or say why it could not.
+    def _take_the_installed_file_back(self, path: Path, rule: str) -> tuple[bool, str]:
+        """Move the installed file aside, look at THAT entry, and only then remove it.
 
-        Only the file this apply wrote is removed: the bytes are read back
-        first, because a file somebody else put there in the meantime is not
-        this script's to delete. The removal is synced, so a crash does not
-        bring the file back.
+        The check and the removal must not be two acts on a pathname: between
+        them the file can be REPLACED, and a replacement is not this script's
+        to delete. So the entry is MOVED to a name of our own first — an atomic
+        rename — and the entry that was actually moved is what is read and what
+        is removed. A file that turns out to be somebody else's is put back
+        where it was, under a link of its own name, so it cannot overwrite a
+        file that appeared there in the meantime.
+
+        The name of the moved file carries a dot, so sudo ignores it in an
+        include directory: a file that is only moved aside is never read as a
+        rule.
+
+        Returns whether the file this apply installed is gone, and what is
+        left of it in words.
         """
         try:
-            current = path.read_text(encoding="utf-8")
+            fd, quarantine_name = tempfile.mkstemp(
+                prefix=path.name + ".taken-back.", suffix=".tmp", dir=str(path.parent)
+            )
+            os.close(fd)
+        except OSError as error:
+            return False, f"no name to move {path} aside could be made ({error}) — remove it by hand"
+        quarantine = Path(quarantine_name)
+        try:
+            os.rename(path, quarantine)
         except FileNotFoundError:
             # Already gone: there is nothing to take back.
-            return None
+            with contextlib.suppress(OSError):
+                quarantine.unlink()
+            return True, ""
         except OSError as error:
-            return f"cannot read {path}: {error}"
+            with contextlib.suppress(OSError):
+                quarantine.unlink()
+            return False, f"{path} cannot be moved aside ({error}) — remove it by hand"
+        try:
+            current = quarantine.read_text(encoding="utf-8")
+        except OSError as error:
+            return False, (
+                f"the file this apply installed is at {quarantine} and cannot be read "
+                f"({error}) — remove it by hand"
+            )
         if current.strip() != rule:
-            return f"{path} holds content this script did not write"
-        try:
-            path.unlink()
-        except OSError as error:
-            return f"cannot remove {path}: {error}"
-        try:
-            directory = os.open(path.parent, os.O_RDONLY)
+            # Somebody else's file: it goes back where it was, under a link of
+            # its own name, so it cannot overwrite a file that appeared there
+            # in the meantime.
             try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+                os.link(quarantine, path)
+            except FileExistsError:
+                return False, (
+                    f"the file at {path} is not this script's, and {path} was taken by "
+                    f"somebody else while it was moved aside; the file is at {quarantine} "
+                    "— move it back by hand"
+                )
+            except OSError as error:
+                return False, (
+                    f"the file at {path} is not this script's and cannot be put back "
+                    f"({error}); it is at {quarantine} — move it back by hand"
+                )
+            with contextlib.suppress(OSError):
+                quarantine.unlink()
+            problem = self._sync_the_directory(path.parent)
+            return False, (
+                f"the file at {path} is not this script's; it was put back where it was, "
+                f"and the rule is not installed{'' if not problem else ' (' + problem + ')'}"
+            )
+        try:
+            quarantine.unlink()
         except OSError as error:
-            return f"cannot sync {path.parent}: {error}"
-        return None
+            return False, (
+                f"the file this apply installed is at {quarantine} and cannot be removed "
+                f"({error}) — remove it by hand"
+            )
+        problem = self._sync_the_directory(path.parent)
+        if problem:
+            return True, f"the file was removed, but {problem}"
+        return True, ""
+
+    def _sync_the_directory(self, directory: Path) -> str:
+        """Make a directory entry durable — or say that it could not be.
+
+        A removal that is not synced can come back after a crash, so this is
+        not a formality: the caller has to be able to tell the operator that
+        the host is not yet in the state the tool believes it is.
+        """
+        try:
+            fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError as error:
+            return f"the directory {directory} cannot be synced ({error}) — the change may not survive a crash"
+        return ""
 
     def _variables(
         self,

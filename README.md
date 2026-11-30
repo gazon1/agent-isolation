@@ -35,6 +35,14 @@ exactly this rule, is **not** this tool's to remove: it stays, and the next `app
 records it as adopted, which is what `rollback` does with an adopted file anyway. Either
 way there is never an installed file the journal knows nothing about.
 
+The take-back moves the file **aside** first — an atomic rename to a name of its own, with
+a dot in it, so sudo ignores it in an include directory — and looks at *that* entry: a
+file that turns out to belong to somebody else is put back where it was, never deleted,
+because a replacement is not this tool's to remove. If the directory itself cannot be
+synced afterwards, the removal is **not** guaranteed to survive a crash, and the error
+says so: the operator is told to look at the file rather than left with a claim that
+reads "the host is what it was" when the host may not be.
+
 The agent cannot write Git config or hooks: `.git/config` and `.git/hooks` are explicitly
 denied, and the grant is on the common Git directory (which a linked worktree does not
 carry) so commits still work.
@@ -955,6 +963,14 @@ sudo mv <printed-backup-path> /usr/local/lib/agent-isolation
 
 After manual recovery, re-run `agent-account --help` or `agent-account check` as
 appropriate, then retry the install from a trusted checkout.
+
+An `apply` that cannot journal the sudoers file leaves the host in a state a human has
+to finish: the file is moved aside to `<sudoers-path>.taken-back.<random>.tmp`, and the
+error names that path. Look at it before doing anything — it is either this tool's rule
+(the install did not take, and the file can go) or somebody else's file (move it back by
+hand). The removal of such a file is not durable across a crash unless the directory
+could be synced, and the error says whether it was; when it could not be, re-check the
+path after a reboot rather than trusting the message alone.
 
 ### Rollback of the install (not the account)
 

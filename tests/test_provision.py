@@ -2656,6 +2656,63 @@ class TestTheSudoersIsRecoverable:
         saved = State.from_json(store.path.read_text())
         assert saved.owned.get('sudoers') == 'adopted', saved.owned
 
+    def test_a_file_that_replaced_ours_is_put_back_and_not_deleted(self, tree, quiet, monkeypatch):
+        """Somebody else replaces the file while it is being taken back.
+
+        The file that is moved aside is the one that is inspected, so a file
+        that is not this script's is put back — never deleted.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
+        real_rename = os.rename
+
+        def replacing_rename(source, destination, *args, **kwargs):
+            if os.fspath(source) == str(ctx.cfg.sudoers_path):
+                # Somebody else puts their own rule there just before the
+                # file of this apply is moved aside.
+                ctx.cfg.sudoers_path.chmod(0o600)
+                ctx.cfg.sudoers_path.write_text('somebody else\n', encoding='utf-8')
+            return real_rename(source, destination, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'rename', replacing_rename)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'not this script' in str(caught.value), str(caught.value)
+        assert ctx.cfg.sudoers_path.exists(), 'the file of somebody else was deleted'
+        assert ctx.cfg.sudoers_path.read_text(encoding='utf-8') == 'somebody else\n'
+        leftovers = list(ctx.cfg.sudoers_path.parent.glob(ctx.cfg.sudoers_path.name + '.taken-back.*'))
+        assert leftovers == [], leftovers
+
+    def test_a_file_that_appeared_after_the_move_is_not_removed(self, tree, quiet, monkeypatch):
+        """The path is taken while the file of this apply is moved aside.
+
+        The file that is moved aside is removed; the path itself is never
+        touched, so a file that appeared there is not this script's to delete.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
+        real_read_text = pathlib.Path.read_text
+
+        def replacing_read_text(self, *args, **kwargs):
+            text = real_read_text(self, *args, **kwargs)
+            if self.name.startswith(ctx.cfg.sudoers_path.name + '.taken-back.'):
+                # Somebody else takes the path while the file of this apply is
+                # moved aside and read.
+                ctx.cfg.sudoers_path.write_text('somebody else\n', encoding='utf-8')
+            return text
+
+        monkeypatch.setattr(pathlib.Path, 'read_text', replacing_read_text)
+        with pytest.raises(OSError):
+            quiet(provisioner.apply)
+        assert ctx.cfg.sudoers_path.exists(), 'the file of somebody else was deleted'
+        assert ctx.cfg.sudoers_path.read_text(encoding='utf-8') == 'somebody else\n'
+        leftovers = list(ctx.cfg.sudoers_path.parent.glob(ctx.cfg.sudoers_path.name + '.taken-back.*'))
+        assert leftovers == [], leftovers
+
 
 class TestTheVanishedScopeIsSkipped:
     """An entry that vanishes is not a failure to read.
@@ -2741,3 +2798,36 @@ class TestTheVanishedScopeIsSkipped:
             quiet(build_provisioner(ctx, store).apply)
         assert 'ownership scope' in str(caught.value), str(caught.value)
         assert ctx.ansible.calls == [], 'the playbook ran on a host whose ownership could not be read'
+
+    def test_the_scope_that_was_already_gone_is_skipped(self, tree, quiet):
+        """The root was not there when the scope was resolved: nothing to read."""
+        ctx = self._host_with_its_own_homes(
+            tree, shared_root=tree.tmp / 'nowhere', sdk_dir_spec=None, toolchain_specs=()
+        )
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        uids, gids = provisioner._stale_owner_ids()
+        assert isinstance(uids, frozenset) and isinstance(gids, frozenset)
+
+    def test_the_scope_that_is_already_gone_when_it_is_read_is_skipped(self, tree, quiet, monkeypatch):
+        """The scope was resolved, and the root is gone before it is read."""
+        ctx = self._host_with_its_own_homes(tree)
+        shared = str(tree.shared.resolve())
+        real_lstat = os.lstat
+        vanished = {'done': False}
+
+        def vanishing_lstat(candidate, *args, **kwargs):
+            if isinstance(candidate, pathlib.Path) and os.fspath(candidate) == shared:
+                if not vanished['done']:
+                    vanished['done'] = True
+                    shutil.rmtree(tree.shared)
+                    raise FileNotFoundError(2, 'No such file or directory', os.fspath(candidate))
+            return real_lstat(candidate, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'lstat', vanishing_lstat)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        uids, gids = provisioner._stale_owner_ids()
+        assert vanished['done'], 'the shared root was never read'
+        assert isinstance(uids, frozenset) and isinstance(gids, frozenset)
+
