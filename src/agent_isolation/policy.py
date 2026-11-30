@@ -271,12 +271,21 @@ class HostLimits(BaseModel):
         not the one that was declared. A policy that asks for a quota the
         kernel cannot express is a refusal, not a limit that silently means
         something else.
+
+        AND NO MORE PRECISE THAN SYSTEMD CAN PARSE. MEASURED on this host
+        (systemd 259): systemd parses a percentage with at most TWO decimals —
+        `CPUQuota=1.01%` is accepted and reads `cpu.max` = "1010 100000", but
+        `CPUQuota=1.234%` is refused outright ("Failed to parse CPUQuota=
+        value '1.234%': Invalid argument"). A policy that declared three
+        decimals would pass here and then fail at the launch, so the
+        precision systemd cannot parse is refused with the policy.
         """
         if value is None:
             return None
-        if not re.fullmatch(r"\d+(\.\d+)?%", value):
+        if not re.fullmatch(r"\d+(\.\d{1,2})?%", value):
             raise ValueError(
-                f"a CPU quota is a percentage of one cpu, like '50%' or '200%', not {value!r}"
+                f"a CPU quota is a percentage of one cpu, like '50%' or '200%', with at most two "
+                f"decimals — systemd parses no more — not {value!r}"
             )
         percent = float(value.removesuffix("%"))
         if percent <= 0:

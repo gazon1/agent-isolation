@@ -849,6 +849,14 @@ cannot be obtained is a **refusal**: "I could not look" is not "nobody is in the
 descriptor scan needs a reader that may look into every process, so `apply` and `rollback`
 ask for it as root — which they already are.
 
+**A slot file is a plain file, and an entry that is not one stops the pool.** `heavy` opens
+`slot-N`, so an entry named `slot-N` that is a *symlink* is not a slot — it is a file the
+pool opens instead of a slot, as the participant that may open the pool. `chmod` and `open`
+follow a symlink as well, so retiring such an entry would change the mode of, and open,
+whatever it points at — as root. Such a pool is not operated on at all: `apply` refuses it
+before the first write, `check` names the entry, and the retirement itself opens the file
+with `O_NOFOLLOW` and refuses a link whatever the caller did.
+
 `rollback` treats the two directories as **separate ownership units**: a base directory that
 predated `apply` is the host's own and stays, while a pool this tool created inside it goes.
 And the pool is taken away **before** anything else is changed — the retirement *is* the

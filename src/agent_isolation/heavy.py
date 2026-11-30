@@ -63,6 +63,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import os
+import stat
 from collections.abc import Sequence
 from pathlib import Path
 from typing import IO
@@ -267,19 +268,68 @@ def private_dir(agent_home: Path) -> Path:
     return agent_home / PRIVATE_SUBDIR
 
 
+def slot_entries(cfg: Config) -> list[Path]:
+    """Every entry in the pool whose NAME says it is a slot.
+
+    The name is only a name: `slot-3` is a slot file when it is a PLAIN file,
+    and something else entirely when it is a link, a directory or a device.
+    Which one it is, is asked of the entry itself and not of its name.
+    """
+    entries: list[Path] = []
+    for entry in pool_dir(cfg).glob("slot-*"):
+        if entry.name.removeprefix("slot-").isdigit():
+            entries.append(entry)
+    return entries
+
+
+def _is_a_plain_file(path: Path) -> bool:
+    """Is this entry a regular file, asked of the entry ITSELF?
+
+    `lstat`, not `stat`: a symlink is not a regular file, and that is the
+    whole answer here. `stat` follows the link and would call the TARGET a
+    plain file — which is the one thing a pool entry must not be, because
+    every operation on it (`chmod`, `open`) follows the link too.
+    """
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode)
+
+
 def existing_slots(cfg: Config) -> list[int]:
     """The slot numbers whose slot file is actually there.
 
-    Only `slot-N` is a slot. The count of those files IS the budget the
-    filesystem enforces — `heavy` creates the ones it is missing, so a pool
-    with fewer files than its budget would quietly grow to it.
+    Only `slot-N` is a slot, and only when it is a PLAIN FILE. The count of
+    those files IS the budget the filesystem enforces — `heavy` creates the
+    ones it is missing, so a pool with fewer files than its budget would
+    quietly grow to it.
+
+    A `slot-N` that is a LINK or a directory is NOT a slot, and it is not
+    counted as one: `heavy` opens `slot-N`, and an entry that is a link would
+    have it open whatever the link points at — as the participant who is
+    allowed to open it, which is a hole in the pool, not a slot in it.
     """
     numbers: list[int] = []
-    for entry in pool_dir(cfg).glob("slot-*"):
-        suffix = entry.name.removeprefix("slot-")
-        if suffix.isdigit():
-            numbers.append(int(suffix))
+    for entry in slot_entries(cfg):
+        if not _is_a_plain_file(entry):
+            continue
+        numbers.append(int(entry.name.removeprefix("slot-")))
     return sorted(numbers)
+
+
+def entries_that_are_not_slots(cfg: Config) -> list[Path]:
+    """The entries that are NAMED like a slot and are not slot files.
+
+    A symlink, a directory, a fifo — whatever answers to `slot-N` without
+    being a plain file. Such an entry cannot be a slot, and it cannot be
+    TOUCHED either: `chmod` and `open` both follow a symlink, so retiring
+    one would change the mode of, and open, whatever it points at — as root.
+
+    So the pool that holds one is named, and the operations that would touch
+    it refuse.
+    """
+    return [entry for entry in slot_entries(cfg) if not _is_a_plain_file(entry)]
 
 
 def surplus_slots(cfg: Config, slots: int) -> list[int]:
@@ -417,14 +467,13 @@ def slot_files(cfg: Config) -> list[Path]:
     A pool that is not on the disk has no slot files, and that is not a
     reason to refuse anything: the journal says this tool made the pool, and
     the directory it made is gone.
+
+    The list comes from `existing_slots`, so it holds PLAIN FILES only: an
+    entry that is named like a slot and is not one is not a file anybody may
+    open, and it is named by `entries_that_are_not_slots` instead.
     """
     directory = pool_dir(cfg)
-    paths: list[Path] = []
-    for number in existing_slots(cfg):
-        path = directory / f"slot-{number}"
-        if path.is_file() and not path.is_symlink():
-            paths.append(path)
-    return paths
+    return [directory / f"slot-{number}" for number in existing_slots(cfg)]
 
 
 def _holds_one_of(pid: int, targets: set[tuple[int, int]]) -> bool | None:
@@ -638,6 +687,11 @@ class Retirement:
 
     So the order is: close, lock, prove. And every refusal puts the modes
     back, because a refusal must leave the host exactly as it found it.
+
+    And the file is a PLAIN FILE, or nothing happens at all: `chmod` and
+    `open` follow a symlink, so a slot file that is a link would have its
+    TARGET changed and opened — as root. The file is therefore opened with
+    `O_NOFOLLOW` and everything is done through that descriptor.
     """
 
     def __init__(self, paths: Sequence[Path], action: str = "shrink"):
@@ -646,8 +700,11 @@ class Retirement:
         #: cannot "shrink", and it cannot "be removed". The same three facts,
         #: said about the two operations that need them.
         self.action = action
-        self._modes: list[tuple[Path, int]] = []
-        self._handles: list[IO[bytes]] = []
+        #: The files this retirement holds open, each with the mode it had
+        #: before it was closed. The mode is kept next to the DESCRIPTOR it
+        #: belongs to, so it goes back onto the file that was closed and never
+        #: onto whatever a path may point at by then.
+        self._files: list[tuple[IO[bytes], int]] = []
 
     def close(self) -> None:
         """Close every slot to new participants, and prove nobody is inside."""
@@ -660,11 +717,35 @@ class Retirement:
             raise
 
     def _close_the_files(self) -> None:
-        """Make the files owner-only, so no participant can open them."""
+        """Make the files owner-only, so no participant can open them.
+
+        Every file is opened ONCE, with `O_NOFOLLOW`, and everything after
+        that happens through that descriptor:
+
+        * `chmod` and `open` both FOLLOW a symlink, so a slot file that is a
+          link would have its TARGET changed and opened — as root. The link
+          is refused instead, and `O_NOFOLLOW` makes the KERNEL refuse it
+          even when it appears between the check and the open;
+        * the mode is read from the descriptor and written back to it, so
+          there is no path left to re-resolve and no window between the
+          check and the change: the check and the change are the same file.
+
+        The descriptor is opened for READING, which is all the retirement
+        needs: `flock` is an advisory lock and does not care how the file was
+        opened, and the mode is changed through the descriptor. So a slot
+        file that is not writable — a mode an operator tightened — is still
+        retired, exactly as before.
+        """
         for path in self.paths:
+            if not _is_a_plain_file(path):
+                self.release()
+                raise AgentAccountError(
+                    f"{path} is not a regular file — a slot file has to be a plain file, and this one "
+                    "cannot be retired: `chmod` and `open` follow a symlink, so the retirement would "
+                    "change the mode of, and open, whatever it points at"
+                )
             try:
-                mode = os.stat(path).st_mode & 0o7777
-                os.chmod(path, RETIRED_MODE)
+                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
             except OSError as error:
                 self.release()
                 raise AgentAccountError(
@@ -672,27 +753,34 @@ class Retirement:
                     "has to be closed before it can be taken away, or a participant may open it in the "
                     "gap and wait for a lock nobody will ever give it"
                 ) from error
-            self._modes.append((path, mode))
+            try:
+                info = os.fstat(descriptor)
+                if not stat.S_ISREG(info.st_mode):
+                    raise AgentAccountError(
+                        f"{path} is not a regular file — a slot file has to be a plain file, or the "
+                        "pool cannot be retired safely"
+                    )
+                os.fchmod(descriptor, RETIRED_MODE)
+                # Not a context manager: the file has to stay open (and
+                # locked) until the playbook has removed it.
+                handle = os.fdopen(descriptor, "rb")
+            except BaseException:
+                os.close(descriptor)
+                self.release()
+                raise
+            self._files.append((handle, info.st_mode & 0o7777))
 
     def _lock_the_files(self) -> None:
         """Take the exclusive lock on every file: a held file is a refusal."""
-        for path in self.paths:
-            try:
-                # Not a context manager: the file has to stay open (and
-                # locked) until the playbook has removed it.
-                handle = open(path, "r+")  # noqa: SIM115
-            except OSError as error:
-                raise AgentAccountError(f"cannot open {path} to retire it: {error}") from error
+        for path, (handle, _) in zip(self.paths, self._files, strict=True):
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as error:
-                handle.close()
                 raise AgentAccountError(
                     f"the shared pool cannot {self.action} while {path.name} is in use — a participant "
                     "holds it, and taking the file away now would leave that build counting against a "
                     "slot nobody can see. Stop the builds that use the pool and try again."
                 ) from error
-            self._handles.append(handle)
 
     def _prove_it_is_empty(self) -> None:
         """Nobody has any of the files open, and nobody is waiting for one.
@@ -709,10 +797,15 @@ class Retirement:
         The modes go back because a retirement that did not happen must not
         leave a slot closed: the file is still there, and a closed file is a
         slot no participant may take.
+
+        They go back BEFORE the lock is let go, so the file is openable
+        again while nobody can take it yet: a participant that was waiting
+        for the lock gets it the moment the lock is released, and not before
+        the file is the file it was.
         """
-        while self._handles:
-            self._handles.pop().close()
-        while self._modes:
-            path, mode = self._modes.pop()
-            with contextlib.suppress(OSError):
-                os.chmod(path, mode)
+        while self._files:
+            handle, mode = self._files.pop()
+            with contextlib.suppress(OSError, ValueError):
+                os.fchmod(handle.fileno(), mode)
+            with contextlib.suppress(OSError, ValueError):
+                handle.close()

@@ -47,7 +47,7 @@ from .acl import (
 from .config import Config, is_absent, is_inside_home
 from .errors import SELF_NAME, AgentAccountError
 from .git import Git
-from .heavy import base_dir, budget_path, existing_slots, pool_dir, read_budget
+from .heavy import base_dir, budget_path, entries_that_are_not_slots, existing_slots, pool_dir, read_budget
 from .policy import read_host_limits
 from .runner import Result, Runner
 from .state import StateStore
@@ -1281,6 +1281,18 @@ class Checker:
             )
             return
         slots = existing_slots(cfg)
+        # An entry that is NAMED like a slot and is not a plain file is named
+        # before the count is compared: `heavy` opens `slot-N`, so a link
+        # there is a file the pool opens instead of a slot, and the count
+        # would say "the budget agrees" about a pool that is not one.
+        rogue = entries_that_are_not_slots(cfg)
+        if rogue:
+            for path in rogue:
+                report.fail(
+                    f"{path} is not a regular file — the pool holds plain slot files, or `heavy` opens "
+                    "whatever such an entry points at"
+                )
+            return
         # The slot files ARE the budget: `heavy` creates the ones that are
         # missing, and it cannot create them in a directory the group may not
         # write — so a pool whose files and whose budget disagree is a pool

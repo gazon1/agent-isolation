@@ -8,6 +8,7 @@ import stat
 
 import pytest
 
+from agent_isolation import heavy
 from agent_isolation.accounts import GroupEntry, PasswdEntry, parse_sudo_rules
 from agent_isolation.check import Report
 from agent_isolation.errors import AgentAccountError
@@ -1639,6 +1640,39 @@ class TestAShrinkingPool:
             (pool / f'slot-{number}').touch()
         (pool / 'slots').write_text('2\n', encoding='utf-8')
         return pool
+
+    def test_a_pool_that_holds_something_that_is_not_a_slot_file_is_refused(
+        self, tree, quiet, the_kernel_sees_every_process
+    ):
+        """`chmod` and `open` follow a symlink, so the maintenance that shrinks
+        the pool would change the mode of, and open, whatever such an entry
+        points at — as root. `heavy` would open it as well.
+
+        So the pool is not operated on at all, and the host is untouched.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        (pool / 'slot-3').unlink()
+        (pool / 'slot-3').symlink_to('/etc/passwd')
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        assert 'not slot files' in str(caught.value), str(caught.value)
+        assert ctx.ansible.calls == [], 'nothing was played: the host is untouched'
+
+    def test_a_retirement_refuses_a_link_and_leaves_its_target_alone(self, tree, quiet):
+        """The refusal above is the early one; the retirement itself refuses
+        such a file too, whatever the caller did."""
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        target = tree.tmp / 'target'
+        target.write_text('keep me', encoding='utf-8')
+        target.chmod(0o644)
+        (pool / 'slot-3').unlink()
+        (pool / 'slot-3').symlink_to(target)
+        with pytest.raises(AgentAccountError) as caught:
+            heavy.Retirement([pool / 'slot-3']).close()
+        assert 'not a regular file' in str(caught.value), str(caught.value)
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644, 'the target must be as it was'
 
     def test_the_slot_files_the_budget_no_longer_covers_are_retired(self, tree, quiet, the_kernel_sees_every_process):
         pool = self._pool_of_four_with_a_budget_of_two(tree)

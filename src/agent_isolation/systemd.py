@@ -44,6 +44,7 @@ import os
 import shutil
 import sys
 from collections.abc import Sequence
+from decimal import Decimal
 from pathlib import Path
 
 from .config import QUOTA_PERIOD_US, systemd_size_bytes
@@ -99,9 +100,18 @@ def expected_value(property_name: str, value: str) -> str:
     that is enforced is then not the one that was declared, which is why the
     policy refuses a quota below `MINIMUM_CPU_QUOTA_PERCENT` instead of
     letting it be applied as something else.
+
+    THE PERCENTAGE IS CONVERTED IN DECIMAL, NOT IN BINARY FLOATING POINT.
+    A binary float cannot hold `2.01` exactly, so `2.01 * 1000` is
+    2009.9999999999998 and truncates to 2009 — while systemd, which parses
+    the percentage in decimal, writes 2010. MEASURED on this host:
+    `CPUQuota=2.01%` reads `cpu.max` = "2010 100000", and `CPUQuota=8.03%`
+    reads "8030 100000"; the float conversion said 2009 and 8029 for those
+    two. A check that compares the declaration with the cgroup would then
+    report a mismatch that does not exist — and would miss a real one.
     """
     if property_name == "CPUQuota":
-        percent = float(value.removesuffix("%"))
+        percent = Decimal(value.removesuffix("%"))
         return f"{int(percent * 1000)} {QUOTA_PERIOD_US}"
     if property_name in ("MemoryHigh", "MemoryMax"):
         return str(systemd_size_bytes(value))

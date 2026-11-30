@@ -79,6 +79,32 @@ class TestTheLayout:
         (pool / 'slot-notes').touch()
         assert heavy.existing_slots(cfg) == [0, 1], heavy.existing_slots(cfg)
 
+    def test_a_slot_that_is_a_link_is_not_a_slot(self, tmp_path):
+        """`heavy` opens `slot-N`, so an entry that is a LINK would have it open
+        whatever it points at — as the participant that may open the pool.
+
+        So a link is not a slot, and it is not counted as one: the pool that
+        holds it is a pool `heavy` cannot open safely, and the entry is named
+        instead of being quietly ignored.
+        """
+        cfg = _cfg(tmp_path)
+        pool = make_pool(cfg, slots=2)
+        (pool / 'slot-1').unlink()
+        (pool / 'slot-1').symlink_to('/etc/passwd')
+        assert heavy.existing_slots(cfg) == [0], heavy.existing_slots(cfg)
+        assert heavy.entries_that_are_not_slots(cfg) == [pool / 'slot-1']
+        assert heavy.slot_files(cfg) == [pool / 'slot-0'], heavy.slot_files(cfg)
+
+    def test_a_slot_that_is_a_directory_is_not_a_slot(self, tmp_path):
+        """A directory named `slot-N` is not a file anybody may flock, and it
+        is not a slot either."""
+        cfg = _cfg(tmp_path)
+        pool = make_pool(cfg, slots=2)
+        (pool / 'slot-1').unlink()
+        (pool / 'slot-1').mkdir()
+        assert heavy.existing_slots(cfg) == [0], heavy.existing_slots(cfg)
+        assert heavy.entries_that_are_not_slots(cfg) == [pool / 'slot-1']
+
     def test_the_budget_is_read_from_the_file_and_never_defaulted(self, tmp_path):
         """Two identities that disagree about the size of the pool oversubscribe
         it, so a budget nobody can read is no budget at all."""
@@ -547,6 +573,42 @@ class TestTheAdmission:
             heavy.Retirement([slot]).close()
         assert 'cannot be proven' in str(caught.value), str(caught.value)
         assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the slot must be as it was'
+
+    def test_a_retirement_refuses_a_link_and_leaves_its_target_alone(self, tmp_path):
+        """`chmod` and `open` both FOLLOW a symlink, so retiring a slot file
+        that is a link would change the mode of, and open, whatever it points
+        at — as root.
+
+        The link is refused, and the target is exactly as it was.
+        """
+        target = tmp_path / 'target'
+        target.write_text('keep me', encoding='utf-8')
+        target.chmod(0o644)
+        link = tmp_path / 'slot-0'
+        link.symlink_to(target)
+        with pytest.raises(AgentAccountError) as caught:
+            heavy.Retirement([link]).close()
+        assert 'not a regular file' in str(caught.value), str(caught.value)
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644, 'the target must be as it was'
+        assert target.read_text(encoding='utf-8') == 'keep me', 'the target must not be written to'
+
+    def test_the_kernel_refuses_a_link_that_appears_after_the_check(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """The check is not the guard: the file is opened with `O_NOFOLLOW`, so
+        a link that appears between the check and the open is refused by the
+        kernel — and the target is still untouched.
+        """
+        target = tmp_path / 'target'
+        target.write_text('keep me', encoding='utf-8')
+        target.chmod(0o644)
+        link = tmp_path / 'slot-0'
+        link.symlink_to(target)
+        monkeypatch.setattr('agent_isolation.heavy._is_a_plain_file', lambda path: True)
+        with pytest.raises(AgentAccountError) as caught:
+            heavy.Retirement([link]).close()
+        assert 'cannot close' in str(caught.value), str(caught.value)
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644, 'the target must be as it was'
 
     def test_a_retirement_refuses_while_a_process_still_has_the_file_open(
         self, tmp_path, monkeypatch

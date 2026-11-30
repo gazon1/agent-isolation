@@ -1430,6 +1430,19 @@ class TestTheSharedPool:
         _, out, _ = quiet(checker._shared_pool)
         assert 'is group writable' in out, out
 
+    def test_a_slot_entry_that_is_not_a_plain_file_is_a_failure(self, tree, quiet):
+        """`heavy` opens `slot-N`, so an entry that is a link is a file the pool
+        opens instead of a slot — and the count of slot files would say
+        "the budget agrees" about a pool that is not one."""
+        ctx = tree.context()
+        pool = self._pool(ctx)
+        (pool / 'slot-1').unlink()
+        (pool / 'slot-1').symlink_to('/etc/passwd')
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'is not a regular file' in out, out
+
     def test_a_budget_that_disagrees_with_the_slot_files_is_a_failure(self, tree, quiet):
         """`heavy` creates the slot files that are missing, and it cannot create
         them here — so a participant would wait for a slot that never arrives."""

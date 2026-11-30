@@ -57,6 +57,7 @@ from .heavy import (
     declared_dirs,
     declared_slot_files,
     effective_slots,
+    entries_that_are_not_slots,
     pool_dir,
     surplus_slots,
 )
@@ -180,6 +181,11 @@ class Provisioner:
         # leaves the agent the ordinary traverse permission, so it is refused
         # here, BEFORE the first write.
         self._refuse_traversable_home()
+        # An entry in the shared pool that is named like a slot and is not a
+        # plain file is a file `heavy` would open instead of a slot — and the
+        # maintenance that shrinks the pool would follow it, as root. Refused
+        # here too, before the first write.
+        self._refuse_a_pool_that_holds_something_else()
         # Every refusal and every record happens BEFORE the playbook runs, so a
         # refused host is untouched and rollback has a record to work from.
         removed = self._record_account(account)
@@ -322,6 +328,31 @@ class Provisioner:
             f"the developer's home must not be traversable by {cfg.agent_user}: {cfg.dev_home} {reason}. "
             "The agent may walk into the home and open every world-readable file under it, so close the "
             "home (0700, or 0750 with a group the agent is not in) before applying"
+        )
+
+    def _refuse_a_pool_that_holds_something_else(self) -> None:
+        """An entry that is NAMED like a slot and is not a plain file stops the
+        whole apply, before the first write.
+
+        `heavy` opens `slot-N`, so a link there is not a slot: it is a file the
+        pool opens INSTEAD of a slot — as the participant that may open the
+        pool. And the maintenance that shrinks the pool would `chmod` and
+        `open` it, and both of those FOLLOW a link: the retirement would
+        change the mode of, and open, whatever it points at, as root.
+
+        So such a pool is not operated on at all. The way out is the one the
+        refusal names: take the entry away, or take the whole pool away, and
+        let `apply` make it again.
+        """
+        rogue = entries_that_are_not_slots(self.cfg)
+        if not rogue:
+            return
+        raise AgentAccountError(
+            f"the shared pool holds entries that are not slot files: "
+            f"{', '.join(str(path) for path in rogue)} — a slot file has to be a plain file. "
+            "`chmod` and `open` follow a symlink, so the maintenance that shrinks the pool would "
+            "change the mode of, and open, whatever such an entry points at; `heavy` would open it "
+            "as well. Remove those entries, or take the whole pool away, and try again."
         )
 
     def _refuse_writable_shared(self) -> None:
@@ -708,6 +739,13 @@ class Provisioner:
         PROVED to have no open descriptor anywhere on the host — and it stays
         closed until the playbook has removed it. A pool that cannot be
         retired this way is a REFUSAL, and the host is left untouched.
+
+        And an entry that is NAMED like a slot but is not a plain file stops
+        the whole thing before it starts: `chmod` and `open` follow a symlink,
+        so retiring one would change the mode of, and open, whatever it points
+        at — as root. `heavy` would open it too, as the participant that may
+        open the pool. Such a pool is not operated on at all — and the
+        retirement refuses such a file on its own, whatever the caller did.
         """
         cfg = self.cfg
         surplus = surplus_slots(cfg, effective_slots(cfg))

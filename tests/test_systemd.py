@@ -39,12 +39,39 @@ class TestTheCgroupSpelling:
             ('12.5%', '12500 100000'),
             ('200%', '200000 100000'),
             ('1%', '1000 100000'),
+            # The decimal cases a BINARY FLOAT gets wrong: `2.01 * 1000` is
+            # 2009.9999999999998 in a float, so an int() truncation said 2009
+            # where systemd writes 2010. MEASURED on this host: `CPUQuota=2.01%`
+            # reads `cpu.max` = "2010 100000" and `CPUQuota=8.03%` reads
+            # "8030 100000".
+            ('2.01%', '2010 100000'),
+            ('8.03%', '8030 100000'),
+            ('1.01%', '1010 100000'),
         ),
     )
     def test_a_quota_is_a_share_of_one_period(self, value, expected):
         """`cpu.max` holds a quota AND a period, and the period is systemd's
         default one."""
         assert systemd.expected_value('CPUQuota', value) == expected
+
+    def test_the_percentage_is_converted_in_decimal(self):
+        """A binary float cannot hold `2.01` exactly, and truncating what it
+        holds loses a microsecond the kernel really has. The conversion is in
+        decimal, so it is the same arithmetic systemd does."""
+        assert systemd.expected_value('CPUQuota', '2.01%') == '2010 100000'
+        assert systemd.expected_value('CPUQuota', '8.03%') == '8030 100000'
+        assert systemd.expected_value('CPUQuota', '16.06%') == '16060 100000'
+
+    def test_a_quota_systemd_cannot_parse_is_refused(self):
+        """MEASURED on this host (systemd 259): systemd parses a percentage with
+        at most TWO decimals — `CPUQuota=1.01%` is accepted, `CPUQuota=1.234%`
+        is refused outright ("Failed to parse CPUQuota= value '1.234%':
+        Invalid argument"). A policy that declared three decimals would pass
+        the policy and fail at the launch."""
+        with pytest.raises(ValueError) as caught:
+            HostLimits(cpu_quota='1.234%')
+        assert 'at most two' in str(caught.value), str(caught.value)
+        assert HostLimits(cpu_quota='1.01%').cpu_quota == '1.01%'
 
     def test_a_quota_the_kernel_cannot_express_is_refused(self):
         """MEASURED on this host (systemd 259): below 1% systemd does not
