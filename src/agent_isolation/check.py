@@ -24,6 +24,7 @@ from .accounts import (
 )
 from .acl import (
     AclEntry,
+    AclGrant,
     AclReader,
     AclSpec,
     PathFacts,
@@ -511,17 +512,18 @@ class Checker:
         if current is None:
             return
         history = [
-            {
-                "path": record.path,
-                "entity": record.entity,
-                "etype": record.etype,
-                "recursive": record.recursive,
-                "default": record.default,
-            }
+            AclGrant(
+                path=record.path,
+                entity=record.entity,
+                etype=record.etype,
+                recursive=record.recursive,
+                default=record.default,
+                state="present",
+            )
             for record in state.grants
         ]
         for grant in revoked_grants(history, current):
-            path = Path(str(grant["path"]))
+            path = Path(grant.path)
             if not path.exists():
                 # Nothing there, nothing to revoke.
                 continue
@@ -533,7 +535,7 @@ class Checker:
                     "configuration is still in place is unverified"
                 )
                 continue
-            spec = AclSpec(str(grant["etype"]), str(grant["entity"]), "", bool(grant["default"]))
+            spec = AclSpec(grant.etype, grant.entity, "", grant.default)
             entry = find_entry(entries, spec)
             if entry is None:
                 continue
@@ -543,21 +545,24 @@ class Checker:
                 "take it back"
             )
 
-    def _declared_grants(self) -> list[dict[str, object]] | None:
+    def _declared_grants(self) -> list[AclGrant] | None:
         """The ACL entries the current configuration declares.
 
-        Only their IDENTITY matters here — where, who, which kind, and the two
-        shapes an entry can have — so the two host questions `calculate_grants`
-        asks (does a mask already cover the grant, does the host open the way
-        by itself) are answered with constants: neither of them changes the
-        identity of an entry.
+        The calculation is the production one, run over the FACTS this check has
+        read: the mask question and the host-open-the-way question are asked of
+        the entries the host actually carries, so the declaration compared against
+        the journal is the declaration `apply` would write.
         """
         try:
             return calculate_grants(
                 self.cfg,
                 common_dirs={root: self.git.common_dir(root) for root in self.cfg.roots},
-                covered=lambda path, needed, default: True,
-                traversable=lambda path: False,
+                toolchain_parents=tuple(self.cfg.toolchain_parents),
+                shared=self._shared_grant_targets(),
+                facts=self._declared_facts(),
+                agent_uid=self._agent_uid(),
+                agent_groups=self._agent_groups(),
+                missing_required=self.cfg.missing_required,
             )
         except AgentAccountError as error:
             self.report.unverified(
@@ -565,6 +570,92 @@ class Checker:
                 "so a grant from an earlier configuration cannot be told apart from a current one"
             )
             return None
+
+    def _agent_uid(self) -> int | None:
+        """The agent's uid on this host, or None when the account is not there yet."""
+        agent = self.accounts.passwd(self.cfg.agent_user)
+        return agent.uid if agent is not None else None
+
+    def _agent_groups(self) -> list[str]:
+        """Every group the agent is in, the collaboration seam included."""
+        return sorted({*self.accounts.groups_of(self.cfg.agent_user), self.cfg.agent_group})
+
+    def _shared_grant_targets(self) -> list[Path]:
+        """The shared resources this check grants, as the paths their ACL lands on.
+
+        The ACL lands on the REAL directory, so a symlink toolchain is named by its
+        target. An optional resource that is not there grants nothing; a required one
+        was refused before this point, so its absence never reaches the list.
+        """
+        optional = set(self.cfg.optional_toolchain_dirs)
+        targets: list[Path] = []
+        for directory in self.cfg.shared_dirs:
+            if directory in optional and not directory.is_dir():
+                continue
+            if not directory.is_dir():
+                continue
+            target = self.cfg.grant_target(directory)
+            if target not in targets:
+                targets.append(target)
+        return targets
+
+    def _declared_facts(self) -> dict[str, PathFacts]:
+        """The host observations the declaration calculation asks about, as this check read them.
+
+        Collected here — at the boundary that read them — so the calculation
+        itself stays a pure function of what it is given. A path that cannot be
+        read is not an absence: the answer is surfaced, and the comparison says so
+        rather than granting on a guess.
+        """
+        facts: dict[str, PathFacts] = {}
+
+        def observe(path: Path) -> None:
+            found = self._facts_of(path)
+            if found is not None and str(path) not in facts:
+                facts[str(path)] = found
+
+        for parent in self.cfg.toolchain_parents:
+            observe(parent)
+        for directory in self.cfg.shared_dirs:
+            if directory in set(self.cfg.optional_toolchain_dirs) and not directory.is_dir():
+                continue
+            if not directory.is_dir():
+                continue
+            observe(self.cfg.grant_target(directory))
+        for root in self.cfg.roots:
+            observe(root)
+            for writable in ("objects", "refs", "logs", "worktrees"):
+                observe(self.git.common_dir(root) / writable)
+            dot_git = root / ".git"
+            if dot_git.is_file() and not dot_git.is_symlink():
+                observe(dot_git)
+            for denied in (self.git.common_dir(root) / "config", self.git.common_dir(root) / "hooks"):
+                observe(denied)
+        return facts
+
+    def _facts_of(self, path: Path) -> PathFacts | None:
+        """The facts of ONE path, or None when it is not there.
+
+        An ACL that cannot be read is not an absence: it raises, and the caller
+        surfaces it rather than weighing a path it cannot see.
+        """
+        try:
+            status = path.stat()
+            entries = self.read_acl(path)
+        except (OSError, AgentAccountError) as error:
+            self.report.unverified(
+                f"{path}: the ACL of the directory on the way to the shared toolchain could not be read "
+                f"({error}), so whether the agent can traverse it is unverified"
+            )
+            return None
+        return PathFacts(
+            path=str(path),
+            uid=status.st_uid,
+            gid=status.st_gid,
+            mode=status.st_mode,
+            group_name=self._group_name(status.st_gid),
+            entries=tuple(entries),
+        )
 
     def _acls(self) -> None:
         cfg, report = self.cfg, self.report

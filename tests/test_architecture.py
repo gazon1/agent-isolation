@@ -62,16 +62,15 @@ class TestArchitecture:
             assert generic not in names, f'{generic}.py is not a cohesive boundary'
 
     def test_the_acl_calculation_is_a_pure_function_of_its_arguments(self):
-        """The policy must be testable without a host, so it takes the answers
-        it cannot compute — the common git dirs, the mask question and whether
-        the host's own permissions open the way — as inputs."""
+        """The policy must be testable without a host, so it takes the facts it
+        cannot compute — the common git dirs, the mask question and whether the
+        host's own permissions open the way — as inputs."""
         signature = inspect.signature(calculate_grants)
         assert tuple(signature.parameters)[:1] == ('cfg',)
         assert 'common_dirs' in signature.parameters, signature.parameters
-        assert 'covered' in signature.parameters, signature.parameters
-        assert 'traversable' in signature.parameters, signature.parameters
+        assert 'facts' in signature.parameters, signature.parameters
         assert signature.parameters['common_dirs'].kind == inspect.Parameter.KEYWORD_ONLY, 'the host answers are keyword-only, so a caller cannot pass them positionally'
-        assert signature.parameters['traversable'].kind == inspect.Parameter.KEYWORD_ONLY, 'the host answers are keyword-only, so a caller cannot pass them positionally'
+        assert signature.parameters['facts'].kind == inspect.Parameter.KEYWORD_ONLY, 'the host answers are keyword-only, so a caller cannot pass them positionally'
 
     def test_the_privileged_half_is_composed_from_nothing_it_receives(self):
         """The re-exec command carries settings, never objects: a container or a

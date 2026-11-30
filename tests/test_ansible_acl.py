@@ -85,35 +85,50 @@ def _another_user() -> str:
     return _entity_name()
 
 
-def _traversable(entity: str):
-    """Whether the entity walks through a directory on the host's own.
-
-    The production question, asked of the real filesystem: the entity is
-    neither the owner nor in the owning group of these directories, so the
-    world's bit is what decides — and the scenarios close the world out where
-    the intermediate has to carry a traverse grant of ours.
-    """
+def _agent_id(entity: str) -> tuple[int, list[str]]:
+    """The uid and the groups the entity carries — the identities a fact is weighed for."""
     account = pwd.getpwnam(entity)
     groups = sorted(
         {grp.getgrgid(gid).gr_name for gid in os.getgrouplist(entity, account.pw_gid)}
     )
-
-    def traversable(path):
-        status = path.stat()
-        facts = acl_module.PathFacts(
-            path=str(path),
-            uid=status.st_uid,
-            gid=status.st_gid,
-            mode=status.st_mode,
-            group_name=grp.getgrgid(status.st_gid).gr_name,
-            entries=tuple(acl_module.parse_getfacl(_getfacl(path))),
-        )
-        return acl_module.traverses_without_ours(facts, account.pw_uid, groups)
-
-    return traversable
+    return account.pw_uid, groups
 
 
-def _module_args(grant: dict[str, object]) -> str:
+def _facts(path: pathlib.Path) -> acl_module.PathFacts:
+    """The facts of ONE path, as the real filesystem holds them."""
+    status = path.stat()
+    return acl_module.PathFacts(
+        path=str(path),
+        uid=status.st_uid,
+        gid=status.st_gid,
+        mode=status.st_mode,
+        group_name=grp.getgrgid(status.st_gid).gr_name,
+        entries=tuple(acl_module.parse_getfacl(_getfacl(path))),
+    )
+
+
+def _declared(entity: str, cfg) -> list[acl_module.AclGrant]:
+    """The declaration `apply` writes, over the facts of the scenario's tree."""
+    facts: dict[str, acl_module.PathFacts] = {}
+    for parent in cfg.toolchain_parents:
+        facts[str(parent)] = _facts(parent)
+    for directory in cfg.shared_dirs:
+        target = cfg.grant_target(directory)
+        facts[str(target)] = _facts(target)
+    uid, groups = _agent_id(entity)
+    return acl_module.calculate_grants(
+        cfg,
+        common_dirs={},
+        toolchain_parents=tuple(cfg.toolchain_parents),
+        shared=[cfg.grant_target(directory) for directory in cfg.shared_dirs],
+        facts=facts,
+        agent_uid=uid,
+        agent_groups=groups,
+        missing_required=(),
+    )
+
+
+def _module_args(grant: acl_module.AclGrant) -> str:
     """The playbook's parameters, as the module is called with them.
 
     `ansible.posix.acl` builds `setfacl -x <etype>:<entity>` for `state:
@@ -130,23 +145,23 @@ def _module_args(grant: dict[str, object]) -> str:
     `permissions` together with `state: absent` ("'permissions' MUST NOT be set
     when 'state=absent'"), which is why the playbook omits them there.
     """
-    state = grant.get("state", "present")
+    state = grant.state
     args = {
-        "path": grant["path"],
-        "entity": grant["entity"],
-        "etype": grant["etype"],
-        "default": bool(grant.get("default")),
-        "recursive": bool(grant.get("recursive")),
+        "path": grant.path,
+        "entity": grant.entity,
+        "etype": grant.etype,
+        "default": grant.default,
+        "recursive": grant.recursive,
         "follow": False,
-        "recalculate_mask": "no_mask" if grant.get("preserve_mask") else "default",
+        "recalculate_mask": "no_mask" if grant.preserve_mask else "default",
         "state": state,
     }
-    if state != "absent" and grant.get("permissions"):
-        args["permissions"] = grant["permissions"]
+    if state != "absent" and grant.permissions:
+        args["permissions"] = grant.permissions
     return json.dumps(args)
 
 
-def _run_module(grant: dict[str, object]) -> tuple[subprocess.CompletedProcess, dict | None]:
+def _run_module(grant: acl_module.AclGrant) -> tuple[subprocess.CompletedProcess, dict | None]:
     """Run the real module on one declared grant, and answer with its JSON."""
     with tempfile.TemporaryDirectory(prefix="aa-ansible-tmp-") as atmp:
         env = dict(os.environ)
@@ -224,6 +239,9 @@ def _run_production_task(task: dict, grants: list) -> subprocess.CompletedProces
     parameters, same loop — so a `follow` that came back as `true`, a
     `recalculate_mask` that ignored `preserve_mask`, or a `state` that was
     not passed on would leave the ACLs on the disk different.
+
+    The declaration arrives as the TYPED grants; the playbook's input shape is
+    the adapter's, not the test's.
     """
     import yaml
 
@@ -231,7 +249,7 @@ def _run_production_task(task: dict, grants: list) -> subprocess.CompletedProces
         "hosts": "localhost",
         "connection": "local",
         "gather_facts": False,
-        "vars": {"agent_user_exists": True, "agent_acl_grants": grants},
+        "vars": {"agent_user_exists": True, "agent_acl_grants": acl_module.playbook_grants(grants)},
         "tasks": [task],
     }
     with tempfile.TemporaryDirectory(prefix="aa-ansible-task-") as td:
@@ -286,17 +304,8 @@ class AnsibleAclTest(unittest.TestCase):
                 agent_group="agent-dev",
                 shared_root=root / "shared",
             )
-            grants = acl_module.calculate_grants(
-                cfg,
-                common_dirs={},
-                covered=lambda path, needed, default: False,
-                traversable=_traversable(entity),
-            )
-            home_grants = [
-                grant
-                for grant in grants
-                if grant["path"] == str(home) and grant.get("state") == "absent"
-            ]
+            grants = _declared(entity, cfg)
+            home_grants = [grant for grant in grants if grant.path == str(home) and grant.state == "absent"]
             self.assertTrue(home_grants, "the declaration removes the old entry on the home")
 
             for grant in home_grants:
@@ -356,15 +365,10 @@ class AnsibleAclTest(unittest.TestCase):
                 sdk_dir_spec=None,
                 toolchain_specs=("mise",),
             )
-            grants = acl_module.calculate_grants(
-                cfg,
-                common_dirs={},
-                covered=lambda path, needed, default: False,
-                traversable=_traversable(entity),
-            )
+            grants = _declared(entity, cfg)
             # Only the LEAF: the intermediate directories are the temp root's
             # ancestors, and the real module would write an ACL on them.
-            leaf_grants = [grant for grant in grants if grant["path"] == str(toolchain)]
+            leaf_grants = [grant for grant in grants if grant.path == str(toolchain)]
             self.assertEqual(2, len(leaf_grants), "the leaf carries an access and a default entry")
 
             for grant in leaf_grants:
@@ -441,26 +445,12 @@ class AnsibleAclTest(unittest.TestCase):
                 toolchain_specs=("mid/toolchain",),
             )
 
-            def covered(path, needed, default):
-                """The production question: does the mask already cover us?"""
-                entries = acl_module.parse_getfacl(_getfacl(path))
-                return acl_module.mask_covers(entries, needed, path.is_dir(), default=default)
-
-            grants = acl_module.calculate_grants(
-                cfg,
-                common_dirs={},
-                covered=covered,
-                traversable=_traversable(entity),
-            )
-            intermediate = [
-                grant
-                for grant in grants
-                if grant["path"] == str(middle) and grant.get("permissions") == "--x"
-            ]
+            grants = _declared(entity, cfg)
+            intermediate = [grant for grant in grants if grant.path == str(middle) and grant.permissions == "--x"]
             self.assertEqual(1, len(intermediate), "the intermediate directory carries one `--x` grant")
             grant = intermediate[0]
             self.assertTrue(
-                grant.get("preserve_mask"),
+                grant.preserve_mask,
                 "the mask already covers `--x`, so the grant must not grow it",
             )
 
@@ -535,33 +525,15 @@ class AnsibleAclTest(unittest.TestCase):
                 toolchain_specs=("mid/toolchain",),
             )
 
-            def covered(path, needed, default):
-                """The production question, answered for this scenario: the mask
-                on the intermediate ALREADY covers the traverse grant."""
-                return path == middle and needed == "--x" and not default
-
-            grants = acl_module.calculate_grants(
-                cfg,
-                common_dirs={},
-                covered=covered,
-                traversable=_traversable(entity),
-            )
-            home_grants = [
-                grant
-                for grant in grants
-                if grant["path"] == str(home) and grant.get("state") == "absent"
-            ]
-            leaf_grants = [grant for grant in grants if grant["path"] == str(toolchain)]
-            mid_grants = [
-                grant
-                for grant in grants
-                if grant["path"] == str(middle) and grant.get("permissions") == "--x"
-            ]
+            grants = _declared(entity, cfg)
+            home_grants = [grant for grant in grants if grant.path == str(home) and grant.state == "absent"]
+            leaf_grants = [grant for grant in grants if grant.path == str(toolchain)]
+            mid_grants = [grant for grant in grants if grant.path == str(middle) and grant.permissions == "--x"]
             self.assertTrue(home_grants, "the declaration takes the old entry on the home back")
             self.assertEqual(2, len(leaf_grants), "the leaf carries an access and a default entry")
             self.assertEqual(1, len(mid_grants), "the intermediate directory carries one `--x` grant")
             self.assertTrue(
-                mid_grants[0].get("preserve_mask"),
+                mid_grants[0].preserve_mask,
                 "the mask already covers `--x`, so the grant must not grow it",
             )
 

@@ -136,7 +136,7 @@ class TestConfig:
         shutil.rmtree(tree.shared / 'bin')
         ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('bin',))
         assert ctx.cfg.missing_required == (), 'an absent OPTIONAL resource is not a missing one'
-        granted = [g['path'] for g in declared_grants(ctx)]
+        granted = [g.path for g in declared_grants(ctx)]
         assert str(tree.shared / 'bin') not in granted
         assert str(tree.shared / 'mise') in granted
 

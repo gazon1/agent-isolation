@@ -757,6 +757,43 @@ class TestSharedRefusal:
         finally:
             hidden.chmod(0o755)
 
+    def test_an_inaccessible_intermediate_directory_is_refused_not_read_as_absent(
+        self, tree, quiet, monkeypatch
+    ):
+        """An intermediate that cannot be inspected is not an intermediate that is
+        not there.
+
+        The traverse grant is owed on the way to a shared resource, and the
+        answer for that intermediate comes from the host: the mode and the named
+        entries of the parent decide whether the agent may walk through it. A stat
+        that cannot pass — a parent that denies traversal — is not an absence, and
+        reading it as one would skip the traverse grant and leave the agent unable
+        to reach the toolchain while `apply` reported success.
+        """
+        nested = tree.shared / 'nested'
+        deep = nested / 'deep'
+        (deep / 'bin').mkdir(parents=True)
+        (deep / 'bin' / 'tool').write_text('#!/bin/sh\n', encoding='utf-8')
+        (deep / 'bin' / 'tool').chmod(0o755)
+        intermediate = nested
+        ctx, store = self._provision(tree, toolchain_specs=('nested/deep',))
+        self._clean_sudo(ctx)
+        real_stat = os.stat
+
+        def refusing_stat(path, *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(intermediate):
+                raise PermissionError(13, 'Permission denied', os.fspath(path))
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'stat', refusing_stat)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'cannot be inspected' in message, message
+        assert str(intermediate) in message, message
+        writes = [argv for argv in ctx.runner.executed if argv and argv[0] == 'setfacl']
+        assert writes == [], 'a refused host was not provisioned'
+
     def test_a_symlink_in_the_toolchain_to_a_writable_target_is_refused(self, tree, quiet):
         """A symlink inside the toolchain is weighed by its TARGET.
 
@@ -1275,9 +1312,9 @@ class TestSnapshot:
         ctx = tree.context(roots=(tree.wt, other))
         declared = declared_grants(ctx)
         for root in (tree.wt, other):
-            grants = [g for g in declared if g['path'] == str(root)]
+            grants = [g for g in declared if g.path == str(root)]
             assert grants, f'{root} received no grant of its own'
-            assert [g['permissions'] for g in grants] == ['rwX', 'rwX']
+            assert [g.permissions for g in grants] == ['rwX', 'rwX']
 
 
 class TestInterruptedApply:
@@ -1560,11 +1597,11 @@ class TestSharedRoot:
         # permissions open the way, there is no traverse grant of ours.
         tree.shared.chmod(0o700)
         ctx = tree.context()
-        grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.shared)]
+        grants = [g for g in declared_grants(ctx) if g.path == str(tree.shared)]
         assert grants, 'the shared root is on the way to the toolchain'
         for grant in grants:
-            assert grant['permissions'] == '--x', 'traverse, never a write'
-            assert not grant['recursive'], 'one entry, not a tree'
+            assert grant.permissions == '--x', 'traverse, never a write'
+            assert not grant.recursive, 'one entry, not a tree'
 
     def test_the_playbook_does_not_touch_the_shared_root(self):
         """Ownership and mode of the shared root are the host's business.

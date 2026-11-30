@@ -30,14 +30,15 @@ from .accounts import (
 )
 from .acl import (
     AclEntry,
+    AclGrant,
     AclReader,
     PathFacts,
     calculate_grants,
     default_write_grants,
     hard_linked_paths,
-    mask_covers_grant,
     parse_getfacl,
     path_facts,
+    playbook_grants,
     revoked_grants,
     symlink_targets,
     system_user_name,
@@ -89,7 +90,7 @@ class Provisioner:
         # The grants are computed once and kept: the removals are the difference
         # between what the last apply wrote and what this one writes, and the
         # journal is updated with the result.
-        self._grant_list: list[dict[str, object]] | None = None
+        self._grant_list: list[AclGrant] | None = None
         # The ACLs are read from the kernel's own xattr. The agent's uid is
         # mapped to the agent's name even when the account is not in the passwd
         # database yet, so a grant to it is recognised as a grant to it.
@@ -182,17 +183,17 @@ class Provisioner:
                 # the account cannot be asked what the grant would be. The plan says it
                 # in the shell form the reader can check, like the memberships above.
                 for grant in self._grants():
-                    recurse = "--recursive " if grant["recursive"] else ""
+                    recurse = "--recursive " if grant.recursive else ""
                     # `default:` is a PREFIX of the entry, not a field after the entity.
-                    default = "default:" if grant["default"] else ""
-                    entity = f"{default}{grant['etype']}:{grant['entity']}"
-                    if grant.get("state") == "absent":
+                    default = "default:" if grant.default else ""
+                    entity = f"{default}{grant.etype}:{grant.entity}"
+                    if grant.state == "absent":
                         # The denial of the shared store's `config` and `hooks`: printed
                         # too, because a plan that hides a removal is not the plan.
-                        print(f"setfacl {recurse}-x {entity} {grant['path']}")
+                        print(f"setfacl {recurse}-x {entity} {grant.path}")
                         continue
-                    mask = " --no-mask" if grant.get("preserve_mask") else ""
-                    print(f"setfacl{mask} {recurse}--modify {entity}:{grant['permissions']} {grant['path']}")
+                    mask = " --no-mask" if grant.preserve_mask else ""
+                    print(f"setfacl{mask} {recurse}--modify {entity}:{grant.permissions} {grant.path}")
             self.ansible.run(self._variables(agent_home_dir, account, updates), check=True)
             print("=== plan only; re-run without --dry-run as root to apply ===")
             return
@@ -229,6 +230,11 @@ class Provisioner:
         write the moment the apply is done.
         """
         return sorted({*self.accounts.groups_of(self.cfg.agent_user), self.cfg.agent_group})
+
+    def _agent_uid(self) -> int | None:
+        """The agent's uid on this host, or None when the account is not there yet."""
+        agent = self.accounts.passwd(self.cfg.agent_user)
+        return agent.uid if agent is not None else None
 
     def _refuse_traversable_home(self) -> None:
         """The developer's home must not be traversable by the agent.
@@ -492,7 +498,89 @@ class Provisioner:
                 f"{path}: its ACL cannot be read ({error}), so whether {question} is unverified"
             ) from error
 
-    def _grants(self) -> list[dict[str, object]]:
+    def _shared_grant_targets(self) -> list[Path]:
+        """The shared resources this apply grants, as the paths their ACL lands on.
+
+        The ACL lands on the REAL directory, so a symlink toolchain is named by its
+        target. An optional resource that is not there grants nothing; a required one
+        was refused before this point, so its absence never reaches the list.
+        """
+        optional = set(self.cfg.optional_toolchain_dirs)
+        targets: list[Path] = []
+        for directory in self.cfg.shared_dirs:
+            if directory in optional and is_absent(directory):
+                continue
+            if not directory.is_dir():
+                # A REQUIRED resource that is missing was refused before this point.
+                continue
+            target = self.cfg.grant_target(directory)
+            if target not in targets:
+                targets.append(target)
+        return targets
+
+    def _grant_facts(self) -> dict[str, PathFacts]:
+        """The host observations the grant calculation asks about, keyed by path.
+
+        Collected here — at the infrastructure boundary, before the first write — so
+        the calculation itself stays a pure function of what it is given. A path that
+        cannot be read is a REFUSAL, not an absence: the answer is surfaced, and the
+        apply stops rather than grant on a guess.
+        """
+        facts: dict[str, PathFacts] = {}
+
+        def observe(path: Path) -> PathFacts | None:
+            found = self._path_facts(path)
+            if found is not None:
+                facts[str(path)] = found
+            return found
+
+        for parent in self.cfg.toolchain_parents:
+            observe(parent)
+        for target in self._shared_grant_targets():
+            observe(target)
+        for root in self.cfg.roots:
+            observe(root)
+            for writable in ("objects", "refs", "logs", "worktrees"):
+                observe(self.git.common_dir(root) / writable)
+            dot_git = root / ".git"
+            if dot_git.is_file() and not dot_git.is_symlink():
+                observe(dot_git)
+            for denied in (self.git.common_dir(root) / "config", self.git.common_dir(root) / "hooks"):
+                observe(denied)
+        return facts
+
+    def _path_facts(self, path: Path) -> PathFacts | None:
+        """The ACL facts of one path, or None when it is not there.
+
+        An ACL that cannot be read is not an absence: it raises, and the caller
+        surfaces it rather than granting on a guess.
+
+        A stat that cannot be taken is the same refusal, for the same reason: a
+        path that exists but cannot be inspected — a parent that denies traversal,
+        a permission error the kernel will not pass — is not an absence the caller
+        may read as one, or a required intermediate would be silently skipped and
+        the traverse grant owed for it never written.
+        """
+        try:
+            status = path.stat()
+        except FileNotFoundError:
+            # A path that is not there is an absence; the callers weigh optional
+            # paths against it. Any other failure to read is a refusal.
+            return None
+        except OSError as error:
+            raise AgentAccountError(
+                f"{path}: it cannot be inspected ({error}), so whether it is there can not be told"
+            ) from error
+        return PathFacts(
+            path=str(path),
+            uid=status.st_uid,
+            gid=status.st_gid,
+            mode=status.st_mode,
+            group_name=self._group_name(status.st_gid),
+            entries=tuple(self._acl_entries(path, "whether the agent can write it")),
+        )
+
+    def _grants(self) -> list[AclGrant]:
         """The declaration, with the two host questions this verb can answer.
 
         `common_dirs` is resolved for every authorized root ONCE: the calculation
@@ -507,7 +595,7 @@ class Provisioner:
             self._grant_list = self._compute_grants()
         return self._grant_list
 
-    def _compute_grants(self) -> list[dict[str, object]]:
+    def _compute_grants(self) -> list[AclGrant]:
         """What this apply writes, and what it takes back.
 
         A resource the operator drops from the configuration must not keep the
@@ -517,40 +605,48 @@ class Provisioner:
         the last apply wrote, and the difference is written FIRST: a tree
         removal takes the entry off the tree's root as well, and a grant written
         afterwards puts back what the configuration still declares.
+
+        The host questions the calculation asks — does a mask already cover, does
+        the host open the way — are answered from facts collected here, before the
+        first write, and a question that could not be answered stops the apply
+        instead of letting it grant on a guess.
         """
         current = calculate_grants(
             self.cfg,
             common_dirs={root: self.git.common_dir(root) for root in self.cfg.roots},
-            covered=lambda path, needed, default: mask_covers_grant(
-                self._acl_of, self.cfg, path, needed, default
-            ),
-            traversable=self._traversable,
+            toolchain_parents=tuple(self.cfg.toolchain_parents),
+            shared=self._shared_grant_targets(),
+            facts=self._grant_facts(),
+            agent_uid=self._agent_uid(),
+            agent_groups=self._agent_groups(),
+            missing_required=self.cfg.missing_required,
         )
         revoked = [
             grant
             for grant in revoked_grants(self._granted_before(), current)
             # A path that is not there has nothing to revoke, and Ansible would
             # fail the whole task on a path that does not exist.
-            if Path(str(grant["path"])).exists()
+            if Path(grant.path).exists()
         ]
         for grant in revoked:
             print(
                 f"revoking a grant this tool wrote earlier: "
-                f"{'default:' if grant['default'] else ''}{grant['etype']}:{grant['entity']} "
-                f"on {grant['path']}"
+                f"{'default:' if grant.default else ''}{grant.etype}:{grant.entity} "
+                f"on {grant.path}"
             )
         return [*revoked, *current]
 
-    def _granted_before(self) -> list[dict[str, object]]:
+    def _granted_before(self) -> list[AclGrant]:
         """The entries the last apply wrote, as the journal kept them."""
         return [
-            {
-                "path": record.path,
-                "entity": record.entity,
-                "etype": record.etype,
-                "recursive": record.recursive,
-                "default": record.default,
-            }
+            AclGrant(
+                path=record.path,
+                entity=record.entity,
+                etype=record.etype,
+                recursive=record.recursive,
+                default=record.default,
+                state="present",
+            )
             for record in self.state.grants
         ]
 
@@ -565,14 +661,14 @@ class Provisioner:
         self.journal.grants(
             [
                 GrantRecord(
-                    path=str(grant["path"]),
-                    entity=str(grant["entity"]),
-                    etype=str(grant["etype"]),
-                    recursive=bool(grant["recursive"]),
-                    default=bool(grant["default"]),
+                    path=grant.path,
+                    entity=grant.entity,
+                    etype=grant.etype,
+                    recursive=grant.recursive,
+                    default=grant.default,
                 )
                 for grant in self._grants()
-                if grant.get("state") != "absent"
+                if grant.state != "absent"
             ]
         )
 
@@ -873,7 +969,7 @@ class Provisioner:
             "agent_group_exists": self.accounts.group(cfg.agent_group) is not None,
             "agent_user_exists": account is not None,
             "agent_user_updates": updates,
-            "agent_acl_grants": self._grants() if include_acl_grants else [],
+            "agent_acl_grants": playbook_grants(self._grants()) if include_acl_grants else [],
         }
 
     def audit_sudo(self, *, preflight: bool = False, account_expected: bool = False) -> None:

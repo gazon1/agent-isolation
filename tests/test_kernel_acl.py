@@ -37,6 +37,8 @@ import subprocess
 import sys
 import unittest
 
+import agent_isolation.acl as acl_module
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
@@ -230,27 +232,20 @@ def _config():
     )
 
 
-def _grants(cfg) -> list[dict[str, object]]:
+def _grants(cfg) -> list[acl_module.AclGrant]:
     """The grants `apply` writes, computed by the production code."""
     from agent_isolation.acl import (
         AclReader,
         PathFacts,
         calculate_grants,
-        mask_covers_grant,
-        traverses_without_ours,
     )
 
     acls = AclReader()
 
-    def traversable(path):
-        """Whether the agent walks through the directory on the host's own.
-
-        The same question `Provisioner._traversable` asks, asked of the REAL
-        filesystem: the agent is neither the owner nor in the owning group, so
-        the world's bit is what decides here.
-        """
+    def facts_of(path) -> PathFacts:
+        """The facts of ONE path, as the real filesystem holds them."""
         status = path.stat()
-        facts = PathFacts(
+        return PathFacts(
             path=str(path),
             uid=status.st_uid,
             gid=status.st_gid,
@@ -258,15 +253,29 @@ def _grants(cfg) -> list[dict[str, object]]:
             group_name=grp.getgrgid(status.st_gid).gr_name,
             entries=tuple(acls.entries(str(path))),
         )
-        return traverses_without_ours(facts, AGENT_UID, ())
 
+    facts: dict[str, PathFacts] = {}
+    for parent in cfg.toolchain_parents:
+        facts[str(parent)] = facts_of(parent)
+    shared: list = []
+    optional = set(cfg.optional_toolchain_dirs)
+    for directory in cfg.shared_dirs:
+        if directory in optional and not directory.is_dir():
+            continue
+        if not directory.is_dir():
+            continue
+        target = cfg.grant_target(directory)
+        shared.append(target)
+        facts[str(target)] = facts_of(target)
     return calculate_grants(
         cfg,
         common_dirs={},
-        covered=lambda path, needed, default: mask_covers_grant(
-            acls.entries, cfg, path, needed, default
-        ),
-        traversable=traversable,
+        toolchain_parents=tuple(cfg.toolchain_parents),
+        shared=shared,
+        facts=facts,
+        agent_uid=AGENT_UID,
+        agent_groups=(),
+        missing_required=cfg.missing_required,
     )
 
 
@@ -279,35 +288,34 @@ def _entity(etype: str, entity: str) -> str:
     raise AssertionError(f"the scenario has no such entity: {etype}:{entity}")
 
 
-def _setfacl(grant: dict[str, object]) -> list[str]:
+def _setfacl(grant: acl_module.AclGrant) -> list[str]:
     """One declared grant, as the `setfacl` call that writes it.
 
-    The mapping is the one `ansible.posix.acl` uses: `recursive` and `default`
-    are separate entries, `state: absent` removes the entry, `--no-mask` is
-    passed only when the caller said the mask already covers the grant, and
+    The typed grant carries the words an ACL entry is made of: `recursive` and
+    `default` are separate entries, `state: absent` removes the entry, `--no-mask`
+    is passed only when the caller said the mask already covers the grant, and
     `follow: false` is `--physical` — the ACL is written on the path AS NAMED,
     and a symlink in the way is an ERROR, not a target to write through.
     """
-    path = str(grant["path"])
-    etype = str(grant["etype"])
-    spec = f"{etype}:{_entity(etype, str(grant['entity']))}"
+    path = grant.path
+    etype = grant.etype
+    spec = f"{etype}:{_entity(etype, grant.entity)}"
     argv = ["setfacl"]
-    if grant.get("default", False):
+    if grant.default:
         argv.append("-d")
-    if grant.get("state", "present") == "absent":
+    if grant.state == "absent":
         argv += ["-x", spec]
     else:
-        permissions = str(grant["permissions"])
-        argv += ["-m", f"{spec}:{permissions}"]
-        if grant.get("recursive", False):
+        argv += ["-m", f"{spec}:{grant.permissions}"]
+        if grant.recursive:
             argv.append("--recursive")
-        if grant.get("preserve_mask", False):
+        if grant.preserve_mask:
             argv.append("--no-mask")
     argv += ["--physical", path]
     return argv
 
 
-def _apply(grants: list[dict[str, object]]) -> list[str]:
+def _apply(grants: list[acl_module.AclGrant]) -> list[str]:
     applied = []
     for grant in grants:
         argv = _setfacl(grant)

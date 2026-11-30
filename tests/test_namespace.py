@@ -17,7 +17,6 @@ from pathlib import Path
 
 import pytest
 
-from agent_isolation.acl import calculate_grants
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.git import Git
 from agent_isolation.namespace import BWRAP, MECHANISM, NAMESPACE_KNOBS, unavailable_reason
@@ -438,9 +437,9 @@ class TestTheWritableTrees:
         layer, it never narrows it and never widens it."""
         ctx = tree.context(roots=(tree.wt,))
         grants = declared_grants(ctx)
-        common = [g for g in grants if g['path'] == str(tree.common) and not g['recursive']]
+        common = [g for g in grants if g.path == str(tree.common) and not g.recursive]
 
-        assert [g['permissions'] for g in common] == ['r-x'], common
+        assert [g.permissions for g in common] == ['r-x'], common
 
 
 class TestTheRefusal:
@@ -750,18 +749,35 @@ class TestTheGitWorkflow:
         assert 'index.lock' in result.stdout, result.stdout
         # And the layer draws the same line: `.git/` is `r-x`, so there is no
         # write on the directory a lock file needs.
+        from agent_isolation.acl import PathFacts, calculate_grants
+
+        status = repository.main.stat()
+        facts = {
+            str(repository.main): PathFacts(
+                path=str(repository.main),
+                uid=status.st_uid,
+                gid=status.st_gid,
+                mode=status.st_mode,
+                group_name=host.accounts.group_by_gid(status.st_gid).name,
+                entries=(),
+            ),
+        }
         grants = calculate_grants(
             host.cfg,
             common_dirs={repository.main: repository.common},
-            covered=lambda path, needed, default: False,
-            traversable=lambda path: False,
+            toolchain_parents=tuple(host.cfg.toolchain_parents),
+            shared=[],
+            facts=facts,
+            agent_uid=host.agent_uid(),
+            agent_groups=sorted({*host.accounts.groups_of(host.cfg.agent_user), host.cfg.agent_group}),
+            missing_required=(),
         )
         common = [
             grant
             for grant in grants
-            if grant['path'] == str(repository.common) and not grant['recursive']
+            if grant.path == str(repository.common) and not grant.recursive
         ]
-        assert [grant['permissions'] for grant in common] == ['r-x'], common
+        assert [grant.permissions for grant in common] == ['r-x'], common
 
     @needs_bubblewrap
     def test_a_launch_without_a_plan_writes_the_worktree_it_starts_in(self, repository, monkeypatch):

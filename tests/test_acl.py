@@ -3,12 +3,14 @@
 import os
 import shutil
 import subprocess
+from dataclasses import replace
 
 import pytest
 
 from agent_isolation import acl
 from agent_isolation.accounts import parse_sudo_rules
 from agent_isolation.acl import (
+    AclGrant,
     AclReader,
     bits_cover,
     dump_paths,
@@ -38,23 +40,23 @@ class TestAclGrant:
         earlier version is repaired instead of keeping the broad access.
         """
         ctx = tree.context()
-        grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.home)]
+        grants = [g for g in declared_grants(ctx) if g.path == str(tree.home)]
         assert grants, 'the old entry is removed explicitly'
         for grant in grants:
-            assert grant['state'] == 'absent', 'no grant is written on the home'
-            assert grant['entity'] == AGENT
-            assert not grant.get('permissions'), 'the home gets no permissions at all'
+            assert grant.state == 'absent', 'no grant is written on the home'
+            assert grant.entity == AGENT
+            assert not grant.permissions, 'the home gets no permissions at all'
 
     def test_the_toolchain_and_sdk_carry_a_default_entry_too(self, tree):
         ctx = tree.context()
         grants = declared_grants(ctx)
         for directory in (tree.shared / 'Android/Sdk', tree.shared / 'mise', tree.shared / 'bin'):
             for grant in grants:
-                if grant['path'] != str(directory):
+                if grant.path != str(directory):
                     continue
-                assert grant['permissions'] == 'rX'
-                assert grant['recursive']
-            defaults = [g for g in grants if g['path'] == str(directory) and g['default']]
+                assert grant.permissions == 'rX'
+                assert grant.recursive
+            defaults = [g for g in grants if g.path == str(directory) and g.default]
             assert len(defaults) == 1, f'{directory} needs a default entry for what it writes next'
 
     def test_a_missing_required_toolchain_is_refused_clearly(self, tree):
@@ -79,8 +81,8 @@ class TestAclGrant:
         shutil.rmtree(tree.shared / 'bin')
         ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('bin',))
         grants = declared_grants(ctx)
-        assert str(tree.shared / 'bin') not in [g['path'] for g in grants]
-        assert str(tree.shared / 'mise') in [g['path'] for g in grants]
+        assert str(tree.shared / 'bin') not in [g.path for g in grants]
+        assert str(tree.shared / 'mise') in [g.path for g in grants]
 
     def test_an_absent_optional_toolchain_grants_nothing_on_its_ancestors(self, tree):
         """Review finding: the ancestors of an ABSENT optional resource were granted.
@@ -95,14 +97,14 @@ class TestAclGrant:
         # needs a traverse grant of OURS — the case this test is about.
         tree.shared.chmod(0o700)
         ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/absent',))
-        granted = {g['path'] for g in declared_grants(ctx) if g.get('permissions')}
+        granted = {g.path for g in declared_grants(ctx) if g.permissions}
         assert str(tree.shared / 'private') not in granted, 'the way to an absent toolchain is not granted'
         assert str(tree.shared) in granted, 'the shared root is still on the way to a toolchain that IS there'
 
     def test_the_worktrees_and_their_common_git_dir_are_both_granted(self, tree):
         ctx = tree.context(roots=(tree.wt,))
         grants = declared_grants(ctx)
-        paths = {g['path'] for g in grants if g['entity'] == SEAM}
+        paths = {g.path for g in grants if g.entity == SEAM}
         # A writable worktree over a read-only object store is a worktree the agent
         # cannot commit in.
         assert str(tree.wt) in paths, paths
@@ -112,10 +114,10 @@ class TestAclGrant:
         """One task cannot express both: measured, `recursive` + `default` together
         writes the default entry to directories only."""
         ctx = tree.context(roots=(tree.wt,))
-        grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.wt)]
-        assert [g['default'] for g in grants] == [False, True]
+        grants = [g for g in declared_grants(ctx) if g.path == str(tree.wt)]
+        assert [g.default for g in grants] == [False, True]
         for grant in grants:
-            assert grant['recursive']
+            assert grant.recursive
 
 
 class TestAclParsing:
@@ -172,10 +174,21 @@ class TestAclParsing:
             acl.calculate_grants(
                 ctx.cfg,
                 common_dirs={},
-                covered=lambda path, needed, default: acl.mask_covers_grant(
-                    reader.entries, ctx.cfg, path, needed, default
-                ),
-                traversable=lambda path: False,
+                toolchain_parents=tuple(ctx.cfg.toolchain_parents),
+                shared=[ctx.cfg.grant_target(directory) for directory in ctx.cfg.shared_dirs],
+                facts={
+                    str(ctx.cfg.toolchain_parents[0]): acl.PathFacts(
+                        path=str(ctx.cfg.toolchain_parents[0]),
+                        uid=0,
+                        gid=0,
+                        mode=0o40755,
+                        group_name='root',
+                        entries=reader.entries(str(ctx.cfg.toolchain_parents[0])),
+                    )
+                },
+                agent_uid=2001,
+                agent_groups=('agent-dev',),
+                missing_required=(),
             )
         assert 'unsupported ACL version' in str(caught.value), str(caught.value)
 
@@ -559,10 +572,10 @@ class TestMaskPreservation:
         # open the way, there is no traverse grant of ours to preserve.
         covering = 'user::rwx\ngroup::r-x\nmask::r-x\nother::---\n'
         ctx.runner.responses = ((('getfacl',), Result(0, covering)),)
-        grants = [g for g in declared_grants(ctx) if g.get('permissions') == '--x']
+        grants = [g for g in declared_grants(ctx) if g.permissions == '--x']
         assert grants, 'the intermediate directories are granted'
         for grant in grants:
-            assert grant.get('preserve_mask'), f"mask already covers --x: {grant}"
+            assert grant.preserve_mask, f"mask already covers --x: {grant}"
 
     def test_an_existing_mask_that_covers_the_grant_is_preserved(self, tree):
         """Access AND default: they are separate masks, and each is asked separately."""
@@ -572,20 +585,20 @@ class TestMaskPreservation:
             'default:user::rwx\ndefault:group:agent-dev:rwx\ndefault:mask::rwx\ndefault:other::---\n'
         )
         ctx.runner.responses = ((('getfacl',), Result(0, covering)),)
-        grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.wt)]
+        grants = [g for g in declared_grants(ctx) if g.path == str(tree.wt)]
         assert len(grants) == 2, 'access + default'
         for grant in grants:
-            assert grant.get('preserve_mask'), f"mask already covers rwX: {grant}"
+            assert grant.preserve_mask, f"mask already covers rwX: {grant}"
 
     def test_a_default_entry_with_no_default_mask_lets_it_be_created(self, tree):
         """The access mask says nothing about the DEFAULT mask: they are separate."""
         ctx = tree.context(roots=(tree.wt,))
         access_only = 'user::rwx\ngroup:agent-dev:rwx\nmask::rwx\nother::---\n'
         ctx.runner.responses = ((('getfacl',), Result(0, access_only)),)
-        grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.wt)]
-        by_default = {g['default']: g for g in grants}
-        assert by_default[False].get('preserve_mask'), 'the access mask covers it'
-        assert not (by_default[True].get('preserve_mask')), 'there is no DEFAULT mask yet'
+        grants = [g for g in declared_grants(ctx) if g.path == str(tree.wt)]
+        by_default = {g.default: g for g in grants}
+        assert by_default[False].preserve_mask, 'the access mask covers it'
+        assert not (by_default[True].preserve_mask), 'there is no DEFAULT mask yet'
 
     def test_a_mask_that_does_not_cover_the_grant_lets_it_grow(self, tree):
         """`--no-mask` there would CAP our own entry — measured:
@@ -597,9 +610,9 @@ class TestMaskPreservation:
         ctx = tree.context(roots=(tree.wt,))
         narrow = 'user::rwx\ngroup:agent-dev:rwx\nmask::r--\nother::---\n'
         ctx.runner.responses = ((('getfacl',), Result(0, narrow)),)
-        grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.wt)]
+        grants = [g for g in declared_grants(ctx) if g.path == str(tree.wt)]
         for grant in grants:
-            assert not (grant.get('preserve_mask')), f"mask is too narrow, must grow: {grant}"
+            assert not (grant.preserve_mask), f"mask is too narrow, must grow: {grant}"
 
     def test_a_growth_that_would_widen_the_OWNING_GROUP_is_refused(self, tree):
         """The gap a review found: `AclEntry.named` is false for `group::`, so the
@@ -705,9 +718,9 @@ class TestMaskPreservation:
     def test_no_mask_at_all_lets_it_be_created(self, tree):
         ctx = tree.context(roots=(tree.wt,))
         ctx.runner.responses = ((('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nother::r-x\n')),)
-        grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.wt)]
+        grants = [g for g in declared_grants(ctx) if g.path == str(tree.wt)]
         for grant in grants:
-            assert not (grant.get('preserve_mask'))
+            assert not (grant.preserve_mask)
 
     def test_mask_covers_asks_the_bitwise_question(self):
         entries = parse_getfacl('mask::r-x\n')
@@ -744,10 +757,10 @@ class TestToolchainTraverse:
         ctx = tree.context()
         grants = declared_grants(ctx)
         for intermediate in (tree.shared, tree.shared / 'Android'):
-            entries = [g for g in grants if g['path'] == str(intermediate)]
+            entries = [g for g in grants if g.path == str(intermediate)]
             assert len(entries) == 1, f'{intermediate} needs its own entry'
-            assert entries[0]['permissions'] == '--x', 'traverse, never a listing'
-            assert not (entries[0]['recursive']), 'one entry, not a tree'
+            assert entries[0].permissions == '--x', 'traverse, never a listing'
+            assert not (entries[0].recursive), 'one entry, not a tree'
 
     def test_no_traverse_grant_where_the_host_already_opens_the_way(self, tree):
         """Where the host's own permissions open the way, an entry of ours would be
@@ -762,11 +775,11 @@ class TestToolchainTraverse:
         tree.shared.chmod(0o755)
         ctx = tree.context()
         grants = declared_grants(ctx)
-        entries = [g for g in grants if g['path'] == str(tree.shared)]
+        entries = [g for g in grants if g.path == str(tree.shared)]
         assert entries, 'the entry of ours is taken back'
         for grant in entries:
-            assert grant.get('state') == 'absent', f'the entry is removed, not written: {grant}'
-            assert 'permissions' not in grant, 'a removal carries no permissions'
+            assert grant.state == 'absent', f'the entry is removed, not written: {grant}'
+            assert grant.permissions is None, 'a removal carries no permissions'
 
     def test_our_own_entry_does_not_count_as_the_host_opening_the_way(self, tree):
         """The entry this tool writes is not the host's own permission.
@@ -783,9 +796,9 @@ class TestToolchainTraverse:
         # has nothing, and the agent is not the owner.
         ours = 'user::rwx\ngroup::---\nmask::r-x\nother::---\nuser:agent:--x\n'
         ctx.runner.responses = ((('getfacl',), Result(0, ours)),)
-        grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.shared)]
+        grants = [g for g in declared_grants(ctx) if g.path == str(tree.shared)]
         assert grants, 'the way is closed for the agent, so the grant is written'
-        assert grants[0]['permissions'] == '--x', grants[0]
+        assert grants[0].permissions == '--x', grants[0]
 
     def test_the_home_itself_is_not_listed_as_a_parent(self, tree):
         """The home is not on the way to anything any more: the toolchains live
@@ -826,11 +839,11 @@ class TestToolchainTraverse:
         link.symlink_to(real)
         ctx = tree.context(sdk_dir_spec=None, toolchain_specs=(str(link),))
         grants = declared_grants(ctx)
-        paths = [g['path'] for g in grants]
+        paths = [g.path for g in grants]
         assert str(real) in paths, 'the grant lands on the target'
         assert str(link) not in paths, 'a symlink holds no ACL of its own'
-        leaf = [g for g in grants if g['path'] == str(real)]
-        assert leaf[0]['permissions'] == 'rX', 'the toolchain itself is granted'
+        leaf = [g for g in grants if g.path == str(real)]
+        assert leaf[0].permissions == 'rX', 'the toolchain itself is granted'
         assert link not in ctx.cfg.toolchain_parents, 'a symlink is not a traversable directory'
 
     def test_an_intermediate_is_snapshotted_before_it_is_written(self, tree, quiet):
@@ -930,17 +943,16 @@ class TestRevokedGrants:
     """
 
     def _grant(self, **overrides):
-        grant = {
-            "path": "/opt/agent-toolchains/mise",
-            "entity": AGENT,
-            "etype": "user",
-            "permissions": "rX",
-            "recursive": True,
-            "default": False,
-            "state": "present",
-        }
-        grant.update(overrides)
-        return grant
+        grant = AclGrant(
+            path="/opt/agent-toolchains/mise",
+            entity=AGENT,
+            etype="user",
+            permissions="rX",
+            recursive=True,
+            default=False,
+            state="present",
+        )
+        return replace(grant, **overrides)
 
     def test_a_grant_that_is_still_declared_is_kept(self):
         grant = self._grant()
@@ -949,13 +961,13 @@ class TestRevokedGrants:
     def test_a_grant_that_is_no_longer_declared_is_removed(self):
         revoked = revoked_grants([self._grant()], [])
         assert len(revoked) == 1
-        assert revoked[0]["state"] == "absent"
-        assert revoked[0]["path"] == "/opt/agent-toolchains/mise"
-        assert revoked[0]["entity"] == AGENT
-        assert revoked[0]["recursive"] is True
+        assert revoked[0].state == "absent"
+        assert revoked[0].path == "/opt/agent-toolchains/mise"
+        assert revoked[0].entity == AGENT
+        assert revoked[0].recursive is True
         # The mask must not be recalculated by a removal: that would change what
         # the entries nobody asked about effectively allow.
-        assert revoked[0]["preserve_mask"] is True
+        assert revoked[0].preserve_mask is True
 
     def test_the_permissions_are_not_part_of_the_identity(self):
         """An entry whose rights changed is still the same entry: the new grant
@@ -966,12 +978,12 @@ class TestRevokedGrants:
         """One path can carry both, and each of them is removed on its own."""
         revoked = revoked_grants([self._grant(recursive=True)], [self._grant(recursive=False)])
         assert len(revoked) == 1
-        assert revoked[0]["recursive"] is True
+        assert revoked[0].recursive is True
 
     def test_a_default_entry_is_a_different_entry(self):
         revoked = revoked_grants([self._grant(default=True)], [self._grant(default=False)])
         assert len(revoked) == 1
-        assert revoked[0]["default"] is True
+        assert revoked[0].default is True
 
     def test_a_repair_entry_counts_as_current(self):
         """`state: absent` says the entry must NOT be there: the removal is

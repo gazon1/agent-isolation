@@ -1227,11 +1227,11 @@ class TestSharedGitStore:
         `core.hooksPath` it named then ran as the developer. `.git/` is `r-x` now.
         """
         ctx = tree.context(roots=(tree.wt,))
-        grants = [g for g in self._grants(ctx) if g['path'] == str(tree.common)]
+        grants = [g for g in self._grants(ctx) if g.path == str(tree.common)]
         assert grants, 'the common dir must be declared'
         for grant in grants:
-            assert grant['permissions'] == 'r-x', 'write on .git/ means rename-over-config'
-            assert not (grant['recursive']), 'a recursive grant would cover config again'
+            assert grant.permissions == 'r-x', 'write on .git/ means rename-over-config'
+            assert not grant.recursive, 'a recursive grant would cover config again'
 
     def test_check_asks_for_what_apply_writes_on_the_common_dir(self):
         """`apply` writes `.git` as `r-x`; `check` asked for `rwx` and failed every
@@ -1258,9 +1258,9 @@ class TestSharedGitStore:
         ctx = tree.context(roots=(tree.wt,))
         grants = [
             g for g in self._grants(ctx)
-            if g['path'] == str(tree.common) and not g['recursive']
+            if g.path == str(tree.common) and not g.recursive
         ]
-        assert any(g['default'] for g in grants), 'a plain worktree needs a default entry for its index'
+        assert any(g.default for g in grants), 'a plain worktree needs a default entry for its index'
 
     def test_a_linked_worktree_gets_no_default_entry_on_the_common_dir(self, tree):
         """Its index is under `worktrees/`, which is granted recursively. A default
@@ -1285,19 +1285,19 @@ class TestSharedGitStore:
         ctx.git = Git(ctx.runner, accounts=ctx.accounts, agent_user=AGENT)
         grants = [
             g for g in declared_grants(ctx)
-            if g['path'] == str(admin) and not g['recursive'] and g.get('permissions') == 'r-x'
+            if g.path == str(admin) and not g.recursive and g.permissions == 'r-x'
         ]
         assert len(grants) == 1
-        assert not (grants[0]['default']), 'a linked worktree needs no default entry'
+        assert not grants[0].default, 'a linked worktree needs no default entry'
 
     def test_only_the_directories_git_writes_are_granted_recursively(self, tree):
         """objects, refs, logs, worktrees — and nothing else. Measured: with exactly
         these writable, status/diff/add/commit/branch/checkout all still work."""
         ctx = tree.context(roots=(tree.wt,))
         recursive = {
-            g['path']
+            g.path
             for g in self._grants(ctx)
-            if g['path'].startswith(str(tree.common)) and g['recursive'] and g.get('permissions') == 'rwX'
+            if g.path.startswith(str(tree.common)) and g.recursive and g.permissions == 'rwX'
         }
         expected = {f'{tree.common}/{name}' for name in ('objects', 'refs', 'logs', 'worktrees')
                     if (tree.common / name).is_dir()}
@@ -1311,17 +1311,17 @@ class TestSharedGitStore:
                 found = [
                     g
                     for g in self._grants(ctx)
-                    if g['path'] == f'{tree.common}/{denied}' and g['default'] is default
+                    if g.path == f'{tree.common}/{denied}' and g.default is default
                 ]
                 assert len(found) == 1, f'{denied} default={default}'
-                assert found[0]['state'] == 'absent'
+                assert found[0].state == 'absent'
 
     def test_an_absent_config_or_hooks_is_skipped(self, tree):
         import shutil as sh
 
         sh.rmtree(tree.common / 'hooks', ignore_errors=True)
         ctx = tree.context(roots=(tree.wt,))
-        assert f'{tree.common}/hooks' not in [g['path'] for g in self._grants(ctx)], [g['path'] for g in self._grants(ctx)]
+        assert f'{tree.common}/hooks' not in [g.path for g in self._grants(ctx)], [g.path for g in self._grants(ctx)]
 
     def test_check_reports_a_writable_config(self, tree, quiet):
         ctx = tree.context(roots=(tree.wt,))

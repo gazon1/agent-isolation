@@ -21,12 +21,7 @@ from agent_isolation.accounts import (
     require_own_home,
     require_unprivileged_uid,
 )
-from agent_isolation.acl import (
-    PathFacts,
-    calculate_grants,
-    mask_covers_grant,
-    traverses_without_ours,
-)
+from agent_isolation.acl import PathFacts, calculate_grants
 from agent_isolation.check import Checker
 from agent_isolation.config import Config
 from agent_isolation.git import Git
@@ -269,42 +264,66 @@ def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, g
     return Launcher(host.cfg, host.accounts, environ or {}, **kwargs)
 
 
-def host_traversable(host):
-    """Whether the agent already walks through a directory on the host's own.
+def declared_grants(host):
+    """The declaration `apply` writes, with the host questions resolved as it does.
 
-    The question `Provisioner._traversable` asks, answered the way the fake
-    host answers it: the directory's own permissions are what say it.
+    The host questions — does a mask already cover the grant, does the host open
+    the way — are answered from the FACTS the fake host holds, the way the
+    production boundary collects them before the first write.
     """
     cfg = host.cfg
+    facts: dict[str, PathFacts] = {}
+    reader = FakeAclReader(host.runner)
     agent = host.accounts.passwd(cfg.agent_user)
     groups = sorted({*host.accounts.groups_of(cfg.agent_user), cfg.agent_group})
 
-    def traversable(path):
-        status = path.stat()
-        entries = FakeAclReader(host.runner).entries(str(path))
+    def observe(path) -> None:
+        try:
+            status = path.stat()
+        except OSError:
+            # Not there: the question has no answer, so the grant has none to ask about.
+            return
         owner = host.accounts.group_by_gid(status.st_gid)
-        facts = PathFacts(
+        facts[str(path)] = PathFacts(
             path=str(path),
             uid=status.st_uid,
             gid=status.st_gid,
             mode=status.st_mode,
             group_name=owner.name if owner is not None else str(status.st_gid),
-            entries=tuple(entries),
+            entries=tuple(reader.entries(str(path))),
         )
-        return traverses_without_ours(facts, agent.uid if agent is not None else None, groups)
 
-    return traversable
-
-
-def declared_grants(host):
-    """The declaration `apply` writes, with the host questions resolved as it does."""
+    for parent in cfg.toolchain_parents:
+        observe(parent)
+    optional = set(cfg.optional_toolchain_dirs)
+    targets: list = []
+    for directory in cfg.shared_dirs:
+        if directory in optional and not directory.is_dir():
+            continue
+        if not directory.is_dir():
+            continue
+        target = cfg.grant_target(directory)
+        if target not in targets:
+            targets.append(target)
+        observe(target)
+    for root in cfg.roots:
+        observe(root)
+        for writable in ("objects", "refs", "logs", "worktrees"):
+            observe(host.git.common_dir(root) / writable)
+        dot_git = root / ".git"
+        if dot_git.is_file() and not dot_git.is_symlink():
+            observe(dot_git)
+        for denied in (host.git.common_dir(root) / "config", host.git.common_dir(root) / "hooks"):
+            observe(denied)
     return calculate_grants(
-        host.cfg,
-        common_dirs={root: host.git.common_dir(root) for root in host.cfg.roots},
-        covered=lambda path, needed, default: mask_covers_grant(
-            FakeAclReader(host.runner).entries, host.cfg, path, needed, default
-        ),
-        traversable=host_traversable(host),
+        cfg,
+        common_dirs={root: host.git.common_dir(root) for root in cfg.roots},
+        toolchain_parents=tuple(cfg.toolchain_parents),
+        shared=targets,
+        facts=facts,
+        agent_uid=agent.uid if agent is not None else None,
+        agent_groups=groups,
+        missing_required=cfg.missing_required,
     )
 
 
