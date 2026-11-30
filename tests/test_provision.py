@@ -2453,3 +2453,126 @@ class TestTheSudoersIsRecordedAfterItIsInstalled:
         quiet(build_provisioner(ctx, store).apply)
         checks = [command for command in ctx.runner.commands() if command.startswith('visudo')]
         assert len(checks) == 1, checks
+
+
+class TestTheScopeRootIsReadToo:
+    """The ROOT of a scope belongs to the scope.
+
+    `os.walk` yields the root as its first entry, but the entries below it are
+    what the scan read: the directory that holds the homes owns the homes, and
+    a directory owned by the number of a DELETED account is as much a leftover
+    as the files under it. The agent that inherited that number would own the
+    directory the homes live in — and a directory it owns can be replaced.
+    """
+
+    def _host(self, tree, **kwargs):
+        kwargs.setdefault('roots', (tree.wt,))
+        kwargs.setdefault('agent_exists', False)
+        return tree.context(**kwargs)
+
+    def _host_with_its_own_homes(self, tree, **kwargs):
+        """A host whose homes live in a directory of their own.
+
+        The shared root is a SIBLING of that directory, not a child of it, so
+        the shared root is not among the entries of the homes scope. Only the
+        root of the shared scope itself can reveal who owns it.
+        """
+        home = tree.tmp / 'homes' / 'devel'
+        home.mkdir(parents=True, mode=0o700)
+        home.chmod(0o700)
+        return self._host(tree, dev_home=home, **kwargs)
+
+    def _owned_by(self, monkeypatch, path, uid=None, gid=None):
+        """The path appears to be owned by numbers no database knows."""
+        target = str(path.resolve())
+        real_lstat = os.lstat
+
+        def fake_lstat(candidate, *args, **kwargs):
+            status = real_lstat(candidate, *args, **kwargs)
+            if os.fspath(candidate) == target:
+                return os.stat_result(
+                    (
+                        status.st_mode,
+                        status.st_ino,
+                        status.st_dev,
+                        status.st_nlink,
+                        status.st_uid if uid is None else uid,
+                        status.st_gid if gid is None else gid,
+                        status.st_size,
+                        status.st_atime,
+                        status.st_mtime,
+                        status.st_ctime,
+                    )
+                )
+            return status
+
+        monkeypatch.setattr(os, 'lstat', fake_lstat)
+
+    def _reserved(self, ctx, quiet):
+        store = StateStore(ctx.cfg.state_dir)
+        quiet(build_provisioner(ctx, store).apply)
+        variables = ctx.ansible.calls[0]['variables']
+        return variables['agent_uid'], variables['agent_gid']
+
+    def test_the_owner_of_the_homes_parent_is_not_reserved(self, tree, quiet, monkeypatch):
+        ctx = self._host(tree)
+        self._owned_by(monkeypatch, tree.tmp, uid=1001)
+        uid, _gid = self._reserved(ctx, quiet)
+        assert uid != 1001, 'the agent would own the directory the homes live in'
+        assert uid == 1002, uid
+
+    def test_the_group_of_the_homes_parent_is_not_reserved(self, tree, quiet, monkeypatch):
+        ctx = self._host(tree)
+        self._owned_by(monkeypatch, tree.tmp, gid=1001)
+        _uid, gid = self._reserved(ctx, quiet)
+        assert gid != 1001, 'the agent group would own the directory the homes live in'
+        assert gid == 1002, gid
+
+    def test_the_owner_of_the_shared_root_is_not_reserved(self, tree, quiet, monkeypatch):
+        ctx = self._host_with_its_own_homes(tree)
+        self._owned_by(monkeypatch, tree.shared, uid=1001)
+        uid, _gid = self._reserved(ctx, quiet)
+        assert uid != 1001, uid
+        assert uid == 1002, uid
+
+    def test_the_group_of_the_shared_root_is_not_reserved(self, tree, quiet, monkeypatch):
+        ctx = self._host_with_its_own_homes(tree)
+        self._owned_by(monkeypatch, tree.shared, gid=1001)
+        _uid, gid = self._reserved(ctx, quiet)
+        assert gid != 1001, gid
+        assert gid == 1002, gid
+
+
+class TestTheSudoersIsJournaledBeforeTheDirectorySync:
+    """The file and the claim are written together, or the claim is written first.
+
+    The rename makes the file real; the fsync of the directory makes the RENAME
+    durable. A failure between the two leaves the file installed — and the
+    journal has to say so, or a rollback does not know the file is ours.
+    """
+
+    def test_a_failed_directory_sync_leaves_no_unjournaled_file(self, tree, quiet, monkeypatch):
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        real_open = os.open
+        real_fsync = os.fsync
+        directory = {}
+
+        def tracking_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if os.fspath(path) == str(ctx.cfg.sudoers_path.parent):
+                directory['fd'] = fd
+            return fd
+
+        def failing_fsync(fd):
+            if fd == directory.get('fd'):
+                raise OSError(5, 'Input/output error', 'the directory')
+            return real_fsync(fd)
+
+        monkeypatch.setattr(os, 'open', tracking_open)
+        monkeypatch.setattr(os, 'fsync', failing_fsync)
+        with pytest.raises(OSError):
+            quiet(build_provisioner(ctx, store).apply)
+        assert ctx.cfg.sudoers_path.exists(), 'the file was installed and nobody owns it'
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned.get('sudoers') == 'created', saved.owned

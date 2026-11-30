@@ -285,6 +285,11 @@ The audited scope is **bounded**, and the bound is deliberate:
 | the directory that holds the homes (the parent of the developer's home) | one level | a home directory says by itself who owns it; a directory of a live account holds that account's own files |
 | the shared toolchain root | through | the toolchain is read by the agent and must not be owned by a leftover number |
 
+The **root of a scope is part of the scope**: the directory that holds the homes owns
+the homes, and a directory owned by a leftover number is as much a leftover as the
+files under it. The agent that inherited that number would own the directory the
+homes live in — and a directory it owns can be replaced.
+
 **This is not a machine-wide ownership guarantee.** A file owned by a deleted account
 **outside** that scope — under `/var/lib`, under `/srv`, in a home directory that is not
 the one this tool knows — is not seen by the reservation, and its number may be handed

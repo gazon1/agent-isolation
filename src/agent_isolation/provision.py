@@ -484,15 +484,25 @@ class Provisioner:
         that cannot be READ — `os.walk` skips a directory it may not list
         unless it is told otherwise, and a scan that silently skipped what it
         could not see would call a leftover number FREE.
+
+        The ROOT of a scope is part of the scope: a directory owned by a
+        leftover number owns it just as much as the entries under it do, and
+        the directory that holds the homes is a directory like any other.
         """
         if self._stale_owners is not None:
             return self._stale_owners
-        known_uids = {entry.uid for entry in self.accounts.all_passwd()}
+        known_uids = self._taken_uids()
         known_gids = self._taken_gids()
-        uids: set[int] = set()
-        gids: set[int] = set()
+        owners: set[tuple[int, int]] = set()
         seen = 0
         for root, depth in self._ownership_roots():
+            # The root inode itself: `os.walk` yields it as the first entry,
+            # but the loop below only reads its CHILDREN.
+            status = self._lstat_owner(root)
+            seen += 1
+            self._scan_limit(seen, root)
+            if status is not None:
+                owners.add((status.st_uid, status.st_gid))
             for level, (directory, subdirectories, files) in enumerate(
                 os.walk(root, followlinks=False, onerror=self._scan_error)
             ):
@@ -503,32 +513,46 @@ class Provisioner:
                     continue
                 for name in list(subdirectories) + list(files):
                     path = Path(directory) / name
-                    try:
-                        status = path.lstat()
-                    except FileNotFoundError:
-                        # The entry vanished between the listing and the stat:
-                        # a race, not a failure. There is nothing left to own.
-                        continue
-                    except OSError as error:
-                        raise AgentAccountError(
-                            f"cannot read the ownership of {path}: {error} — the uid/gid "
-                            "cannot be reserved safely; inspect the path, then run this again"
-                        ) from error
+                    status = self._lstat_owner(path)
                     seen += 1
-                    if seen > OWNERSHIP_SCAN_LIMIT:
-                        raise AgentAccountError(
-                            f"the ownership scope under {root} is too large to verify "
-                            f"({seen} paths) - the uid cannot be reserved safely; "
-                            "clean up the stale accounts or narrow the scope"
-                        )
-                    if status.st_uid not in known_uids:
-                        uids.add(status.st_uid)
-                    if status.st_gid not in known_gids:
-                        gids.add(status.st_gid)
+                    self._scan_limit(seen, root)
+                    if status is None:
+                        continue
+                    owners.add((status.st_uid, status.st_gid))
         # Only a COMPLETE scan is cached: a half-read scope must not be
         # remembered as the answer.
-        self._stale_owners = (frozenset(uids), frozenset(gids))
+        self._stale_owners = (
+            frozenset(uid for uid, _gid in owners if uid not in known_uids),
+            frozenset(gid for _uid, gid in owners if gid not in known_gids),
+        )
         return self._stale_owners
+
+    def _lstat_owner(self, path: Path) -> os.stat_result | None:
+        """The ownership of one path — or None when the entry vanished.
+
+        A path that cannot be read is a REFUSAL: the scan has to know who owns
+        what it read, and a path it could not read is a path it knows nothing
+        about. A path that is GONE is not a failure: it vanished between the
+        listing and the stat, and there is nothing left to own.
+        """
+        try:
+            return path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise AgentAccountError(
+                f"cannot read the ownership of {path}: {error} — the uid/gid "
+                "cannot be reserved safely; inspect the path, then run this again"
+            ) from error
+
+    def _scan_limit(self, seen: int, root: Path) -> None:
+        """The bound on the work the scan may do."""
+        if seen > OWNERSHIP_SCAN_LIMIT:
+            raise AgentAccountError(
+                f"the ownership scope under {root} is too large to verify "
+                f"({seen} paths) - the uid cannot be reserved safely; "
+                "clean up the stale accounts or narrow the scope"
+            )
 
     def _scan_error(self, error: OSError) -> None:
         """A directory of the scope could not be listed: the scan is incomplete.
@@ -1390,6 +1414,7 @@ class Provisioner:
         # ignores include-dir names containing a dot, so a `tmp` suffix is safe.
         fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
         tmp = Path(tmp_name)
+        renamed = False
         try:
             os.fchmod(fd, 0o440)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -1400,6 +1425,13 @@ class Provisioner:
             # was validated by `_check_sudoers`, so the replacement cannot leave sudo
             # without a working rule.
             os.replace(tmp, path)
+            renamed = True
+            # The file IS installed. The claim is a fact NOW, and it is written
+            # before the directory is synced: a crash — or a failing fsync —
+            # between the two leaves the file and the claim consistent, and no
+            # installed file that the journal does not know about.
+            if ownership is not None:
+                self.journal.owned("sudoers", ownership)
             # The rename is durable only once the DIRECTORY entry is, too.
             directory = os.open(path.parent, os.O_RDONLY)
             try:
@@ -1408,14 +1440,12 @@ class Provisioner:
                 os.close(directory)
         except BaseException:
             # Only the file this call created; never a path we merely guessed.
-            with contextlib.suppress(OSError):
-                tmp.unlink()
+            # After the rename there is no temporary file left to remove: the
+            # file is installed, and the journal says so.
+            if not renamed:
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
             raise
-        # The file IS installed. Only now is the ownership a fact — and only now
-        # is it worth recording. A refusal or a failure above leaves NO claim:
-        # nothing was installed, so nothing is owned.
-        if ownership is not None:
-            self.journal.owned("sudoers", ownership)
 
     def _variables(
         self,
