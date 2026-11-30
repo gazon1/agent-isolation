@@ -15,6 +15,7 @@ from .accounts import (
     agent_home,
     in_group,
     parse_password_status,
+    require_no_running_agent,
 )
 from .acl import dump_paths, walk_below
 from .ansible import Ansible
@@ -69,6 +70,13 @@ class Rollback:
         # it was found, and a pool that passes is a pool that is already closed
         # to participants, so nothing can slip in between the check and the
         # removal.
+        #
+        # And the pool must not be taken away UNDER a running agent session:
+        # the session keeps counting against the pool it started with, and
+        # the developer's builds would count against a budget that no longer
+        # exists. The same precondition the provisioning side enforces — one
+        # predicate, one message, both sides refuse.
+        require_no_running_agent(cfg, accounts)
         if state.owns("heavy-pool"):
             self._take_the_pool()
         try:

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from . import heavy, systemd
+from . import heavy, session, systemd
 from .accounts import SystemAccounts, agent_home
 from .config import SUDO_COMMAND, Config
 from .errors import SELF_NAME, AgentAccountError, eprint
@@ -63,6 +64,7 @@ class Launcher:
         isolation: Callable[[], str] | None = None,
         limits: HostLimits | None = None,
         scope: Callable[[], bool] | None = None,
+        admission: Callable[[], str] | None = None,
     ):
         self.cfg = cfg
         self.accounts = accounts
@@ -81,6 +83,11 @@ class Launcher:
         #: like `execvp` and `isolation`: the answer belongs to the host, and a
         #: test needs a host with a user manager to exercise anything else.
         self.scope = scope if scope is not None else systemd.user_manager_available
+        #: Why the AGENT cannot run the transition's admission step, or ""
+        #: when it can. A seam, like `execvp` and `isolation`: the answer
+        #: belongs to the host's installation, and a test needs a host whose
+        #: tool the agent can reach to exercise anything else.
+        self.admission = admission if admission is not None else self._admission_reason
         #: The shared `heavy` pool this launch counts against, or None when the
         #: host has none. Set by `command()`, read by `run()` to report it.
         self.pool: Path | None = None
@@ -351,6 +358,53 @@ class Launcher:
     def _agent_home(self) -> Path:
         return Path(agent_home(self.cfg, self.accounts))
 
+    def _admission_reason(self) -> str:
+        """Why the agent cannot run the transition's admission step, or "".
+
+        The step runs the tool's own interpreter and package, as the agent —
+        so the agent has to be able to reach both. The developer's home is
+        closed to the agent (issue #9), so a checkout under it is not a place
+        the agent can run the tool from, and the answer has to be a refusal
+        that says so, not a permission error from inside `sudo`.
+        """
+        account = self.accounts.passwd(self.cfg.agent_user)
+        if account is None:
+            return (
+                f"the {self.cfg.agent_user} account does not exist, so the transition's admission "
+                "step cannot run as it — run apply first"
+            )
+        gids = {account.gid}
+        for name in self.accounts.groups_of(self.cfg.agent_user):
+            group = self.accounts.group(name)
+            if group is not None:
+                gids.add(group.gid)
+        return session.why_the_agent_cannot_run_the_step(
+            interpreter=Path(sys.executable),
+            package=Path(session.__file__).parent,
+            uid=account.uid,
+            gids=frozenset(gids),
+        )
+
+    def _admission_step(self) -> list[str]:
+        """The admission step, as the agent's part of the transition.
+
+        The step goes BETWEEN the environment and the namespace: it has to
+        see the real host — the state's lock and the shared pool are both
+        outside the sandbox — and the sandbox has to come after it, because
+        the step is what hands the command over to the sandbox.
+
+        What it checks is the launcher's own decision: the shared pool is
+        there (the launch counts against it) or it is not (the launch counts
+        against the agent's private one). The step does not decide — the
+        sandbox's mounts depend on that answer, and only the launcher knows
+        it.
+        """
+        return session.step_argv(
+            lock=lock_path(self.cfg.state_dir),
+            pool=heavy.pool_dir(self.cfg),
+            decision="shared" if self.pool is not None else "private",
+        )
+
     def _no_host_is_being_changed_underneath(self) -> None:
         """The shared pool must not be created under this launch.
 
@@ -444,6 +498,12 @@ class Launcher:
         # The admission check comes as late as it can: the answer must hold for
         # the launch that follows, and the launch follows immediately.
         self._no_host_is_being_changed_underneath()
+        # The agent has to be able to RUN the step that admits the launch: a
+        # step the agent cannot run would die inside `sudo` with a permission
+        # error that says nothing about the real cause.
+        reason = self.admission()
+        if reason:
+            raise AgentAccountError(reason)
         command = [
             "sudo",
             "--non-interactive",
@@ -452,6 +512,11 @@ class Launcher:
             SUDO_COMMAND,
             "-i",
             *env,
+            # The admission step, as the agent: it re-checks the launcher's own
+            # decision against the host, from inside the transition, and it is
+            # a process of the agent's uid for the whole session — which is
+            # what the provisioning side's precondition looks for.
+            *self._admission_step(),
             BWRAP,
             *sandbox,
             "--",

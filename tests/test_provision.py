@@ -1539,6 +1539,46 @@ class TestTheProvisioningAdmission:
         quiet(build_provisioner(ctx, store).apply)
         assert ctx.ansible.calls, 'the playbook ran'
 
+    def test_a_refused_apply_leaves_the_host_untouched(self, tree):
+        """The refusal belongs to the PREFLIGHT, so a refused host is a host
+        that was not changed at all.
+
+        It used to be asked later — after the journal had already recorded the
+        account, the pool and the memberships, and after the snapshot and the
+        sudoers rule were written. So a refused `apply` left a half-provisioned
+        host behind: a journal that says the pool is ours, a sudoers rule that
+        grants the agent, and a snapshot of an ACL nobody restored. The next
+        `rollback` would then undo a host the operator had never finished
+        provisioning.
+
+        A refusal is not a warning: it happens before the FIRST write, so
+        there is nothing to undo afterwards.
+        """
+        ctx = tree.context()
+        ctx.accounts.running[2001] = [4321]
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+        assert not store.exists(), 'the journal must not record a host that was never provisioned'
+        assert not store.acl_dir.exists(), 'no snapshot of an ACL that was never changed'
+        assert not ctx.ansible.calls, 'the playbook must not run for a host that is refused'
+        mutations = [
+            command
+            for command in ctx.runner.commands()
+            if command.split(' ')[0] in {'setfacl', 'chown', 'chmod', 'useradd', 'usermod', 'groupadd', 'userdel', 'tee'}
+        ]
+        assert not mutations, mutations
+
+    def test_the_sudoers_rule_is_not_written_for_a_refused_host(self, tree):
+        """The sudoers rule is what lets the agent run things as the
+        developer. A host that is refused must not carry one."""
+        ctx = tree.context()
+        ctx.accounts.running[2001] = [4321]
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+        assert not (tree.tmp / 'sudoers').exists(), 'the sudoers file must not be written'
+
 
 class TestTheSharedPool:
     """What `apply` declares for the shared `heavy` pool, and what it records.

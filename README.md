@@ -538,6 +538,7 @@ A descendant cannot climb out of that either: the agent holds no sudo rule at al
 |---|---|
 | start | one `exec`, no daemonizing and no background helper: the tool's process *becomes* the transition |
 | failure before the hand-over | `exec` failed (`sudo` missing, not executable, denied) — a refusal with exit code `2`, and **nothing** is left running |
+| the admission step | between the environment and the namespace, the launch is re-checked **as the agent** — a refusal here (exit code `2`) happens before the sandbox exists, so nothing of the session is left behind: see [The commitment is made INSIDE the transition](#the-commitment-is-made-inside-the-transition) |
 | failure after the hand-over | `sudo` is running, so its own message and exit code are the honest answer; the tool does not translate them |
 | termination | `SIGINT`/`SIGTERM` reach the foreground process group, so the agent's own processes die with it; `sudo` exits when the command exits |
 | the process tree as a unit | the whole session is one systemd scope (`agent-session-<pid>.scope`), so `systemctl --user stop agent-session-<pid>.scope` terminates the tree as a unit. A host that cannot hold a scope is refused, limits or not — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
@@ -970,6 +971,8 @@ started:
 | `HEAVY_HELD` names the shared pool, but no ancestor really holds a slot of it | the marker is a claim in the environment, and a developer can set it by hand. It is believed only when the kernel shows one of our ancestors holding the `flock` on a slot of that pool — the same proof the developer's verb demands |
 | the shared pool's path is a file, a link or a device | it is a **broken** pool, not an absent one. `Path.is_dir()` follows links and answers False for every error it meets, so a broken pool used to look exactly like a host with no shared pool — and the agent then counted against a private pool while the developer counted against the shared one, which is the budget neither of them was counting |
 | the shared pool cannot be inspected | "I could not look" is not "it is not there". The question is asked about the pool's **entry** with `lstat`, and an entry this reader may not inspect is a refusal — the developer's own verb asks the same question the same way |
+| the agent cannot run the **admission step** | the step is what commits the launch, and it runs as the agent — so a tool the agent cannot reach cannot admit anything. The launcher refuses with the reason, instead of handing the agent a step that would die inside `sudo` with a permission error |
+| the **admission step** finds the host changed | the launch was admitted against "shared" and the pool is gone, or it was admitted against "private" and the pool has appeared — or `apply` holds the lock right now. The step refuses (exit code `2`) and the launch does not happen: see [The commitment is made INSIDE the transition](#the-commitment-is-made-inside-the-transition) |
 
 A host with **no shared pool** is not a refusal: there is no budget to keep, the agent counts
 against its own private pool under its own home, and the launch says so on the way out.
@@ -1002,24 +1005,61 @@ that never says `heavy` is invisible to the budget, whichever unit the host decl
 is a property of the tool, not a gap in it, and it is why the unit `command` is the default:
 it counts the session whatever the session does.
 
-### The private pool is not a fallback under a provisioning run
+### The commitment is made INSIDE the transition
 
 A host with no shared pool gives the agent its own private one. That fallback is only
-honest while **nobody is provisioning** the shared pool, and the two sides now enforce that
-between them:
+honest while **nobody is provisioning** the shared pool — and the two sides now enforce
+that between them:
 
 | Who | What it refuses | Why |
 |---|---|---|
 | `agent-account run` | a launch that would fall back to a private pool **while `apply` or `rollback` holds the state directory's lock** | `apply` creates the shared pool while the launcher may commit to the private one, and the agent's build then runs against a pool nobody else can see — next to the developer's build, which counts against the shared budget that is being created. The agent's build was uncounted, and the whole point of the pool is that the two identities can trust the number |
+| the **admission step**, inside the launch | a launch whose decision no longer matches the host | the launcher decided "private" a moment ago, and the pool has appeared since — or `apply` is holding the lock right now. Either way the launch would run against a budget that is not the one it was admitted for |
 | `sudo agent-account apply` | provisioning while the **agent's account has live processes** | a session that was started when the pool did not exist keeps running against the private pool, so the developer's builds count against the shared budget that has just appeared and the agent's build counts against nothing. So the pool is provisioned with the agent's workloads **stopped** |
+| `sudo agent-account rollback` | removing the shared pool while the **agent's account has live processes** | the same precondition, the other way round: the session keeps counting against a budget that is being taken away, and the developer's builds then count against a budget that no longer exists |
+
+**Where the commitment is made.** The launcher *decides*; the launch *commits*. Those are
+not the same moment, and the gap between them is exactly where the two sides could each be
+right and still oversubscribe the machine. So the decision is **re-checked inside the
+transition**, by a step that runs **as the agent**:
+
+```console
+sudo --non-interactive --user=agent -- /usr/bin/env -i <the environment> \
+  <the tool's own python> -I -m agent_isolation.session \
+  --lock <state_dir>/lock --pool <state_dir>/heavy/default --decision shared|private \
+  -- /usr/bin/bwrap <the namespace> -- <the agent's command>
+```
+
+That step is a process of the agent's uid for the **whole session**: it `exec`s
+`bubblewrap` in place, so the pid it was born as is the pid of the sandboxed agent. Two
+things follow, and they are the two halves of one argument:
+
+* the step checks the host **after its own process exists**. If `apply` or `rollback` is
+  holding the state lock, or the pool has appeared where there was none (or vanished
+  where there was one), the step **refuses** — exit code `2`, with the reason — and the
+  launch does not happen;
+* the provisioning side looks for **the agent's own processes** while it holds the state
+  lock, and the step is one of them. So `apply` and `rollback` see the launch and refuse.
+
+Whichever side moves first, the other finds the other's evidence. The residual window
+ends in a **loud refusal**, never in a silent split.
+
+The step runs the **tool's own installed interpreter and package** — the same idiom the
+bootstrap uses to re-exec itself — because the agent has to be able to run it at all: a
+step the agent cannot run would die inside `sudo` with a permission error that says
+nothing about the real cause. So the tool has to be installed where the agent can reach
+it; a checkout under the developer's home is **refused** by the launcher with that
+reason, because the home is closed to the agent (issue #9).
 
 The lock is read from the **kernel's own lock table** (`/proc/locks`), not from the lock
 file: the lock belongs to root and is not readable by the developer, and the developer is
 the one who has to ask. A kernel that will not answer is a **refusal**, not a green light.
 
-The residual window is narrow and is not hidden: the probe is taken as late as possible in
-the launch, and a launch that starts in the middle of a provisioning run is told to wait
-for it to finish and run again.
+The probe is taken as late as it can be, and the step re-checks it once more inside the
+transition: a launch that starts in the middle of a provisioning run is told to wait for
+it to finish and run again, and a provisioning run that starts under a live launch is
+told the same.
+
 
 ## Resource limits: systemd, cgroups and the scope
 

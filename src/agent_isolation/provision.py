@@ -26,6 +26,7 @@ from .accounts import (
     in_group,
     parse_password_status,
     parse_sudo_rules,
+    require_no_running_agent,
     require_own_home,
 )
 from .acl import (
@@ -210,6 +211,19 @@ class Provisioner:
         # maintenance that shrinks the pool would follow it, as root. Refused
         # here too, before the first write.
         self._refuse_a_pool_that_holds_something_else()
+        # The agent's workloads must be STOPPED before the pool is provisioned:
+        # a session that is running now keeps running against the pool it
+        # started with — the agent's PRIVATE one — while the developer counts
+        # against the shared one that has just appeared. The two would
+        # oversubscribe the machine, and both sides would report success.
+        #
+        # It is asked HERE, in the preflight, and not only before the
+        # playbook: every other refusal in this block happens before the
+        # first write, and this one was asked after the journal had already
+        # recorded the account, the pool and the memberships — so a refused
+        # host was NOT untouched. The second check below the preflight is
+        # kept, because the preflight and the playbook are minutes apart.
+        require_no_running_agent(cfg, self.accounts)
         # Every refusal and every record happens BEFORE the playbook runs, so a
         # refused host is untouched and rollback has a record to work from.
         removed = self._record_account(account)
@@ -260,7 +274,11 @@ class Provisioner:
             return
 
         # Phase 1: identity/group/home/private dirs/memberships, no worktree ACL grants.
-        self._refuse_to_provision_under_a_running_agent()
+        # The SECOND check of the same precondition: the preflight above ran
+        # before the journal was written, and this is the last moment before
+        # the host is changed. A session that started in between is stopped
+        # here, not after the pool appeared under it.
+        require_no_running_agent(cfg, self.accounts)
         self.ansible.run(
             self._variables(agent_home_dir, account, updates, include_acl_grants=False),
             check=False,
@@ -283,39 +301,6 @@ class Provisioner:
         self.audit_sudo()
         roots = " ".join(shlex.quote(str(r)) for r in cfg.roots)
         print(f"=== done; verify with: {SELF_NAME} check {roots} ===")
-
-    def _refuse_to_provision_under_a_running_agent(self) -> None:
-        """The shared pool must not be created under a running agent session.
-
-        THE PRECONDITION, AND IT IS ENFORCED: the shared pool is created while
-        the agent's own sessions may be running, and a session that was
-        started when the pool did not exist keeps running against the agent's
-        PRIVATE pool — a pool nobody else can see. The developer's builds then
-        count against the shared budget that has just appeared, and the
-        agent's build counts against nothing at all. That is exactly the
-        oversubscription the pool exists to prevent, and it was invisible:
-        both sides reported success.
-
-        So the pool is provisioned with the agent's workloads STOPPED, and
-        this is where that is checked: a process of the agent's uid is a
-        session (or a build) that is running now. An account that does not
-        exist yet cannot have processes — that is the first apply, and there
-        is nothing to stop.
-        """
-        account = self.accounts.passwd(self.cfg.agent_user)
-        if account is None:
-            return
-        pids = self.accounts.processes_of(account.uid)
-        if not pids:
-            return
-        listed = ", ".join(str(pid) for pid in sorted(pids)[:8])
-        raise AgentAccountError(
-            f"the agent's account ({self.cfg.agent_user}) has running processes (pid {listed}) — the "
-            "shared heavy pool must not be created under a session that would not count against it: "
-            "that session would keep running against the agent's private pool while the developer "
-            "counts against the shared one, and the two would oversubscribe the machine. Stop the "
-            "agent's sessions and run apply again."
-        )
 
     def _agent_groups(self) -> list[str]:
         """Every group the agent is in AFTER this apply.

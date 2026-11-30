@@ -252,7 +252,7 @@ def build_rollback(host, store):
     return Rollback(host.cfg, host.runner, host.accounts, host.ansible, store)
 
 
-def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, git=None, scope=None, limits=None):
+def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, git=None, scope=None, limits=None, admission=None):
     kwargs = {}
     if execvp is not None:
         kwargs['execvp'] = execvp
@@ -270,6 +270,12 @@ def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, g
     # unit, so the default here is a host that CAN hold one. The tests that
     # are about the refusal pass `scope=lambda: False`.
     kwargs['scope'] = scope if scope is not None else (lambda: True)
+    # The admission step: the launcher refuses a launch whose agent cannot run
+    # the step. The tests run from a CHECKOUT — under the developer's home,
+    # which is closed to the agent — so the default here is a host whose
+    # tool the agent can reach; the tests that are about the refusal pass the
+    # real answer.
+    kwargs['admission'] = admission if admission is not None else (lambda: '')
     if limits is not None:
         kwargs['limits'] = limits
     return Launcher(host.cfg, host.accounts, environ or {}, **kwargs)

@@ -176,8 +176,8 @@ def budget_entry(cfg: Config) -> os.stat_result | None:
     return entry
 
 
-def pool_entry(cfg: Config) -> os.stat_result | None:
-    """The shared pool's own ENTRY, or None when there is genuinely no pool.
+def pool_entry_at(path: Path) -> os.stat_result | None:
+    """The pool directory's own ENTRY at PATH, or None when there is none.
 
     The question is asked about the ENTRY, with `lstat`: `Path.is_dir()`
     follows links AND answers False for every error it meets — so a pool
@@ -196,24 +196,38 @@ def pool_entry(cfg: Config) -> os.stat_result | None:
       must not read as an absent one;
     * the entry CANNOT BE INSPECTED — also a REFUSAL: "I could not look" is
       not "it is not there".
+
+    The PATH is an argument and not the configuration, because the agent's
+    side of this question is asked from inside the transition, where the
+    configuration is not there: the path arrives as an argument, and the
+    answer is the same answer.
     """
     try:
-        entry = os.lstat(pool_dir(cfg))
+        entry = os.lstat(path)
     except FileNotFoundError:
         return None
     except OSError as error:
         raise AgentAccountError(
-            f"cannot inspect the shared heavy pool {pool_dir(cfg)}: {error.strerror or error}. A pool "
+            f"cannot inspect the shared heavy pool {path}: {error.strerror or error}. A pool "
             "this reader cannot inspect is not an absent pool, and an agent that counts against a "
             "private pool while the developer counts against the shared one runs unaccounted."
         ) from None
     if not stat.S_ISDIR(entry.st_mode):
         raise AgentAccountError(
-            f"the shared heavy pool {pool_dir(cfg)} is not a real directory — a file, a link or a "
+            f"the shared heavy pool {path} is not a real directory — a file, a link or a "
             "device there is a broken pool, and a broken pool must not read as an absent one. Remove "
             "it and re-run apply, or restore the directory."
         )
     return entry
+
+
+def pool_entry(cfg: Config) -> os.stat_result | None:
+    """The shared pool's own ENTRY, or None when there is genuinely no pool.
+
+    The question, asked at the pool's own path — see `pool_entry_at` for why
+    it is asked about the ENTRY and what the three answers are.
+    """
+    return pool_entry_at(pool_dir(cfg))
 
 
 def shared_environment(cfg: Config) -> dict[str, str] | None:

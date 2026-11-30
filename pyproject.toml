@@ -121,6 +121,10 @@ layers = [
     "agent_isolation.bootstrap",
     "agent_isolation.provision | agent_isolation.check | agent_isolation.launcher | agent_isolation.rollback | agent_isolation.pool",
     "agent_isolation.namespace",
+    # The admission step: the check the AGENT makes, inside the transition.
+    # It sits below the workflows (the launch builds it) and above the leaves
+    # (it asks the kernel about the lock and the pool).
+    "agent_isolation.session",
     "agent_isolation.git | agent_isolation.ansible | agent_isolation.acl | agent_isolation.state | agent_isolation.policy | agent_isolation.heavy | agent_isolation.systemd",
     "agent_isolation.accounts",
     "agent_isolation.config | agent_isolation.runner",
@@ -152,6 +156,7 @@ source_modules = [
     "agent_isolation.provision",
     "agent_isolation.rollback",
     "agent_isolation.runner",
+    "agent_isolation.session",
     "agent_isolation.state",
     "agent_isolation.systemd",
 ]
@@ -176,6 +181,7 @@ source_modules = [
     "agent_isolation.provision",
     "agent_isolation.rollback",
     "agent_isolation.runner",
+    "agent_isolation.session",
     "agent_isolation.state",
     "agent_isolation.systemd",
 ]
@@ -204,6 +210,7 @@ forbidden_modules = [
     "agent_isolation.launcher",
     "agent_isolation.provision",
     "agent_isolation.rollback",
+    "agent_isolation.session",
 ]
 
 [[tool.importlinter.contracts]]
@@ -226,6 +233,7 @@ forbidden_modules = [
     "agent_isolation.launcher",
     "agent_isolation.provision",
     "agent_isolation.rollback",
+    "agent_isolation.session",
 ]
 
 [[tool.importlinter.contracts]]
@@ -239,6 +247,7 @@ source_modules = [
     "agent_isolation.pool",
     "agent_isolation.provision",
     "agent_isolation.rollback",
+    "agent_isolation.session",
 ]
 forbidden_modules = ["agent_isolation.bootstrap", "agent_isolation.cli"]
 
@@ -268,4 +277,5 @@ forbidden_modules = [
     "agent_isolation.launcher",
     "agent_isolation.provision",
     "agent_isolation.rollback",
+    "agent_isolation.session",
 ]

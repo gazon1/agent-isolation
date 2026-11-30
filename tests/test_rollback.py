@@ -566,6 +566,66 @@ class TestTheSharedPool:
         assert seen.get('mode') == 0o600, seen
 
 
+class TestTheRunningAgent:
+    """The shared pool must not be taken away under a running agent session.
+
+    A session that was started when the pool existed keeps counting against
+    it — and a rollback that removes the pool takes that budget away while the
+    session is still running. The developer's builds then count against a
+    budget that no longer exists, and the agent's session counts against a
+    pool that is gone. Neither side is told.
+
+    So the rollback refuses while the agent's account has running processes,
+    with the SAME predicate and the SAME message the provisioning side uses:
+    one question ("is this identity busy right now?"), one owner, both sides
+    refusing.
+    """
+
+    def test_rollback_refuses_while_the_agent_has_running_processes(self, tree):
+        ctx = tree.context()
+        ctx.accounts.running[2001] = [4321, 4322]
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created'}))
+        with pytest.raises(AgentAccountError) as caught:
+            build_rollback(ctx, store).run()
+        message = str(caught.value)
+        assert 'running processes' in message, message
+        assert '4321' in message, 'the message names what is running'
+
+    def test_a_refused_rollback_changes_nothing(self, tree):
+        """The refusal happens BEFORE the pool is taken away, so the pool is
+        still there, still open, and the journal is still there to roll back
+        with."""
+        ctx = tree.context()
+        ctx.accounts.running[2001] = [4321]
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        (pool / 'slot-0').touch()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created'}))
+        with pytest.raises(AgentAccountError):
+            build_rollback(ctx, store).run()
+        assert pool.is_dir(), 'the pool must still be there'
+        assert (pool / 'slot-0').exists(), 'and its slots must not have been retired'
+        assert store.exists(), 'the journal must survive a refused rollback'
+        assert not ctx.ansible.calls, 'the playbook must not run for a host that is refused'
+        mutations = [
+            command
+            for command in ctx.runner.commands()
+            if command.split(' ')[0] in {'setfacl', 'chown', 'chmod', 'userdel', 'groupdel', 'useradd', 'usermod'}
+        ]
+        assert not mutations, mutations
+
+    def test_rollback_proceeds_when_the_agent_has_nothing_running(self, tree, quiet):
+        """A quiet agent is the normal case: the rollback of an account that
+        nobody is using."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created'}))
+        quiet(build_rollback(ctx, store).run)
+        assert ctx.ansible.calls, 'the playbook ran'
+
+
 class TestPasswordRollback:
     """Rollback restores the ORIGINAL state, and never unlocks what it did not lock."""
 
