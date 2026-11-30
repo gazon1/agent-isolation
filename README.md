@@ -36,12 +36,15 @@ records it as adopted, which is what `rollback` does with an adopted file anyway
 way there is never an installed file the journal knows nothing about.
 
 The take-back moves the file **aside** first — an atomic rename to a name of its own, with
-a dot in it, so sudo ignores it in an include directory — and looks at *that* entry: a
-file that turns out to belong to somebody else is put back where it was, never deleted,
-because a replacement is not this tool's to remove. If the directory itself cannot be
-synced afterwards, the removal is **not** guaranteed to survive a crash, and the error
-says so: the operator is told to look at the file rather than left with a claim that
-reads "the host is what it was" when the host may not be.
+a dot in it, so sudo ignores it in an include directory — and looks at *that* entry. What
+is removed is not "a file with the right bytes" but **the file this apply installed**:
+the tool remembers the device and the inode of the file it wrote, and the entry it moved
+aside is removed only when it is that very file. A look-alike is not ours to remove, so
+a file that was replaced — even by one holding exactly the same rule, even by a symlink
+whose target holds the rule — is put back where it was and never deleted. If the
+directory itself cannot be synced afterwards, the removal is **not** guaranteed to
+survive a crash, and the error says so: the operator is told to look at the file rather
+than left with a claim that reads "the host is what it was" when the host may not be.
 
 The agent cannot write Git config or hooks: `.git/config` and `.git/hooks` are explicitly
 denied, and the grant is on the common Git directory (which a linked worktree does not
@@ -971,6 +974,10 @@ error names that path. Look at it before doing anything — it is either this to
 hand). The removal of such a file is not durable across a crash unless the directory
 could be synced, and the error says whether it was; when it could not be, re-check the
 path after a reboot rather than trusting the message alone.
+
+A file that was **replaced** while the install was in flight is never removed, even
+when it holds exactly the same rule: the tool removes the file it wrote — the same
+device and the same inode — and puts anything else back where it was.
 
 ### Rollback of the install (not the account)
 
