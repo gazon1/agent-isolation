@@ -26,6 +26,12 @@ WHAT IT PROVES
 * the scope is GONE once its command exits — a scope that outlived its
   command would leave the developer's manager full of dead units.
 
+The cgroup-file assertions read the UNIFIED hierarchy's control files, so on
+a host that runs the legacy (v1) controllers — or a hybrid of the two — they
+are skipped with the reason. The tool answers `UNVERIFIED` on such a host
+instead of claiming the limits are unenforced, and the suite must not fail
+exactly where the tool is being honest.
+
 WHAT IT DOES NOT PROVE
 
 That the agent's own session is capped: that needs the `sudo` transition and
@@ -79,11 +85,63 @@ def _run(argv):
     return subprocess.run(argv, capture_output=True, text=True, check=False)
 
 
+def _kernel_hierarchy() -> str:
+    """Which cgroup hierarchy this host runs in, read from the KERNEL.
+
+    The answer comes from `/proc/self/cgroup`, which lists the controllers this
+    process belongs to: a line `0::<path>` is the unified (v2) hierarchy, and
+    the other lines are the legacy (v1) controllers. A host with ONLY the
+    `0::` line is `unified`; a host with no such line is `legacy`; a host with
+    both is `hybrid`.
+
+    This is the same classification the probe makes — it is stated here in the
+    test rather than imported, because the point of the live suite is to
+    compare the tool's answer with the KERNEL's, and a test that reuses the
+    tool's own helper would agree with it by construction.
+    """
+    try:
+        with open('/proc/self/cgroup') as held:
+            lines = held.read().strip().splitlines()
+    except OSError:
+        return 'unknown'
+    unified = [line for line in lines if line.startswith('0::')]
+    if not unified:
+        return 'legacy'
+    if len(lines) == 1:
+        return 'unified'
+    return 'hybrid'
+
+
+#: Why the v2-only assertions do not apply to this host, or "" when they do.
+#:
+#: The unified hierarchy's control files (`cpu.max`, `memory.high`,
+#: `memory.max`, `pids.max`) do not exist on a host that runs the legacy
+#: controllers — or on a hybrid host, where systemd enforces the limits
+#: through the v1 controllers and the v2 files are absent. The tool answers
+#: `UNVERIFIED` there on purpose; a live test that demanded the v2 files
+#: would fail on exactly the hosts where the tool is being honest.
+def _not_unified_reason() -> str:
+    hierarchy = _kernel_hierarchy()
+    if hierarchy == 'unified':
+        return ''
+    return f'this host runs the {hierarchy} cgroup hierarchy, which has no unified control files'
+
+
 class TestARealScope:
     """A scope created on this host, and the kernel's own answer about it."""
 
     def test_the_declared_limits_are_what_the_cgroup_holds(self):
-        """The declaration is a request; the cgroup file is the answer."""
+        """The declaration is a request; the cgroup file is the answer.
+
+        The unified hierarchy's control files are the ones that can hold the
+        answer. On a host that runs the legacy controllers — or a hybrid of the
+        two — systemd enforces the limits through the v1 controllers and the v2
+        files are not there; the tool says `UNVERIFIED` there, so this test
+        does not apply either.
+        """
+        reason = _not_unified_reason()
+        if reason:
+            pytest.skip(reason)
         unit = f'agent-live-{os.getpid()}'
         result = _run(scope_argv(unit, PROPERTIES, probe_command()))
         assert result.returncode == 0, f'{result.stdout}{result.stderr}'
@@ -99,16 +157,19 @@ class TestARealScope:
         which hierarchy it ran in — otherwise a host on the v1 controllers is
         reported as a host whose limits are not enforced.
 
-        The answer is checked against the KERNEL's own: `/sys/fs/cgroup` is a
-        cgroup2 filesystem exactly when the unified hierarchy is mounted, and
-        `cgroup.controllers` is the file that exists only there.
+        The answer is checked against the KERNEL's own: `/proc/self/cgroup`
+        lists the controllers this process belongs to, and that list has three
+        shapes, not two — a host with ONLY the unified line is `unified`, a
+        host with no unified line is `legacy`, and a host with both is
+        `hybrid`. The probe has to name all three, because the third is a real
+        host shape (v2 mounted, v1 controllers still delegated).
         """
         unit = f'agent-live-{os.getpid()}-hierarchy'
         result = _run(scope_argv(unit, (), probe_command()))
         assert result.returncode == 0, f'{result.stdout}{result.stderr}'
         observed = json.loads(result.stdout.strip().splitlines()[-1])
-        unified = os.path.exists('/sys/fs/cgroup/cgroup.controllers')
-        assert observed.get('hierarchy') == ('unified' if unified else 'legacy'), observed
+        expected = _kernel_hierarchy()
+        assert observed.get('hierarchy') == expected, f'the kernel says {expected!r}: {observed}'
 
     def test_a_limit_that_is_not_a_whole_number_of_pages_is_held_as_whole_pages(self):
         """MEASURED on this host (systemd 259): systemd keeps the declared
@@ -117,7 +178,13 @@ class TestARealScope:
         property says 1324997410, and the cgroup's `memory.max` holds
         1324994560 — the whole pages the kernel can enforce. The check
         compares the declaration with what the kernel CAN hold, so it has to
-        know both rules."""
+        know both rules.
+
+        The file it reads is the unified hierarchy's `memory.max`, so this
+        test only applies to a host that runs the unified hierarchy."""
+        reason = _not_unified_reason()
+        if reason:
+            pytest.skip(reason)
         unit = f'agent-live-{os.getpid()}-page'
         properties = (('MemoryMax', '1.234G'),)
         scope = scope_argv(unit, properties, [sys.executable, '-c', 'import time; time.sleep(10)'])
