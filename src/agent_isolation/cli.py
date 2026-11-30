@@ -6,6 +6,7 @@
     agent-account check ~/work/wt1                  # the verdict, no root
     agent-account plan --project ~/work/wt1        # the resolved execution plan, no root
     agent-account run -- git status                 # a command AS the agent
+    agent-account heavy -- ./gradlew build          # a command in the shared heavy pool
     agent-account rollback                          # removes the account
 
 THE PRIVILEGED HALF RUNS INSTALLED CODE
@@ -47,6 +48,9 @@ WHAT IT CREATES, AND NOTHING ELSE
   sudoers           one line: the DEVELOPER may re-execute /usr/bin/env AS
                     `agent`, which is what `run` uses. `agent` gets no sudo rule
                     at all, so an agent cannot leave the account.
+  heavy pool        one directory the developer and the agent both lock in, and
+                    a slot budget both of them count against, so the two take
+                    turns on the machine instead of doubling the load
 
 WHAT IT DELIBERATELY DOES NOT DO
 
@@ -91,6 +95,9 @@ reverse of each. The package owns everything Ansible cannot decide:
     `sudo -l`; none of that is declared state (`check.py`).
   - The TRANSITION. `run` execs `sudo --user` with a built environment
     (`launcher.py`).
+  - The SHARED POOL. One directory both identities lock in, and one slot
+    budget both of them count against (`heavy.py` for the layout, `pool.py` for
+    the developer's side of it).
   - The RESOLVED PLAN. The project manifest (untrusted, in the project) and the
     root-owned host policy (the trust anchor) resolve to ONE plan; `apply` grants
     its filesystem half and `run` builds the environment from its command half,
@@ -99,7 +106,7 @@ reverse of each. The package owns everything Ansible cannot decide:
 THIS FILE IS THE COMMAND LINE
 
 Click commands and options, the refusal-to-exit-code mapping, and nothing else.
-`bootstrap.py` builds the dependency graph; the workflows are the four modules
+`bootstrap.py` builds the dependency graph; the workflows are the modules
 above; each of them receives exactly the collaborators it uses through its
 constructor. `pyproject.toml` states the direction as Import Linter contracts.
 
@@ -324,6 +331,26 @@ def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, al
     require_unprivileged_uid(cfg, deps.accounts)
     require_boundary(cfg, deps.accounts, runner)
     bootstrap.launcher(deps, cfg, os.environ, plan, runner).run(command)
+
+
+@cli.command(context_settings={"ignore_unknown_options": True, "allow_interspersed_args": False})
+@agent_options
+@click.argument("command", nargs=-1, type=click.UNPROCESSED)
+@click.pass_obj
+def heavy(deps: bootstrap.Deps, command: tuple[str, ...], **identity: object) -> None:
+    """Run COMMAND holding a slot in the SHARED heavy pool: heavy -- CMD [ARGS...]
+
+    The agent counts against the same pool, so a heavy build waits for the
+    agent's and the agent's waits for yours. Needs no root.
+
+    Refuses when the command would not count: when this host has no shared
+    pool, when this session does not carry the collaboration group the pool's
+    slot files belong to, and when `CI` is set (`heavy` runs a command without
+    a slot when CI is set, which is right for an unattended build and wrong
+    here).
+    """
+    cfg, _runner = bootstrap.build_config(deps, roots=(), needs_ansible=False, **identity)
+    bootstrap.pool(deps, cfg, os.environ).run(command)
 
 
 @cli.command()

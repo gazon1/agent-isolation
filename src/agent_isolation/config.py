@@ -61,6 +61,27 @@ def require_storable(path: str) -> None:
         raise AgentAccountError(str(error)) from None
 
 
+#: systemd's size suffixes, and what each one multiplies. They are BINARY:
+#: `1G` is 1024**3, not 1000**3 — measured, not assumed: a scope with
+#: `MemoryMax=1G` reads `memory.max` = 1073741824.
+SYSTEMD_UNITS = {"k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}
+
+
+def systemd_size_bytes(value: str) -> int:
+    """A systemd size in bytes.
+
+    ONE implementation, in the module every layer below the workflows shares:
+    `policy.py` compares two sizes with each other and `systemd.py` compares a
+    size with what the kernel wrote, and the two may not disagree about what
+    `1G` means.
+    """
+    text = value.strip()
+    suffix = text[-1].lower()
+    if suffix in SYSTEMD_UNITS:
+        return int(float(text[:-1]) * SYSTEMD_UNITS[suffix])
+    return int(float(text))
+
+
 SystemName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")]
 AbsolutePath = Annotated[Path, AfterValidator(_absolute_utf8)]
 RelativePath = Annotated[str, AfterValidator(_relative)]

@@ -119,9 +119,9 @@ type = "layers"
 layers = [
     "agent_isolation.cli",
     "agent_isolation.bootstrap",
-    "agent_isolation.provision | agent_isolation.check | agent_isolation.launcher | agent_isolation.rollback",
+    "agent_isolation.provision | agent_isolation.check | agent_isolation.launcher | agent_isolation.rollback | agent_isolation.pool",
     "agent_isolation.namespace",
-    "agent_isolation.git | agent_isolation.ansible | agent_isolation.acl | agent_isolation.state | agent_isolation.policy",
+    "agent_isolation.git | agent_isolation.ansible | agent_isolation.acl | agent_isolation.state | agent_isolation.policy | agent_isolation.heavy | agent_isolation.systemd",
     "agent_isolation.accounts",
     "agent_isolation.config | agent_isolation.runner",
     "agent_isolation.errors",
@@ -139,13 +139,16 @@ source_modules = [
     "agent_isolation.config",
     "agent_isolation.errors",
     "agent_isolation.git",
+    "agent_isolation.heavy",
     "agent_isolation.launcher",
     "agent_isolation.namespace",
     "agent_isolation.policy",
+    "agent_isolation.pool",
     "agent_isolation.provision",
     "agent_isolation.rollback",
     "agent_isolation.runner",
     "agent_isolation.state",
+    "agent_isolation.systemd",
 ]
 forbidden_modules = ["click"]
 
@@ -160,13 +163,16 @@ source_modules = [
     "agent_isolation.config",
     "agent_isolation.errors",
     "agent_isolation.git",
+    "agent_isolation.heavy",
     "agent_isolation.launcher",
     "agent_isolation.namespace",
     "agent_isolation.policy",
+    "agent_isolation.pool",
     "agent_isolation.provision",
     "agent_isolation.rollback",
     "agent_isolation.runner",
     "agent_isolation.state",
+    "agent_isolation.systemd",
 ]
 forbidden_modules = ["agent_isolation.cli", "agent_isolation.bootstrap"]
 
@@ -180,10 +186,12 @@ source_modules = [
     "agent_isolation.config",
     "agent_isolation.errors",
     "agent_isolation.git",
+    "agent_isolation.heavy",
     "agent_isolation.namespace",
     "agent_isolation.policy",
     "agent_isolation.runner",
     "agent_isolation.state",
+    "agent_isolation.systemd",
 ]
 forbidden_modules = [
     "agent_isolation.bootstrap",
@@ -223,6 +231,7 @@ type = "forbidden"
 source_modules = [
     "agent_isolation.check",
     "agent_isolation.launcher",
+    "agent_isolation.pool",
     "agent_isolation.provision",
     "agent_isolation.rollback",
 ]
@@ -240,10 +249,12 @@ source_modules = [
     "agent_isolation.config",
     "agent_isolation.errors",
     "agent_isolation.git",
+    "agent_isolation.heavy",
     "agent_isolation.namespace",
     "agent_isolation.policy",
     "agent_isolation.runner",
     "agent_isolation.state",
+    "agent_isolation.systemd",
 ]
 forbidden_modules = [
     "agent_isolation.bootstrap",

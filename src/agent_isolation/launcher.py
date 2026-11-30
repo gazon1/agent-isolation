@@ -6,12 +6,13 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from . import heavy, systemd
 from .accounts import SystemAccounts, agent_home
 from .config import SUDO_COMMAND, Config
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
 from .namespace import BWRAP, MECHANISM, namespace_argv, unauthorized_trees, unavailable_reason, writable_paths
-from .policy import ExecutionPlan
+from .policy import ExecutionPlan, HostLimits
 
 
 def bin_dirs(cfg: Config) -> str:
@@ -57,6 +58,8 @@ class Launcher:
         plan: ExecutionPlan | None = None,
         git: Git | None = None,
         isolation: Callable[[], str] | None = None,
+        limits: HostLimits | None = None,
+        scope: Callable[[], bool] | None = None,
     ):
         self.cfg = cfg
         self.accounts = accounts
@@ -68,6 +71,18 @@ class Launcher:
         #: `execvp`: the refusal is the tool's, and a test needs a host that
         #: has bubblewrap to exercise anything else.
         self.isolation = isolation if isolation is not None else unavailable_reason
+        #: The limits the root-owned host policy declares. They are the
+        #: ENFORCEABLE cap; `heavy` only coordinates.
+        self.limits = limits
+        #: Whether this session can put the launch in a systemd scope. A seam,
+        #: like `execvp` and `isolation`: the answer belongs to the host, and a
+        #: test needs a host with a user manager to exercise anything else.
+        self.scope = scope if scope is not None else systemd.user_manager_available
+        #: The shared `heavy` pool this launch counts against, or None when the
+        #: host has none. Set by `command()`, read by `run()` to report it.
+        self.pool: Path | None = None
+        #: The unit the session runs in, or "" when it runs in none.
+        self.unit: str = ""
 
     def _writable(self) -> list[Path]:
         """The trees this launch may write: the plan's, or — without a plan —
@@ -135,6 +150,31 @@ class Launcher:
             parts += ["/usr/local/bin", "/usr/bin", "/bin"]
         return ":".join(parts)
 
+    def _heavy_environment(self) -> list[str]:
+        """The `heavy` environment the agent counts against, and the pool it is.
+
+        The SHARED pool, when this host has one: the developer and the agent
+        take turns on the same machine, and the budget is one budget. The
+        shared pool's directory is not writable by the group and its slot files
+        are root-owned, so the agent cannot add a slot of its own or replace
+        one — the budget is enforced by the filesystem, not by the promise of
+        the two participants.
+
+        A host with NO shared pool gets the agent's own private directory, and
+        the launch says so: a pool nobody else can reach is honest, a pool the
+        agent pretends is shared is not.
+        """
+        cfg = self.cfg
+        shared = heavy.shared_environment(cfg)
+        if shared is None:
+            self.pool = None
+            return [f"HEAVY_DIR={heavy.private_dir(self._agent_home())}"]
+        self.pool = heavy.pool_dir(cfg)
+        return [f"{name}={value}" for name, value in shared.items()]
+
+    def _agent_home(self) -> Path:
+        return Path(agent_home(self.cfg, self.accounts))
+
     def command(self, argv: Sequence[str]) -> list[str]:
         if not argv:
             raise AgentAccountError(f"run needs a command: {SELF_NAME} run -- <cmd> [args...]")
@@ -158,18 +198,10 @@ class Launcher:
             # shim" for the agent while the real
             # `mise/installs/github-mokevnin-heavy/latest/heavy` ran fine.
             f"PATH={self._path()}",
-            # `heavy` is a machine-wide counting semaphore, and its slot files live
-            # in `/tmp/heavy` — owned by the developer. The agent cannot open them,
-            # so `heavy -- <cmd>` answered "Permission denied (os error 13)" while
-            # `heavy --help` worked (it never acquires a slot). That killed every
-            # build and every pre-commit hook on a host that uses it. Its own
-            # directory is the supported way out, and it keeps the agent's slot
-            # accounting separate, which is also correct: the two identities are
-            # different callers.
-            f"HEAVY_DIR={home}/.cache/heavy-slots",
             f"GRADLE_USER_HOME={home}/.gradle",
             f"ANDROID_USER_HOME={home}/.android",
         ]
+        env += self._heavy_environment()
         # Only when a consumer configured an SDK: an agent with no Android work must
         # not be handed `ANDROID_HOME=None`.
         sdk = self.environ.get("ANDROID_HOME") or cfg.sdk_dir
@@ -189,8 +221,8 @@ class Launcher:
                 env.append(f"GIT_CONFIG_VALUE_{index}={directory}")
         # The namespace is the LAST thing between the transition and the agent:
         # bubblewrap builds the view, and the command runs INSIDE it.
-        sandbox = namespace_argv(cfg, self.plan, home, common_dirs, self._cwd())
-        return [
+        sandbox = namespace_argv(cfg, self.plan, home, common_dirs, self._cwd(), self.pool)
+        command = [
             "sudo",
             "--non-interactive",
             f"--user={cfg.agent_user}",
@@ -203,6 +235,32 @@ class Launcher:
             "--",
             *argv,
         ]
+        return self._in_scope(command)
+
+    def _in_scope(self, command: list[str]) -> list[str]:
+        """The launch, in a systemd scope, when the host can hold one.
+
+        The scope is the UNIT: the agent's whole process tree is tracked by it
+        and `systemctl --user stop <unit>` terminates it as a unit. The limits
+        the root-owned host policy declares ride along as the scope's cgroup
+        properties, and the kernel enforces them — `heavy` coordinates, cgroups
+        cap.
+
+        A host with NO user manager cannot hold a scope. Then the limits, if
+        any were declared, are a REFUSAL: a cap that was promised and cannot
+        be applied is not a cap. With no limits declared the launch continues
+        without a scope, and says so — the filesystem sandbox is still there.
+        """
+        properties = self.limits.systemd_properties() if self.limits else ()
+        if self.scope():
+            self.unit = systemd.unit_name(os.getpid())
+            return systemd.scope_argv(self.unit, properties, command)
+        if properties:
+            raise AgentAccountError(
+                "the host policy declares resource limits, but this session has no systemd user manager "
+                "to enforce them in — log in on a desktop session, or remove the limits from the policy"
+            )
+        return command
 
     def _cwd(self) -> Path | None:
         """Where the developer was, when that is still knowable.
@@ -229,6 +287,24 @@ class Launcher:
             f"{SELF_NAME}: filesystem isolation: {MECHANISM} "
             "(mount namespace: the developer's home is hidden, the approved trees are bound)"
         )
+        if self.unit:
+            limits = ", ".join(f"{name}={value}" for name, value in self.limits.systemd_properties()) if self.limits else ""
+            eprint(
+                f"{SELF_NAME}: systemd scope: {self.unit} "
+                f"(the agent's process tree is one unit; stop it with "
+                f"`systemctl --user stop {self.unit}`)"
+                + (f" — limits: {limits}" if limits else "")
+            )
+        if self.pool is None:
+            eprint(
+                f"{SELF_NAME}: heavy: this host has no shared pool, so the agent counts "
+                "against its own private one"
+            )
+        else:
+            eprint(
+                f"{SELF_NAME}: heavy: shared pool {self.pool} — the developer and the agent "
+                "count against the same budget"
+            )
         dropped = self._unauthorized()
         if dropped:
             eprint(

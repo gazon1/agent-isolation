@@ -29,6 +29,7 @@ from __future__ import annotations
 import collections.abc
 import json
 import os
+import re
 import stat
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -46,7 +47,7 @@ from pydantic import (
     model_validator,
 )
 
-from .config import DEFAULT_HOST_POLICY_PATH
+from .config import DEFAULT_HOST_POLICY_PATH, systemd_size_bytes
 from .errors import AgentAccountError, describe_validation_error
 
 #: The manifest's name inside a project. It is the project's own file, so it is
@@ -60,11 +61,13 @@ __all__ = [
     "AccessMode",
     "ExecutionPlan",
     "HostCapability",
+    "HostLimits",
     "HostPolicy",
     "HostResource",
     "HostResourcePath",
     "ProjectManifest",
     "assert_trusted_host_policy",
+    "read_host_limits",
     "read_host_policy",
     "read_manifest",
     "resolve",
@@ -219,6 +222,99 @@ class HostResource(BaseModel):
         return self
 
 
+class HostLimits(BaseModel):
+    """The resource limits an agent session runs under.
+
+    These live in the ROOT-OWNED host policy and nowhere else. A project
+    manifest may not carry them (`extra="forbid"`), because a limit the project
+    chooses is a limit the project raises: `limits` in a checked-in file is a
+    request, and a request from an untrusted document is not a policy.
+
+    The four are the cgroup controls systemd actually enforces, and each is a
+    HARD limit, not a weight:
+
+    * `cpu_quota` — a share of ONE cpu, written as systemd's `CPUQuota`
+      (`50%` is half a cpu, `200%` is two). A weight (`CPUWeight`) would be a
+      relative share and would be a different thing; it is not accepted here,
+      because a relative share must not be mistaken for a cap.
+    * `memory_high` — the soft limit: above it the cgroup is throttled and
+      reclaimed. Not a cap.
+    * `memory_max` — the hard cap: above it the kernel kills a process.
+    * `tasks_max` — how many processes the session may have. This is what stops
+      a fork bomb from being one agent.
+
+    The values are systemd's own syntax, because they are handed to systemd
+    unchanged; each one is checked here so that a typo is a refusal at the
+    policy rather than a limit that silently does not apply.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    cpu_quota: str | None = None
+    memory_high: str | None = None
+    memory_max: str | None = None
+    tasks_max: int | None = None
+
+    @field_validator("cpu_quota")
+    @classmethod
+    def _the_quota_is_a_share_of_one_cpu(cls, value: str | None) -> str | None:
+        """`50%`, `200%` — a percentage of one cpu, and nothing else."""
+        if value is None:
+            return None
+        if not re.fullmatch(r"\d+(\.\d+)?%", value):
+            raise ValueError(
+                f"a CPU quota is a percentage of one cpu, like '50%' or '200%', not {value!r}"
+            )
+        if float(value.removesuffix("%")) <= 0:
+            raise ValueError("a CPU quota of zero would stop the session dead")
+        return value
+
+    @field_validator("memory_high", "memory_max")
+    @classmethod
+    def _the_memory_is_a_size(cls, value: str | None) -> str | None:
+        """A size in systemd's syntax: bytes, or a number with K/M/G/T."""
+        if value is None:
+            return None
+        if not re.fullmatch(r"\d+(\.\d+)?[KMGTkmgt]?", value):
+            raise ValueError(f"a memory limit is a size like '512M' or '1G', not {value!r}")
+        return value
+
+    @field_validator("tasks_max")
+    @classmethod
+    def _the_task_limit_is_positive(cls, value: int | None) -> int | None:
+        if value is None:
+            return None
+        if value <= 0:
+            raise ValueError("a task limit of zero would stop the session dead")
+        return value
+
+    @model_validator(mode="after")
+    def _the_soft_limit_is_below_the_hard_one(self) -> HostLimits:
+        """`memory_high` above `memory_max` is a contradiction, not a policy."""
+        if self.memory_high is None or self.memory_max is None:
+            return self
+        if systemd_size_bytes(self.memory_high) > systemd_size_bytes(self.memory_max):
+            raise ValueError(
+                f"memory_high ({self.memory_high}) is above memory_max ({self.memory_max})"
+            )
+        return self
+
+    def systemd_properties(self) -> tuple[tuple[str, str], ...]:
+        """The systemd properties this declares, in a stable order.
+
+        The names are systemd's, and the mapping is one-to-one: a cgroup
+        control the kernel enforces has a systemd property that sets it. A
+        property that is not here would be a limit nobody can check.
+        """
+        pairs = [
+            ("CPUQuota", self.cpu_quota),
+            ("MemoryHigh", self.memory_high),
+            ("MemoryMax", self.memory_max),
+            ("TasksMax", None if self.tasks_max is None else str(self.tasks_max)),
+        ]
+        return tuple((name, value) for name, value in pairs if value is not None)
+
+
 class HostPolicy(BaseModel):
     """The root-owned document. The sole authority for what a name means."""
 
@@ -227,6 +323,10 @@ class HostPolicy(BaseModel):
     version: Literal[1]
     capabilities: dict[PolicyName, HostCapability] = {}
     resources: dict[PolicyName, HostResource] = {}
+    #: The resource limits every agent session on this host runs under. There
+    #: are no per-project limits: the limit belongs to the MACHINE, and the
+    #: machine's policy is the root-owned one.
+    limits: HostLimits | None = None
 
 
 class ProjectManifest(BaseModel):
@@ -358,6 +458,25 @@ def read_manifest(path: Path) -> ProjectManifest:
 def read_host_policy(path: Path) -> HostPolicy:
     """The root-owned policy. The only authority for what a name means."""
     return _validate(HostPolicy, _load(path), path)
+
+
+def read_host_limits(path: Path, owner_uid: int = 0) -> HostLimits | None:
+    """The limits the host policy declares, or None when it declares none.
+
+    A host with no policy file has no limits: the tool then behaves exactly as
+    it did before limits existed. A policy that DOES declare limits is checked
+    for trust before its limits are read, because a limit is a promise about
+    what the host may consume — a policy an unprivileged user can rewrite would
+    be a promise the user can raise, and the launcher has to refuse that rather
+    than obey it.
+    """
+    if not path.is_file():
+        return None
+    policy = read_host_policy(path)
+    if policy.limits is None:
+        return None
+    assert_trusted_host_policy(path, owner_uid)
+    return policy.limits
 
 
 def _canonical(path: Path) -> Path:

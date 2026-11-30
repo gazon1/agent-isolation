@@ -293,3 +293,143 @@ class TestContainerInstall:
         # The VM suite asserts the image's real modes; here the container's root is
         # only recorded, never the thing under test.
         assert root_mode in ('755', '775'), f'unexpected container root mode {root_mode}'
+
+
+#: The stand-in for `heavy`'s locking calls. `heavy` is a third-party binary and
+#: this suite does not fetch it; what is under test is the boundary it depends
+#: on — the kernel's `flock` on a root-owned slot file that two different uids
+#: both open, and the modes that keep the pool from growing. So the stand-in
+#: performs EXACTLY heavy's calls, as MEASURED on `heavy` v0.1.2: open the slot
+#: file read/write, take an exclusive `flock` on it, and write the holder
+#: record INTO that same file.
+TAKE_A_SLOT = '''
+import fcntl, os, sys
+slot, hold = sys.argv[1], float(sys.argv[2])
+fd = os.open(slot, os.O_RDWR)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    print("busy")
+    raise SystemExit(0)
+os.ftruncate(fd, 0)
+os.write(fd, str(os.getpid()).encode() + b"\\n")
+print("taken")
+if hold:
+    import time
+    time.sleep(hold)
+'''
+
+
+class TestTheSharedPoolAcrossUsers:
+    """The shared pool, with the two identities being two REAL uids.
+
+    Everything else in this repository can be tested with fakes, because
+    everything else is about the tool's own logic. This is about the kernel:
+    whether a slot file that root owns can really be opened and locked by two
+    different users, and whether the modes keep the pool the size the budget
+    says it is. A fake would answer the question the tool asks itself, which
+    is not the question.
+    """
+
+    POOL = '/var/lib/agent-account/heavy/default'
+
+    def _provision(self, container, slots=2):
+        """The pool, as `apply` creates it: root-owned, group-owned, no group
+        write on the directories, group write on the slot files."""
+        container.sh(
+            'sudo groupadd -f agent-dev && '
+            'sudo useradd -M -s /bin/bash -G agent-dev agent 2>/dev/null || true; '
+            f'sudo usermod -aG agent-dev {BUILDER}; '
+            f'sudo install -d -o root -g agent-dev -m 2750 /var/lib/agent-account/heavy && '
+            f'sudo install -d -o root -g agent-dev -m 2750 {self.POOL} && '
+            f'sudo install -o root -g agent-dev -m 0660 /dev/null {self.POOL}/slot-0 && '
+            f'sudo install -o root -g agent-dev -m 0660 /dev/null {self.POOL}/slot-1 && '
+            f'sudo sh -c "echo {slots} > {self.POOL}/slots" && '
+            f'sudo chown root:agent-dev {self.POOL}/slots && '
+            f'sudo chmod 0644 {self.POOL}/slots'
+        )
+        container.sh("cat > /tmp/take.py <<'EOF'\n" + TAKE_A_SLOT + "EOF")
+
+    def test_the_two_identities_count_against_the_same_budget(self, container):
+        """The whole point of the shared pool: a slot taken by the developer is
+        a slot the agent cannot take.
+
+        Two uids, one root-owned file, one `flock`. The kernel does not know
+        about identities: the second participant is refused because the FIRST
+        one holds the lock, not because it is a different user.
+        """
+        self._provision(container)
+        # The developer takes the slot and holds it for a few seconds.
+        container.sh(
+            f'sudo runuser -u {BUILDER} -- python3 /tmp/take.py {self.POOL}/slot-0 5 & '
+            'sleep 1; true'
+        )
+        try:
+            answer = text(
+                container,
+                f'sudo runuser -u agent -- python3 /tmp/take.py {self.POOL}/slot-0 0',
+            )
+            assert answer == 'busy', answer
+        finally:
+            container.sh('sleep 5')
+
+    def test_both_identities_may_open_a_slot_and_write_into_it(self, container):
+        """The slot files are group read/write, so both identities can open them,
+        take the `flock` and write their holder record into them — that is what
+        makes the pool shared rather than two pools that happen to sit next to
+        each other."""
+        self._provision(container)
+        for user in (BUILDER, 'agent'):
+            answer = text(
+                container,
+                f'sudo runuser -u {user} -- python3 /tmp/take.py {self.POOL}/slot-1 0',
+            )
+            assert answer == 'taken', f'{user}: {answer}'
+
+    def test_neither_identity_may_extend_the_pool(self, container):
+        """The pool directory is NOT group writable, so a participant cannot add
+        a slot file of its own: the number of slot files IS the budget, and a
+        participant that may add one raises the ceiling for both."""
+        self._provision(container)
+        for user in (BUILDER, 'agent'):
+            result = container.sh(
+                f'sudo runuser -u {user} -- sh -c "touch {self.POOL}/slot-9" 2>&1; echo $?',
+                check=False,
+            )
+            assert result.stdout.strip().endswith('1'), f'{user} created a slot file: {result.stdout}'
+
+    def test_neither_identity_may_replace_a_slot_file(self, container):
+        """A replaced slot file is a second inode, and two inodes are two locks
+        — which is exactly how a pool oversubscribes."""
+        self._provision(container)
+        before = text(container, f'sudo stat -c %i {self.POOL}/slot-0')
+        for user in (BUILDER, 'agent'):
+            container.sh(
+                f'sudo runuser -u {user} -- sh -c "rm -f {self.POOL}/slot-0" 2>&1; true',
+                check=False,
+            )
+        after = text(container, f'sudo stat -c %i {self.POOL}/slot-0')
+        assert before == after, 'the slot file was replaced'
+
+    def test_neither_identity_may_raise_the_ceiling(self, container):
+        """The budget file is root-owned and read-only for everybody else, so
+        the two identities cannot disagree about how many slots there are."""
+        self._provision(container)
+        for user in (BUILDER, 'agent'):
+            result = container.sh(
+                f'sudo runuser -u {user} -- sh -c "echo 99 > {self.POOL}/slots" 2>&1; echo $?',
+                check=False,
+            )
+            assert result.stdout.strip().endswith('1'), f'{user} raised the ceiling: {result.stdout}'
+        assert text(container, f'sudo cat {self.POOL}/slots') == '2'
+
+    def test_the_pool_directory_is_never_world_writable(self, container):
+        """The one thing this pool may never become."""
+        self._provision(container)
+        modes = text(container, f'sudo stat -c "%n %a" {self.POOL} {self.POOL}/slot-0 {self.POOL}/slots')
+        for line in modes.splitlines():
+            mode = line.split()[-1]
+            assert not mode.endswith('7'), line
+        assert '2750' in modes, modes
+        assert '660' in modes, modes
+        assert '644' in modes, modes

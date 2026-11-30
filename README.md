@@ -13,6 +13,7 @@ $ agent-account apply --dry-run ~/work/wt1     # the plan; needs no root
 $ sudo agent-account apply ~/work/wt1          # one password prompt; creates it
 $ agent-account check ~/work/wt1               # PASS/FAIL on every invariant
 $ agent-account run -- git status              # a command AS the agent
+$ agent-account heavy -- ./gradlew build       # a command in the shared heavy pool
 $ sudo agent-account rollback                  # undo what apply wrote
 ```
 
@@ -24,6 +25,7 @@ $ sudo agent-account rollback                  # undo what apply wrote
 | group `agent-dev` | narrow: the developer **and** `agent` — both are required, and `check` fails when either is missing. The collaboration seam for authorized worktrees |
 | ACLs | `--x` to traverse the developer home (path access, **never** a listing); `rX` + default `rX` on configured read-only trees; `rwX` + default `rwX` on authorized worktree roots and the shared Git directory |
 | sudoers | one rule, and it is the **developer's**: re-execute `/usr/bin/env` AS `agent`. The agent holds no sudo right at all |
+| the shared `heavy` pool | one directory the developer and the agent both lock in, and a slot budget both of them count against — see [The shared `heavy` pool](#the-shared-heavy-pool) |
 
 The agent cannot write Git config or hooks: `.git/config` and `.git/hooks` are explicitly
 denied, and the grant is on the common Git directory (which a linked worktree does not
@@ -307,6 +309,7 @@ A descendant cannot climb out of that either: the agent holds no sudo rule at al
 | failure before the hand-over | `exec` failed (`sudo` missing, not executable, denied) — a refusal with exit code `2`, and **nothing** is left running |
 | failure after the hand-over | `sudo` is running, so its own message and exit code are the honest answer; the tool does not translate them |
 | termination | `SIGINT`/`SIGTERM` reach the foreground process group, so the agent's own processes die with it; `sudo` exits when the command exits |
+| the process tree as a unit | the whole session is one systemd scope (`agent-session-<pid>`) when the host can hold one, so `systemctl --user stop agent-session-<pid>` terminates the tree as a unit — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
 | cleanup | nothing to clean up: no state file, no lock, no daemon. `run` holds no lock and writes nothing |
 | restart | the **caller** owns the restart. The tool never respawns anything: a supervisor that wants a restart policy runs `agent-account run` again |
 
@@ -445,7 +448,7 @@ already performs.
 | Mechanism | Verdict | Why |
 |---|---|---|
 | **Bubblewrap** | **GO** | no root, no setuid, no new privileged surface: it builds a user namespace and a mount namespace of its own. The sudoers rule stays the one it is (`/usr/bin/env`, any arguments), so there is no new root-owned helper and no new sudo rule |
-| systemd `ProtectHome=` / `InaccessiblePaths=` / `BindReadOnlyPaths=` / `ReadWritePaths=` | NO-GO | the contract fits well, but these are **unit properties**: reaching them means a transient unit in the **system** manager, which means root, which means a new root-owned helper and a new sudo rule for the developer. The agent has no login session, so there is no user manager to ask either |
+| systemd `ProtectHome=` / `InaccessiblePaths=` / `BindReadOnlyPaths=` / `ReadWritePaths=` | NO-GO **for the filesystem view** | the contract fits well, but these are **unit properties**: reaching them means a transient unit in the **system** manager, which means root, which means a new root-owned helper and a new sudo rule for the developer. The agent has no login session, so there is no user manager to ask either. systemd IS used — for the **cgroup limits and the process tree**, in the developer's own **user** manager, unprivileged — but not for the filesystem: that half stays entirely with Bubblewrap. See [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
 | Anthropic `sandbox-runtime` (SRT) | NO-GO | it is a **policy owner of its own** — allow/deny lists plus an HTTP proxy for the network — on a pinned Node runtime: the host would have to install and maintain it, and it would duplicate the plan this tool already resolves. Its network proxy is a *feature* for an Anthropic-hosted agent and a **dependency** for anything else: an application that does not speak the proxy is not filtered by it |
 
 The NO-GO for SRT is a **measurement**, not a judgement. Both mechanisms were exercised
@@ -519,6 +522,127 @@ agent-account: filesystem isolation: bubblewrap (mount namespace: the developer'
 | **the network is not isolated** | this is a filesystem view. Nothing here filters traffic, and an application that expects to be filtered by a proxy is not filtered by it |
 | **`/proc` is the host's** | the developer's process list is visible, exactly as it was before. The namespace hides *files*, not processes |
 | **it is a visibility mechanism, not a privilege boundary** | inside the namespace the agent is exactly as powerful as its uid allows. The ACL layer remains the authority on what it may *access*; the namespace only removes what it may *see* |
+
+## The shared `heavy` pool
+
+[`heavy`](https://github.com/mokevnin/heavy) is a **cooperative counting semaphore**: a
+command holds an exclusive `flock` on a slot file while it runs, and the kernel gives the
+slot back when the holder dies. One pool, shared by the developer and the agent, means the
+two take turns on a busy machine instead of doubling the load.
+
+`apply` provisions the pool, `run` points the agent at it, and the developer's own side is
+one verb:
+
+```console
+$ agent-account heavy -- ./gradlew build     # the developer counts against the budget
+$ agent-account run -- ./gradlew build       # the agent counts against the SAME budget
+```
+
+| Path | Owner | Mode | Why it is what it is |
+|---|---|---|---|
+| `<state_dir>/heavy/` | root:agent-dev | 2750 | the BASE: not group-writable, so neither identity can put a pool of its own beside the shared one |
+| `<state_dir>/heavy/default/` | root:agent-dev | 2750 | the POOL: not group-writable, so no participant can add or remove a slot file |
+| `…/default/slot-N` | root:agent-dev | 0660 | the slot: both identities open it read/write and take the `flock`. Root owns it, so neither can replace it |
+| `…/default/slots` | root:agent-dev | 0644 | the BUDGET: the slot count, read by both sides, writable by root only |
+
+There is no separate holder file: `heavy` v0.1.2 writes the holder record — the pid, the
+timestamp and the command — **into the slot file it has just locked**, and truncates it again
+when it releases the slot. That is why the slot files are group-writable: the participant has to
+be able to write into the file it holds the lock on.
+
+The budget is enforced by the **filesystem**, not by the promise of the two participants:
+
+* the number of slot files **is** the budget — `heavy` opens `slot-0 … slot-N-1` and creates
+  the ones that are missing, and it cannot create one in a directory the group may not write,
+  so a participant that asks for more slots than the pool has is refused with `EACCES` rather
+  than given extra slots;
+* a root-owned slot file cannot be replaced — a replaced slot file is a **second inode**, and
+  two inodes are two locks, which is exactly how a pool oversubscribes;
+* the budget file is read by **both** sides, so the two identities cannot disagree about how
+  many slots the pool has.
+
+`check` verifies all of it: the ownership, the modes, the slot numbering, the budget, and —
+with the kernel rather than with the modes — that the agent can really open a slot read/write.
+A host with **no pool at all** is a NOTE, not a failure: the
+agent then counts against its own private pool under its own home, and the launch says so on
+the way out. A pool that is *there* and is not what it has to be **is** a failure — that is a
+broken budget.
+
+### What the pool is NOT
+
+| Limit | What it means |
+|---|---|
+| **it is not a resource boundary** | `heavy` counts; it does not cap. A process that ignores it, or one whose wrapper dies while its child keeps working, is not counted at all. The enforceable cap is a cgroup — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
+| **the wrapper's death is not the work's death** | `heavy` holds the lock in the wrapper. If the wrapper is killed and its child keeps running, the slot is given back while the work still runs — a participant that frees the pool early is a participant that broke the budget for everybody else |
+| **`CI` disables it** | `heavy` takes no slot when `CI` is set in the environment, so an unattended build runs unaccounted |
+| **`--on-timeout run` runs without a slot** | and a command already inside one (`HEAVY_HELD`) takes no second slot |
+
+### The developer's side, and what it refuses
+
+`agent-account heavy -- CMD` runs the command under `heavy` against the shared pool. It
+**refuses** (exit code `2`) rather than running the command unaccounted — a command that
+silently does not count is worse than a command that never started:
+
+| Refusal | Why |
+|---|---|
+| no pool on this host | there is nothing to share, and the developer's own private pool would be a pool the agent cannot see |
+| the session does not carry `agent-dev` | the slot files belong to that group. A group added after the last login is in NSS and **not** in the running session: log out and in again, or run under `sg agent-dev` |
+| `CI` is set | `heavy` would not take a slot |
+| no `heavy` on the `PATH` | there is nothing to hand the command to |
+
+The membership is worth stating because it is easy to get wrong: measured on this host, the
+developer was in `agent-dev` in NSS and **not** in the running session.
+
+## Resource limits: systemd, cgroups and the scope
+
+`heavy` coordinates; **cgroups cap**. Those are different things, and only one of them is
+enforceable, so the enforceable one is the kernel's.
+
+The limits live in the **root-owned host policy** — never in a project manifest, because a
+limit in a checked-in file is a request from an untrusted document, and a request is not a
+policy:
+
+```yaml
+# /etc/agent-isolation/policy.yaml
+version: 1
+limits:
+  cpu_quota: "50%"       # a share of ONE cpu (200% is two)
+  memory_high: "512M"    # soft: above it the cgroup is throttled and reclaimed
+  memory_max: "1G"       # hard: above it the kernel kills a process
+  tasks_max: 64          # how many processes the session may have
+```
+
+`run` puts the whole session — the `sudo` transition, the namespace, the agent — into **one
+systemd scope** in the developer's own user manager:
+
+```console
+$ agent-account run --project ~/work/wt1 -- ./gradlew build
+agent-account: filesystem isolation: bubblewrap (mount namespace: the developer's home is hidden, the approved trees are bound)
+agent-account: systemd scope: agent-session-12345 (the agent's process tree is one unit; stop it with `systemctl --user stop agent-session-12345`) — limits: CPUQuota=50%, MemoryHigh=512M, MemoryMax=1G, TasksMax=64
+```
+
+**Why the user manager and not the system manager.** The agent has no login session, so there
+is no system unit for it, and a system unit would mean root and a new sudo rule. The user
+manager needs neither: it is the developer's own manager, it accepts a transient scope from
+anybody who may talk to that bus, and it applies the cgroup controllers the user's
+`user@.service` delegates (measured on this host: `memory.max`, `cpu.max` and `pids.max` are
+all set on the scope's cgroup). Bubblewrap decides what the agent may **see**; systemd decides
+what it may **consume**. The two do not overlap.
+
+| Question | Answer |
+|---|---|
+| A limit that was declared but cannot be applied — a note? | **No, a refusal.** A host with no user manager cannot hold a scope, and a cap that was promised and cannot be applied is not a cap |
+| No limits in the policy? | The session runs uncapped, in no scope, and `check` says so in a NOTE. Nothing is promised that cannot be delivered |
+| How does `check` know the limits are **enforced**? | It creates a scope with the SAME properties and reads `memory.max`, `memory.high`, `pids.max` and `cpu.max` back from **inside** it. The declaration is a request; the cgroup file is the answer. A scope cannot be told to stay after its command exits (`--remain-after-exit` is refused in scope mode), so it is gone before `systemctl show` could ask it anything |
+| Whose manager does the check ask? | The developer's. A user manager only answers the user it belongs to, so a check run as root asks the developer's manager *as the developer* |
+
+### The limits are not a boundary between agents
+
+| Limit | What it means |
+|---|---|
+| **the agent uid is shared** | two agent sessions are two scopes, but they are the **same uid**: the cgroup bounds each session, while the filesystem cannot tell the two apart. A second session of that uid reads what the first one wrote wherever the ACLs allow it — and the same holds for the files either of them creates. The dedicated uid is the isolation from the *developer*; it was never isolation between agents |
+| **the scope is not a sandbox** | it bounds resources and tracks the process tree; it grants no permission of its own. What the agent may *reach* is still the ACL layer's business, and what it may *see* is still Bubblewrap's |
+| **the developer's own work is not capped** | the scope covers the agent's session. The developer's own builds are bounded by the **pool**, not by a cgroup |
 
 ## Install
 
@@ -632,7 +756,9 @@ $ sudo agent-account rollback
 Rollback removes only what `apply` **created**, from the journal it left in
 `/var/lib/agent-account`. An `agent` account or group that predated this tool is
 **adopted**, not deleted. ACLs are restored from the `getfacl` dump taken before each
-write, so a hand-edited entry comes back byte for byte.
+write, so a hand-edited entry comes back byte for byte. The shared `heavy` pool follows the
+same rule: it is removed only when the journal says this tool created it — a pool that
+predated `apply` is somebody else's and is left exactly as it is.
 
 ## Supported interface
 
@@ -643,6 +769,7 @@ agent-account [OPTIONS] apply    [ROOTS...]
 agent-account [OPTIONS] check    [ROOTS...]
 agent-account [OPTIONS] plan --project DIR
 agent-account [OPTIONS] run -- COMMAND [ARGS...]
+agent-account [OPTIONS] heavy -- COMMAND [ARGS...]
 agent-account [OPTIONS] rollback [ROOTS...]
 ```
 

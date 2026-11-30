@@ -1,0 +1,273 @@
+"""The unit the agent session runs in: the scope, the cgroup limits, and the
+verdict that says whether the kernel enforces them.
+
+`heavy` coordinates; cgroups cap. So the two halves of the story are here:
+the launcher puts the whole session into one systemd scope with the limits the
+root-owned host policy declares, and `check` reads the limits back from the
+kernel's own cgroup files — the declaration is a request, the cgroup is the
+answer.
+
+The expected values below were MEASURED on this host (Fedora 44, systemd 259):
+a scope with `CPUQuota=12.5%` reads `cpu.max` = "12500 100000", `MemoryMax=1G`
+reads 1073741824, `MemoryHigh=512M` reads 536870912 and `TasksMax=64` reads
+"64".
+"""
+
+import json
+import os
+
+import pytest
+
+from agent_isolation import check as check_module
+from agent_isolation import systemd
+from agent_isolation.check import Report
+from agent_isolation.errors import AgentAccountError
+from agent_isolation.policy import HostLimits
+from agent_isolation.runner import Result
+from support.builders import build_checker, build_launcher
+
+LIMITS = HostLimits(cpu_quota='50%', memory_high='512M', memory_max='1G', tasks_max=64)
+
+
+class TestTheCgroupSpelling:
+    """What the kernel writes into a cgroup file for a systemd property."""
+
+    @pytest.mark.parametrize(
+        'value,expected',
+        (
+            ('50%', '50000 100000'),
+            ('12.5%', '12500 100000'),
+            ('200%', '200000 100000'),
+        ),
+    )
+    def test_a_quota_is_a_share_of_one_period(self, value, expected):
+        """`cpu.max` holds a quota AND a period, and the period is systemd's
+        default one."""
+        assert systemd.expected_value('CPUQuota', value) == expected
+
+    def test_the_memory_sizes_are_binary(self):
+        """systemd's suffixes are binary: `1G` is 1024**3, measured."""
+        assert systemd.expected_value('MemoryMax', '1G') == '1073741824'
+        assert systemd.expected_value('MemoryHigh', '512M') == '536870912'
+
+    def test_the_task_limit_is_the_number_itself(self):
+        assert systemd.expected_value('TasksMax', '64') == '64'
+
+    def test_the_control_files_are_the_kernels_own_names(self):
+        assert systemd.CONTROL_FILES == {
+            'CPUQuota': 'cpu.max',
+            'MemoryHigh': 'memory.high',
+            'MemoryMax': 'memory.max',
+            'TasksMax': 'pids.max',
+        }
+
+
+class TestTheScope:
+    """The arguments the launch is wrapped in."""
+
+    def test_the_scope_is_a_scope_and_not_a_service(self):
+        """A service would be started by the manager and would outlive the
+        launch; a scope is exactly "this process tree, right now"."""
+        argv = systemd.scope_argv('agent-session-1', (), ['true'])
+        assert argv[0] == systemd.SYSTEMD_RUN, argv
+        assert '--user' in argv and '--scope' in argv, argv
+        assert '--unit=agent-session-1' in argv, argv
+        assert argv[-2:] == ['--', 'true'], argv
+
+    def test_the_limits_ride_along_as_properties(self):
+        argv = systemd.scope_argv('agent-session-1', LIMITS.systemd_properties(), ['true'])
+        for name, value in LIMITS.systemd_properties():
+            assert f'--property={name}={value}' in argv, argv
+
+    def test_neither_wait_nor_remain_after_exit_is_asked_for(self):
+        """systemd refuses both in scope mode (measured), and neither is
+        needed: `systemd-run` waits for the scope's command and exits with its
+        exit code."""
+        argv = systemd.scope_argv('agent-session-1', (), ['true'])
+        assert '--wait' not in argv, argv
+        assert '--remain-after-exit' not in argv, argv
+
+    def test_the_unit_name_carries_the_pid(self):
+        """Two agent sessions may run at once, and a unit name is unique."""
+        assert systemd.unit_name(4242) == 'agent-session-4242'
+
+
+class TestTheLaunch:
+    """What the launcher does with the limits."""
+
+    def test_the_whole_launch_runs_in_one_scope(self, tree):
+        """The `sudo` transition, the namespace and the agent are one unit: the
+        process tree is tracked, and a limit applies to all of it."""
+        launcher = build_launcher(tree.context(), scope=lambda: True, limits=LIMITS)
+        command = launcher.command(('true',))
+        assert command[0] == systemd.SYSTEMD_RUN, command
+        assert '--scope' in command, command
+        assert launcher.unit.startswith('agent-session-'), launcher.unit
+
+    def test_the_scope_carries_the_declared_limits(self, tree):
+        launcher = build_launcher(tree.context(), scope=lambda: True, limits=LIMITS)
+        command = launcher.command(('true',))
+        assert '--property=MemoryMax=1G' in command, command
+        assert '--property=CPUQuota=50%' in command, command
+
+    def test_a_promised_limit_that_cannot_be_applied_is_a_refusal(self, tree):
+        """No user manager, no scope, no cap. A limit that was promised and
+        cannot be applied is not a limit."""
+        launcher = build_launcher(tree.context(), scope=lambda: False, limits=LIMITS)
+        with pytest.raises(AgentAccountError, match='no systemd user manager'):
+            launcher.command(('true',))
+
+    def test_a_host_without_limits_runs_without_a_scope(self, tree):
+        """The filesystem sandbox is still there; nothing is promised that
+        cannot be delivered."""
+        launcher = build_launcher(tree.context(), scope=lambda: False)
+        command = launcher.command(('true',))
+        assert command[0] == 'sudo', command
+        assert launcher.unit == '', launcher.unit
+
+    def test_the_scope_is_reported_before_the_handover(self, tree, capsys):
+        launcher = build_launcher(
+            tree.context(), scope=lambda: True, limits=LIMITS, execvp=lambda name, argv: None
+        )
+        launcher.run(('true',))
+        err = capsys.readouterr().err
+        assert launcher.unit in err, err
+        assert 'MemoryMax=1G' in err, err
+
+
+class TestTheVerdict:
+    """`check` and the limits the kernel really enforces."""
+
+    def _checker(self, tree):
+        checker = build_checker(tree.context())
+        checker.report = Report()
+        return checker
+
+    def _with_limits(self, tree, monkeypatch, limits=LIMITS, manager=True, answer=None):
+        """A host that declares limits, with the manager and the answer faked."""
+        monkeypatch.setattr(check_module, 'read_host_limits', lambda path: limits)
+        socket = tree.tmp / 'systemd' / 'private'
+        if manager:
+            socket.parent.mkdir(parents=True, exist_ok=True)
+            socket.touch()
+        monkeypatch.setattr(
+            check_module,
+            'manager_socket',
+            lambda uid: socket if manager else tree.tmp / 'nothing',
+        )
+        ctx = tree.context()
+        ctx.runner.responses = (
+            (('/usr/bin/env',), Result(0, answer or '', '')),
+            (('sudo',), Result(0, answer or '', '')),
+        )
+        return build_checker(ctx)
+
+    def test_a_host_without_limits_is_a_note_and_not_a_failure(self, tree, quiet, monkeypatch):
+        """Nothing was promised, so nothing is missing."""
+        checker = self._checker(tree)
+        monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
+        _, out, _ = quiet(checker._resource_limits)
+        assert 'NOTE' in out, out
+        assert 'FAIL' not in out, out
+
+    def test_limits_without_a_user_manager_are_a_failure(self, tree, quiet, monkeypatch):
+        """A cap that cannot be applied is a broken promise, not a note."""
+        checker = self._with_limits(tree, monkeypatch, manager=False)
+        _, out, _ = quiet(checker._resource_limits)
+        assert 'FAIL' in out, out
+        assert 'no systemd user manager' in out, out
+
+    def test_the_kernel_is_the_authority(self, tree, quiet, monkeypatch):
+        """The declaration is a request; the cgroup files are the answer."""
+        answer = json.dumps({
+            'cpu.max': '50000 100000',
+            'memory.high': '536870912',
+            'memory.max': '1073741824',
+            'pids.max': '64',
+        })
+        checker = self._with_limits(tree, monkeypatch, answer=answer)
+        _, out, _ = quiet(checker._resource_limits)
+        assert 'FAIL' not in out, out
+        assert 'cpu.max = 50000 100000' in out, out
+        assert 'memory.max = 1073741824' in out, out
+
+    def test_a_cgroup_that_holds_something_else_is_a_failure(self, tree, quiet, monkeypatch):
+        """The whole point of reading the kernel back: a limit that was asked
+        for and is not what the cgroup holds is not enforced."""
+        answer = json.dumps({
+            'cpu.max': 'max 100000',
+            'memory.high': '536870912',
+            'memory.max': '1073741824',
+            'pids.max': '64',
+        })
+        checker = self._with_limits(tree, monkeypatch, answer=answer)
+        _, out, _ = quiet(checker._resource_limits)
+        assert 'FAIL' in out, out
+        assert 'not what the kernel enforces' in out, out
+
+    def test_a_scope_that_cannot_be_created_is_a_failure(self, tree, quiet, monkeypatch):
+        socket = tree.tmp / 'systemd' / 'private'
+        socket.parent.mkdir(parents=True, exist_ok=True)
+        socket.touch()
+        monkeypatch.setattr(check_module, 'read_host_limits', lambda path: LIMITS)
+        monkeypatch.setattr(check_module, 'manager_socket', lambda uid: socket)
+        ctx = tree.context()
+        ctx.runner.responses = (
+            (('/usr/bin/env',), Result(1, '', 'Failed to create scope')),
+            (('sudo',), Result(1, '', 'Failed to create scope')),
+        )
+        checker = build_checker(ctx)
+        _, out, _ = quiet(checker._resource_limits)
+        assert 'FAIL' in out, out
+        assert 'could not be enforced here' in out, out
+
+    def test_the_probe_asks_the_developers_own_manager(self, tree, quiet, monkeypatch):
+        """A verdict about a different manager would be about a different
+        host: systemd's user manager only answers the user it belongs to."""
+        checker = self._with_limits(tree, monkeypatch, answer=json.dumps({
+            'cpu.max': '50000 100000',
+            'memory.high': '536870912',
+            'memory.max': '1073741824',
+            'pids.max': '64',
+        }))
+        quiet(checker._resource_limits)
+        asked = [argv for argv in checker.runner.executed if argv[0] in ('/usr/bin/env', 'sudo')]
+        assert asked, checker.runner.executed
+        if os.geteuid() == 1000:
+            assert asked[0][0] == '/usr/bin/env', asked
+        else:
+            assert asked[0][:3] == ['sudo', '--non-interactive', '--user=devel'], asked
+
+
+class TestTheManager:
+    """Whether this session can hold a scope at all."""
+
+    def test_the_socket_belongs_to_one_user(self):
+        """A user manager answers the user it belongs to, so the check asks the
+        developer's manager and not the caller's."""
+        assert systemd.manager_socket(1000) == systemd.Path('/run/user/1000/systemd/private')
+
+    def test_a_session_without_a_manager_cannot_hold_a_scope(self, tree, monkeypatch):
+        """The answer has to be known BEFORE the launch: a limit that was
+        promised and cannot be applied is a refusal, not a note."""
+        monkeypatch.setenv('XDG_RUNTIME_DIR', str(tree.tmp / 'run'))
+        assert not systemd.user_manager_available()
+
+    def test_a_session_with_a_manager_can_hold_a_scope(self, tree, monkeypatch):
+        runtime = tree.tmp / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        (runtime / 'systemd' / 'private').touch()
+        monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
+        assert systemd.user_manager_available()
+
+    def test_without_a_runtime_dir_the_conventional_place_is_asked(self, monkeypatch):
+        """A container may have the manager without the variable."""
+        monkeypatch.delenv('XDG_RUNTIME_DIR', raising=False)
+        expected = systemd.Path(f'/run/user/{os.getuid()}/systemd/private')
+        assert systemd.user_manager_available() == expected.exists()
+
+    def test_the_tool_is_the_hosts_own(self):
+        """Absolute on purpose: it is the HOST's systemd, never whatever the
+        agent's PATH would resolve to."""
+        assert systemd.SYSTEMD_RUN == '/usr/bin/systemd-run'
+        assert isinstance(systemd.systemd_run_available(), bool)

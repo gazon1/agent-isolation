@@ -68,6 +68,17 @@
     agent_user_updates: []
     #: [{path, entity, etype, permissions, default, recursive, state}]
     agent_acl_grants: []
+    #: The shared `heavy` pool. The base directory holds every pool; the pool
+    #: directory holds the slot files. Neither is writable by the group: the
+    #: budget is enforced by the FILESYSTEM (a participant cannot add a slot,
+    #: and cannot replace one), not by the promise of the two participants.
+    agent_heavy_base: ""
+    agent_heavy_dirs: []
+    agent_heavy_slot_files: []
+    agent_heavy_budget: {}
+    #: Whether rollback may remove the pool. It is the JOURNAL's answer: a pool
+    #: that predated this tool is not ours to delete.
+    agent_heavy_remove: false
 
   tasks:
     # -- the group ---------------------------------------------------------
@@ -215,6 +226,80 @@
       changed_when: true
       loop_control:
         label: "{{ item.name }}: password unset (it had none before apply)"
+
+    # -- the shared `heavy` pool --------------------------------------------
+    #
+    # The pool is declared HERE, in phase 1, because it needs the collaboration
+    # group to exist and nothing else.
+    #
+    # The modes are the design, and each of them says something:
+    #
+    #   2750 on both directories  the group may TRAVERSE and LIST, but not
+    #                             create. A participant cannot put a pool of
+    #                             its own beside the shared one, and cannot
+    #                             add a slot file to the shared one.
+    #   0660 on the slot files   both identities may open them read/write,
+    #                             take the `flock` and write their holder
+    #                             record into them; root owns them, so neither
+    #                             can REPLACE one — a replaced slot file is a
+    #                             second inode, and two inodes are two locks.
+    #   0644 on the budget file  both identities READ it, so neither can raise
+    #                             the other's ceiling, and neither can
+    #                             disagree about how many slots there are.
+    #
+    # The slot files are touched rather than copied: `copy` with an empty
+    # content is refused by ansible (`src` and `content` are mutually
+    # exclusive, and an empty content is falsy), and a slot file must stay
+    # EMPTY until somebody takes it — `heavy` writes the holder record into
+    # the slot file itself and truncates it again when it releases the slot.
+    - name: Ensure the shared heavy pool's directories exist
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop: "{{ agent_heavy_dirs }}"
+      when: agent_account_state == 'present'
+      loop_control:
+        label: "{{ item.path }} ({{ item.mode }})"
+
+    - name: Ensure the shared heavy pool's slot files exist
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: touch
+        modification_time: preserve
+        access_time: preserve
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop: "{{ agent_heavy_slot_files }}"
+      when: agent_account_state == 'present'
+      loop_control:
+        label: "{{ item.path }} ({{ item.mode }})"
+
+    - name: Record the shared heavy pool's slot budget
+      ansible.builtin.copy:
+        content: "{{ agent_heavy_budget.content }}"
+        dest: "{{ agent_heavy_budget.path }}"
+        owner: "{{ agent_heavy_budget.owner }}"
+        group: "{{ agent_heavy_budget.group }}"
+        mode: "{{ agent_heavy_budget.mode }}"
+      when:
+        - agent_account_state == 'present'
+        - agent_heavy_budget | length > 0
+
+    # The whole tree, because the pool lives INSIDE the base directory and the
+    # slot files live inside the pool. Only when the journal says this tool
+    # created it: a pool that predated `apply` is somebody else's.
+    - name: Remove the shared heavy pool this tool created
+      ansible.builtin.file:
+        path: "{{ agent_heavy_base }}"
+        state: absent
+      when:
+        - agent_account_state == 'absent'
+        - agent_heavy_remove | bool
+        - agent_heavy_base | length > 0
 
     # -- ACLs --------------------------------------------------------------
     #

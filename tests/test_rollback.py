@@ -2,6 +2,7 @@
 
 
 from agent_isolation.accounts import GroupEntry
+from agent_isolation.heavy import base_dir
 from agent_isolation.runner import Result
 from agent_isolation.state import State, StateStore, TargetRecord
 from support.builders import AGENT, SEAM, build_rollback
@@ -247,3 +248,61 @@ class TestRollback:
         rollback = build_rollback(ctx, store)
         # tolerate=True means a non-zero rc does not abort the rollback.
         quiet(rollback._scrub, str(tree.wt), TargetRecord(kind='tree', dump=name))
+
+
+class TestTheSharedPool:
+    """The shared `heavy` pool goes only when the JOURNAL says this tool made it.
+
+    A pool that predates `apply` belongs to the host: an administrator who set
+    up the budget for both identities must find it untouched by a rollback of
+    the account.
+    """
+
+    def test_a_pool_this_tool_created_is_removed(self, tree, quiet):
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created'}))
+        rollback = build_rollback(ctx, store)
+        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        assert ctx.ansible.variables['agent_heavy_remove'] is True
+        assert ctx.ansible.variables['agent_heavy_base'] == str(base_dir(ctx.cfg))
+
+    def test_a_pool_that_predates_apply_is_kept(self, tree, quiet):
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'adopted'}))
+        rollback = build_rollback(ctx, store)
+        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        assert ctx.ansible.variables['agent_heavy_remove'] is False
+        assert ctx.ansible.variables['agent_heavy_base'] == str(base_dir(ctx.cfg)), 'the path is still named: the removal is what is refused'
+
+    def test_the_pool_alone_is_enough_to_roll_back(self, tree, quiet):
+        """The account is gone and nothing else was recorded — but the pool is
+        still this tool's, so the rollback must not answer 'nothing to roll back'."""
+        ctx = tree.context()
+        ctx.accounts.users.pop(AGENT)
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created'}))
+        rollback = build_rollback(ctx, store)
+        _, out, _ = quiet(rollback.run)
+        assert 'nothing to roll back' not in out, out
+        assert ctx.ansible.variables['agent_heavy_remove'] is True
+
+    def test_the_pool_is_removed_before_the_record_is_destroyed(self, tree, quiet):
+        """The record is the last thing to go: a failed removal must leave the
+        journal behind, or the next rollback finds nothing to remove."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created'}))
+        rollback = build_rollback(ctx, store)
+        seen = []
+        inner = ctx.ansible.run
+
+        def watched(variables, check=False):
+            seen.append(store.exists())
+            inner(variables, check=check)
+
+        ctx.ansible.run = watched
+        quiet(rollback.run)
+        assert seen == [True], 'the record must still be there when the playbook is asked to remove the pool'
+        assert not store.exists(), 'and it is gone afterwards'

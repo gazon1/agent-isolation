@@ -20,6 +20,7 @@ from .acl import dump_paths, walk_below
 from .ansible import Ansible
 from .config import Config
 from .errors import AgentAccountError, eprint
+from .heavy import base_dir
 from .runner import Runner
 from .state import StateStore, TargetRecord
 
@@ -53,7 +54,7 @@ class Rollback:
         # The ACCOUNT may be gone while this script's own writes are not: a failed
         # `apply` that created the group and then could not create the account left
         # both behind. The record decides what is rolled back — not the passwd database.
-        if existing is None and not state.targets and not state.owns("group"):
+        if existing is None and not state.targets and not state.owns("group") and not state.owns("heavy-pool"):
             print(f"nothing to roll back: no {cfg.agent_user}")
             return
         if existing is None:
@@ -242,6 +243,11 @@ class Rollback:
             "agent_user_updates": updates,
             # The snapshot restored the entries; the playbook must not re-write them.
             "agent_acl_grants": [],
+            # The shared `heavy` pool: removed only when the JOURNAL says this tool
+            # created it. The playbook does it before `store.destroy()`, whose
+            # `rmdir` would otherwise leave the `heavy/` directory behind.
+            "agent_heavy_base": str(base_dir(cfg)),
+            "agent_heavy_remove": state.owns("heavy-pool"),
         }
         self.ansible.run(variables, check=cfg.dry_run)
 

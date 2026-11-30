@@ -41,6 +41,9 @@ WHAT THE NAMESPACE CONTAINS
   names none, the tree the launch is for: the project when one was named, and
   the tree the launch starts in when none was;
 * the agent's own home, read-write;
+* the shared `heavy` pool, read-write, when this host has one — a participant
+  has to open a slot file and write its holder record into it, and the pool
+  directory's own mode keeps the budget the filesystem enforces;
 * the Git metadata boundary of every project tree: the common directory is
   read-only — the same `r-x` the ACL layer grants it — its four writable
   subdirectories (`objects`, `refs`, `logs`, `worktrees`) are read-write, and
@@ -278,6 +281,7 @@ def namespace_argv(
     agent_home: Path,
     common_dirs: Mapping[Path, Path],
     cwd: Path | None = None,
+    shared_pool: Path | None = None,
 ) -> list[str]:
     """The bubblewrap arguments that build the agent's view of the filesystem.
 
@@ -322,6 +326,19 @@ def namespace_argv(
             argv += ["--ro-bind", str(path), str(path)]
     for path in writable:
         argv += ["--bind", str(path), str(path)]
+    if shared_pool is not None and shared_pool.is_dir():
+        # The shared `heavy` pool, read-write, because a participant has to
+        # OPEN the slot file and WRITE its holder record into it — and a
+        # read-only bind would answer `EROFS` on the slot instead of taking it.
+        #
+        # The mount is writable; the PERMISSIONS are not. The pool directory is
+        # not writable by the group, so the agent can open the slot files it
+        # was given and cannot create one of its own: the budget the
+        # filesystem enforces is the same one the pool directory's mode
+        # enforces. Measured on this host: the agent opened a root-owned
+        # 0660 slot file inside the namespace through the group, and could not
+        # create a file in the pool directory at all.
+        argv += ["--bind", str(shared_pool), str(shared_pool)]
     for path in approved:
         if any(path == tree or path.is_relative_to(tree) for tree in writable):
             # A read-only resource INSIDE a writable tree: the tree's bind

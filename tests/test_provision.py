@@ -7,9 +7,10 @@ import pytest
 from agent_isolation.accounts import parse_sudo_rules
 from agent_isolation.check import Report
 from agent_isolation.errors import AgentAccountError
+from agent_isolation.heavy import base_dir, budget_path, pool_dir
 from agent_isolation.runner import Result
 from agent_isolation.state import State, StateStore
-from support.builders import AGENT, DEV, build_checker, build_provisioner, build_rollback, declared_grants
+from support.builders import AGENT, DEV, SEAM, build_checker, build_provisioner, build_rollback, declared_grants
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -782,3 +783,90 @@ class TestPlaybookVariables:
         assert len(ctx.ansible.calls) == 2
         assert ctx.ansible.calls[0]['variables']['agent_acl_grants'] == []
         assert ctx.ansible.calls[1]['variables']['agent_acl_grants']
+
+
+class TestTheSharedPool:
+    """What `apply` declares for the shared `heavy` pool, and what it records.
+
+    The pool is the one thing the developer and the agent share, so its
+    declaration IS the budget. Neither directory is group-writable and the
+    slot files are root-owned: the FILESYSTEM — not the promise of the two
+    participants — is what enforces the number of slots, because a participant
+    that asks for more slots than the pool has is refused with `EACCES`
+    instead of getting them.
+    """
+
+    def _apply(self, tree, quiet, **kwargs):
+        ctx = tree.context(**kwargs)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        return ctx, store
+
+    @staticmethod
+    def _pool(tree):
+        """The pool on the test's own disk: `<state_dir>/heavy/default`."""
+        return tree.tmp / 'state' / 'heavy' / 'default'
+
+    def test_the_two_directories_are_declared_root_owned_and_not_group_writable(self, tree, quiet):
+        ctx, _ = self._apply(tree, quiet)
+        directories = {entry['path']: entry for entry in ctx.ansible.variables['agent_heavy_dirs']}
+        assert set(directories) == {str(base_dir(ctx.cfg)), str(pool_dir(ctx.cfg))}
+        for entry in directories.values():
+            assert entry['owner'] == 'root', entry
+            assert entry['group'] == SEAM, entry
+            assert entry['mode'] == '2750', 'group-traversable, NOT group-writable: ' + str(entry)
+
+    def test_the_slot_files_are_declared_empty_root_owned_and_group_writable(self, tree, quiet):
+        ctx, _ = self._apply(tree, quiet)
+        files = ctx.ansible.variables['agent_heavy_slot_files']
+        names = sorted(entry['path'].rsplit('/', 1)[-1] for entry in files)
+        assert names == sorted([f'slot-{n}' for n in range(4)]), names
+        for entry in files:
+            assert entry['owner'] == 'root', entry
+            assert entry['group'] == SEAM, entry
+            assert entry['mode'] == '0660', entry
+
+    def test_the_budget_is_declared_as_a_root_owned_readable_file(self, tree, quiet):
+        ctx, _ = self._apply(tree, quiet)
+        budget = ctx.ansible.variables['agent_heavy_budget']
+        assert budget['path'] == str(budget_path(ctx.cfg))
+        assert budget['content'] == '4', 'four slots: the number both identities count against'
+        assert budget['owner'] == 'root', 'neither identity may raise the other\'s ceiling'
+        assert budget['mode'] == '0644', budget
+
+    def test_apply_never_asks_the_playbook_to_remove_the_pool(self, tree, quiet):
+        ctx, _ = self._apply(tree, quiet)
+        for call in ctx.ansible.calls:
+            assert call['variables']['agent_heavy_remove'] is False, 'apply creates the pool; only rollback removes it'
+
+    def test_a_pool_this_tool_created_is_recorded_as_created(self, tree, quiet):
+        _, store = self._apply(tree, quiet)
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned['heavy-pool'] == 'created'
+
+    def test_a_pool_that_predates_apply_is_recorded_as_adopted(self, tree, quiet):
+        """A pool an administrator set up belongs to the host: rollback must leave
+        it exactly as it found it."""
+        self._pool(tree).parent.mkdir(parents=True)
+        _, store = self._apply(tree, quiet)
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned['heavy-pool'] == 'adopted'
+
+    def test_an_operators_own_budget_survives_a_re_apply(self, tree, quiet):
+        """`apply` declares what the host HAS, not what it would have chosen."""
+        pool = self._pool(tree)
+        pool.mkdir(parents=True)
+        (pool / 'slots').write_text('2\n', encoding='utf-8')
+        ctx, _ = self._apply(tree, quiet)
+        assert ctx.ansible.variables['agent_heavy_budget']['content'] == '2'
+        names = sorted(entry['path'].rsplit('/', 1)[-1] for entry in ctx.ansible.variables['agent_heavy_slot_files'])
+        assert names == ['slot-0', 'slot-1'], names
+
+    def test_a_broken_budget_is_repaired_with_the_default(self, tree, quiet):
+        """A budget nobody can read is a budget the two identities would disagree
+        about, so `apply` replaces it with the number both of them will read."""
+        pool = self._pool(tree)
+        pool.mkdir(parents=True)
+        (pool / 'slots').write_text('not a number\n', encoding='utf-8')
+        ctx, _ = self._apply(tree, quiet)
+        assert ctx.ansible.variables['agent_heavy_budget']['content'] == '4'

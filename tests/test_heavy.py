@@ -1,0 +1,310 @@
+"""The shared `heavy` pool: the layout, the budget, and what each identity does
+with it.
+
+`heavy` is a COOPERATIVE counting semaphore, so everything here is about one
+question: do the developer and the agent count against the SAME budget? That
+needs one pool, one budget file both of them read, and a directory neither of
+them may extend.
+
+The pool's files are ROOT's, and a test that runs as the developer cannot make
+root-owned files — so the ownership verdicts are asserted where root exists
+(the container suite) and the rest is asserted here.
+"""
+
+import os
+import stat
+
+import pytest
+
+from agent_isolation import heavy
+from agent_isolation.errors import AgentAccountError
+from agent_isolation.pool import Pool
+from support.builders import SEAM, build_launcher
+
+
+def make_pool(cfg, slots=4):
+    """A pool tree, with the modes the playbook declares.
+
+    The OWNER is the developer's here, because that is all a test can make.
+    The root-owned pool is the container suite's case.
+    """
+    pool = heavy.pool_dir(cfg)
+    pool.mkdir(parents=True)
+    pool.chmod(heavy.POOL_MODE)
+    for name in heavy.slot_names(slots):
+        (pool / name).touch()
+        (pool / name).chmod(heavy.SLOT_MODE)
+    heavy.budget_path(cfg).write_text(str(slots), encoding='utf-8')
+    heavy.budget_path(cfg).chmod(heavy.BUDGET_MODE)
+    return pool
+
+
+def fake_heavy(tmp_path):
+    """An executable called `heavy`, and the PATH that finds it."""
+    binary = tmp_path / 'bin' / 'heavy'
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    binary.chmod(0o755)
+    return binary
+
+
+class TestTheLayout:
+    """What the pool is made of."""
+
+    def test_the_slots_are_numbered_from_zero_and_there_is_one_file_each(self):
+        """`heavy` v0.1.2 opens `slot-0 … slot-N-1` and writes the holder record
+        INTO the slot file it locked. MEASURED: the pool holds one file per
+        slot and no second file beside it. All of them have to exist before a
+        participant may open the pool, because the pool directory is not
+        writable by the group."""
+        names = heavy.slot_names(3)
+        assert names == [
+            'slot-0',
+            'slot-1',
+            'slot-2',
+        ], names
+
+    def test_a_file_that_is_not_a_slot_is_not_counted(self, tmp_path):
+        """Only `slot-N` is a slot.
+
+        Counting anything else would give the pool a slot it cannot lock:
+        `heavy` only ever opens `slot-N`.
+        """
+        cfg = _cfg(tmp_path)
+        pool = make_pool(cfg, slots=2)
+        (pool / 'slot-notes').touch()
+        assert heavy.existing_slots(cfg) == [0, 1], heavy.existing_slots(cfg)
+
+    def test_the_budget_is_read_from_the_file_and_never_defaulted(self, tmp_path):
+        """Two identities that disagree about the size of the pool oversubscribe
+        it, so a budget nobody can read is no budget at all."""
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=4)
+        assert heavy.read_budget(cfg) == 4
+        heavy.budget_path(cfg).write_text('7', encoding='utf-8')
+        assert heavy.read_budget(cfg) == 7
+        assert heavy.effective_slots(cfg) == 7
+
+    @pytest.mark.parametrize('content', ('', 'many', '0', '-1'))
+    def test_a_budget_that_is_not_a_positive_number_is_no_budget(self, tmp_path, content):
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=4)
+        heavy.budget_path(cfg).write_text(content, encoding='utf-8')
+        assert heavy.read_budget(cfg) is None
+
+    def test_a_host_without_a_pool_has_no_shared_environment(self, tmp_path):
+        """Nothing to share: the caller falls back to a private pool and says
+        so. It is never a default budget."""
+        cfg = _cfg(tmp_path)
+        assert heavy.shared_environment(cfg) is None
+
+    def test_a_broken_budget_is_a_refusal_and_not_a_default(self, tmp_path):
+        """A pool whose budget cannot be read is a pool the two identities would
+        disagree about. That is worse than a pool that does not exist."""
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=4)
+        heavy.budget_path(cfg).write_text('lots', encoding='utf-8')
+        with pytest.raises(AgentAccountError, match='usable slot budget'):
+            heavy.shared_environment(cfg)
+
+    def test_the_shared_environment_names_the_pool_by_flags_and_by_environment(self, tmp_path):
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=3)
+        assert heavy.shared_environment(cfg) == {
+            'HEAVY_DIR': str(heavy.base_dir(cfg)),
+            'HEAVY_POOL': 'default',
+            'HEAVY_SLOTS': '3',
+        }
+
+    def test_the_private_pool_lives_under_the_agents_own_home(self, tmp_path):
+        """The fallback is a pool nobody else can reach, which is the honest
+        answer for a host that was never provisioned for sharing."""
+        cfg = _cfg(tmp_path)
+        private = heavy.private_dir(cfg.dev_home / 'agent')
+        assert private.is_relative_to(cfg.dev_home / 'agent'), private
+        assert private.name == 'heavy-slots', private
+
+    def test_the_declared_modes_are_the_ones_the_design_needs(self, tmp_path):
+        """Not group-writable directories, group-writable slot files, a
+        read-only budget."""
+        cfg = _cfg(tmp_path)
+        dirs = heavy.declared_dirs(cfg)
+        assert [entry['mode'] for entry in dirs] == ['2750', '2750'], dirs
+        assert all(entry['owner'] == 'root' for entry in dirs), dirs
+        assert all(entry['group'] == SEAM for entry in dirs), dirs
+        files = heavy.declared_slot_files(cfg, slots=2)
+        assert all(entry['mode'] == '0660' for entry in files), files
+        budget = heavy.declared_budget(cfg, slots=2)
+        assert budget['mode'] == '0644', budget
+        assert budget['content'] == '2', budget
+
+    def test_a_group_writable_pool_directory_would_let_a_participant_add_a_slot(self):
+        """The mode is the enforcement, so the mode is asserted, not assumed."""
+        assert not heavy.POOL_MODE & stat.S_IWGRP
+        assert not heavy.BASE_MODE & stat.S_IWGRP
+        assert heavy.SLOT_MODE & stat.S_IWGRP
+        assert not heavy.BUDGET_MODE & (stat.S_IWGRP | stat.S_IWOTH)
+
+
+class TestTheDevelopersSide:
+    """`agent-account heavy -- CMD`: the verb that makes the developer count."""
+
+    def test_a_host_without_a_pool_refuses(self, tree):
+        """There is nothing to share, and a private pool the agent cannot see
+        would be a pool that only pretends to be shared."""
+        ctx = tree.context()
+        pool = Pool(ctx.cfg, ctx.accounts, {'PATH': os.defpath})
+        with pytest.raises(AgentAccountError, match='no shared heavy pool'):
+            pool.command(('make',))
+
+    def test_the_command_is_heavy_with_the_pool_named_by_flags(self, tree, monkeypatch, tmp_path):
+        """Flags, not environment variables: the developer keeps their own
+        environment, and a flag cannot be lost in it."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=3)
+        binary = fake_heavy(tmp_path)
+        monkeypatch.setattr(os, 'getgroups', lambda: [2002])
+        pool = Pool(ctx.cfg, ctx.accounts, {'PATH': str(binary.parent)})
+        command = pool.command(('make', 'all'))
+        assert command == [
+            str(binary),
+            '--dir', str(heavy.base_dir(ctx.cfg)),
+            '--pool', 'default',
+            '--slots', '3',
+            '--', 'make', 'all',
+        ], command
+
+    def test_a_session_without_the_collaboration_group_is_refused(self, tree, monkeypatch, tmp_path):
+        """The slot files belong to that group. A group added after the last
+        login is in NSS and not in the running session, and a session that
+        cannot open a slot file would fail inside `heavy` instead of here."""
+        ctx = tree.context()
+        make_pool(ctx.cfg)
+        binary = fake_heavy(tmp_path)
+        monkeypatch.setattr(os, 'getgroups', lambda: [])
+        pool = Pool(ctx.cfg, ctx.accounts, {'PATH': str(binary.parent)})
+        with pytest.raises(AgentAccountError, match='does not carry'):
+            pool.command(('make',))
+
+    def test_ci_is_refused_because_heavy_would_not_count(self, tree, monkeypatch, tmp_path):
+        """`heavy` takes NO slot when CI is set. A command that runs unaccounted
+        is the one failure this verb exists to prevent."""
+        ctx = tree.context()
+        make_pool(ctx.cfg)
+        binary = fake_heavy(tmp_path)
+        monkeypatch.setattr(os, 'getgroups', lambda: [2002])
+        pool = Pool(ctx.cfg, ctx.accounts, {'PATH': str(binary.parent), 'CI': '1'})
+        with pytest.raises(AgentAccountError, match='CI is set'):
+            pool.command(('make',))
+
+    def test_no_heavy_on_the_path_is_refused(self, tree, monkeypatch):
+        ctx = tree.context()
+        make_pool(ctx.cfg)
+        monkeypatch.setattr(os, 'getgroups', lambda: [2002])
+        pool = Pool(ctx.cfg, ctx.accounts, {'PATH': '/nonexistent'})
+        with pytest.raises(AgentAccountError, match='not on this PATH'):
+            pool.command(('make',))
+
+    def test_a_command_that_cannot_start_is_a_refusal_not_a_traceback(self, tree, monkeypatch, tmp_path):
+        """`execvp` only returns by raising, so an OSError is the whole surface
+        of "the command never started"."""
+        ctx = tree.context()
+        make_pool(ctx.cfg)
+        binary = fake_heavy(tmp_path)
+        monkeypatch.setattr(os, 'getgroups', lambda: [2002])
+
+        def boom(name, argv):
+            raise OSError(13, 'Permission denied')
+
+        pool = Pool(ctx.cfg, ctx.accounts, {'PATH': str(binary.parent)}, execvp=boom)
+        with pytest.raises(AgentAccountError, match='cannot start heavy'):
+            pool.run(('make',))
+
+    def test_the_command_is_handed_to_heavy_by_exec(self, tree, monkeypatch, tmp_path):
+        """`exec`, not a subprocess: `heavy` holds the slot while the command
+        runs, and its exit code is the command's exit code."""
+        ctx = tree.context()
+        make_pool(ctx.cfg)
+        binary = fake_heavy(tmp_path)
+        monkeypatch.setattr(os, 'getgroups', lambda: [2002])
+        handed = {}
+
+        def execvp(name, argv):
+            handed['name'] = name
+            handed['argv'] = argv
+
+        pool = Pool(ctx.cfg, ctx.accounts, {'PATH': str(binary.parent)}, execvp=execvp)
+        pool.run(('make',))
+        assert handed['name'] == str(binary), handed
+        assert handed['argv'][-1] == 'make', handed
+
+
+class TestTheAgentsSide:
+    """What the transition to the agent does with the pool."""
+
+    def test_the_agent_counts_against_the_shared_pool(self, tree):
+        """The same budget, named the same way, from the other side."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=3)
+        command = build_launcher(ctx).command(('make',))
+        env = {entry.split('=', 1)[0]: entry.split('=', 1)[1] for entry in command if entry.startswith('HEAVY_')}
+        assert env == {
+            'HEAVY_DIR': str(heavy.base_dir(ctx.cfg)),
+            'HEAVY_POOL': 'default',
+            'HEAVY_SLOTS': '3',
+        }, env
+
+    def test_a_host_without_a_pool_gives_the_agent_a_private_one(self, tree):
+        """A pool nobody else can reach is honest; a pool the agent pretends is
+        shared is not."""
+        ctx = tree.context()
+        command = build_launcher(ctx).command(('make',))
+        env = {entry.split('=', 1)[0]: entry.split('=', 1)[1] for entry in command if entry.startswith('HEAVY_')}
+        assert env == {'HEAVY_DIR': str(heavy.private_dir(tree.agent_home))}, env
+        assert 'HEAVY_POOL' not in env, env
+
+    def test_the_pool_is_bound_read_write_into_the_namespace(self, tree):
+        """A participant has to WRITE its holder record INTO the slot file it
+        locked; a read-only bind would answer `EROFS` instead of taking the
+        slot."""
+        ctx = tree.context()
+        pool = make_pool(ctx.cfg)
+        command = build_launcher(ctx).command(('make',))
+        binds = [tuple(command[i:i + 3]) for i in range(len(command) - 2)]
+        assert ('--bind', str(pool), str(pool)) in binds, command
+
+
+def _cfg(tmp_path):
+    """A configuration whose state directory is a scratch one."""
+    from agent_isolation.config import Config
+
+    return Config(
+        dev_name='dev',
+        dev_home=tmp_path / 'home',
+        agent_user='agent',
+        agent_group=SEAM,
+        state_dir=tmp_path / 'state',
+    )
+
+
+class TestTheRefusals:
+    """The cases in which the command would not count."""
+
+    def test_a_host_without_the_collaboration_group_is_refused(self, tree, monkeypatch, tmp_path):
+        """There is no group, so there is no pool to be a member of."""
+        ctx = tree.context(seam_exists=False)
+        make_pool(ctx.cfg)
+        binary = fake_heavy(tmp_path)
+        monkeypatch.setattr(os, 'getgroups', lambda: [2002])
+        pool = Pool(ctx.cfg, ctx.accounts, {'PATH': str(binary.parent)})
+        with pytest.raises(AgentAccountError, match='no agent-dev group'):
+            pool.command(('make',))
+
+    def test_no_command_is_a_refusal(self, tree, monkeypatch, tmp_path):
+        ctx = tree.context()
+        make_pool(ctx.cfg)
+        binary = fake_heavy(tmp_path)
+        monkeypatch.setattr(os, 'getgroups', lambda: [2002])
+        pool = Pool(ctx.cfg, ctx.accounts, {'PATH': str(binary.parent)})
+        with pytest.raises(AgentAccountError, match='needs a command'):
+            pool.command(())

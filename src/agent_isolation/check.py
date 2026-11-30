@@ -6,8 +6,10 @@ which is why `Report` has UNVERIFIED and the exit code distinguishes it.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import stat
 from pathlib import Path
 
 from .accounts import (
@@ -33,7 +35,10 @@ from .acl import (
 from .config import Config
 from .errors import SELF_NAME, AgentAccountError
 from .git import Git
+from .heavy import base_dir, budget_path, existing_slots, pool_dir, read_budget
+from .policy import read_host_limits
 from .runner import Result, Runner
+from .systemd import CONTROL_FILES, expected_value, manager_socket, probe_command, scope_argv
 
 
 class Report:
@@ -115,6 +120,8 @@ class Checker:
         # And now ask the KERNEL, not `getfacl`: access(2) also weighs SELinux, the
         # modes of every parent directory and the mount options.
         self._behaviour_probes()
+        self._shared_pool()
+        self._resource_limits()
         return self._verdict()
 
     def _verdict(self) -> int:
@@ -532,3 +539,192 @@ class Checker:
                 report.fail(f"{agent} CAN write /dev/kvm — the emulator boundary is open")
             else:
                 report.ok(f"{agent} cannot write /dev/kvm")
+
+    # -- the shared `heavy` pool --------------------------------------------
+
+    def _pool_file(self, path: Path, gid: int | None, *, group_writable: bool, directory: bool = False) -> None:
+        """One entry of the shared pool: who owns it, and who may write it.
+
+        ROOT owns every entry, because an entry either identity can REPLACE is
+        an entry the budget is not written in: a replaced slot file is a second
+        inode, and two inodes are two locks, which is exactly how a pool
+        oversubscribes.
+
+        The group may WRITE the slot files (both identities have to open them
+        and take the `flock`) and may NOT write the directories or the budget
+        file: a group-writable directory is a directory a participant can put a
+        slot file of its own into, and a group-writable budget is a ceiling one
+        identity can raise for the other.
+
+        The world may write nothing at all. A world-writable shared lock
+        directory is the one thing this pool may never become.
+        """
+        report = self.report
+        try:
+            info = os.lstat(path)
+        except OSError as error:
+            report.fail(f"{path}: cannot stat ({error.strerror or error})")
+            return
+        if directory and not stat.S_ISDIR(info.st_mode):
+            report.fail(f"{path} is not a directory")
+            return
+        if not directory and not stat.S_ISREG(info.st_mode):
+            report.fail(f"{path} is not a regular file")
+            return
+        if info.st_uid != 0:
+            report.fail(f"{path} is owned by uid {info.st_uid}, not by root")
+        if gid is not None and info.st_gid != gid:
+            report.fail(
+                f"{path} is not owned by the {self.cfg.agent_group} group (gid {info.st_gid}, "
+                f"expected {gid})"
+            )
+        if info.st_mode & stat.S_IWOTH:
+            report.fail(f"{path} is world writable — a shared lock directory never is")
+        elif group_writable:
+            if not info.st_mode & stat.S_IWGRP:
+                report.fail(f"{path} is not group writable — neither identity could open it")
+        elif info.st_mode & stat.S_IWGRP:
+            report.fail(f"{path} is group writable — a participant could change the pool itself")
+
+    def _shared_pool(self) -> None:
+        """The pool the developer and the agent both count against.
+
+        Every verdict here is about a SHARED directory, so the rules are the
+        shared ones: root owns it, the collaboration group may use it, and
+        nobody may extend it. The budget is one file both identities read, so
+        the two cannot disagree about how many slots there are.
+
+        A pool that is NOT THERE is a NOTE, not a failure: the launcher falls
+        back to the agent's own private pool and says so on the way out, so
+        nothing is silently shared and nothing is silently broken. A pool that
+        IS there and is not what it has to be IS a failure — that is a broken
+        budget, and a broken budget is how a pool oversubscribes.
+        """
+        cfg, report = self.cfg, self.report
+        group = self.accounts.group(cfg.agent_group)
+        gid = group.gid if group else None
+        base, pool = base_dir(cfg), pool_dir(cfg)
+        if not base.is_dir() or not pool.is_dir():
+            report.note(
+                f"the shared heavy pool is not provisioned ({pool}) — the agent counts against its own "
+                f"private pool, so the developer and the agent do NOT share a budget; run "
+                f"'{SELF_NAME} apply' to create one"
+            )
+            return
+        self._pool_file(base, gid, group_writable=False, directory=True)
+        self._pool_file(pool, gid, group_writable=False, directory=True)
+        budget = read_budget(cfg)
+        if budget is None:
+            report.fail(
+                f"{budget_path(cfg)} does not carry a usable slot budget — the shared pool is broken; "
+                "remove it and re-run apply, or put the slot count back into the file"
+            )
+            return
+        slots = existing_slots(cfg)
+        # The slot files ARE the budget: `heavy` creates the ones that are
+        # missing, and it cannot create them in a directory the group may not
+        # write — so a pool whose files and whose budget disagree is a pool
+        # where a participant waits for a slot that will never arrive.
+        if slots != list(range(budget)):
+            report.fail(
+                f"the pool holds slot file(s) {slots or '[]'} and the budget says {budget} — the slot "
+                "files must be slot-0 … slot-N-1, or `heavy` cannot open the pool"
+            )
+            return
+        for number in slots:
+            # The slot file is the lock AND the holder record: `heavy` opens it
+            # read/write, flocks it, and writes the pid, the timestamp and the
+            # command into it. So it has to be writable by the participant —
+            # and it has to be there already, because creating it needs write
+            # permission on the DIRECTORY, which the group does not have, and
+            # must not have.
+            self._pool_file(pool / f"slot-{number}", gid, group_writable=True)
+        self._pool_file(budget_path(cfg), gid, group_writable=False)
+        report.ok(f"the shared heavy pool holds {budget} slot(s) at {pool}")
+        if not self.transition_ok:
+            report.note(
+                "the agent's access to the pool is unverified: the transition itself does not work yet"
+            )
+            return
+        # The kernel, not the modes: what `heavy` does is open the slot file
+        # read/write — the flock is taken on it, and the holder record is
+        # written INTO it. Both identities have to be able to do that, and only
+        # the kernel can answer it.
+        slot = pool / "slot-0"
+        if self.agent_can(slot, "rw"):
+            report.ok(f"{self.cfg.agent_user} can open {slot} read/write (kernel, not modes)")
+        else:
+            report.fail(
+                f"{self.cfg.agent_user} cannot open {slot} read/write — the modes say so, the kernel "
+                "does not (SELinux, a parent directory's mode, or a mount option)"
+            )
+
+    # -- the resource limits ------------------------------------------------
+
+    def _resource_limits(self) -> None:
+        """Whether the limits the host policy declares are ENFORCED.
+
+        The declaration is a request; the cgroup is the answer. So a scope is
+        created with the SAME properties and the kernel's own limits are read
+        back from INSIDE it — a scope cannot be told to stay after its command
+        exits (`--remain-after-exit` is refused in scope mode), so it is gone
+        before `systemctl show` could ask it anything.
+
+        The probe runs as the DEVELOPER, in the developer's own user manager:
+        that is the manager the launcher creates the agent's scope in, and a
+        verdict about a different manager would be about a different host.
+        """
+        cfg, report = self.cfg, self.report
+        try:
+            limits = read_host_limits(cfg.host_policy_path)
+        except AgentAccountError as error:
+            report.fail(f"the host policy's resource limits cannot be trusted: {error}")
+            return
+        if limits is None:
+            report.note(
+                "the host policy declares no resource limits — an agent session runs uncapped "
+                "(`heavy` coordinates, it does not cap)"
+            )
+            return
+        dev = self.accounts.passwd(cfg.dev_name)
+        if dev is None or not manager_socket(dev.uid).exists():
+            report.fail(
+                "the host policy declares resource limits, but the developer has no systemd user "
+                "manager to enforce them in — a session launched now would run uncapped"
+            )
+            return
+        runtime = f"/run/user/{dev.uid}"
+        unit = f"agent-check-{os.getpid()}"
+        scope = scope_argv(unit, limits.systemd_properties(), probe_command())
+        if dev and os.geteuid() == dev.uid:
+            # The developer's own session: the manager is right there.
+            argv = ("/usr/bin/env", f"XDG_RUNTIME_DIR={runtime}", *scope)
+        else:
+            # As root: the developer's manager, reached as the developer —
+            # systemd's user manager only answers the user it belongs to.
+            argv = (
+                "sudo", "--non-interactive", f"--user={cfg.dev_name}", "--",
+                "/usr/bin/env", "-i", f"XDG_RUNTIME_DIR={runtime}", *scope,
+            )
+        result = self.runner.capture(*argv)
+        if result.rc != 0:
+            detail = (result.err or result.out).strip() or f"exit {result.rc}"
+            report.fail(f"the declared limits could not be enforced here: systemd-run failed ({detail})")
+            return
+        lines = result.out.strip().splitlines()
+        try:
+            observed = json.loads(lines[-1])
+        except (ValueError, IndexError):
+            report.fail(f"the declared limits could not be read back: {result.out.strip()!r}")
+            return
+        for name, value in limits.systemd_properties():
+            control = CONTROL_FILES[name]
+            expected = expected_value(name, value)
+            actual = observed.get(control)
+            if actual == expected:
+                report.ok(f"{control} = {actual} — {name}={value} is enforced by the cgroup")
+            else:
+                report.fail(
+                    f"{control} is {actual!r}, not {expected!r} — the declared {name}={value} is not "
+                    "what the kernel enforces"
+                )

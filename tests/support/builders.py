@@ -210,7 +210,7 @@ def build_rollback(host, store):
     return Rollback(host.cfg, host.runner, host.accounts, host.ansible, store)
 
 
-def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, git=None):
+def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, git=None, scope=None, limits=None):
     kwargs = {}
     if execvp is not None:
         kwargs['execvp'] = execvp
@@ -224,6 +224,12 @@ def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, g
     # about something else need a host that HAS bubblewrap, so the refusal is
     # answered here; the tests that are about the refusal pass the real check.
     kwargs['isolation'] = isolation if isolation is not None else (lambda: '')
+    # The systemd scope: a host with no user manager is the default here, so
+    # the launch is the command itself. The tests that are about the scope
+    # pass `scope=lambda: True` and the ones about the limits pass `limits`.
+    kwargs['scope'] = scope if scope is not None else (lambda: False)
+    if limits is not None:
+        kwargs['limits'] = limits
     return Launcher(host.cfg, host.accounts, environ or {}, **kwargs)
 
 

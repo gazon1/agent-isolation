@@ -2,6 +2,7 @@
 
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -828,3 +829,131 @@ class TestSharedGitStore:
         checker.report = Report()
         _, out, _ = quiet(checker._acls)
         assert 'no write grant' in out, out
+
+
+class TestTheSharedPool:
+    """The verdicts about the pool the developer and the agent share.
+
+    The pool's files are ROOT's, so a test that runs as the developer cannot
+    make a compliant pool — the ownership verdict is therefore asserted in the
+    container suite (as root), and everything else is asserted here.
+    """
+
+    def _pool(self, ctx, slots=4):
+        """A pool tree with the declared modes."""
+        from agent_isolation import heavy
+
+        pool = heavy.pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        pool.chmod(heavy.POOL_MODE)
+        for name in heavy.slot_names(slots):
+            (pool / name).touch()
+            (pool / name).chmod(heavy.SLOT_MODE)
+        heavy.budget_path(ctx.cfg).write_text(str(slots), encoding='utf-8')
+        heavy.budget_path(ctx.cfg).chmod(heavy.BUDGET_MODE)
+        return pool
+
+    def test_a_host_without_a_pool_is_a_note_not_a_failure(self, tree, quiet):
+        """The launcher falls back to the agent's own private pool and says so,
+        so nothing is silently shared and nothing is silently broken."""
+        ctx = tree.context()
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'NOTE' in out, out
+        assert 'FAIL' not in out, out
+        assert 'do NOT share a budget' in out, out
+
+    def test_a_pool_that_is_not_root_owned_is_a_failure(self, tree, quiet):
+        """A pool either identity can REPLACE is a pool the budget is not
+        written in: a replaced slot file is a second inode, and two inodes are
+        two locks."""
+        ctx = tree.context()
+        self._pool(ctx)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'not by root' in out, out
+
+    def test_a_world_writable_pool_is_a_failure(self, tree, quiet):
+        """The one thing this pool may never become."""
+        ctx = tree.context()
+        pool = self._pool(ctx)
+        pool.chmod(0o2777)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'world writable' in out, out
+
+    def test_a_group_writable_pool_directory_is_a_failure(self, tree, quiet):
+        """A participant that may write the directory can put a slot file of its
+        own into it — and the budget is the number of slot files."""
+        ctx = tree.context()
+        pool = self._pool(ctx)
+        pool.chmod(0o2770)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'is group writable' in out, out
+
+    def test_a_slot_file_neither_identity_may_write_is_a_failure(self, tree, quiet):
+        """Both identities open the slot file and take the `flock`."""
+        ctx = tree.context()
+        pool = self._pool(ctx)
+        (pool / 'slot-0').chmod(0o440)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'not group writable' in out, out
+
+    def test_a_budget_file_the_group_may_write_is_a_failure(self, tree, quiet):
+        """Both identities READ the budget, so neither may raise the other's
+        ceiling."""
+        ctx = tree.context()
+        pool = self._pool(ctx)
+        (pool / 'slots').chmod(0o664)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'is group writable' in out, out
+
+    def test_a_budget_that_disagrees_with_the_slot_files_is_a_failure(self, tree, quiet):
+        """`heavy` creates the slot files that are missing, and it cannot create
+        them here — so a participant would wait for a slot that never arrives."""
+        ctx = tree.context()
+        pool = self._pool(ctx, slots=4)
+        (pool / 'slot-3').unlink()
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'the slot files must be slot-0' in out, out
+
+    def test_a_budget_that_cannot_be_read_is_a_failure(self, tree, quiet):
+        """Two identities that cannot read the budget would disagree about the
+        size of the pool."""
+        ctx = tree.context()
+        pool = self._pool(ctx)
+        (pool / 'slots').write_text('lots', encoding='utf-8')
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'usable slot budget' in out, out
+
+    def test_the_kernel_is_asked_whether_the_agent_may_open_a_slot(self, tree, quiet):
+        """The modes say so; the kernel decides. A pool that is right on paper
+        and closed in the kernel is still a closed pool."""
+        ctx = tree.context()
+        self._pool(ctx)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        checker.transition_ok = True
+        asked = []
+
+        def agent_can(path, bits):
+            asked.append((str(path), bits))
+            return True
+
+        checker.agent_can = agent_can
+        _, out, _ = quiet(checker._shared_pool)
+        assert ('slot-0', 'rw') in [(Path(p).name, b) for p, b in asked], asked
+        assert 'kernel, not modes' in out, out

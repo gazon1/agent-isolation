@@ -1,0 +1,170 @@
+"""The unit the agent session runs in: systemd's scope, the cgroup it owns, and
+the limits the root-owned host policy declares.
+
+WHAT THIS IS, AND WHAT IT IS NOT
+
+`heavy` coordinates; it does not cap. `heavy` counts how many heavy builds are
+running and makes the next one wait — but a process that ignores it, or one
+whose wrapper dies while its child keeps working, is not counted at all. The
+enforceable cap is a cgroup, and a cgroup is owned by a unit. So the agent's
+whole session — the `sudo` transition, the bubblewrap namespace and everything
+the agent runs inside it — is ONE systemd scope in the developer's own user
+manager:
+
+    systemd-run --user --scope --unit=agent-session-<pid> \
+        -p CPUQuota=50% -p MemoryMax=1G -- sudo ... bwrap ... -- <cmd>
+
+The scope is the UNIT: the agent's process tree is tracked by it, and
+`systemctl --user stop agent-session-<pid>` terminates the tree as a unit. The
+limits are read back from the kernel by `check`, not from the declaration that
+asked for them.
+
+WHY THE USER MANAGER, AND NOT THE SYSTEM MANAGER
+
+The system manager is where the enforceable limits would live if the agent had
+a login session — it does not, and it must not have one. The user manager
+needs no root and no new sudo rule: it is the developer's own manager, it
+accepts a transient scope from anybody who may talk to that bus, and it applies
+the cgroup controllers the user's own `user@.service` delegates (measured on
+this host: `memory.max`, `cpu.max` and `pids.max` are all set on the scope's
+cgroup). The filesystem half stays with bubblewrap, which is why both tools
+appear here: bubblewrap decides what the agent may SEE, systemd decides what
+it may CONSUME.
+
+WHAT IS NOT HERE
+
+No supervisor, no cgroup manager, no service of our own. `systemd-run` is the
+system's own tool; this module only builds its arguments and reads the
+kernel's answer back.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from .config import systemd_size_bytes
+
+#: The host's own tool. Absolute on purpose: it is the HOST's systemd, never
+#: whatever the agent's PATH would resolve to.
+SYSTEMD_RUN = "/usr/bin/systemd-run"
+
+#: The prefix of the scope's name. The pid is in it because two agent sessions
+#: may run at the same time and a unit name is unique — a fixed name would make
+#: the second launch collide with the first.
+UNIT_PREFIX = "agent-session"
+
+#: The cgroup control files the kernel writes, and the systemd properties that
+#: set them. The names are the kernel's, and the mapping is systemd's.
+CONTROL_FILES = {
+    "CPUQuota": "cpu.max",
+    "MemoryHigh": "memory.high",
+    "MemoryMax": "memory.max",
+    "TasksMax": "pids.max",
+}
+
+#: systemd's default CPU quota period, in microseconds. A quota is a share of
+#: one period, and `cpu.max` holds both numbers — measured: a scope with
+#: `CPUQuota=50%` reads `cpu.max` = "50000 100000".
+QUOTA_PERIOD_US = 100_000
+
+
+def expected_value(property_name: str, value: str) -> str:
+    """What the kernel writes into a cgroup file for a systemd property.
+
+    The kernel's own spelling, so a check can compare what it declared with
+    what the cgroup really holds — the declaration is a request, and the
+    cgroup file is the answer.
+
+    `cpu.max` holds a quota AND a period; the period is systemd's default one.
+    The memory files hold plain bytes, and systemd's suffixes are binary
+    (`1G` is 1024**3 — measured: `MemoryMax=1G` reads 1073741824).
+    """
+    if property_name == "CPUQuota":
+        percent = float(value.removesuffix("%"))
+        return f"{int(percent * 1000)} {QUOTA_PERIOD_US}"
+    if property_name in ("MemoryHigh", "MemoryMax"):
+        return str(systemd_size_bytes(value))
+    return value
+
+
+def unit_name(pid: int) -> str:
+    """The name of the scope this process's session runs in."""
+    return f"{UNIT_PREFIX}-{pid}"
+
+
+def manager_socket(uid: int) -> Path:
+    """The private socket of the user manager that belongs to UID.
+
+    systemd's user manager listens on `$XDG_RUNTIME_DIR/systemd/private`, and
+    for a login session that directory is `/run/user/<uid>`. A manager belongs
+    to ONE user: it answers that user and nobody else, which is why the
+    developer is asked about the developer's own manager.
+    """
+    return Path(f"/run/user/{uid}/systemd/private")
+
+
+def scope_argv(unit: str, properties: Sequence[tuple[str, str]], command: Sequence[str]) -> list[str]:
+    """The `systemd-run` arguments that put COMMAND in a scope with LIMITS.
+
+    `--scope` and not a transient service: a service would be started by the
+    manager and would outlive the launch, while a scope is exactly "this
+    process tree, right now". `--wait` cannot be combined with `--scope`
+    (measured: systemd refuses it), and it is not needed: `systemd-run` waits
+    for the scope's command and exits with ITS exit code (measured: 7 in, 7
+    out), so the agent's failure is still the launch's failure.
+    """
+    argv = [SYSTEMD_RUN, "--user", "--scope", "--quiet", f"--unit={unit}"]
+    for name, value in properties:
+        argv += [f"--property={name}={value}"]
+    return argv + ["--", *command]
+
+
+def user_manager_available() -> bool:
+    """Whether this session can talk to a user manager at all.
+
+    `systemd-run --user` needs the manager's private socket. Without it the
+    scope cannot be created, and the answer has to be known BEFORE the launch:
+    a limit that was promised and cannot be applied is a refusal, not a note.
+    """
+    if not Path(SYSTEMD_RUN).is_file():
+        return False
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime:
+        # No XDG_RUNTIME_DIR: the user manager's socket is still at the
+        # conventional place, and a login that has one has set it. Both are
+        # checked, because a container may have one without the other.
+        runtime = f"/run/user/{os.getuid()}"
+    return Path(runtime, "systemd", "private").exists()
+
+
+def systemd_run_available() -> bool:
+    """Whether the host has the tool this module drives."""
+    return shutil.which("systemd-run") is not None or Path(SYSTEMD_RUN).is_file()
+
+
+#: The probe that reads the cgroup's OWN limits and prints them as JSON.
+#:
+#: A constant, with nothing interpolated into it: it runs inside the scope, and
+#: the only paths it touches are the kernel's. It is Python rather than a shell
+#: because this tool does not put a shell between the operator and the kernel.
+PROBE = (
+    "import json\n"
+    "path = open('/proc/self/cgroup').read().strip().split(':', 2)[2]\n"
+    "root = '/sys/fs/cgroup' + path\n"
+    "limits = {}\n"
+    "for name in ('memory.high', 'memory.max', 'pids.max', 'cpu.max'):\n"
+    "    try:\n"
+    "        limits[name] = open(root + '/' + name).read().strip()\n"
+    "    except OSError:\n"
+    "        limits[name] = None\n"
+    "print(json.dumps(limits))\n"
+)
+
+
+def probe_command() -> list[str]:
+    """The command that reports the cgroup limits of the scope it runs in."""
+    return [sys.executable, "-c", PROBE]
