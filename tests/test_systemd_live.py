@@ -124,7 +124,19 @@ class TestARealScope:
                 ])
                 if answer.returncode == 0 and 'LoadState=loaded' in answer.stdout:
                     shown = answer.stdout
-                    break
+                    # A LOADED scope is not yet a RUNNING one: the manager
+                    # loads the unit with its properties, and the control
+                    # group only exists once the scope has started and the
+                    # process is in it. MEASURED on this host: the unit is
+                    # visible with `MemoryMax` already set and `ControlGroup`
+                    # still empty, so a test that stops at "loaded" reads a
+                    # cgroup that is not there yet. The kernel's own answer
+                    # is only there once the scope is running, so that is
+                    # what the wait is for.
+                    if dict(
+                        line.split('=', 1) for line in shown.strip().splitlines()
+                    ).get('ControlGroup'):
+                        break
                 time.sleep(0.1)
             assert shown, f'the scope was never visible to the manager: {answer.stdout}{answer.stderr}'
             properties_seen = dict(line.split('=', 1) for line in shown.strip().splitlines())
@@ -133,7 +145,8 @@ class TestARealScope:
             # and the kernel's own answer: the same limit, floored to a page.
             cgroup = properties_seen['ControlGroup']
             assert cgroup, shown
-            held = open(f'/sys/fs/cgroup{cgroup}/memory.max').read().strip()
+            with open(f'/sys/fs/cgroup{cgroup}/memory.max') as held_file:
+                held = held_file.read().strip()
             assert held == '1324994560', held
             assert int(held) <= int(properties_seen['MemoryMax'])
             assert int(properties_seen['MemoryMax']) - int(held) < systemd.PAGE_SIZE

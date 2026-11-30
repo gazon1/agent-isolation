@@ -458,6 +458,53 @@ def flock_holders() -> list[tuple[int, int]] | None:
     return [(pid, inode) for pid, inode, waiting in claims if not waiting]
 
 
+def flock_is_held(path: Path) -> bool:
+    """Is PATH locked by the kernel RIGHT NOW?
+
+    The kernel's own answer, and the only one a reader may have when it may
+    not OPEN the file: a lock file that belongs to root is not readable by
+    the developer, and the developer is the one who has to ask.
+
+    The lock is an exclusive `flock`, and `/proc/locks` names every exclusive
+    flock with the inode it is on — the file's own inode, so the two can be
+    compared. MEASURED on this host: a file at `/var/tmp` with `st_ino`
+    27811269 shows up in `/proc/locks` as `00:24:27811269`, and `/proc/locks`
+    is world-readable (`0444`), so it answers for a reader of any uid.
+
+    A FILE THAT IS NOT THERE is not locked: nobody holds a lock on a path
+    that does not exist, and the lock file is created by the run that takes
+    it.
+
+    THE INODE ALONE IS NOT AN IDENTITY: inode numbers repeat across
+    filesystems, so a match may name a DIFFERENT file with the same number on
+    another filesystem. The consequence is a REFUSAL — the caller refuses to
+    go on — and a refusal the operator can retry is far better than going on
+    with a question that was answered wrongly.
+
+    A KERNEL THAT WILL NOT ANSWER is not an answer either: `/proc/locks` may
+    be hidden by a hardened kernel or a container, and "I could not ask" is
+    not "nobody holds it".
+    """
+    try:
+        inode = os.lstat(path).st_ino
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise AgentAccountError(
+            f"cannot look at {path}: {error.strerror or error}. Whether the host is being changed "
+            "right now must be answered before a launch may go on, and a question that cannot be "
+            "asked is not an answer that says yes."
+        ) from None
+    holders = flock_holders()
+    if holders is None:
+        raise AgentAccountError(
+            f"the kernel would not say who holds the locks on this host (/proc/locks is not "
+            f"readable), so whether {path} is held cannot be answered — and a host that cannot be "
+            "examined is not a host that may be changed."
+        )
+    return any(held == inode for _, held in holders)
+
+
 def flock_claims() -> list[tuple[int, int, bool]] | None:
     """Every exclusive `flock` the kernel knows about: (pid, inode, waiting).
 

@@ -260,6 +260,7 @@ class Provisioner:
             return
 
         # Phase 1: identity/group/home/private dirs/memberships, no worktree ACL grants.
+        self._refuse_to_provision_under_a_running_agent()
         self.ansible.run(
             self._variables(agent_home_dir, account, updates, include_acl_grants=False),
             check=False,
@@ -282,6 +283,39 @@ class Provisioner:
         self.audit_sudo()
         roots = " ".join(shlex.quote(str(r)) for r in cfg.roots)
         print(f"=== done; verify with: {SELF_NAME} check {roots} ===")
+
+    def _refuse_to_provision_under_a_running_agent(self) -> None:
+        """The shared pool must not be created under a running agent session.
+
+        THE PRECONDITION, AND IT IS ENFORCED: the shared pool is created while
+        the agent's own sessions may be running, and a session that was
+        started when the pool did not exist keeps running against the agent's
+        PRIVATE pool — a pool nobody else can see. The developer's builds then
+        count against the shared budget that has just appeared, and the
+        agent's build counts against nothing at all. That is exactly the
+        oversubscription the pool exists to prevent, and it was invisible:
+        both sides reported success.
+
+        So the pool is provisioned with the agent's workloads STOPPED, and
+        this is where that is checked: a process of the agent's uid is a
+        session (or a build) that is running now. An account that does not
+        exist yet cannot have processes — that is the first apply, and there
+        is nothing to stop.
+        """
+        account = self.accounts.passwd(self.cfg.agent_user)
+        if account is None:
+            return
+        pids = self.accounts.processes_of(account.uid)
+        if not pids:
+            return
+        listed = ", ".join(str(pid) for pid in sorted(pids)[:8])
+        raise AgentAccountError(
+            f"the agent's account ({self.cfg.agent_user}) has running processes (pid {listed}) — the "
+            "shared heavy pool must not be created under a session that would not count against it: "
+            "that session would keep running against the agent's private pool while the developer "
+            "counts against the shared one, and the two would oversubscribe the machine. Stop the "
+            "agent's sessions and run apply again."
+        )
 
     def _agent_groups(self) -> list[str]:
         """Every group the agent is in AFTER this apply.

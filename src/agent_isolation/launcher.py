@@ -13,6 +13,7 @@ from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
 from .namespace import BWRAP, MECHANISM, namespace_argv, unauthorized_trees, unavailable_reason, writable_paths
 from .policy import ExecutionPlan, HostLimits
+from .state import lock_path
 
 
 def bin_dirs(cfg: Config) -> str:
@@ -207,6 +208,19 @@ class Launcher:
                 return str(candidate)
         return None
 
+    def _unit(self) -> str:
+        """What the shared budget counts on this host: the command, or the build.
+
+        The unit is declared by the ROOT-OWNED host policy, because it is a
+        decision about the machine: how many heavy builds may run at once, and
+        whether one agent session may run several of them. A host with no
+        policy counts the command — the unit that counts something even when
+        the agent runs no `heavy` at all.
+        """
+        if self.limits is None:
+            return "command"
+        return self.limits.heavy_accounting
+
     def _reservation(self) -> bool:
         """Does one of OUR ancestors really hold a slot of the shared pool?
 
@@ -232,8 +246,18 @@ class Launcher:
         So a claim without a proof is a REFUSAL, and a proof carries the
         marker in, so that a command inside the sandbox that knows about
         `heavy` takes no second slot either.
+
+        THE UNIT DECIDES WHETHER THERE IS A MARKER AT ALL. With the unit
+        `build`, the agent's session is NOT a heavy workload: the marker is
+        not passed on, so every `heavy` the agent runs inside it takes a slot
+        of its own — two builds the agent runs at the same time count as two,
+        which is the whole point of that unit. With the unit `command` (the
+        default) the session IS the workload, the marker goes in, and a nested
+        command is the same workload and takes no second slot.
         """
         if self.shared is None:
+            return []
+        if self._unit() == "build":
             return []
         claimed = self.environ.get("HEAVY_HELD") == self.shared["HEAVY_POOL"]
         reserved = self._reservation()
@@ -272,8 +296,30 @@ class Launcher:
 
         A host with NO shared pool is left as it was: there is no budget to
         keep, and the agent's own commands count against its private pool.
+
+        WITH THE UNIT `build` THE SESSION IS NOT A WORKLOAD AT ALL: it takes
+        no slot, and the `heavy` runs the agent makes inside it each take one
+        of their own. That is the unit for a long-running coding agent, whose
+        session is not one build — see `_unit`.
         """
         if self.pool is None:
+            return list(argv)
+        if self._unit() == "build":
+            # The builds are the workloads, so the session must not be one of
+            # them: it takes no slot, and the marker is not passed on (see
+            # `_counted`), so every `heavy` inside it counts on its own.
+            #
+            # And the mode is only honest when the agent CAN run `heavy`: with
+            # no `heavy` on the agent's PATH, no build of its could ever take
+            # a slot, and the budget would count nothing at all.
+            if self._heavy_binary() is None:
+                raise AgentAccountError(
+                    f"this host counts every heavy BUILD the agent runs against the shared pool at "
+                    f"{self.pool}, but no `heavy` the agent can run is on its PATH — none of the "
+                    "agent's builds could take a slot, so the budget would count nothing. Install "
+                    "`heavy` in one of the shared toolchains, or declare the unit `command` in the "
+                    "host policy."
+                )
             return list(argv)
         if self.covered:
             return list(argv)
@@ -304,6 +350,42 @@ class Launcher:
 
     def _agent_home(self) -> Path:
         return Path(agent_home(self.cfg, self.accounts))
+
+    def _no_host_is_being_changed_underneath(self) -> None:
+        """The shared pool must not be created under this launch.
+
+        A host with no shared pool gets the agent's own private one — and that
+        fallback is only honest while NOBODY is provisioning the shared pool.
+        `apply` holds the state directory's lock for the whole run, so the
+        lock is the answer to "is the shared pool being created right now?".
+
+        Without this, the two raced: `apply` was creating the pool while the
+        launcher committed to the private one, and the agent's build ran
+        against a pool nobody else could see — next to the developer's build,
+        which counted against the shared budget that was being created. The
+        agent's build was then uncounted, and the whole point of the pool is
+        that the two identities can trust the number.
+
+        So a launch that would fall back to a private pool while the host is
+        being provisioned is a REFUSAL, not a note: the way out is to wait for
+        `apply` to finish and launch again.
+
+        THE ANSWER COMES FROM THE KERNEL, not from the lock file: the lock
+        belongs to root and is not readable by the developer, and the
+        developer is the one who has to ask. `heavy.flock_is_held` reads the
+        kernel's own lock table, which is world-readable and names the holder
+        of every exclusive lock on the host.
+        """
+        if self.pool is not None:
+            return
+        if not heavy.flock_is_held(lock_path(self.cfg.state_dir)):
+            return
+        raise AgentAccountError(
+            f"this host is being provisioned right now (apply holds the lock on {self.cfg.state_dir}), "
+            "so the shared heavy pool may be created under this launch — and a launch that fell back "
+            "to a private pool now would run against a pool nobody else can see, uncounted, next to "
+            "the developer's build. Wait for apply to finish and run again."
+        )
 
     def command(self, argv: Sequence[str]) -> list[str]:
         if not argv:
@@ -359,6 +441,9 @@ class Launcher:
         # The namespace is the LAST thing between the transition and the agent:
         # bubblewrap builds the view, and the command runs INSIDE it.
         sandbox = namespace_argv(cfg, self.plan, home, common_dirs, self._cwd(), self._shared_base())
+        # The admission check comes as late as it can: the answer must hold for
+        # the launch that follows, and the launch follows immediately.
+        self._no_host_is_being_changed_underneath()
         command = [
             "sudo",
             "--non-interactive",
@@ -454,6 +539,11 @@ class Launcher:
             eprint(
                 f"{SELF_NAME}: heavy: this host has no shared pool, so the agent counts "
                 "against its own private one"
+            )
+        elif self._unit() == "build":
+            eprint(
+                f"{SELF_NAME}: heavy: shared pool {self.pool} — the unit is the BUILD: the agent's "
+                "command takes no slot, and every heavy build it runs takes one of its own"
             )
         elif self.covered:
             eprint(

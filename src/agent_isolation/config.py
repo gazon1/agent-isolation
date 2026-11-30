@@ -7,7 +7,7 @@ this module has to ask whether a root is absolute or a name is a system name.
 from __future__ import annotations
 
 import os
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated
 
@@ -104,7 +104,13 @@ def require_storable(path: str) -> None:
 #: systemd's size suffixes, and what each one multiplies. They are BINARY:
 #: `1G` is 1024**3, not 1000**3 — measured, not assumed: a scope with
 #: `MemoryMax=1G` reads `memory.max` = 1073741824.
-SYSTEMD_UNITS = {"k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}
+#:
+#: The keys are UPPERCASE, because systemd's suffixes are: MEASURED on this
+#: host (systemd 259), `MemoryMax=192.192T` parses, and `MemoryMax=192.192t`
+#: is "Failed to parse MemoryMax= value '192.192t': Invalid argument". A
+#: lowercase suffix is not a smaller spelling of the same size — it is not a
+#: size at all, and a table that accepted both would hide that.
+SYSTEMD_UNITS = {"K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
 
 
 def systemd_size_bytes(value: str) -> int:
@@ -132,9 +138,10 @@ def systemd_size_bytes(value: str) -> int:
     mismatch that does not exist — and would miss a real one.
 
     (systemd takes UPPERCASE suffixes: `192.192T` parses, and `192.192t` is
-    "Failed to parse MemoryMax= value '192.192t': Invalid argument". The
-    size compared here is the one systemd was given, so it is written the way
-    systemd writes it.)
+    "Failed to parse MemoryMax= value '192.192t': Invalid argument". The size
+    compared here is the one systemd was given, so it is written the way
+    systemd writes it — and a lowercase suffix is REFUSED here rather than
+    quietly read as the uppercase one it looks like.)
 
     WHAT THIS ANSWERS IS WHAT THE DECLARATION MEANT — it is exact, and it is
     what the policy compares two limits with. The value the kernel can
@@ -143,10 +150,25 @@ def systemd_size_bytes(value: str) -> int:
     `systemd.expected_value`).
     """
     text = value.strip()
-    suffix = text[-1].lower()
+    if not text:
+        raise AgentAccountError(f"{value!r} is not a size: systemd wants bytes, or a number with K, M, G or T")
+    suffix = text[-1:]
     if suffix in SYSTEMD_UNITS:
         return int(Decimal(text[:-1]) * SYSTEMD_UNITS[suffix])
-    return int(Decimal(text))
+    if suffix != suffix.upper() and suffix.upper() in SYSTEMD_UNITS:
+        raise AgentAccountError(
+            f"{value!r} is not a systemd size: systemd takes UPPERCASE suffixes, and "
+            f"{text[:-1]}{suffix.upper()} is the same size systemd will accept. The lowercase "
+            "spelling is refused here rather than read as the uppercase one, because systemd "
+            "refuses it at the launch and a policy that accepted it would promise a limit that "
+            "is never applied."
+        )
+    try:
+        return int(Decimal(text))
+    except InvalidOperation:
+        raise AgentAccountError(
+            f"{value!r} is not a size: systemd wants bytes, or a number with K, M, G or T"
+        ) from None
 
 
 #: systemd's default CPU quota period, in microseconds. A quota is a share of

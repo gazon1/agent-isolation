@@ -1499,6 +1499,47 @@ class TestPlaybookVariables:
         assert ctx.ansible.calls[1]['variables']['agent_acl_grants']
 
 
+class TestTheProvisioningAdmission:
+    """The shared pool must not be created under a running agent session.
+
+    A session that was started when the pool did not exist keeps running
+    against the agent's PRIVATE pool — a pool nobody else can see. The
+    developer's builds then count against the shared budget that has just
+    appeared, and the agent's build counts against nothing at all. That is
+    exactly the oversubscription the pool exists to prevent, and it was
+    invisible: both sides reported success.
+
+    So the pool is provisioned with the agent's workloads STOPPED, and that
+    precondition is enforced here.
+    """
+
+    def test_apply_refuses_while_the_agent_has_running_processes(self, tree):
+        ctx = tree.context()
+        ctx.accounts.running[2001] = [4321, 4322]
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store).apply()
+        message = str(caught.value)
+        assert 'running processes' in message, message
+        assert '4321' in message, 'the message names what is running'
+
+    def test_apply_proceeds_when_the_agent_has_nothing_running(self, tree, quiet):
+        """A quiet agent is the normal case: the first apply has no session to
+        stop, and the ones after it have none running."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        assert ctx.ansible.calls, 'the playbook ran'
+
+    def test_the_first_apply_has_nothing_to_stop(self, tree, quiet):
+        """An account that does not exist yet cannot have processes: that is
+        the first apply, and there is nothing to stop."""
+        ctx = tree.context(agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        assert ctx.ansible.calls, 'the playbook ran'
+
+
 class TestTheSharedPool:
     """What `apply` declares for the shared `heavy` pool, and what it records.
 

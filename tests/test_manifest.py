@@ -343,6 +343,34 @@ class TestTheTrustAnchor:
         _, policy_path = project(tmp_path, manifest='version: 1\n', policy='version: 1\n')
         assert read_host_limits(policy_path, owner_uid=os.geteuid()) is None
 
+    def test_a_policy_with_a_lowercase_memory_suffix_is_refused_before_the_launch(self, tmp_path):
+        """The limit is read at the launch, so an invalid one has to be refused
+        where it is written — not at systemd's parser, half a launch later.
+
+        MEASURED on this host (systemd 259): `MemoryMax=192.192t` is "Failed to
+        parse MemoryMax= value '192.192t': Invalid argument". The policy used
+        to accept the lowercase spelling and normalise it, so the host policy
+        promised a limit that systemd never applied.
+        """
+        _, policy_path = project(
+            tmp_path,
+            manifest='version: 1\n',
+            policy='version: 1\nlimits:\n  memory_max: 512m\n',
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            read_host_limits(policy_path, owner_uid=os.geteuid())
+        assert 'UPPERCASE' in str(caught.value), str(caught.value)
+
+    def test_a_policy_with_an_uppercase_memory_suffix_is_accepted(self, tmp_path):
+        _, policy_path = project(
+            tmp_path,
+            manifest='version: 1\n',
+            policy='version: 1\nlimits:\n  memory_max: 512M\n',
+        )
+        limits = read_host_limits(policy_path, owner_uid=os.geteuid())
+        assert limits is not None
+        assert limits.memory_max == '512M'
+
 
 class TestThePlan:
     """The trusted side: the host policy says what a name is worth."""

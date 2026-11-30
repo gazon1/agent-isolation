@@ -980,6 +980,47 @@ for a pool that is already ours is how a nested command deadlocks. The proof is 
 and `HEAVY_HELD` is carried into the sandbox so that a command inside it that knows about
 `heavy` does not take a second slot either.
 
+### What the pool counts: the command, or the builds
+
+The unit is a decision about the **machine** — how many heavy builds this host runs at once —
+so it is declared by the root-owned host policy (`limits.heavy_accounting`), and the two
+units are exclusive:
+
+| Unit | What the shared budget counts | What it is for |
+|---|---|---|
+| `command` (the default) | the agent's **command** is one heavy workload: it holds a slot of the shared pool for as long as it runs, and a `heavy` inside it is the same workload, so it takes no second slot | `run -- ./gradlew build`: one build, one slot |
+| `build` | every heavy **build** the agent runs is a workload of its own: the session takes **no** slot and passes **no** marker on, so two builds the agent runs at the same time count as two | a long-running coding agent, whose session is not one build |
+
+The default is `command`, and the default is the safe one: it is the unit that counts
+something even when the agent runs no `heavy` at all. With the unit `build` the launcher
+**refuses** when no `heavy` the agent can run is on its `PATH` — otherwise none of the
+agent's builds could ever take a slot, and the budget would count nothing at all.
+
+What no unit can count: a build the agent runs **without** `heavy`. The pool is a
+cooperative semaphore, and issue #14 forbids writing a scheduler of its own — so a build
+that never says `heavy` is invisible to the budget, whichever unit the host declares. That
+is a property of the tool, not a gap in it, and it is why the unit `command` is the default:
+it counts the session whatever the session does.
+
+### The private pool is not a fallback under a provisioning run
+
+A host with no shared pool gives the agent its own private one. That fallback is only
+honest while **nobody is provisioning** the shared pool, and the two sides now enforce that
+between them:
+
+| Who | What it refuses | Why |
+|---|---|---|
+| `agent-account run` | a launch that would fall back to a private pool **while `apply` or `rollback` holds the state directory's lock** | `apply` creates the shared pool while the launcher may commit to the private one, and the agent's build then runs against a pool nobody else can see — next to the developer's build, which counts against the shared budget that is being created. The agent's build was uncounted, and the whole point of the pool is that the two identities can trust the number |
+| `sudo agent-account apply` | provisioning while the **agent's account has live processes** | a session that was started when the pool did not exist keeps running against the private pool, so the developer's builds count against the shared budget that has just appeared and the agent's build counts against nothing. So the pool is provisioned with the agent's workloads **stopped** |
+
+The lock is read from the **kernel's own lock table** (`/proc/locks`), not from the lock
+file: the lock belongs to root and is not readable by the developer, and the developer is
+the one who has to ask. A kernel that will not answer is a **refusal**, not a green light.
+
+The residual window is narrow and is not hidden: the probe is taken as late as possible in
+the launch, and a launch that starts in the middle of a provisioning run is told to wait
+for it to finish and run again.
+
 ## Resource limits: systemd, cgroups and the scope
 
 `heavy` coordinates; **cgroups cap**. Those are different things, and only one of them is
@@ -997,6 +1038,7 @@ limits:
   memory_high: "512M"    # soft: above it the cgroup is throttled and reclaimed
   memory_max: "1G"       # hard: above it the kernel kills a process
   tasks_max: 64          # how many processes the session may have
+  heavy_accounting: command   # what the shared pool counts: the command, or the builds
 ```
 
 A `cpu_quota` below **1%** is refused at the policy. MEASURED on this host
@@ -1004,6 +1046,14 @@ A `cpu_quota` below **1%** is refused at the policy. MEASURED on this host
 and below that systemd lengthens the *period* instead of the quota —
 `CPUQuota=0.1%` reads `cpu.max` = `1000 1000000`, not `100 100000` — so the
 limit that would be enforced is not the one that was declared.
+
+A memory limit is a size in **systemd's** syntax, and systemd's suffixes are
+**UPPERCASE**: `512M`, `1G`, `192.192T`. MEASURED on this host (systemd 259):
+`MemoryMax=192.192T` parses, and `MemoryMax=192.192t` is "Failed to parse
+MemoryMax= value '192.192t': Invalid argument". A lowercase suffix is refused
+at the policy — where the answer can still be a clear one — rather than read
+as the uppercase one it looks like: a policy that accepted it would promise a
+limit that systemd never applies.
 
 `run` puts the whole session — the `sudo` transition, the namespace, the agent — into **one
 systemd scope** in the developer's own user manager:
@@ -1029,7 +1079,7 @@ what it may **consume**. The two do not overlap.
 | No user manager at all? | **A refusal, limits or not.** The scope is not only the cap; it is the unit that owns the agent's process tree. A tree that nothing owns outlives the session, and that is the lifecycle management the launch promises. There is no flag that turns the scope off |
 | How does `check` know the limits are **enforced**? | It creates a scope with the SAME properties and reads `memory.max`, `memory.high`, `pids.max` and `cpu.max` back from **inside** it. The declaration is a request; the cgroup file is the answer. A scope cannot be told to stay after its command exits (`--remain-after-exit` is refused in scope mode), so it is gone before `systemctl show` could ask it anything |
 | Is the number in the cgroup file the number that was declared? | **Not exactly, and both differences are measured on this host.** systemd parses a size in **exact decimal** — `192.192T` is 211317338765524, where a binary float says ...525 — and the kernel then holds the limit **floored to whole pages**, so `1.234G` (1324997410) is held as 1324994560. The floor is always DOWN, so the kernel never enforces more than was declared. `check` compares the declaration with what the kernel can hold: a float, or an unfloored number, would report a mismatch that does not exist — and would miss a real one |
-| Whose manager does the check ask? | The developer's. A user manager only answers the user it belongs to, so a check run as root asks the developer's manager *as the developer* |
+| Whose manager does the check ask? | The developer's. A user manager only answers the user it belongs to, so a check run as root asks the developer's manager *as the developer*. And the manager is **found**, not guessed: every directory that could hold it is enumerated — the conventional `/run/user/<uid>` first, then the `XDG_RUNTIME_DIR` of the user's own processes — and the one that **answers** (its `systemd/private` is a socket owned by that user) is the answer. The first process is not authoritative: measured on this host, a process of another user may carry an `XDG_RUNTIME_DIR` that holds no manager at all, and taking that value made the check probe a directory with nothing in it — it reported "no manager exists" while the launcher's own manager answered |
 | Is the check's question the launcher's question? | **Yes, and it is the same predicate.** Both ask for the tool that creates the scope — at the absolute path `/usr/bin/systemd-run`, never whatever a `PATH` would resolve to — **and** the manager that would hold it. A socket on its own is not enough: a host that has the manager but no `systemd-run` cannot hold a scope, and `check` must not certify a host whose `run` refuses |
 
 ### The limits are not a boundary between agents

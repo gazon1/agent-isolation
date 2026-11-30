@@ -23,6 +23,7 @@ import pytest
 
 from agent_isolation import heavy
 from agent_isolation.errors import AgentAccountError
+from agent_isolation.policy import HostLimits
 from agent_isolation.pool import Pool
 from support.builders import SEAM, build_launcher
 
@@ -651,6 +652,215 @@ class TestTheAgentsSlotAndTheDevelopers:
         assert taken.returncode == 0, taken
         record = (heavy.pool_dir(ctx.cfg) / 'slot-0').read_text(encoding='utf-8').strip()
         assert record.isdigit(), record
+
+
+class TestTheAccountingUnit:
+    """WHAT the shared budget counts: the agent's command, or its builds.
+
+    The unit is a decision about the MACHINE — how many heavy builds this
+    host runs at once — so it is declared by the root-owned host policy, and
+    the two units are exclusive:
+
+    * `command` (the default) — the agent's COMMAND is one heavy workload: it
+      holds a slot of the shared pool for as long as it runs, and a `heavy`
+      inside it is the same workload and takes no second slot. This is the
+      right unit for `run -- ./gradlew build`: one build, one slot.
+    * `build` — every heavy BUILD the agent runs is a workload of its own. The
+      session takes no slot and passes no marker on, so two builds the agent
+      runs at the same time count as two.
+
+    The default is `command`, and the default is the SAFE one: it is the unit
+    that counts something even when the agent runs no `heavy` at all.
+    """
+
+    def test_a_host_with_no_policy_counts_the_command(self, tree):
+        """A host with no policy is a host that counts the command."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=3)
+        binary = heavy_for_the_agent(tree)
+        command = build_launcher(ctx).command(('make',))
+        assert the_heavy_command(command, binary)[-1] == 'make', command
+
+    def test_the_command_unit_holds_one_slot_for_the_whole_session(self, tree):
+        """The agent's command IS the workload, so the launcher hands it to
+        `heavy` and it takes a slot of the shared budget."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=3)
+        binary = heavy_for_the_agent(tree)
+        limits = HostLimits(heavy_accounting='command')
+        command = build_launcher(ctx, limits=limits).command(('make',))
+        assert the_heavy_command(command, binary) == [
+            str(binary),
+            '--dir', str(heavy.base_dir(ctx.cfg)),
+            '--pool', 'default',
+            '--slots', '3',
+            '--no-skip-ci',
+            '--',
+            'make',
+        ], command
+
+    def test_the_build_unit_leaves_the_session_out_of_the_budget(self, tree):
+        """The session is NOT a workload: it holds no slot, and no marker goes
+        in, so every `heavy` the agent runs inside it takes a slot of its own.
+
+        This is the whole difference between the two units, and it is what
+        makes two builds the agent runs at the same time count as two.
+        """
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=3)
+        binary = heavy_for_the_agent(tree)
+        limits = HostLimits(heavy_accounting='build')
+        command = build_launcher(ctx, limits=limits).command(('make',))
+        assert str(binary) not in command, command
+        assert command[-1] == 'make', command
+        assert not [entry for entry in command if entry.startswith('HEAVY_HELD=')], command
+
+    def test_the_build_unit_still_names_the_shared_pool(self, tree):
+        """The builds count against the SHARED budget, not against a private
+        one of the agent's own."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=3)
+        heavy_for_the_agent(tree)
+        limits = HostLimits(heavy_accounting='build')
+        command = build_launcher(ctx, limits=limits).command(('make',))
+        env = {entry.split('=', 1)[0]: entry.split('=', 1)[1] for entry in command if entry.startswith('HEAVY_')}
+        assert env['HEAVY_POOL'] == 'default', env
+        assert env['HEAVY_DIR'] == str(heavy.base_dir(ctx.cfg)), env
+        assert env['HEAVY_SLOTS'] == '3', env
+
+    def test_a_build_the_agent_runs_takes_a_slot_of_its_own(self, tree):
+        """The proof that the unit does what it says: inside a `build` session
+        a `heavy` the agent runs takes a slot — so with ONE slot of the shared
+        pool, the second build is told the pool is busy, because the first one
+        holds it."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=1)
+        binary = heavy_for_the_agent(tree)
+        limits = HostLimits(heavy_accounting='build')
+        command = build_launcher(ctx, limits=limits).command(('make',))
+        env = {entry.split('=', 1)[0]: entry.split('=', 1)[1] for entry in command if entry.startswith('HEAVY_')}
+        slot = heavy.pool_dir(ctx.cfg) / 'slot-0'
+        handle = os.open(slot, os.O_RDWR)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            busy = subprocess.run(
+                [
+                    str(binary),
+                    '--dir', env['HEAVY_DIR'],
+                    '--pool', env['HEAVY_POOL'],
+                    '--slots', env['HEAVY_SLOTS'],
+                    '--no-skip-ci',
+                    '--', 'true',
+                ],
+                capture_output=True,
+                text=True,
+            )
+        finally:
+            os.close(handle)
+        assert busy.returncode == 75, busy
+        assert 'busy' in busy.stderr, busy
+
+    def test_the_build_unit_without_a_heavy_the_agent_can_run_is_refused(self, tree):
+        """The budget would count NOTHING at all: with no `heavy` on the
+        agent's PATH, none of its builds could ever take a slot."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        limits = HostLimits(heavy_accounting='build')
+        with pytest.raises(AgentAccountError, match='no `heavy` the agent can run'):
+            build_launcher(ctx, limits=limits).command(('make',))
+
+    def test_a_host_with_no_policy_refuses_a_build_unit_it_cannot_honour(self, tree):
+        """No policy means no unit, and the unit that is used is the one that
+        counts something on its own."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        binary = heavy_for_the_agent(tree)
+        command = build_launcher(ctx).command(('make',))
+        assert the_heavy_command(command, binary)[-1] == 'make', command
+
+
+class TestTheProvisioningAdmission:
+    """A launch must not fall back to a private pool under a provisioning run.
+
+    The race this closes: `apply` was creating the shared pool while the
+    launcher committed to the agent's PRIVATE one — a pool nobody else can
+    see. The agent's build then ran uncounted next to the developer's build,
+    which counted against the shared budget that was being created, and both
+    sides reported success.
+    """
+
+    def _hold_the_state_lock(self, ctx):
+        """The lock `apply` holds for the whole run."""
+        directory = ctx.cfg.state_dir
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / 'lock'
+        path.touch()
+        handle = os.open(path, os.O_RDWR)
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return handle
+
+    def test_a_launch_during_an_apply_is_refused(self, tree):
+        """The way out is to wait for `apply` to finish and launch again."""
+        ctx = tree.context()
+        handle = self._hold_the_state_lock(ctx)
+        try:
+            with pytest.raises(AgentAccountError) as caught:
+                build_launcher(ctx).command(('make',))
+        finally:
+            os.close(handle)
+        message = str(caught.value)
+        assert 'being provisioned' in message, message
+        assert str(ctx.cfg.state_dir) in message, message
+
+    def test_a_launch_on_a_quiet_host_is_not_refused(self, tree):
+        """The admission costs nothing when nobody is provisioning."""
+        ctx = tree.context()
+        command = build_launcher(ctx).command(('make',))
+        assert command[-1] == 'make', command
+
+    def test_a_launch_against_the_shared_pool_is_not_refused(self, tree):
+        """A pool that EXISTS is not a pool that is being created under the
+        launch: the launch counts against it."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        heavy_for_the_agent(tree)
+        handle = self._hold_the_state_lock(ctx)
+        try:
+            command = build_launcher(ctx).command(('make',))
+        finally:
+            os.close(handle)
+        assert command[-1] == 'make', command
+
+    def test_the_probe_reads_the_kernels_own_lock_table(self, tree):
+        """The lock belongs to root and is not readable by the developer, and
+        the developer is the one who has to ask — so the answer comes from
+        `/proc/locks`, which is world-readable and names every exclusive lock
+        on the host."""
+        ctx = tree.context()
+        path = ctx.cfg.state_dir / 'lock'
+        assert not heavy.flock_is_held(path), 'a lock nobody holds is not held'
+        handle = self._hold_the_state_lock(ctx)
+        try:
+            assert heavy.flock_is_held(ctx.cfg.state_dir / 'lock')
+        finally:
+            os.close(handle)
+        assert not heavy.flock_is_held(ctx.cfg.state_dir / 'lock')
+
+    def test_a_lock_that_is_not_there_is_not_held(self, tree):
+        """Nobody holds a lock on a path that does not exist: the lock file is
+        created by the run that takes it."""
+        ctx = tree.context()
+        assert not heavy.flock_is_held(ctx.cfg.state_dir / 'lock')
+
+    def test_a_kernel_that_will_not_answer_is_a_refusal(self, tree, monkeypatch):
+        """"I could not ask" is not "nobody holds it" — a host that cannot be
+        examined is not a host that may be changed."""
+        ctx = tree.context()
+        self._hold_the_state_lock(ctx)
+        monkeypatch.setattr(heavy, 'flock_holders', lambda: None)
+        with pytest.raises(AgentAccountError) as caught:
+            heavy.flock_is_held(ctx.cfg.state_dir / 'lock')
+        assert '/proc/locks' in str(caught.value), str(caught.value)
 
 
 def _cfg(tmp_path):

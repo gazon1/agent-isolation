@@ -15,6 +15,8 @@ reads 1073741824, `MemoryHigh=512M` reads 536870912 and `TasksMax=64` reads
 
 import json
 import os
+import socket
+import stat
 
 import pytest
 
@@ -88,6 +90,31 @@ class TestTheCgroupSpelling:
         """systemd's suffixes are binary: `1G` is 1024**3, measured."""
         assert systemd.expected_value('MemoryMax', '1G') == '1073741824'
         assert systemd.expected_value('MemoryHigh', '512M') == '536870912'
+
+    def test_a_lowercase_memory_suffix_is_refused_by_the_policy(self):
+        """systemd takes UPPERCASE suffixes, and the policy has to say so
+        where the answer can still be a clear one.
+
+        MEASURED on this host (systemd 259): `MemoryMax=192.192t` is "Failed to
+        parse MemoryMax= value '192.192t': Invalid argument". The validator
+        used to accept the lowercase spelling and the size was then normalised
+        to the uppercase one — which CONCEALED the invalid input: the policy
+        said yes, and the launch failed at systemd's parser instead.
+        """
+        with pytest.raises(ValueError) as caught:
+            HostLimits(memory_max='512m')
+        assert 'UPPERCASE' in str(caught.value), str(caught.value)
+        assert HostLimits(memory_max='512M').memory_max == '512M'
+
+    def test_the_accounting_unit_is_declared_by_the_policy(self):
+        """WHAT the shared budget counts is a decision about the MACHINE, so it
+        belongs to the root-owned host policy — and only these two units are
+        accepted."""
+        assert HostLimits().heavy_accounting == 'command'
+        assert HostLimits(heavy_accounting='build').heavy_accounting == 'build'
+        with pytest.raises(ValueError) as caught:
+            HostLimits(heavy_accounting='nonsense')
+        assert 'nonsense' in str(caught.value), str(caught.value)
 
     def test_a_size_is_converted_in_decimal(self):
         """systemd parses a memory size in EXACT DECIMAL, and a binary float
@@ -385,14 +412,70 @@ class TestTheManager:
         The uid is one that is NOT this session's, because this session's own
         manager is answered by this session's own variable.
         """
-        monkeypatch.setattr(systemd, '_runtime_dir_of_a_process', lambda uid: systemd.Path('/run/elsewhere'))
+        monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: ['/run/elsewhere'])
+        monkeypatch.setattr(
+            systemd, '_a_manager_answers_in', lambda directory, uid: directory == systemd.Path('/run/elsewhere')
+        )
+        assert systemd.manager_socket(4242) == systemd.Path('/run/elsewhere/systemd/private')
+
+    def test_a_candidate_that_holds_no_manager_is_dropped(self, monkeypatch):
+        """The FIRST process is not authoritative, and neither is the first
+        candidate: a directory that holds no manager is not that user's manager.
+
+        MEASURED on this host: a process of another user may carry an
+        `XDG_RUNTIME_DIR` that holds nothing at all (`/tmp/other`), and taking
+        that value made the check probe a directory with nothing in it — it
+        reported "no manager exists" while the launcher's own manager
+        answered. So the candidates are enumerated, and the one that ANSWERS
+        is the answer.
+        """
+        monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: ['/tmp/other', '/run/elsewhere'])
+        monkeypatch.setattr(
+            systemd,
+            '_a_manager_answers_in',
+            lambda directory, uid: directory == systemd.Path('/run/elsewhere'),
+        )
         assert systemd.manager_socket(4242) == systemd.Path('/run/elsewhere/systemd/private')
 
     def test_a_user_with_no_process_has_no_manager_to_ask(self, monkeypatch):
         """Nobody to ask is not a reason to guess: the conventional path is the
         answer, and it is the only one left."""
-        monkeypatch.setattr(systemd, '_runtime_dir_of_a_process', lambda uid: None)
+        monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: [])
+        monkeypatch.setattr(systemd, '_a_manager_answers_in', lambda directory, uid: False)
         assert systemd.manager_socket(4242) == systemd.Path('/run/user/4242/systemd/private')
+
+    def test_a_directory_with_no_manager_is_not_the_answer(self, tmp_path):
+        """The conventional path comes first, and it is only used when it
+        ANSWERS: a directory that holds no socket holds no manager."""
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        assert not systemd._a_manager_answers_in(runtime, os.getuid())
+
+    def test_a_socket_that_is_not_a_socket_is_not_a_manager(self, tmp_path):
+        """The evidence is a SOCKET: a regular file with the right name is not
+        one, and a check that believed it would report a manager that answers
+        nothing."""
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        (runtime / 'systemd' / 'private').write_text('', encoding='utf-8')
+        assert not systemd._a_manager_answers_in(runtime, os.getuid())
+
+    def test_a_socket_of_another_user_is_not_that_users_manager(self, tmp_path):
+        """The manager's socket belongs to the user it answers for: systemd
+        creates it as that user, so a socket owned by somebody else is not
+        this user's manager."""
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        path = runtime / 'systemd' / 'private'
+        server = socket.socket(socket.AF_UNIX)
+        try:
+            server.bind(str(path))
+        finally:
+            server.close()
+        assert stat.S_ISSOCK(os.stat(path).st_mode)
+        # The socket is this session's own, so it answers for THIS uid.
+        assert systemd._a_manager_answers_in(runtime, os.getuid())
+        assert not systemd._a_manager_answers_in(runtime, os.getuid() + 1)
 
     def test_a_session_without_a_manager_cannot_hold_a_scope(self, tree, monkeypatch):
         """The answer has to be known BEFORE the launch: a limit that was

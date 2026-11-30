@@ -248,6 +248,12 @@ class HostLimits(BaseModel):
     The values are systemd's own syntax, because they are handed to systemd
     unchanged; each one is checked here so that a typo is a refusal at the
     policy rather than a limit that silently does not apply.
+
+    ONE MORE FIELD, and it is not a cgroup control: `heavy_accounting` says
+    WHAT the shared budget counts — the agent's command, or every heavy build
+    the agent runs. It belongs here because it is a decision about the MACHINE
+    (how many heavy builds this host runs at once), and the machine's policy
+    is the root-owned one.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -256,6 +262,21 @@ class HostLimits(BaseModel):
     memory_high: str | None = None
     memory_max: str | None = None
     tasks_max: int | None = None
+    #: What the shared `heavy` budget counts. Two units, and the difference is
+    #: the whole question of whether one agent session may run several heavy
+    #: builds at once:
+    #:
+    #: * `command` — the agent's COMMAND is one heavy workload: it holds a
+    #:   slot of the shared pool for as long as it runs, and a `heavy` inside it
+    #:   is the same workload, so it takes no second slot. This is the right
+    #:   unit for `run -- ./gradlew build`: one build, one slot.
+    #: * `build` — every heavy BUILD the agent runs is a workload of its own,
+    #:   and each takes a slot of the shared pool. The session itself takes
+    #:   none, so two builds the agent runs at the same time count as two.
+    #:
+    #: The default is `command`, and the default is the SAFE one: it is the
+    #: unit that counts something even when the agent runs no `heavy` at all.
+    heavy_accounting: Literal["command", "build"] = "command"
 
     @field_validator("cpu_quota")
     @classmethod
@@ -301,11 +322,23 @@ class HostLimits(BaseModel):
     @field_validator("memory_high", "memory_max")
     @classmethod
     def _the_memory_is_a_size(cls, value: str | None) -> str | None:
-        """A size in systemd's syntax: bytes, or a number with K/M/G/T."""
+        """A size in systemd's syntax: bytes, or a number with K/M/G/T.
+
+        UPPERCASE suffixes only, because systemd's are: MEASURED on this host
+        (systemd 259), `MemoryMax=192.192T` parses, and `MemoryMax=192.192t`
+        is "Failed to parse MemoryMax= value '192.192t': Invalid argument". A
+        lowercase suffix used to pass this validator and was then normalised to
+        the uppercase one — which CONCEALED the invalid input: the policy said
+        yes, and the launch failed at systemd's parser instead. It is refused
+        here, where the answer can still be a clear one.
+        """
         if value is None:
             return None
-        if not re.fullmatch(r"\d+(\.\d+)?[KMGTkmgt]?", value):
-            raise ValueError(f"a memory limit is a size like '512M' or '1G', not {value!r}")
+        if not re.fullmatch(r"\d+(\.\d+)?[KMGT]?", value):
+            raise ValueError(
+                f"a memory limit is a size like '512M' or '1G', with an UPPERCASE suffix — systemd "
+                f"takes no lowercase ones — not {value!r}"
+            )
         return value
 
     @field_validator("tasks_max")

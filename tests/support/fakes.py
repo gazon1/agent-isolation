@@ -29,6 +29,10 @@ class FakeAccounts:
     def __init__(self, users=None, groups=None):
         self.users = users or {}
         self.groups = groups or {}
+        #: The pids that run as each uid, as the kernel would answer. A test
+        #: that wants a busy host says so here: `accounts.running[uid] = [pid]`.
+        #: Empty by default — a fake host with nothing running on it.
+        self.running: dict[int, list[int]] = {}
 
     def passwd(self, name):
         return self.users.get(name)
@@ -66,6 +70,15 @@ class FakeAccounts:
 
     def current_user(self):
         return DEV
+
+    def processes_of(self, uid):
+        """The pids that run as `uid` — the fake host's answer to "is this
+        identity busy right now?".
+
+        The production reader asks the kernel, one `stat` per process in
+        `/proc`; the fake answers with what the test declared.
+        """
+        return list(self.running.get(uid, ()))
 
 
 class FakeRunner(Runner):

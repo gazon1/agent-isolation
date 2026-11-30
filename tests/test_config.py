@@ -5,9 +5,39 @@ import shutil
 
 import pytest
 
-from agent_isolation.config import Config
+from agent_isolation.config import Config, systemd_size_bytes
 from agent_isolation.errors import AgentAccountError
 from support.builders import AGENT, DEV, declared_grants
+
+
+class TestTheMemorySpelling:
+    """systemd's suffixes are UPPERCASE, and a lowercase one is not a size.
+
+    MEASURED on this host (Fedora 44, systemd 259): `MemoryMax=192.192T`
+    parses, and `MemoryMax=192.192t` is "Failed to parse MemoryMax= value
+    '192.192t': Invalid argument". A lowercase suffix used to be accepted
+    here and quietly read as the uppercase one it looks like — which
+    CONCEALED the invalid input: the policy said yes, and the launch failed
+    at systemd's parser instead.
+    """
+
+    def test_an_uppercase_suffix_is_the_size_systemd_computes(self):
+        assert systemd_size_bytes('512M') == 512 * 1024**2
+        assert systemd_size_bytes('1G') == 1024**3
+
+    def test_a_plain_number_is_a_size(self):
+        assert systemd_size_bytes('1048576') == 1048576
+
+    def test_a_lowercase_suffix_is_refused_and_not_normalised(self):
+        with pytest.raises(AgentAccountError) as caught:
+            systemd_size_bytes('512m')
+        message = str(caught.value)
+        assert 'UPPERCASE' in message, message
+        assert '512M' in message, 'the message says how it is spelled'
+
+    def test_an_empty_size_is_refused(self):
+        with pytest.raises(AgentAccountError):
+            systemd_size_bytes('')
 
 
 class TestConfig:

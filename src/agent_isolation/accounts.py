@@ -79,6 +79,34 @@ class SystemAccounts:
     def all_passwd(self) -> list[PasswdEntry]:
         return [self._pw(p) for p in pwd.getpwall()]
 
+    def processes_of(self, uid: int) -> list[int]:
+        """Every process that runs as UID, as the kernel says.
+
+        The question the preconditions ask: is this identity busy right now?
+        A process directory in `/proc` belongs to the process's REAL user, so
+        the answer is one `stat` per process — and it is the answer for the
+        whole host, not only for the processes this reader may look at.
+
+        A process that disappears while the list is being read is simply not
+        there any more: it is skipped, because a process that is gone cannot
+        be holding anything.
+        """
+        pids: list[int] = []
+        try:
+            entries = list(os.scandir("/proc"))
+        except OSError:
+            return pids
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                if entry.stat().st_uid != uid:
+                    continue
+            except OSError:
+                continue
+            pids.append(int(entry.name))
+        return pids
+
     def groups_of(self, name: str) -> list[str]:
         """EVERY group of the identity — primary first — like `id -Gn`.
 

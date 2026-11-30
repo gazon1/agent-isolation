@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import sys
 from collections.abc import Sequence
 from decimal import Decimal
@@ -182,24 +183,76 @@ def runtime_dir_for(uid: int) -> Path:
     For anybody else the manager is ASKED where it lives: the processes of
     that user carry the variable, and reading one of them is the difference
     between a check that probes the manager the launch will use and one that
-    probes a directory that may hold nothing. The conventional path is the
-    fallback, because a user with no process at all has no manager to ask.
+    probes a directory that may hold nothing.
+
+    BUT THE FIRST PROCESS IS NOT AUTHORITATIVE. MEASURED on this host: a
+    process of another user may carry an `XDG_RUNTIME_DIR` that holds no
+    manager at all (`/tmp/other`), and taking that value made the check probe
+    a directory with nothing in it — it reported "no manager exists" while the
+    launcher's own manager answered, so the check and the launcher disagreed
+    about the same host. So every candidate is enumerated, and the one that
+    ANSWERS a manager is the answer; the conventional path is the fallback,
+    because a user with no process at all has no manager to ask.
     """
     if uid == os.getuid():
         return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}")
-    return _runtime_dir_of_a_process(uid) or Path(f"/run/user/{uid}")
+    for candidate in _runtime_dir_candidates(uid):
+        if _a_manager_answers_in(candidate, uid):
+            return candidate
+    return Path(f"/run/user/{uid}")
 
 
-def _runtime_dir_of_a_process(uid: int) -> Path | None:
-    """The `XDG_RUNTIME_DIR` one of UID's own processes was started with.
+def _runtime_dir_candidates(uid: int) -> list[Path]:
+    """Every directory that could hold UID's manager, most likely first.
 
-    None when the kernel will not say: the processes belong to another user,
+    The conventional path comes first, because a login session's manager is
+    there and the process environments are only hints; the hints follow, and
+    a hint that holds no manager is dropped by the caller.
+    """
+    candidates = [Path(f"/run/user/{uid}")]
+    for value in _runtime_dirs_of_the_processes(uid):
+        candidate = Path(value)
+        if candidate not in candidates:
+            candidates.append(candidate)
+    return candidates
+
+
+def _a_manager_answers_in(directory: Path, uid: int) -> bool:
+    """Is there a user manager listening in this directory?
+
+    The manager's private socket is the evidence: it is a SOCKET, and it
+    belongs to the user it answers for — systemd creates it as that user, so
+    a socket owned by somebody else is not this user's manager.
+
+    The socket is NOT connected to. MEASURED on this host (systemd 259): a
+    bare connection to `/run/user/1000/systemd/private` is accepted and the
+    manager answers it with "Failed to start new connection bus: Connection
+    reset by peer" in the user's journal — so asking by connecting would put
+    a line in the user's log every time the host is checked.
+    """
+    socket_path = directory / "systemd" / "private"
+    try:
+        info = os.stat(socket_path)
+    except OSError:
+        return False
+    return stat.S_ISSOCK(info.st_mode) and info.st_uid == uid
+
+
+def _runtime_dirs_of_the_processes(uid: int) -> list[str]:
+    """Every `XDG_RUNTIME_DIR` one of UID's own processes was started with.
+
+    Empty when the kernel will not say: the processes belong to another user,
     and a reader that may not look is told nothing rather than guessing.
+
+    Every distinct value is returned, not the first one: a process of another
+    user may carry an `XDG_RUNTIME_DIR` that holds no manager at all, and the
+    answer that matters is the one that answers.
     """
     try:
         entries = list(os.scandir("/proc"))
     except OSError:
-        return None
+        return []
+    found: list[str] = []
     for entry in entries:
         if not entry.name.isdigit():
             continue
@@ -209,11 +262,11 @@ def _runtime_dir_of_a_process(uid: int) -> Path | None:
             with open(f"/proc/{entry.name}/environ", encoding="utf-8", errors="replace") as handle:
                 for line in handle.read().split("\0"):
                     name, _, value = line.partition("=")
-                    if name == "XDG_RUNTIME_DIR" and value:
-                        return Path(value)
+                    if name == "XDG_RUNTIME_DIR" and value and value not in found:
+                        found.append(value)
         except OSError:
             continue
-    return None
+    return found
 
 
 def manager_socket(uid: int) -> Path:
