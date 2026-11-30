@@ -201,7 +201,13 @@ class Provisioner:
         # still own a directory — and the account is created WITH the uid, so
         # the calculation and the playbook talk about the same person.
         self._planned_uid = self._planned_agent_uid(account)
-        self._planned_gid = self._planned_agent_gid()
+        # The gid is reserved ONLY when the private group is really created
+        # below: a gid nobody will use is a number nobody asked for, and
+        # reserving it would make this apply scan the ownership scope — and
+        # refuse the host — over an identity that does not exist.
+        self._planned_gid = (
+            self._planned_agent_gid() if self._needs_own_group(account is None, updates) else None
+        )
         self._planned_groups = self._planned_agent_groups(account, updates)
         # The shared toolchain belongs to the HOST: the agent reads it and runs it,
         # and never writes it. A shared path the agent can write is a path it can
@@ -347,12 +353,23 @@ class Provisioner:
         """
         if account is not None:
             return account.uid
-        used = {entry.uid for entry in self.accounts.all_passwd()}
+        used = self._taken_uids()
         stale_uids, _ = self._stale_owner_ids()
         candidate = FIRST_FREE_UID
         while candidate in used or candidate in stale_uids:
             candidate += 1
         return candidate
+
+    def _taken_uids(self) -> set[int]:
+        """The uids that are TAKEN, whoever owns them.
+
+        Every account of the host owns its uid, and uid 0 is root's. A uid
+        that is in no passwd database is a different question — the files
+        answer that one, and `_stale_owner_ids` looks it up.
+        """
+        uids = {entry.uid for entry in self.accounts.all_passwd()}
+        uids.add(0)
+        return uids
 
     def _planned_agent_gid(self) -> int | None:
         """The gid the agent's OWN group will have.
@@ -363,11 +380,16 @@ class Provisioner:
         member - the agent included. So the number is reserved, the playbook
         creates the group WITH it, and the ACL reader resolves it to the
         group's name while the group does not exist yet.
+
+        A gid is TAKEN when the group database names it, when it is the PRIMARY
+        gid of an account — a passwd entry may name a gid no group record
+        carries, and that number still owns the account's files — when it is
+        root's group, or when the files in the scope say so.
         """
         existing = self.accounts.group(self.cfg.agent_user)
         if existing is not None:
             return existing.gid
-        used = {group.gid for group in self.accounts.all_groups()}
+        used = self._taken_gids()
         _, stale_gids = self._stale_owner_ids()
         candidate = FIRST_FREE_GID
         while candidate in used or candidate in stale_gids:
@@ -386,6 +408,10 @@ class Provisioner:
 
         The root directory itself is never a scope: `/` holds no homes, and
         reading it would mean reading the whole filesystem.
+
+        A scope that cannot be read is a REFUSAL, not an empty scope: a scan
+        that skipped what it could not see is a scan that GUESSES, and the
+        guess is an ownership the agent inherits.
         """
         cfg = self.cfg
         roots: list[tuple[Path, int | None]] = []
@@ -396,17 +422,53 @@ class Provisioner:
         roots.append((Path(cfg.shared_root), None))
         unique: list[tuple[Path, int | None]] = []
         for path, depth in roots:
-            try:
-                resolved = path.resolve()
-            except OSError:
-                continue
-            if resolved.parent == resolved:
-                continue
-            if not resolved.is_dir():
+            resolved = self._resolve_scope(path)
+            if resolved is None:
                 continue
             if resolved not in [known for known, _ in unique]:
                 unique.append((resolved, depth))
         return unique
+
+    def _resolve_scope(self, path: Path) -> Path | None:
+        """The scope to read — or None when there is NOTHING there.
+
+        Three answers have to stay apart, because they mean three different
+        things to the reservation:
+
+        * there is NO scope: the path is not there, so there is nothing to
+          read and nothing to refuse;
+        * there is no scope BY RULE: the filesystem root holds no homes, and
+          reading it would mean reading the whole filesystem;
+        * the scope cannot be READ: it is there, and this apply cannot see
+          what it holds. That is a REFUSAL — a reservation made from a scope
+          that was not read is the guess this code refuses to make.
+        """
+        try:
+            resolved = path.resolve()
+        except OSError as error:
+            raise AgentAccountError(
+                f"cannot resolve the ownership scope {path}: {error} — the uid/gid "
+                "cannot be reserved safely; inspect the path, then run this again"
+            ) from error
+        if resolved.parent == resolved:
+            # The filesystem root: no scope by rule.
+            return None
+        try:
+            status = os.stat(resolved)
+        except FileNotFoundError:
+            # Nothing there: no scope, and nothing to refuse.
+            return None
+        except OSError as error:
+            raise AgentAccountError(
+                f"cannot read the ownership scope {resolved}: {error} — the uid/gid "
+                "cannot be reserved safely; inspect the path, then run this again"
+            ) from error
+        if not stat.S_ISDIR(status.st_mode):
+            raise AgentAccountError(
+                f"the ownership scope {resolved} is not a directory — the uid/gid "
+                "cannot be reserved safely; inspect the path, then run this again"
+            )
+        return resolved
 
     def _stale_owner_ids(self) -> tuple[frozenset[int], frozenset[int]]:
         """The uids and gids that own files but are in NO database.
@@ -418,18 +480,21 @@ class Provisioner:
         reservation has to skip.
 
         A scope too large to read is a REFUSAL: a reservation that cannot be
-        verified is exactly the guess this code refuses to make.
+        verified is exactly the guess this code refuses to make. So is a scope
+        that cannot be READ — `os.walk` skips a directory it may not list
+        unless it is told otherwise, and a scan that silently skipped what it
+        could not see would call a leftover number FREE.
         """
         if self._stale_owners is not None:
             return self._stale_owners
         known_uids = {entry.uid for entry in self.accounts.all_passwd()}
-        known_gids = {group.gid for group in self.accounts.all_groups()}
+        known_gids = self._taken_gids()
         uids: set[int] = set()
         gids: set[int] = set()
         seen = 0
         for root, depth in self._ownership_roots():
             for level, (directory, subdirectories, files) in enumerate(
-                os.walk(root, followlinks=False)
+                os.walk(root, followlinks=False, onerror=self._scan_error)
             ):
                 if depth is not None and level >= depth:
                     # One level deep is enough: the directory says who owns it.
@@ -440,8 +505,15 @@ class Provisioner:
                     path = Path(directory) / name
                     try:
                         status = path.lstat()
-                    except OSError:
+                    except FileNotFoundError:
+                        # The entry vanished between the listing and the stat:
+                        # a race, not a failure. There is nothing left to own.
                         continue
+                    except OSError as error:
+                        raise AgentAccountError(
+                            f"cannot read the ownership of {path}: {error} — the uid/gid "
+                            "cannot be reserved safely; inspect the path, then run this again"
+                        ) from error
                     seen += 1
                     if seen > OWNERSHIP_SCAN_LIMIT:
                         raise AgentAccountError(
@@ -453,8 +525,41 @@ class Provisioner:
                         uids.add(status.st_uid)
                     if status.st_gid not in known_gids:
                         gids.add(status.st_gid)
+        # Only a COMPLETE scan is cached: a half-read scope must not be
+        # remembered as the answer.
         self._stale_owners = (frozenset(uids), frozenset(gids))
         return self._stale_owners
+
+    def _scan_error(self, error: OSError) -> None:
+        """A directory of the scope could not be listed: the scan is incomplete.
+
+        `os.walk` calls this for every error it meets while listing a
+        directory — and skips the directory otherwise. A skipped directory may
+        hold the files of a DELETED account, and a number that owns them is
+        exactly the number this reservation must not hand out. So the scan
+        ends in a refusal instead of in a guess.
+        """
+        raise AgentAccountError(
+            f"cannot read the ownership scope: {error} — the uid/gid cannot be "
+            "reserved safely; inspect the path, then run this again"
+        ) from error
+
+    def _taken_gids(self) -> set[int]:
+        """The gids that are TAKEN, whoever owns them.
+
+        The group database says which groups exist. The passwd database says
+        something the group database may not: the PRIMARY gid of an account is
+        in use even when no group record carries it — a passwd entry may name a
+        gid the group database does not know, and that number still owns the
+        account's files.
+
+        gid 0 is root's group. It is never free, and saying so here keeps the
+        property from depending on where the allocation starts.
+        """
+        gids = {group.gid for group in self.accounts.all_groups()}
+        gids |= {entry.gid for entry in self.accounts.all_passwd()}
+        gids.add(0)
+        return gids
 
     def _planned_agent_groups(
         self, account: PasswdEntry | None, updates: list[dict[str, object]]
@@ -1206,6 +1311,10 @@ class Provisioner:
         recorded: `adopted` when it already holds exactly this rule,
         `created` when it is not there at all, and None when there is nothing
         to record (a dry run).
+
+        The record itself is written by `_install_sudoers`, and only once the
+        file is in place: a claim on a file that never landed is a claim
+        `rollback` would act on.
         """
         path, rule = self.cfg.sudoers_path, self.cfg.sudoers_rule
         if self.cfg.dry_run:
@@ -1256,15 +1365,16 @@ class Provisioner:
         the target without asking who wrote it, and the path is shared.
 
         The refusals were already asked by `_check_sudoers`, before the
-        baseline was recorded; this method installs the rule and records who
-        owns the file.
+        baseline was recorded, and the bytes installed here are the very bytes
+        that were validated: the same rule, written the same way. So the
+        installation has no refusal of its own left, and the ownership is
+        recorded only AFTER the file is in place — a claim on a file that never
+        landed is a claim `rollback` would act on.
         """
         path, rule = self.cfg.sudoers_path, self.cfg.sudoers_rule
         if self.cfg.dry_run:
             self.runner.plan(f"printf '%s\\n' {shlex.quote(rule)} > {shlex.quote(str(path))}")
             return
-        if ownership is not None:
-            self.journal.owned("sudoers", ownership)
         # A UNIQUE temporary file, in the target's own directory (so the rename is
         # atomic on one filesystem), created with mkstemp.
         #
@@ -1286,10 +1396,9 @@ class Provisioner:
                 handle.write(rule + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-            if self.runner.capture("visudo", "--check", "--file", str(tmp)).rc != 0:
-                raise AgentAccountError(f"{path} does not parse")
-            # Nothing about the EXISTING file has been touched until here: the check
-            # passed, so the replacement cannot leave sudo without a working rule.
+            # Nothing about the EXISTING file has been touched until here: the rule
+            # was validated by `_check_sudoers`, so the replacement cannot leave sudo
+            # without a working rule.
             os.replace(tmp, path)
             # The rename is durable only once the DIRECTORY entry is, too.
             directory = os.open(path.parent, os.O_RDONLY)
@@ -1302,6 +1411,11 @@ class Provisioner:
             with contextlib.suppress(OSError):
                 tmp.unlink()
             raise
+        # The file IS installed. Only now is the ownership a fact — and only now
+        # is it worth recording. A refusal or a failure above leaves NO claim:
+        # nothing was installed, so nothing is owned.
+        if ownership is not None:
+            self.journal.owned("sudoers", ownership)
 
     def _variables(
         self,

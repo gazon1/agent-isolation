@@ -259,6 +259,46 @@ other side: a grant from an earlier configuration that is still in place is a **
 the agent keeps access nobody authorized — and the journal is what it compares the host
 against.
 
+### The numbers the agent is given
+
+A **new** account does not get whatever number the system hands out: `apply` **reserves**
+the uid and the gid of the agent's own private group before the first write, and the
+playbook creates the account and the group **with** those numbers. A number that is in
+no database is not a number nobody owns — the files of a deleted account keep its
+numbers, and the next account created takes them, inheriting whatever those files
+still hold.
+
+A number is **taken** when any of these says so:
+
+* it is the uid of an account, or the gid of a group;
+* it is the **primary gid of an account**, even when no group record carries that gid —
+  a `passwd` entry may name a gid the group database does not know, and that number
+  still owns the account's files;
+* it is `0` — root's uid and root's group are never free;
+* it owns something **in the audited scope** (below) and belongs to no account and no
+  group — the leftover of a deleted one.
+
+The audited scope is **bounded**, and the bound is deliberate:
+
+| Scope | Depth | Why |
+|---|---|---|
+| the directory that holds the homes (the parent of the developer's home) | one level | a home directory says by itself who owns it; a directory of a live account holds that account's own files |
+| the shared toolchain root | through | the toolchain is read by the agent and must not be owned by a leftover number |
+
+**This is not a machine-wide ownership guarantee.** A file owned by a deleted account
+**outside** that scope — under `/var/lib`, under `/srv`, in a home directory that is not
+the one this tool knows — is not seen by the reservation, and its number may be handed
+to the agent's own group. Where that matters, the operator's own cleanup is the fix:
+remove the files of the deleted account, or take the number out of use before the
+account is created. A scope that is **not there** is nothing to read; a scope that is
+there and **cannot be read** — an unreadable directory, a file whose ownership cannot
+be read — is a **refusal**, before the first write, and never a guess: a reservation
+made from a half-read scope would call a leftover number free.
+
+An **adopted** account keeps the uid it has, and a private group that already exists
+keeps its gid: nothing is reserved, and nothing is scanned, for a group this apply is
+not going to create.
+
 ### What a worktree root may contain
 
 The grant on an authorized root is **recursive**, so every `.git` metadata directory

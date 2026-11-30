@@ -2179,3 +2179,277 @@ class TestSymlinkedRoot:
         _, out, _ = quiet(build_rollback(restore_ctx, store).run)
         restored = [c for c in restore_ctx.runner.commands() if c.startswith('setfacl --restore')]
         assert restored, 'rollback did not restore any snapshot'
+
+
+class TestTheOwnershipScanFailsClosed:
+    """A scan that could not finish does not produce a reservation.
+
+    The reservation promises a number nobody owns. A scope that was only PARTLY
+    read cannot promise that: an unreadable directory may hold the files of a
+    deleted account, and a number that owns them is exactly the number the
+    reservation must not hand out. So an incomplete scan is a REFUSAL — and a
+    refusal leaves the host untouched.
+
+    Three answers have to stay apart: the scope is NOT THERE (nothing to read,
+    nothing to refuse), the scope CANNOT BE READ (a refusal), and the scan
+    simply did not finish (also a refusal).
+    """
+
+    def _host(self, tree, **kwargs):
+        """A host whose agent does not exist yet — so the numbers ARE reserved."""
+        kwargs.setdefault('roots', (tree.wt,))
+        kwargs.setdefault('agent_exists', False)
+        return tree.context(**kwargs)
+
+    def test_a_directory_that_cannot_be_listed_stops_the_apply(self, tree, quiet, monkeypatch):
+        """A directory of the scope that cannot be read: `os.walk` skips it."""
+        ctx = self._host(tree)
+        locked = tree.shared / 'locked'
+        locked.mkdir()
+        (locked / 'leftover').write_text('old', encoding='utf-8')
+        real_scandir = os.scandir
+
+        def fake_scandir(path='.'):
+            if os.fspath(path) == str(locked):
+                raise PermissionError(13, 'Permission denied', str(locked))
+            return real_scandir(path)
+
+        monkeypatch.setattr(os, 'scandir', fake_scandir)
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        assert 'ownership scope' in str(caught.value), str(caught.value)
+        assert ctx.ansible.calls == [], 'the playbook ran on a host whose ownership could not be read'
+
+    def test_a_file_that_cannot_be_read_stops_the_apply(self, tree, quiet, monkeypatch):
+        """A file of the scope whose ownership cannot be read."""
+        ctx = self._host(tree)
+        leftover = tree.shared / 'leftover'
+        leftover.write_text('old', encoding='utf-8')
+        real_lstat = os.lstat
+
+        def fake_lstat(path, *args, **kwargs):
+            if os.fspath(path) == str(leftover):
+                raise PermissionError(13, 'Permission denied', str(leftover))
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'lstat', fake_lstat)
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        assert 'ownership' in str(caught.value), str(caught.value)
+        assert ctx.ansible.calls == [], 'the playbook ran on a host whose ownership could not be read'
+
+    def test_a_scope_that_cannot_be_resolved_stops_the_apply(self, tree, quiet, monkeypatch):
+        """The scope cannot even be NAMED: that is a refusal, not an empty scope."""
+        ctx = self._host(tree)
+        real_resolve = pathlib.Path.resolve
+        shared = pathlib.Path(ctx.cfg.shared_root)
+
+        def fake_resolve(self, *args, **kwargs):
+            if self == shared:
+                raise OSError(5, 'Input/output error', str(self))
+            return real_resolve(self, *args, **kwargs)
+
+        monkeypatch.setattr(pathlib.Path, 'resolve', fake_resolve)
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        assert 'ownership scope' in str(caught.value), str(caught.value)
+        assert ctx.ansible.calls == [], 'the playbook ran on a host whose ownership could not be read'
+
+    def test_a_scope_that_is_not_a_directory_stops_the_apply(self, tree, quiet):
+        """The scope is there, and it is not a directory: nothing can be read."""
+        ctx = self._host(
+            tree,
+            shared_root=tree.tmp / 'not-a-directory',
+            sdk_dir_spec=None,
+            toolchain_specs=(),
+        )
+        (tree.tmp / 'not-a-directory').write_text('x', encoding='utf-8')
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        assert 'ownership scope' in str(caught.value), str(caught.value)
+        assert ctx.ansible.calls == [], 'the playbook ran on a host whose ownership could not be read'
+
+    def test_a_scope_that_is_not_there_is_not_a_refusal(self, tree, quiet):
+        """Nothing there is nothing to read — not a failure to read."""
+        ctx = self._host(
+            tree,
+            shared_root=tree.tmp / 'nowhere',
+            sdk_dir_spec=None,
+            toolchain_specs=(),
+        )
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        assert ctx.ansible.calls, 'the apply did not run'
+
+    def test_a_failed_scan_is_not_cached(self, tree, quiet, monkeypatch):
+        """A half-read scope is not remembered as the answer."""
+        ctx = self._host(tree)
+        locked = tree.shared / 'locked'
+        locked.mkdir()
+        real_scandir = os.scandir
+        failing = {'on': True}
+
+        def fake_scandir(path='.'):
+            if failing['on'] and os.fspath(path) == str(locked):
+                raise PermissionError(13, 'Permission denied', str(locked))
+            return real_scandir(path)
+
+        monkeypatch.setattr(os, 'scandir', fake_scandir)
+        provisioner = build_provisioner(ctx, StateStore(tree.tmp / 'state'))
+        with pytest.raises(AgentAccountError):
+            provisioner._stale_owner_ids()
+        assert provisioner._stale_owners is None, 'the incomplete scan was cached'
+        failing['on'] = False
+        uids, gids = provisioner._stale_owner_ids()
+        assert isinstance(uids, frozenset) and isinstance(gids, frozenset)
+
+
+class TestTheReservedGid:
+    """The gid is reserved against everything that already holds one.
+
+    A gid is TAKEN when the group database names it, when it is the PRIMARY
+    gid of an account — a passwd entry may name a gid no group record carries,
+    and that number still owns the account's files — when it is root's group,
+    or when the files of the scope say so. The private group of the agent is a
+    group the agent is a MEMBER of: a number that already owns something opens
+    that something for every member of the group.
+    """
+
+    def _host(self, tree, **kwargs):
+        kwargs.setdefault('roots', (tree.wt,))
+        kwargs.setdefault('agent_exists', False)
+        return tree.context(**kwargs)
+
+    def _reserved(self, ctx, quiet):
+        store = StateStore(ctx.cfg.state_dir)
+        quiet(build_provisioner(ctx, store).apply)
+        return ctx.ansible.calls[0]['variables']['agent_gid']
+
+    def test_the_primary_gid_of_an_account_is_not_reserved(self, tree, quiet):
+        """The developer's primary gid, with NO group record carrying it."""
+        ctx = self._host(tree)
+        ctx.accounts.users[DEV] = PasswdEntry(DEV, 1000, 1001, str(tree.home), '/bin/bash')
+        reserved = self._reserved(ctx, quiet)
+        assert reserved != 1001, "the agent would join a group that already holds the developer's files"
+        assert reserved == 1002, reserved
+
+    def test_a_gid_of_the_group_database_is_not_reserved(self, tree, quiet):
+        ctx = self._host(tree)
+        ctx.accounts.groups['tools'] = GroupEntry('tools', 1001, ())
+        reserved = self._reserved(ctx, quiet)
+        assert reserved != 1001, reserved
+        assert reserved == 1002, reserved
+
+    def test_the_root_group_is_never_reserved(self, tree, quiet):
+        """gid 0 is root's group: it is never free, and it is said so."""
+        ctx = self._host(tree)
+        provisioner = build_provisioner(ctx, StateStore(ctx.cfg.state_dir))
+        assert 0 in provisioner._taken_gids()
+        reserved = self._reserved(ctx, quiet)
+        assert reserved != 0, reserved
+
+    def test_an_existing_private_group_keeps_its_gid(self, tree, quiet):
+        """The group is there: its gid is its own, and nothing is reserved."""
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        variables = ctx.ansible.calls[0]['variables']
+        assert variables['agent_own_group_exists'] is True, variables
+        assert variables['agent_create_own_group'] is False, variables
+        assert 'agent_gid' not in variables, variables.get('agent_gid')
+        assert ctx.accounts.group(AGENT).gid == 2001, ctx.accounts.group(AGENT)
+
+
+class TestTheGidIsReservedOnlyWhenTheGroupIsCreated:
+    """A gid nobody will use is a number nobody asked for.
+
+    The reservation is a decision about an identity THIS apply creates. When
+    the private group exists already — or is not needed at all — there is no
+    identity to reserve: the scan would only make this apply refuse a host
+    over a number that is never used, and the ACL reader would map a gid to a
+    group this apply does not create.
+    """
+
+    def test_no_gid_is_reserved_when_the_private_group_exists(self, tree, quiet):
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        quiet(provisioner.apply)
+        assert provisioner._planned_gid is None
+        assert 'agent_gid' not in ctx.ansible.calls[0]['variables']
+
+    def test_the_scope_is_not_scanned_when_the_private_group_exists(self, tree, quiet, monkeypatch):
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+
+        def refuse():
+            raise AssertionError('the ownership scope was scanned for a group that is not created')
+
+        monkeypatch.setattr(provisioner, '_ownership_roots', refuse)
+        quiet(provisioner.apply)
+
+    def test_the_acl_reader_maps_no_speculative_gid(self, tree, quiet):
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        provisioner = Provisioner(ctx.cfg, ctx.runner, ctx.accounts, ctx.git, ctx.ansible, store)
+        quiet(provisioner.apply)
+        assert provisioner._planned_gid is None
+        assert provisioner.acls.group_name(1001) != AGENT
+
+
+class TestTheSudoersIsRecordedAfterItIsInstalled:
+    """The ownership is a fact about a file that IS THERE.
+
+    The record is sticky: `rollback` believes it, and a rollback that removes a
+    file this apply never installed removes somebody else's rule. So the claim
+    is written after the rename, and a failure before it leaves no claim.
+    """
+
+    def test_the_ownership_is_recorded_after_the_file_is_installed(self, tree, quiet, monkeypatch):
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        seen = []
+        original = provisioner.journal.owned
+
+        def spy(key, how):
+            seen.append((key, ctx.cfg.sudoers_path.exists()))
+            original(key, how)
+
+        monkeypatch.setattr(provisioner.journal, 'owned', spy)
+        quiet(provisioner.apply)
+        sudoers = [entry for entry in seen if entry[0] == 'sudoers']
+        assert sudoers, 'the sudoers file was never recorded'
+        assert all(installed for _key, installed in sudoers), sudoers
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned.get('sudoers') in ('created', 'adopted'), saved.owned
+
+    def test_a_failed_install_records_no_ownership(self, tree, quiet, monkeypatch):
+        """The rename fails: the file is not there, so nothing is owned."""
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        real_replace = os.replace
+
+        def failing_replace(source, destination, *args, **kwargs):
+            if os.fspath(destination) == str(ctx.cfg.sudoers_path):
+                raise OSError(5, 'Input/output error', str(destination))
+            return real_replace(source, destination, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'replace', failing_replace)
+        with pytest.raises(OSError):
+            quiet(build_provisioner(ctx, store).apply)
+        saved = State.from_json(store.path.read_text()) if store.path.exists() else State()
+        assert 'sudoers' not in saved.owned, saved.owned
+
+    def test_the_rule_is_validated_once(self, tree, quiet):
+        """The bytes that are installed are the bytes that were validated."""
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        checks = [command for command in ctx.runner.commands() if command.startswith('visudo')]
+        assert len(checks) == 1, checks
