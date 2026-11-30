@@ -258,13 +258,13 @@ class Launcher:
         marker in, so that a command inside the sandbox that knows about
         `heavy` takes no second slot either.
 
-        THE UNIT DECIDES WHETHER THERE IS A MARKER AT ALL. With the unit
-        `build`, the agent's session is NOT a heavy workload: the marker is
-        not passed on, so every `heavy` the agent runs inside it takes a slot
-        of its own — two builds the agent runs at the same time count as two,
-        which is the whole point of that unit. With the unit `command` (the
-        default) the session IS the workload, the marker goes in, and a nested
-        command is the same workload and takes no second slot.
+        THE UNIT DECIDES WHETHER THE SESSION IS A WORKLOAD. With the unit
+        `build`, the agent's session is NOT one: it takes no slot of its own,
+        so two builds the agent runs at the same time count as two, which is
+        the whole point of that unit — every `heavy` the agent runs inside it
+        takes a slot of its own. With the unit `command` (the default) the
+        session IS the workload, the marker goes in, and a nested command is
+        the same workload and takes no second slot.
 
         BUT A SESSION NESTED UNDER A HELD SLOT IS COVERED BY IT, IN BOTH
         UNITS. MEASURED on `heavy` v0.1.2: a command that sees its own pool
