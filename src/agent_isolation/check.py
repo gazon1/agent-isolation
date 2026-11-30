@@ -1264,6 +1264,22 @@ class Checker:
         group = self.accounts.group(cfg.agent_group)
         gid = group.gid if group else None
         base, pool = base_dir(cfg), pool_dir(cfg)
+        # A LINK at the pool's path is a failure of its own, and it is asked
+        # about the ENTRY: `Path.is_dir()` follows the link, so a link with no
+        # directory behind it would be reported as "not provisioned" — a note —
+        # and a link with one would be inspected as if it were the pool.
+        # `apply` refuses such a path, and so does this.
+        for path in (base, pool):
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                report.fail(
+                    f"{path} is a symlink — the pool's path has to be a real directory, and a link "
+                    "there would have the ownership and the mode of whatever it points at changed"
+                )
+                return
         if not base.is_dir() or not pool.is_dir():
             report.note(
                 f"the shared heavy pool is not provisioned ({pool}) — the agent counts against its own "

@@ -11,6 +11,7 @@ root-owned files — so the ownership verdicts are asserted where root exists
 (the container suite) and the rest is asserted here.
 """
 
+import errno
 import fcntl
 import os
 import stat
@@ -761,3 +762,132 @@ class TestTheAdmission:
         assert heavy.flock_holders() is None
         with pytest.raises(AgentAccountError):
             heavy.prove_the_kernel_has_no_claim([_cfg(tmp_path).state_dir / 'slot-0'], 'be removed')
+
+
+class TestWhatCannotBeInspected:
+    """A descriptor that cannot be inspected is not a descriptor that is gone.
+
+    The scan that proves a pool is free reads `/proc/<pid>/fd`. On a hardened
+    host — under an LSM, with `hidepid`, or for a process of another uid —
+    `stat` on a descriptor can fail with `EPERM`, and the descriptor it hides
+    may be the very one that holds our slot. So the two kinds of failure are
+    told apart:
+
+    * `ENOENT` and `ESRCH` are the ordinary races of a live machine — the
+      descriptor was closed, the process exited — and the descriptor holds
+      nothing NOW, so it is skipped;
+    * every other error says "I could not look", and the answer to "is the
+      pool free" is then "I cannot be told" — which is a refusal, never a
+      green light.
+
+    The unsafe direction is the one that matters: a scan that reports a busy
+    pool as free lets the maintenance take a slot away under a participant.
+    """
+
+    @staticmethod
+    def _slot(tmp_path, mode=0o660):
+        """A slot file with the modes the playbook declares."""
+        path = tmp_path / 'slot-0'
+        path.write_text('', encoding='utf-8')
+        path.chmod(mode)
+        return path
+
+    @staticmethod
+    def _only_these_pids(monkeypatch, *pids):
+        """Narrow the kernel's process list to the pids this test names."""
+        real_scandir = os.scandir
+        wanted = {str(pid) for pid in pids}
+
+        def scandir(path):
+            entries = list(real_scandir(path))
+            if str(path) == '/proc':
+                entries = [entry for entry in entries if entry.name in wanted]
+            return iter(entries)
+
+        monkeypatch.setattr(os, 'scandir', scandir)
+
+    @staticmethod
+    def _stat_raises(monkeypatch, error, only_these):
+        """Make `stat` fail for the paths this test names, and only those.
+
+        The errno is what the tool reads, so it has to be the REAL one:
+        `FileNotFoundError('x')` carries no errno at all.
+        """
+        real_stat = os.stat
+
+        def refusing_stat(path, *args, **kwargs):
+            if only_these(str(path)):
+                number = errno.ENOENT if error is FileNotFoundError else errno.EACCES
+                raise error(number, str(path))
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'stat', refusing_stat)
+
+    def test_a_descriptor_the_kernel_will_not_let_us_stat_is_not_a_gone_descriptor(
+        self, tmp_path, monkeypatch
+    ):
+        """`EPERM` on a descriptor is not evidence that the descriptor holds
+        nothing: it may be the one that holds our slot. So the scan cannot
+        answer, and a pool that cannot be proven free is not a free pool."""
+        slot = self._slot(tmp_path)
+        holder = subprocess.Popen([sys.executable, '-c', HOLDS_IT_OPEN, str(slot)])
+        try:
+            self._only_these_pids(monkeypatch, holder.pid)
+            self._stat_raises(monkeypatch, PermissionError, lambda path: '/fd/' in path)
+            assert heavy.open_holders([slot]) is None
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_a_descriptor_that_is_provably_gone_is_skipped(self, tmp_path, monkeypatch):
+        """`ENOENT` is the ordinary race: the descriptor was closed, or the
+        process exited. It holds nothing now, so the scan may go on."""
+        slot = self._slot(tmp_path)
+        holder = subprocess.Popen([sys.executable, '-c', HOLDS_IT_OPEN, str(slot)])
+        try:
+            self._only_these_pids(monkeypatch, holder.pid)
+            self._stat_raises(monkeypatch, FileNotFoundError, lambda path: '/fd/' in path)
+            assert heavy.open_holders([slot]) == []
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_a_claim_from_a_descriptor_we_cannot_inspect_is_believed(self, tmp_path, monkeypatch):
+        """The other half of the same rule: a claim that cannot be dismissed
+        is a claim that may be ours, and a claim that may be ours is a
+        refusal — not "somebody else's file"."""
+        slot = self._slot(tmp_path)
+        holder = subprocess.Popen([sys.executable, '-c', HOLDS_IT_OPEN, str(slot)])
+        try:
+            self._stat_raises(monkeypatch, PermissionError, lambda path: '/fd/' in path)
+            target = (slot.stat().st_dev, slot.stat().st_ino)
+            assert heavy._holds_one_of(holder.pid, {target}) is None
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_a_process_that_is_gone_holds_nothing(self, tmp_path):
+        """The disappearance race on the PROCESS side: a pid that has exited
+        holds nothing, and its claim in the kernel's table is stale."""
+        gone = subprocess.Popen([sys.executable, '-c', 'pass'])
+        gone.wait()
+        assert heavy._holds_one_of(gone.pid, {(0, 0)}) is False
+
+    def test_a_pool_file_the_kernel_will_not_let_us_stat_makes_the_scan_unanswerable(
+        self, tmp_path, monkeypatch
+    ):
+        """A file this reader may not inspect cannot be proven free of an open
+        descriptor either — so the scan answers "I cannot be told"."""
+        slot = self._slot(tmp_path)
+        self._stat_raises(monkeypatch, PermissionError, lambda path: path == str(slot))
+        assert heavy.open_holders([slot]) is None
+
+    def test_a_pool_file_the_kernel_will_not_let_us_stat_is_a_refusal(self, tmp_path, monkeypatch):
+        """And the kernel's own half of the proof refuses too, for the same
+        reason: a claim on a file that cannot be inspected cannot be ruled
+        out."""
+        slot = self._slot(tmp_path)
+        self._stat_raises(monkeypatch, PermissionError, lambda path: path == str(slot))
+        with pytest.raises(AgentAccountError) as caught:
+            heavy.prove_the_kernel_has_no_claim([slot], 'be removed')
+        assert 'cannot be inspected' in str(caught.value), str(caught.value)

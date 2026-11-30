@@ -1607,6 +1607,72 @@ class TestTheSharedPool:
         ctx, _ = self._apply(tree, quiet)
         assert ctx.ansible.variables['agent_heavy_budget']['content'] == '4'
 
+    def test_a_pool_path_that_is_a_symlink_is_refused(self, tree, quiet):
+        """Ansible RESOLVES the path it is given: MEASURED with ansible-core
+        2.21.5, a symlink at the pool's path is followed and the owner, the
+        group and the mode are then set on whatever it points at — so the pool
+        itself would never be made, and a directory the host never named would
+        have its ownership changed.
+
+        So the pool's path has to be a real directory, and a link there is
+        refused before the first write."""
+        elsewhere = tree.tmp / 'elsewhere'
+        elsewhere.mkdir()
+        elsewhere.chmod(0o755)
+        pool = self._pool(tree)
+        pool.parent.mkdir(parents=True)
+        pool.symlink_to(elsewhere)
+        with pytest.raises(AgentAccountError) as caught:
+            self._apply(tree, quiet)
+        message = str(caught.value)
+        assert 'symlink' in message, message
+        assert str(pool) in message, message
+        assert stat.S_IMODE(elsewhere.stat().st_mode) == 0o755, 'the target must be as it was'
+        assert pool.is_symlink(), 'the link must be as it was'
+
+    def test_a_base_path_that_is_a_symlink_is_refused(self, tree, quiet):
+        """The base holds the pool, and the playbook declares it too — so a link
+        there is the same hole, one level up."""
+        elsewhere = tree.tmp / 'elsewhere'
+        elsewhere.mkdir()
+        elsewhere.chmod(0o755)
+        base = self._pool(tree).parent
+        base.parent.mkdir(parents=True, exist_ok=True)
+        base.symlink_to(elsewhere)
+        with pytest.raises(AgentAccountError) as caught:
+            self._apply(tree, quiet)
+        message = str(caught.value)
+        assert 'symlink' in message, message
+        assert str(base) in message, message
+        assert stat.S_IMODE(elsewhere.stat().st_mode) == 0o755, 'the target must be as it was'
+
+    def test_a_pool_path_that_is_not_a_directory_is_refused(self, tree, quiet):
+        """A regular file where the pool belongs is a malformed host, and the
+        playbook would fail on it — so it is refused here, with a name, before
+        anything is written."""
+        pool = self._pool(tree)
+        pool.parent.mkdir(parents=True)
+        pool.write_text('not a directory', encoding='utf-8')
+        with pytest.raises(AgentAccountError) as caught:
+            self._apply(tree, quiet)
+        message = str(caught.value)
+        assert 'not a directory' in message, message
+        assert str(pool) in message, message
+
+    def test_a_refused_pool_path_leaves_the_journal_untouched(self, tree, quiet):
+        """A refused host is untouched: nothing is recorded, and the playbook is
+        never asked to change anything."""
+        elsewhere = tree.tmp / 'elsewhere'
+        elsewhere.mkdir()
+        pool = self._pool(tree)
+        pool.parent.mkdir(parents=True)
+        pool.symlink_to(elsewhere)
+        ctx, store = tree.context(), StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError):
+            quiet(build_provisioner(ctx, store).apply)
+        assert not store.path.exists(), 'a refused host was recorded'
+        assert ctx.ansible.calls == [], 'a refused host was provisioned'
+
 
 class TestAShrinkingPool:
     """A budget that SHRINKS has to take the surplus slot files with it.

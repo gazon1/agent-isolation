@@ -65,6 +65,26 @@ from .runner import Runner
 from .state import GrantRecord, Journal, RemovedGroup, StateStore
 
 
+def _entry_is_absent(path: Path) -> bool:
+    """Is this path ABSENT as an ENTRY?
+
+    `lstat`, not `stat` and not `Path.exists()`: a symlink is an entry that
+    IS THERE — it is only its target that is somewhere else — and
+    `Path.exists()` follows the link, so a link with no target behind it
+    would be reported as absent and then adopted as ours.
+
+    An entry that cannot be inspected is NOT absent: it is there, and
+    something about it is not for us to decide.
+    """
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 class SnapshotTarget(NamedTuple):
     """One path `apply` snapshots before it writes, and how deeply.
 
@@ -181,6 +201,10 @@ class Provisioner:
         # leaves the agent the ordinary traverse permission, so it is refused
         # here, BEFORE the first write.
         self._refuse_traversable_home()
+        # The pool's own path has to be a real directory before anything is
+        # written: the playbook resolves it, and a symlink there would have
+        # the ownership and the mode of whatever it points at changed.
+        self._refuse_a_pool_path_that_is_not_a_directory()
         # An entry in the shared pool that is named like a slot and is not a
         # plain file is a file `heavy` would open instead of a slot — and the
         # maintenance that shrinks the pool would follow it, as root. Refused
@@ -329,6 +353,49 @@ class Provisioner:
             "The agent may walk into the home and open every world-readable file under it, so close the "
             "home (0700, or 0750 with a group the agent is not in) before applying"
         )
+
+    def _refuse_a_pool_path_that_is_not_a_directory(self) -> None:
+        """A pool path that is not a real directory stops the whole apply,
+        before the first write.
+
+        The playbook makes the base and the pool with `state=directory` and
+        then declares their owner, their group and their mode. Ansible
+        RESOLVES the path it was given: a symlink at that path is followed,
+        and the mode and the owner are then set on whatever it points at. So a
+        link planted where the pool belongs would change the ownership and the
+        mode of a directory the host never asked to change — and the pool
+        itself would never exist, because the playbook thought it was there.
+
+        `lstat`, not `stat`: the question is about the ENTRY. `stat` follows
+        the link and would report the TARGET — a perfectly good directory
+        somewhere else — as the pool.
+
+        So a path that is there and is not a real directory is refused, HERE:
+        before the journal writes and before the playbook runs, so a refused
+        host is untouched.
+        """
+        for path in (base_dir(self.cfg), pool_dir(self.cfg)):
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                raise AgentAccountError(
+                    f"the shared pool's directory cannot be inspected: {path} "
+                    f"({error.strerror or error}) — and a path that cannot be inspected cannot be "
+                    "provisioned safely, because the playbook would resolve it as a directory to "
+                    "change. Take the entry away, or fix its permissions, and try again."
+                ) from error
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            kind = "a symlink" if stat.S_ISLNK(info.st_mode) else "not a directory"
+            raise AgentAccountError(
+                f"the shared pool's path is {kind}: {path} — the base and the pool have to be real "
+                "directories. Ansible resolves the path it is given and then sets the owner and the "
+                "mode on what it finds, so a symlink here would change the ownership and the mode of "
+                "whatever it points at, and the pool itself would never be made. Take the entry away, "
+                "or point the pool at a real directory, and try again."
+            )
 
     def _refuse_a_pool_that_holds_something_else(self) -> None:
         """An entry that is NAMED like a slot and is not a plain file stops the
@@ -777,10 +844,17 @@ class Provisioner:
         has to remove that pool and LEAVE the base exactly as it found it. One
         ownership unit for the whole tree cannot say that, and would either
         leave a pool of ours behind or delete a base that was not ours.
+
+        "Created" and "adopted" are asked about the ENTRY, with `lstat`:
+        `Path.exists()` follows a symlink, so a link at the pool's path would
+        be reported as "there" and adopted — and the playbook would then
+        resolve that link as the directory it owns. A path that is not there
+        AT ALL is the only thing this tool may claim it made; everything else
+        is adopted, and a symlink is refused before it gets that far.
         """
         cfg = self.cfg
-        self.journal.owned("heavy-base", "created" if not base_dir(cfg).exists() else "adopted")
-        self.journal.owned("heavy-pool", "created" if not pool_dir(cfg).exists() else "adopted")
+        self.journal.owned("heavy-base", "created" if _entry_is_absent(base_dir(cfg)) else "adopted")
+        self.journal.owned("heavy-pool", "created" if _entry_is_absent(pool_dir(cfg)) else "adopted")
 
     def _record_memberships(self, account: PasswdEntry | None, removed: list[RemovedGroup]) -> list[dict[str, object]]:
         """The `user` facets the playbook applies, computed here because the DECISION

@@ -857,6 +857,25 @@ whatever it points at — as root. Such a pool is not operated on at all: `apply
 before the first write, `check` names the entry, and the retirement itself opens the file
 with `O_NOFOLLOW` and refuses a link whatever the caller did.
 
+**The pool's own path has to be a real directory.** Ansible *resolves* the path it is given —
+measured with ansible-core 2.21.5: a symlink at the pool's path is followed, and the owner,
+the group and the mode are then set on whatever it points at, while the pool itself is never
+made. So `apply` refuses a pool path that is a symlink or anything but a directory, before the
+journal is written and before the playbook runs, and the playbook itself is told not to follow
+a link (`follow: false`) for the case where one appears in between. `check` names such a path
+as a failure, and "created" and "adopted" are asked about the *entry* (`lstat`), so a link is
+never adopted as ours.
+
+**A descriptor that cannot be inspected is not a descriptor that is gone.** The proof that a
+pool is free reads `/proc/<pid>/fd`, and on a hardened host `stat` on another user's
+descriptor can fail with `EPERM` — and the descriptor it hides may be the very one that holds
+our slot. So the two failures are told apart: `ENOENT` and `ESRCH` are the ordinary races of
+a live machine (the descriptor was closed, the process exited) and the descriptor holds
+nothing *now*; **every other error means "I could not look"**, and the answer to "is the pool
+free" is then "I cannot be told" — which is a refusal, never a green light. The same rule
+covers the pool's own files: a slot file this reader may not inspect cannot be proven free
+either.
+
 `rollback` treats the two directories as **separate ownership units**: a base directory that
 predated `apply` is the host's own and stays, while a pool this tool created inside it goes.
 And the pool is taken away **before** anything else is changed — the retirement *is* the

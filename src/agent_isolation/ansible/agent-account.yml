@@ -273,6 +273,17 @@
     # exclusive, and an empty content is falsy), and a slot file must stay
     # EMPTY until somebody takes it — `heavy` writes the holder record into
     # the slot file itself and truncates it again when it releases the slot.
+    #
+    # `follow: false` on both tasks, and it is MEASURED, not assumed:
+    # ansible-core 2.21.5 resolves the path it is given, so a symlink at the
+    # pool's path is followed and the owner, the group and the mode are then
+    # set on whatever it points at — the pool's path would change a directory
+    # the host never asked to change, and the pool itself would never be
+    # made. With `follow: false` the same symlink makes the directory task
+    # REFUSE ("link already exists as a link"), and the slot task touches the
+    # link itself instead of the file behind it. `apply` refuses such a path
+    # before the playbook runs; this is the second half of the same refusal,
+    # for the case where the link appears in between.
     - name: Ensure the shared heavy pool's directories exist
       ansible.builtin.file:
         path: "{{ item.path }}"
@@ -280,6 +291,7 @@
         owner: "{{ item.owner }}"
         group: "{{ item.group }}"
         mode: "{{ item.mode }}"
+        follow: false
       loop: "{{ agent_heavy_dirs }}"
       when: agent_account_state == 'present'
       loop_control:
@@ -294,6 +306,7 @@
         owner: "{{ item.owner }}"
         group: "{{ item.group }}"
         mode: "{{ item.mode }}"
+        follow: false
       loop: "{{ agent_heavy_slot_files }}"
       when: agent_account_state == 'present'
       loop_control:

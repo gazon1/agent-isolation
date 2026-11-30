@@ -61,6 +61,7 @@ Neither directory is writable by the group, and that is the whole design:
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import os
 import stat
@@ -476,22 +477,65 @@ def slot_files(cfg: Config) -> list[Path]:
     return [directory / f"slot-{number}" for number in existing_slots(cfg)]
 
 
+#: The errnos that mean "the thing I asked about is GONE" rather than "the
+#: kernel would not let me look".
+#:
+#: `ENOENT` is a process that exited between the listing and the `stat`, or a
+#: descriptor that was closed in that window. `ESRCH` is the same fact said by
+#: a different syscall. Both are the ordinary races of a live machine, and
+#: both mean the descriptor holds nothing NOW.
+#:
+#: Everything else — `EACCES`, `EPERM`, anything a hardened kernel or an LSM
+#: may throw at a reader — is not a race at all: it means this reader is not
+#: allowed to know what the descriptor points at. And the descriptor it hides
+#: may be exactly the one that holds the pool's slot.
+GONE_ERRNOS = frozenset({errno.ENOENT, errno.ESRCH})
+
+
+def _is_gone(error: OSError) -> bool:
+    """Is this error the DISAPPEARANCE of the thing we asked about?
+
+    The one question this answer is allowed to answer is "is it gone?" — and
+    only for the errnos that say exactly that. An error that says "you may not
+    look" is a different fact, and it must not be read as "it is not there".
+    """
+    return error.errno in GONE_ERRNOS
+
+
 def _holds_one_of(pid: int, targets: set[tuple[int, int]]) -> bool | None:
     """Whether the process holds one of these files open — or None when the
     kernel will not say.
 
     The files are compared by DEVICE and INODE together: an inode number
     repeats across filesystems, so the inode alone does not identify a file.
+
+    A DESCRIPTOR THAT CANNOT BE INSPECTED IS NOT A DESCRIPTOR THAT IS GONE.
+    `stat` on another user's descriptor may fail with `EPERM` on a hardened
+    host — and the descriptor it hides may be the very one that holds our
+    slot. So an inspection failure answers None ("cannot be told"), and the
+    caller BELIEVES the claim; only a descriptor that is provably gone is
+    skipped.
     """
     try:
         entries = list(os.scandir(f"/proc/{pid}/fd"))
-    except OSError:
+    except OSError as error:
+        if _is_gone(error):
+            # The process is gone: it holds nothing, and the claim in the
+            # kernel's table is stale.
+            return False
         return None
     for entry in entries:
         try:
             info = os.stat(entry.path)
-        except OSError:
-            continue
+        except OSError as error:
+            if _is_gone(error):
+                # The descriptor was closed, or the process exited: it holds
+                # nothing now.
+                continue
+            # The kernel would not let this reader look at THIS descriptor,
+            # so the claim cannot be dismissed: it stays believed, and a
+            # believed claim is a refusal.
+            return None
         if (info.st_dev, info.st_ino) in targets:
             return True
     return False
@@ -530,8 +574,17 @@ def prove_the_kernel_has_no_claim(paths: Sequence[Path], action: str) -> None:
     for path in paths:
         try:
             info = os.stat(path)
-        except OSError:
-            continue
+        except OSError as error:
+            if _is_gone(error):
+                # The file is not there: nobody can hold it.
+                continue
+            # A file this reader may not inspect cannot be proven free of a
+            # claim, and a claim that cannot be dismissed is a claim.
+            raise AgentAccountError(
+                f"the shared pool cannot {action} now: {path} cannot be inspected "
+                f"({error.strerror or error}), so it cannot be proven that no participant holds or "
+                "waits for it. Run this on a host whose pool files can be read, and try again."
+            ) from error
         inodes.add(info.st_ino)
         targets.add((info.st_dev, info.st_ino))
     for pid, inode, waiting in claims:
@@ -622,13 +675,25 @@ def open_holders(paths: Sequence[Path]) -> list[int] | None:
     None means the question could not be answered — a process whose
     descriptors this reader may not look at (another user's, without root)
     makes the file unprovable. An unprovable file is not a free file.
+
+    And a descriptor that CANNOT BE INSPECTED is not a descriptor that is
+    gone: `stat` on another user's descriptor may fail with `EPERM` on a
+    hardened host, and the descriptor it hides may be the one holding our
+    slot. Only a descriptor that is provably gone — `ENOENT`, `ESRCH`, the
+    ordinary races of a live machine — is skipped. Every other error makes
+    the whole answer None, and an unanswerable question is a refusal.
     """
     targets: set[tuple[int, int]] = set()
     for path in paths:
         try:
             info = os.stat(path)
-        except OSError:
-            continue
+        except OSError as error:
+            if _is_gone(error):
+                # The file is not there: nobody has it open.
+                continue
+            # This reader may not look at the file, so it cannot be proven
+            # that nobody has it open.
+            return None
         targets.add((info.st_dev, info.st_ino))
     if not targets:
         return []
@@ -646,20 +711,24 @@ def open_holders(paths: Sequence[Path]) -> list[int] | None:
             continue
         try:
             descriptors = list(os.scandir(f"/proc/{pid}/fd"))
-        except PermissionError:
+        except OSError as error:
+            if _is_gone(error):
+                # The process is gone: it holds nothing.
+                continue
             # This reader may not look into that process, so the file cannot
             # be proven free.
             return None
-        except OSError:
-            # The process is gone: it holds nothing.
-            continue
         for descriptor in descriptors:
             try:
                 info = os.stat(descriptor.path)
-            except OSError:
-                # A descriptor that cannot be stat'ed is a descriptor whose
-                # target is gone — not our file.
-                continue
+            except OSError as error:
+                if _is_gone(error):
+                    # A descriptor that was closed, or a process that exited:
+                    # it is not our file.
+                    continue
+                # The kernel would not let this reader look at this
+                # descriptor, and it may be the one that holds our slot.
+                return None
             if (info.st_dev, info.st_ino) in targets:
                 holders.append(pid)
                 break

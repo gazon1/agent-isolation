@@ -1377,6 +1377,40 @@ class TestTheSharedPool:
         assert 'FAIL' not in out, out
         assert 'do NOT share a budget' in out, out
 
+    def test_a_pool_path_that_is_a_symlink_is_a_failure(self, tree, quiet):
+        """A link at the pool's path is not the pool: `apply` refuses it, and
+        the playbook would resolve it as a directory to change — so the check
+        says so too."""
+        from agent_isolation import heavy
+
+        ctx = tree.context()
+        elsewhere = tree.tmp / 'elsewhere'
+        elsewhere.mkdir()
+        pool = heavy.pool_dir(ctx.cfg)
+        pool.parent.mkdir(parents=True)
+        pool.symlink_to(elsewhere)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'is a symlink' in out, out
+        assert 'FAIL' in out, out
+
+    def test_a_pool_path_that_is_a_dangling_symlink_is_a_failure(self, tree, quiet):
+        """`Path.is_dir()` follows the link, so a link with nothing behind it
+        would be reported as "not provisioned" — a NOTE. It is there, and it
+        is not a directory."""
+        from agent_isolation import heavy
+
+        ctx = tree.context()
+        pool = heavy.pool_dir(ctx.cfg)
+        pool.parent.mkdir(parents=True)
+        pool.symlink_to(tree.tmp / 'nothing-here')
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'is a symlink' in out, out
+        assert 'FAIL' in out, out
+
     def test_a_pool_that_is_not_root_owned_is_a_failure(self, tree, quiet):
         """A pool either identity can REPLACE is a pool the budget is not
         written in: a replaced slot file is a second inode, and two inodes are
