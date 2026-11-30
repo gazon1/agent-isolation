@@ -51,7 +51,15 @@ from .heavy import base_dir, budget_path, entries_that_are_not_slots, existing_s
 from .policy import read_host_limits
 from .runner import Result, Runner
 from .state import StateStore
-from .systemd import CONTROL_FILES, expected_value, probe_command, runtime_dir_for, scope_argv, scope_creatable
+from .systemd import (
+    CONTROL_FILES,
+    expected_value,
+    manager_runtime_dirs,
+    probe_command,
+    runtime_dir_for,
+    scope_argv,
+    scope_creatable,
+)
 
 #: Representative files in the developer's home that are world-readable on an
 #: ordinary host. They are the EVIDENCE for "the agent cannot open a known file in
@@ -1423,25 +1431,49 @@ class Checker:
         not. A probe that hard-codes `/run/user/<uid>` would answer about a
         directory the launch may never use — and a check that answers about
         the wrong manager certifies a host whose `run` refuses.
+        wrong manager certifies a host whose `run` refuses.
+
+        AND A CANDIDATE THAT CANNOT ANSWER IS NOT THE END OF THE LIST. A
+        directory that carries the manager's MARK may carry a STALE one — a
+        socket left behind by a manager that is gone looks exactly like a live
+        one, and the check would then report a host as broken while the
+        developer's manager answers somewhere else. So the candidates are
+        ASKED, one after the other, and the first that holds a scope is the
+        answer. That asking is the very thing the check was going to do
+        anyway: a scope is created, the cgroup is read, the scope is gone.
         """
         cfg = self.cfg
         dev = self.accounts.passwd(cfg.dev_name)
         if dev is None:
             return Result(rc=1, out="", err=f"no {cfg.dev_name} account")
-        runtime = str(runtime_dir_for(dev.uid))
         unit = f"agent-check-{os.getpid()}"
         scope = scope_argv(unit, properties, probe_command())
         if os.geteuid() == dev.uid:
-            # The developer's own session: the manager is right there.
-            argv = ("/usr/bin/env", f"XDG_RUNTIME_DIR={runtime}", *scope)
+            # The developer's own session: the manager is right there, and it
+            # is the one the launcher will reach — so it is the only one the
+            # probe may ask. A fallback would certify a manager the launch
+            # will never use.
+            directories = [str(runtime_dir_for(dev.uid))]
         else:
             # As root: the developer's manager, reached as the developer —
             # systemd's user manager only answers the user it belongs to.
-            argv = (
-                "sudo", "--non-interactive", f"--user={cfg.dev_name}", "--",
-                "/usr/bin/env", "-i", f"XDG_RUNTIME_DIR={runtime}", *scope,
-            )
-        return self.runner.capture(*argv)
+            directories = [str(directory) for directory in manager_runtime_dirs(dev.uid)]
+        failure: Result | None = None
+        for directory in directories:
+            if os.geteuid() == dev.uid:
+                argv = ("/usr/bin/env", f"XDG_RUNTIME_DIR={directory}", *scope)
+            else:
+                argv = (
+                    "sudo", "--non-interactive", f"--user={cfg.dev_name}", "--",
+                    "/usr/bin/env", "-i", f"XDG_RUNTIME_DIR={directory}", *scope,
+                )
+            result = self.runner.capture(*argv)
+            if result.rc == 0:
+                return result
+            failure = result
+        if failure is None:
+            return Result(rc=1, out="", err=f"no runtime directory to ask {cfg.dev_name}'s manager in")
+        return failure
 
     def _resource_limits(self) -> None:
         """Whether the limits the host policy declares are ENFORCED.
@@ -1497,6 +1529,25 @@ class Checker:
             observed = json.loads(lines[-1])
         except (ValueError, IndexError):
             report.fail(f"the declared limits could not be read back: {result.out.strip()!r}")
+            return
+        hierarchy = observed.get("hierarchy")
+        if hierarchy != "unified":
+            # The probe reads the UNIFIED hierarchy's files. A host that runs
+            # the legacy (v1) controllers — or a hybrid of the two — has no
+            # `cpu.max` and no `memory.max` to read, and reporting "the file is
+            # not there" as "the limit is not enforced" would say of a host
+            # where systemd DOES enforce it, through the v1 controllers. So the
+            # answer is UNVERIFIED, not FAIL: the limit is declared to systemd,
+            # and this tool does not read the v1 path back.
+            which = "the legacy cgroup v1" if hierarchy == "legacy" else (
+                "a hybrid" if hierarchy == "hybrid" else "an unknown"
+            )
+            report.unverified(
+                f"this host runs {which} cgroup hierarchy, not the unified cgroup v2 one, so the "
+                "declared limits cannot be read back from the cgroup's own files: systemd applies "
+                "them through the v1 controllers, and this tool does not verify that path. The "
+                "limits are DECLARED to systemd; they are not VERIFIED here."
+            )
             return
         for name, value in limits.systemd_properties():
             control = CONTROL_FILES[name]

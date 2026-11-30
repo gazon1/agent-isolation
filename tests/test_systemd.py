@@ -329,6 +329,7 @@ class TestTheVerdict:
             'memory.high': '536870912',
             'memory.max': '1073741824',
             'pids.max': '64',
+            'hierarchy': 'unified',
         })
         checker = self._with_limits(tree, monkeypatch, answer=answer)
         _, out, _ = quiet(checker._resource_limits)
@@ -344,6 +345,7 @@ class TestTheVerdict:
             'memory.high': '536870912',
             'memory.max': '1073741824',
             'pids.max': '64',
+            'hierarchy': 'unified',
         })
         checker = self._with_limits(tree, monkeypatch, answer=answer)
         _, out, _ = quiet(checker._resource_limits)
@@ -363,6 +365,57 @@ class TestTheVerdict:
         assert 'FAIL' in out, out
         assert 'could not be enforced here' in out, out
 
+    def test_a_legacy_hierarchy_is_unverified_and_not_a_failure(self, tree, quiet, monkeypatch):
+        """The probe reads the UNIFIED hierarchy's files. A host that runs the
+        legacy (v1) controllers has no `cpu.max` and no `memory.max` to read,
+        and systemd enforces the limits there through the v1 controllers.
+
+        So the answer is UNVERIFIED, not FAIL: a check that reports "the limit
+        is not enforced" about a host that enforces it is lying, and a check
+        that reports PASS about a limit it could not read is lying too.
+        """
+        checker = self._with_limits(tree, monkeypatch, answer=json.dumps({
+            'cpu.max': None,
+            'memory.high': None,
+            'memory.max': None,
+            'pids.max': None,
+            'hierarchy': 'legacy',
+        }))
+        _, out, _ = quiet(checker._resource_limits)
+        assert 'FAIL' not in out, out
+        assert 'UNVERIFIED' in out, out
+        assert 'legacy cgroup v1' in out, out
+        assert 'not VERIFIED' in out, out
+
+    def test_a_hybrid_hierarchy_is_unverified_too(self, tree, quiet, monkeypatch):
+        """A hybrid host mounts both: the unified hierarchy is there for some
+        controllers and the v1 ones for the rest. The probe's files are not
+        the ones the limits are enforced through, so the answer is the same."""
+        checker = self._with_limits(tree, monkeypatch, answer=json.dumps({
+            'cpu.max': None,
+            'memory.high': None,
+            'memory.max': None,
+            'pids.max': None,
+            'hierarchy': 'hybrid',
+        }))
+        _, out, _ = quiet(checker._resource_limits)
+        assert 'FAIL' not in out, out
+        assert 'UNVERIFIED' in out, out
+        assert 'hybrid' in out, out
+
+    def test_a_probe_that_does_not_say_which_hierarchy_is_unverified(self, tree, quiet, monkeypatch):
+        """"I could not look" is not "it is the unified one": an answer that
+        does not name the hierarchy cannot be used to certify a limit."""
+        checker = self._with_limits(tree, monkeypatch, answer=json.dumps({
+            'cpu.max': '50000 100000',
+            'memory.high': '536870912',
+            'memory.max': '1073741824',
+            'pids.max': '64',
+        }))
+        _, out, _ = quiet(checker._resource_limits)
+        assert 'FAIL' not in out, out
+        assert 'UNVERIFIED' in out, out
+
     def test_the_probe_asks_the_developers_own_manager(self, tree, quiet, monkeypatch):
         """A verdict about a different manager would be about a different
         host: systemd's user manager only answers the user it belongs to."""
@@ -371,6 +424,7 @@ class TestTheVerdict:
             'memory.high': '536870912',
             'memory.max': '1073741824',
             'pids.max': '64',
+            'hierarchy': 'unified',
         }))
         quiet(checker._resource_limits)
         asked = [argv for argv in checker.runner.executed if argv[0] in ('/usr/bin/env', 'sudo')]
@@ -383,6 +437,28 @@ class TestTheVerdict:
 
 class TestTheManager:
     """Whether this session can hold a scope at all."""
+
+    def test_the_candidates_to_ask_are_every_directory_the_manager_may_live_in(self, monkeypatch):
+        """A socket owned by the user is the manager's MARK, and a mark can be
+        stale — so the list of directories to ASK is longer than the one the
+        mark picks, and the marked ones come first.
+        """
+        monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: ['/run/elsewhere'])
+        monkeypatch.setattr(
+            systemd,
+            '_carries_a_manager_socket',
+            lambda directory, uid: directory == systemd.Path('/run/elsewhere'),
+        )
+        directories = systemd.manager_runtime_dirs(4242)
+        assert directories[0] == systemd.Path('/run/elsewhere')
+        assert systemd.Path('/run/user/4242') in directories
+
+    def test_the_session_own_directory_leads_the_candidates(self, tree, monkeypatch):
+        """For the user of this session the launcher will reach the session's
+        own manager, so that directory is asked first."""
+        runtime = tree.tmp / 'run'
+        monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
+        assert systemd.manager_runtime_dirs(os.getuid())[0] == runtime
 
     def test_the_socket_belongs_to_one_user(self):
         """A user manager answers the user it belongs to, so the check asks the
@@ -414,7 +490,7 @@ class TestTheManager:
         """
         monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: ['/run/elsewhere'])
         monkeypatch.setattr(
-            systemd, '_a_manager_answers_in', lambda directory, uid: directory == systemd.Path('/run/elsewhere')
+            systemd, '_carries_a_manager_socket', lambda directory, uid: directory == systemd.Path('/run/elsewhere')
         )
         assert systemd.manager_socket(4242) == systemd.Path('/run/elsewhere/systemd/private')
 
@@ -432,7 +508,7 @@ class TestTheManager:
         monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: ['/tmp/other', '/run/elsewhere'])
         monkeypatch.setattr(
             systemd,
-            '_a_manager_answers_in',
+            '_carries_a_manager_socket',
             lambda directory, uid: directory == systemd.Path('/run/elsewhere'),
         )
         assert systemd.manager_socket(4242) == systemd.Path('/run/elsewhere/systemd/private')
@@ -441,7 +517,7 @@ class TestTheManager:
         """Nobody to ask is not a reason to guess: the conventional path is the
         answer, and it is the only one left."""
         monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: [])
-        monkeypatch.setattr(systemd, '_a_manager_answers_in', lambda directory, uid: False)
+        monkeypatch.setattr(systemd, '_carries_a_manager_socket', lambda directory, uid: False)
         assert systemd.manager_socket(4242) == systemd.Path('/run/user/4242/systemd/private')
 
     def test_a_directory_with_no_manager_is_not_the_answer(self, tmp_path):
@@ -449,7 +525,7 @@ class TestTheManager:
         ANSWERS: a directory that holds no socket holds no manager."""
         runtime = tmp_path / 'run'
         (runtime / 'systemd').mkdir(parents=True)
-        assert not systemd._a_manager_answers_in(runtime, os.getuid())
+        assert not systemd._carries_a_manager_socket(runtime, os.getuid())
 
     def test_a_socket_that_is_not_a_socket_is_not_a_manager(self, tmp_path):
         """The evidence is a SOCKET: a regular file with the right name is not
@@ -458,7 +534,7 @@ class TestTheManager:
         runtime = tmp_path / 'run'
         (runtime / 'systemd').mkdir(parents=True)
         (runtime / 'systemd' / 'private').write_text('', encoding='utf-8')
-        assert not systemd._a_manager_answers_in(runtime, os.getuid())
+        assert not systemd._carries_a_manager_socket(runtime, os.getuid())
 
     def test_a_socket_of_another_user_is_not_that_users_manager(self, tmp_path):
         """The manager's socket belongs to the user it answers for: systemd
@@ -474,8 +550,8 @@ class TestTheManager:
             server.close()
         assert stat.S_ISSOCK(os.stat(path).st_mode)
         # The socket is this session's own, so it answers for THIS uid.
-        assert systemd._a_manager_answers_in(runtime, os.getuid())
-        assert not systemd._a_manager_answers_in(runtime, os.getuid() + 1)
+        assert systemd._carries_a_manager_socket(runtime, os.getuid())
+        assert not systemd._carries_a_manager_socket(runtime, os.getuid() + 1)
 
     def test_a_session_without_a_manager_cannot_hold_a_scope(self, tree, monkeypatch):
         """The answer has to be known BEFORE the launch: a limit that was

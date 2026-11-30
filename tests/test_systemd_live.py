@@ -94,6 +94,22 @@ class TestARealScope:
                 f'{control} is {observed.get(control)!r}, not {expected_value(name, value)!r}'
             )
 
+    def test_the_probe_says_which_hierarchy_it_ran_in(self):
+        """The probe reads the UNIFIED hierarchy's files, so it has to say
+        which hierarchy it ran in — otherwise a host on the v1 controllers is
+        reported as a host whose limits are not enforced.
+
+        The answer is checked against the KERNEL's own: `/sys/fs/cgroup` is a
+        cgroup2 filesystem exactly when the unified hierarchy is mounted, and
+        `cgroup.controllers` is the file that exists only there.
+        """
+        unit = f'agent-live-{os.getpid()}-hierarchy'
+        result = _run(scope_argv(unit, (), probe_command()))
+        assert result.returncode == 0, f'{result.stdout}{result.stderr}'
+        observed = json.loads(result.stdout.strip().splitlines()[-1])
+        unified = os.path.exists('/sys/fs/cgroup/cgroup.controllers')
+        assert observed.get('hierarchy') == ('unified' if unified else 'legacy'), observed
+
     def test_a_limit_that_is_not_a_whole_number_of_pages_is_held_as_whole_pages(self):
         """MEASURED on this host (systemd 259): systemd keeps the declared
         size EXACTLY, and the kernel holds the same limit floored to the page

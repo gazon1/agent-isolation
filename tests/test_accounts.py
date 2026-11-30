@@ -1,10 +1,12 @@
 """The agent account, the seam group and the home it may live in."""
 
+import errno
 import os
 
 import pytest
 
-from agent_isolation.accounts import PasswdEntry
+from agent_isolation.accounts import PasswdEntry, SystemAccounts, require_no_running_agent
+from agent_isolation.config import Config
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.git import Git, validate_roots
 from agent_isolation.runner import Result
@@ -318,3 +320,95 @@ class TestAdoptedHome:
             assert 'cannot stat' in problem, problem
         finally:
             (tree.tmp / 'denied-parent').chmod(0o700)
+
+
+class TestTheProcessScan:
+    """"Is this identity busy right now?" — and what an unanswerable scan says.
+
+    The precondition that keeps the shared pool from being changed under a live
+    agent session reads the answer from the KERNEL. The answer has two shapes:
+    a list of pids, or "I could not look".
+
+    An empty list means "this identity is idle" — and that is the answer that
+    lets `apply` and `rollback` change the pool. So a scan that FAILED must
+    never be reported as an empty list: it used to be, and a `/proc` that
+    could not be read (or a process that could not be inspected) then looked
+    exactly like a quiet host.
+    """
+
+    class _Entry:
+        """A `/proc` entry whose `stat` answers what the test says."""
+
+        def __init__(self, name, uid=None, error=None):
+            self.name = name
+            self._uid = uid
+            self._error = error
+
+        def stat(self):
+            if self._error is not None:
+                raise self._error
+            return type('Stat', (), {'st_uid': self._uid})()
+
+    def test_the_real_scan_finds_the_processes_of_this_identity(self):
+        """The real reader, on the real `/proc`: the answer is the pids of the
+        processes that run as this uid — including this very one."""
+        accounts = SystemAccounts()
+        mine = os.getpid()
+        pids = accounts.processes_of(os.getuid())
+        assert mine in pids, pids
+
+    def test_a_process_that_disappeared_is_skipped(self, monkeypatch):
+        """ENOENT and ESRCH are the ordinary races of a live machine: the
+        process exited while the list was being read, and a process that is
+        gone cannot be holding anything."""
+        accounts = SystemAccounts()
+        gone = self._Entry('4242', error=OSError(errno.ENOENT, 'No such file or directory'))
+        monkeypatch.setattr(os, 'scandir', lambda path: [gone])
+        assert accounts.processes_of(1000) == []
+
+    def test_a_process_that_cannot_be_inspected_is_a_refusal(self, monkeypatch):
+        """EPERM is NOT a disappearance. The process may still be running, and
+        the precondition that depends on the answer must not read it as
+        "gone"."""
+        accounts = SystemAccounts()
+        denied = self._Entry('4242', error=OSError(errno.EPERM, 'Operation not permitted'))
+        monkeypatch.setattr(os, 'scandir', lambda path: [denied])
+        with pytest.raises(AgentAccountError) as caught:
+            accounts.processes_of(1000)
+        message = str(caught.value)
+        assert 'cannot inspect the process 4242' in message, message
+        assert 'I could not look' in message, message
+
+    def test_a_proc_that_cannot_be_enumerated_is_a_refusal(self, monkeypatch):
+        """The scan itself failed: the answer is not an empty list."""
+        accounts = SystemAccounts()
+
+        def denied(path):
+            raise PermissionError(errno.EACCES, 'Permission denied')
+
+        monkeypatch.setattr(os, 'scandir', denied)
+        with pytest.raises(AgentAccountError) as caught:
+            accounts.processes_of(1000)
+        message = str(caught.value)
+        assert 'cannot enumerate the processes' in message, message
+        assert 'I could not look' in message, message
+
+    def test_the_refusal_reaches_the_precondition(self, monkeypatch):
+        """The predicate the provisioning and the rollback sides share refuses
+        on an unanswerable scan — it does not read it as an idle identity."""
+
+        class _RealScan(SystemAccounts):
+            """The real scan, with a passwd database the test owns."""
+
+            def passwd(self, name):
+                return PasswdEntry(AGENT, 2001, 2001, '/home/agent', '/bin/bash')
+
+        def denied(path):
+            raise PermissionError(errno.EACCES, 'Permission denied')
+
+        monkeypatch.setattr(os, 'scandir', denied)
+        with pytest.raises(AgentAccountError) as caught:
+            require_no_running_agent(
+                Config(agent_user=AGENT, dev_name=DEV, dev_home='/home/dev'), _RealScan()
+            )
+        assert 'cannot enumerate the processes' in str(caught.value), str(caught.value)

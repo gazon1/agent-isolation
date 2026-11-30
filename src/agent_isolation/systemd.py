@@ -167,6 +167,30 @@ def scope_name(unit: str) -> str:
     return f"{unit}{SCOPE_SUFFIX}"
 
 
+def manager_runtime_dirs(uid: int) -> list[Path]:
+    """Every directory that could hold UID's manager, in the order to try them.
+
+    The order is a PREFERENCE, not a proof. A socket owned by the user is the
+    manager's MARK, and a mark can be stale: a socket left behind by a manager
+    that is gone still looks exactly like one. So the truth about a directory
+    is established by ASKING it, and the asking is the creation of a scope —
+    the same question the launcher asks when it puts a session in one.
+
+    For the user this process RUNS as, the session's own `XDG_RUNTIME_DIR`
+    leads: that is the manager the launcher will really reach. For anybody
+    else the candidates are the conventional path and the directories that
+    user's own processes carry, and the ones that carry the manager's mark
+    come first.
+    """
+    candidates = _runtime_dir_candidates(uid)
+    if uid == os.getuid():
+        ambient = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}")
+        return [ambient] + [candidate for candidate in candidates if candidate != ambient]
+    marked = [candidate for candidate in candidates if _carries_a_manager_socket(candidate, uid)]
+    unmarked = [candidate for candidate in candidates if candidate not in marked]
+    return marked + unmarked
+
+
 def runtime_dir_for(uid: int) -> Path:
     """The runtime directory of the session that belongs to UID.
 
@@ -191,13 +215,17 @@ def runtime_dir_for(uid: int) -> Path:
     a directory with nothing in it — it reported "no manager exists" while the
     launcher's own manager answered, so the check and the launcher disagreed
     about the same host. So every candidate is enumerated, and the one that
-    ANSWERS a manager is the answer; the conventional path is the fallback,
-    because a user with no process at all has no manager to ask.
+    carries the manager's MARK comes first; the conventional path is the
+    fallback, because a user with no process at all has no manager to ask.
+
+    A MARK IS NOT A PROOF — a stale socket looks exactly like a live one — so
+    this function returns the PREFERENCE, and the truth about the manager is
+    established by asking it. `manager_runtime_dirs` is the list to ask.
     """
     if uid == os.getuid():
         return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}")
     for candidate in _runtime_dir_candidates(uid):
-        if _a_manager_answers_in(candidate, uid):
+        if _carries_a_manager_socket(candidate, uid):
             return candidate
     return Path(f"/run/user/{uid}")
 
@@ -217,12 +245,18 @@ def _runtime_dir_candidates(uid: int) -> list[Path]:
     return candidates
 
 
-def _a_manager_answers_in(directory: Path, uid: int) -> bool:
-    """Is there a user manager listening in this directory?
+def _carries_a_manager_socket(directory: Path, uid: int) -> bool:
+    """Is this directory MARKED as the runtime directory of UID's manager?
 
-    The manager's private socket is the evidence: it is a SOCKET, and it
-    belongs to the user it answers for — systemd creates it as that user, so
-    a socket owned by somebody else is not this user's manager.
+    The manager's private socket is the mark: it is a SOCKET, and it belongs
+    to the user it answers for — systemd creates it as that user, so a socket
+    owned by somebody else is not this user's manager.
+
+    A MARK IS NOT A PROOF. The socket may be stale: a manager that died may
+    leave its socket behind, and a directory that carries a stale mark still
+    looks like a manager's. So this function says what the filesystem says
+    and nothing more — the truth about the manager is established by asking it
+    (by creating a scope in it), which is what the check does.
 
     The socket is NOT connected to. MEASURED on this host (systemd 259): a
     bare connection to `/run/user/1000/systemd/private` is accepted and the
@@ -352,17 +386,33 @@ def systemd_run_available() -> bool:
 #: A constant, with nothing interpolated into it: it runs inside the scope, and
 #: the only paths it touches are the kernel's. It is Python rather than a shell
 #: because this tool does not put a shell between the operator and the kernel.
+#:
+#: It reports the HIERARCHY it ran in, because the files it reads are the
+#: unified hierarchy's (cgroup v2) files: a host that runs the legacy (v1)
+#: controllers — or a hybrid of the two — has no `cpu.max` and no `memory.max`
+#: to read, and a probe that answered "these files are not there" would say
+#: "the limits are not enforced" about a host where systemd enforces them
+#: through the v1 controllers. So the answer says which hierarchy it is, and
+#: the reader decides what that means.
 PROBE = (
     "import json\n"
-    "path = open('/proc/self/cgroup').read().strip().split(':', 2)[2]\n"
-    "root = '/sys/fs/cgroup' + path\n"
+    "lines = open('/proc/self/cgroup').read().strip().splitlines()\n"
+    "unified = [line for line in lines if line.startswith('0::')]\n"
+    "if not unified:\n"
+    "    hierarchy = 'legacy'\n"
+    "elif len(lines) == 1:\n"
+    "    hierarchy = 'unified'\n"
+    "else:\n"
+    "    hierarchy = 'hybrid'\n"
     "limits = {}\n"
-    "for name in ('memory.high', 'memory.max', 'pids.max', 'cpu.max'):\n"
-    "    try:\n"
-    "        limits[name] = open(root + '/' + name).read().strip()\n"
-    "    except OSError:\n"
-    "        limits[name] = None\n"
-    "print(json.dumps(limits))\n"
+    "if hierarchy == 'unified':\n"
+    "    root = '/sys/fs/cgroup' + unified[0].split(':', 2)[2]\n"
+    "    for name in ('memory.high', 'memory.max', 'pids.max', 'cpu.max'):\n"
+    "        try:\n"
+    "            limits[name] = open(root + '/' + name).read().strip()\n"
+    "        except OSError:\n"
+    "            limits[name] = None\n"
+    "print(json.dumps(dict(limits, hierarchy=hierarchy)))\n"
 )
 
 

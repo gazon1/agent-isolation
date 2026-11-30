@@ -8,6 +8,7 @@ disagreeing. None of them changes anything.
 
 from __future__ import annotations
 
+import errno
 import grp
 import os
 import pwd
@@ -87,22 +88,44 @@ class SystemAccounts:
         the answer is one `stat` per process — and it is the answer for the
         whole host, not only for the processes this reader may look at.
 
-        A process that disappears while the list is being read is simply not
-        there any more: it is skipped, because a process that is gone cannot
-        be holding anything.
+        TWO OUTCOMES, and only one of them is a list.
+
+        A process that DISAPPEARS while the list is being read is not there
+        any more: it is skipped, because a process that is gone cannot be
+        holding anything.
+
+        A process this reader CANNOT INSPECT is not a process that is gone.
+        "I could not look" is not "there are none": an empty list is the
+        answer "this identity is idle", and the precondition that depends on
+        it is the one that keeps the shared pool from being changed under a
+        live session. So every error that is NOT a disappearance is a
+        REFUSAL — the enumeration of `/proc` itself included.
         """
         pids: list[int] = []
         try:
             entries = list(os.scandir("/proc"))
-        except OSError:
-            return pids
+        except OSError as error:
+            raise AgentAccountError(
+                f"cannot enumerate the processes of this host: {error.strerror or error}. "
+                "\"I could not look\" is not \"there are none\": an identity whose processes cannot "
+                "be listed cannot be declared idle, and the shared pool must not be changed under "
+                "a session that may still be running."
+            ) from None
         for entry in entries:
             if not entry.name.isdigit():
                 continue
             try:
-                if entry.stat().st_uid != uid:
+                owner = entry.stat().st_uid
+            except OSError as error:
+                if error.errno in (errno.ENOENT, errno.ESRCH):
                     continue
-            except OSError:
+                raise AgentAccountError(
+                    f"cannot inspect the process {entry.name}: {error.strerror or error}. "
+                    "\"I could not look\" is not \"it is gone\": a process this reader cannot "
+                    "inspect may still be holding the pool, and the shared pool must not be changed "
+                    "under a session that may still be running."
+                ) from None
+            if owner != uid:
                 continue
             pids.append(int(entry.name))
         return pids
@@ -347,6 +370,12 @@ def require_no_running_agent(cfg: Config, accounts: SystemAccounts) -> None:
 
     An account that does not exist yet cannot have processes — that is the
     first apply, and there is nothing to stop.
+
+    The answer comes from the KERNEL, and a scan that could not be made is a
+    REFUSAL: `processes_of` raises when `/proc` cannot be enumerated or a
+    process cannot be inspected, because "I could not look" is not "this
+    identity is idle" — and an idle identity is the answer that lets the pool
+    be changed.
     """
     entry = accounts.passwd(cfg.agent_user)
     if entry is None:

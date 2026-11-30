@@ -2004,3 +2004,59 @@ class TestTheScopeProbe:
         assert asked, 'the probe asked nobody'
         assert any('XDG_RUNTIME_DIR=/run/wherever' in part for part in asked[0]), asked[0]
         assert any('/run/user/' in part for part in asked[0]) is False, asked[0]
+
+    def test_a_candidate_that_cannot_hold_a_scope_is_not_the_end_of_the_list(self, tree, monkeypatch):
+        """A stale socket looks exactly like a live one, so the first candidate
+        may not be the manager that answers — and a check that stopped there
+        would report a host as broken while the developer's manager answers
+        somewhere else.
+
+        So the candidates are ASKED, one after the other, and the first that
+        holds a scope is the answer.
+        """
+        ctx = tree.context()
+        checker = build_checker(ctx)
+        asked = []
+
+        class Recorder:
+            def capture(self, *argv, **kwargs):
+                asked.append(argv)
+                return Result(rc=1 if len(asked) == 1 else 0, out='', err='no manager here')
+
+        checker.runner = Recorder()
+        monkeypatch.setattr(os, 'geteuid', lambda: 0)
+        monkeypatch.setattr(
+            'agent_isolation.check.manager_runtime_dirs',
+            lambda uid: [Path('/run/stale'), Path('/run/live')],
+        )
+        result = checker._scope_probe(())
+        assert result.rc == 0, result
+        assert len(asked) == 2, asked
+        assert any('XDG_RUNTIME_DIR=/run/stale' in part for part in asked[0]), asked[0]
+        assert any('XDG_RUNTIME_DIR=/run/live' in part for part in asked[1]), asked[1]
+
+    def test_a_session_asks_only_the_manager_the_launcher_will_reach(self, tree, monkeypatch):
+        """The developer's own session may NOT fall back to another manager: the
+        launcher reaches the session's own manager, so a check that certified a
+        different one would certify a host whose `run` refuses.
+        """
+        ctx = tree.context()
+        checker = build_checker(ctx)
+        asked = []
+
+        class Recorder:
+            def capture(self, *argv, **kwargs):
+                asked.append(argv)
+                return Result(rc=1, out='', err='no manager here')
+
+        checker.runner = Recorder()
+        monkeypatch.setattr(os, 'geteuid', lambda: os.getuid())
+        monkeypatch.setattr('agent_isolation.check.runtime_dir_for', lambda uid: Path('/run/wherever'))
+        monkeypatch.setattr(
+            'agent_isolation.check.manager_runtime_dirs',
+            lambda uid: [Path('/run/stale'), Path('/run/live')],
+        )
+        result = checker._scope_probe(())
+        assert result.rc == 1, result
+        assert len(asked) == 1, asked
+        assert any('XDG_RUNTIME_DIR=/run/wherever' in part for part in asked[0]), asked[0]
