@@ -96,8 +96,12 @@ def _prepare_guest(vm: vm_harness.VM) -> None:
     `uv` comes from the distribution so `install.sh`'s `command -v uv` resolves
     through the safe PATH it sets, which is what the trust check then validates.
     """
+    # `bubblewrap` is a documented prerequisite of this host, not a test aid: `run`
+    # builds the agent's view of the filesystem with it and refuses to launch
+    # without it (`namespace.unavailable_reason`). The CI runner installs it as a
+    # package for the same reason; a Fedora guest has to be told.
     vm.ssh('sudo', 'dnf', '-y', 'install', 'uv', 'git', 'acl', 'tar', 'gzip',
-           'shadow-utils', 'sudo', timeout=1800)
+           'shadow-utils', 'sudo', 'bubblewrap', timeout=1800)
     vm.upload(REPO_ROOT, GUEST_SOURCE, exclude=(
         '.git/*', 'build/*', '.venv/*', '__pycache__/*', '*.pyc',
     ))
@@ -289,7 +293,7 @@ class TestVMInstall:
         assert checked.returncode == 0, f'{checked.stdout}\n{checked.stderr}'
         assert 'every invariant holds' in checked.stdout
 
-    def test_an_adopted_account_is_locked_by_apply_and_restored_by_rollback(self, ready):
+    def test_an_adopted_account_is_locked_by_apply_and_restored_by_rollback(self, ready, request):
         """The password-lock contract, end to end on a real host: P → apply → L → rollback → P.
 
         `apply` locks an adopted account whose password is usable, and `rollback`
@@ -305,16 +309,33 @@ class TestVMInstall:
         """
         wt = worktree(ready)
 
+        def remove_the_adopted_account() -> None:
+            """Leave NO account behind, whether this case passed or failed.
+
+            This case is the only one that hands the rest of the module an
+            `agent` with a USABLE password: `rollback` restores the state it
+            adopted, and that state has `P`. A later case that finds the account
+            already present skips its own `apply` and then meets a `run` that
+            refuses — correctly — because a password prompt could be satisfied.
+            `rollback` cannot undo this one either: the account was adopted, so
+            no journal record exists to remove it. Deleting it is therefore this
+            case's own business, and the delete is idempotent so a failure before
+            `useradd` costs nothing.
+            """
+            ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+            ready.ssh('sudo', 'userdel', '-r', 'agent', check=False)
+            ready.ssh('sudo', 'rm', '-rf', '/var/lib/agent-account', check=False)
+            assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
+                'the adopted account survived the cleanup, so the next case would '
+                'inherit a password state it did not set up'
+            )
+
+        request.addfinalizer(remove_the_adopted_account)
+
         # A clean slate: an account left behind by an earlier case would be
         # CREATED by this tool, not adopted, and a journal left behind would
         # carry a password baseline that is not the one this case sets up.
-        ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
-        ready.ssh('sudo', 'userdel', '-r', 'agent', check=False)
-        ready.ssh('sudo', 'rm', '-rf', '/var/lib/agent-account', check=False)
-        assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
-            'the agent account survived the cleanup, so it would be adopted '
-            'for the wrong reason'
-        )
+        remove_the_adopted_account()
 
         # The adopted account: it exists BEFORE apply, with a USABLE password.
         ready.ssh('sudo', 'useradd', '-m', '-s', '/bin/bash', 'agent')
