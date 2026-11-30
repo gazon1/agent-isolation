@@ -60,6 +60,19 @@
     #: that does not have it yet: `user` validates every group it is given, and in
     #: check mode the group task above reports "changed" without creating it.
     agent_group_exists: true
+    #: The agent's OWN group — the private one, named after the user. It is the
+    #: primary group of a new account, and the group an adopted account is moved
+    #: onto when its primary group is privileged. False only under --check on a
+    #: host that does not have it yet, for the same reason as above.
+    agent_own_group_exists: true
+    #: Whether the private group has to be CREATED here: a new account needs it,
+    #: and an adopted account needs it when its primary group is being changed
+    #: onto it (`usermod` refuses a group that does not exist).
+    agent_create_own_group: false
+    #: The uid a NEW account is created with. The caller reserves it BEFORE the
+    #: grants are calculated, so the calculation and the account are the same
+    #: identity. Unset for an adopted account, which keeps the uid it has.
+    agent_uid:
     #: The ACL tasks name their entity, and `setfacl` resolves that name while it
     #: PLANS. On a fresh host under --check the account does not exist yet, so the
     #: entry cannot be built — same shape as `agent_group_exists` above.
@@ -94,6 +107,24 @@
         - agent_account_state == 'absent'
         - agent_remove_group | bool
 
+    # The agent's OWN group — the private one, named after the user.
+    #
+    # It is declared BY NAME, because `useradd`'s own choice is the HOST's
+    # business: with USERGROUPS_ENAB set to `no`, or with a configured default
+    # group, the account would get a primary group nobody here named — and the
+    # calculation that decides what the agent may write is done for a NAMED
+    # identity. An adopted account whose primary group is privileged is moved
+    # onto this group below, and `usermod` refuses a group that does not exist,
+    # so it has to be here first.
+    - name: Ensure the agent's own private group exists
+      ansible.builtin.group:
+        name: "{{ agent_user }}"
+        system: true
+        state: present
+      when:
+        - agent_create_own_group | bool
+        - agent_account_state == 'present'
+
     # `userdel --remove`, and ONLY for an account this tool created: the journal
     # answers that, so it arrives as `agent_remove_user`. `remove` also deletes the
     # account's own group when USERGROUPS_ENAB allows it — rollback asks separately
@@ -124,12 +155,20 @@
     # `groups` is NEVER set here. Declaring it would make Ansible reconcile the
     # supplementary list, and on an adopted account that silently drops groups its
     # owner chose. Membership is a separate, explicit update below.
+    #
+    # `group` and `uid` ARE set, for a NEW account only: they are the identity
+    # the calculation was done for. `group` is the private group named above,
+    # NOT whatever the host's account-creation policy would pick, and `uid` is
+    # the one the caller reserved — a uid that is in no passwd database may still
+    # own a directory, and the account has to be the one that owns it.
     - name: Ensure the agent account exists
       ansible.builtin.user:
         name: "{{ agent_user }}"
         create_home: true
         home: "{{ agent_home }}"
         shell: "{{ agent_shell }}"
+        group: "{{ agent_user if not (ansible_check_mode and not (agent_own_group_exists | bool)) else omit }}"
+        uid: "{{ agent_uid | default(omit, true) }}"
         state: present
       when:
         - agent_create_user | bool
@@ -199,9 +238,15 @@
       # Measured: an EXISTING account's `groups` are validated at module execution,
       # so under --check on a fresh host ("would create agent-dev" is all check mode
       # can say) this task aborts the plan with "Group agent-dev does not exist".
+      # The same holds for the PRIMARY group: it is validated too, and the private
+      # group does not exist yet on a fresh host.
       # The caller prints those membership lines instead. Gated on the ITEM, not the
       # host: a removal or a password lock names no group and must still be planned.
-      when: not (ansible_check_mode and not (agent_group_exists | bool) and item.groups is defined)
+      when: >
+        not (ansible_check_mode and (
+        (not (agent_group_exists | bool) and item.groups is defined)
+        or (not (agent_own_group_exists | bool) and item.primary_group is defined)
+        ))
       loop_control:
         label: "{{ item.name }}: {{ item | dict2items | map(attribute='key') | reject('equalto', 'name') | join(',') }}"
 

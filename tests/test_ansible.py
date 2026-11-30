@@ -331,6 +331,9 @@ class TestPlaybookShape:
 
     def test_a_deferred_plan_does_not_abort_on_a_missing_identity(self):
         """Measured: `setfacl` resolves the entry NAME while planning, so on a fresh
-        host under --check the ACL task has to be skipped, not attempted."""
+        host under --check the ACL task has to be skipped, not attempted. The same
+        holds for the groups the `user` module validates: the collaboration group
+        and the agent's own private group."""
         assert 'ansible_check_mode and not (agent_user_exists' in PLAYBOOK, PLAYBOOK
-        assert 'ansible_check_mode and not (agent_group_exists' in PLAYBOOK, PLAYBOOK
+        assert 'not (agent_group_exists | bool) and item.groups is defined' in PLAYBOOK, PLAYBOOK
+        assert 'not (agent_own_group_exists | bool) and item.primary_group is defined' in PLAYBOOK, PLAYBOOK

@@ -55,6 +55,30 @@ from .git import Git
 from .runner import Runner
 from .state import GrantRecord, Journal, RemovedGroup, StateStore
 
+#: The first uid a NEW agent account may take. The uid is RESERVED here — the
+#: account is created WITH it — because a uid that is in no passwd database is
+#: not a uid nobody owns: the files of a deleted account keep its numbers, and
+#: the next account created takes them.
+FIRST_FREE_UID = 1000
+
+
+class AccountPlan(NamedTuple):
+    """What the apply INTENDS to do to the account, and the baseline it records.
+
+    Computed before anything is written: this is a reading of the host, and the
+    journal records it only once every reading has succeeded. A record written
+    before the observations is a claim about a host nobody has looked at yet —
+    and `rollback` believes such a claim.
+    """
+
+    #: (key, how) for `journal.owned`: whether this tool CREATED the resource or
+    #: merely adopted it.
+    ownership: tuple[tuple[str, str], ...]
+    #: The password state the account had before this apply, when there is one.
+    passwd_code: str | None
+    #: The privileged groups this apply takes back, and the gid they had.
+    removed: tuple[RemovedGroup, ...]
+
 
 class SnapshotTarget(NamedTuple):
     """One path `apply` snapshots before it writes, and how deeply.
@@ -98,13 +122,19 @@ class Provisioner:
         # The groups the agent will be in AFTER this apply — the identity the
         # declaration is calculated for. See `_planned_agent_groups`.
         self._planned_groups: list[str] | None = None
+        # The uid the agent will have AFTER this apply — the identity the
+        # declaration is calculated for. See `_planned_agent_uid`.
+        self._planned_uid: int | None = None
         # The ACLs are read from the kernel's own xattr. The agent's uid is
         # mapped to the agent's name even when the account is not in the passwd
         # database yet, so a grant to it is recognised as a grant to it.
-        agent = accounts.passwd(cfg.agent_user)
-        agent_uid = agent.uid if agent is not None else None
+        #
+        # The uid is read THROUGH `_agent_uid()` on every name, because it is
+        # RESERVED, not observed: a uid that is in no passwd database may still
+        # own a directory, and the calculation has to know that the agent will
+        # be that owner.
         self.acls = AclReader(
-            user_name=lambda uid: cfg.agent_user if uid == agent_uid else system_user_name(uid),
+            user_name=lambda uid: cfg.agent_user if uid == self._agent_uid() else system_user_name(uid),
             group_name=self._group_name,
         )
 
@@ -142,6 +172,19 @@ class Provisioner:
                 raise AgentAccountError(
                     f"optional shared path is not a directory: {directory} — a toolchain has to be a directory"
                 )
+        # The PLAN: what this apply INTENDS to do to the account and the groups.
+        # It is a reading of the host, and NOTHING is recorded yet: a record
+        # written before the observations would claim an account this script may
+        # never create — and `rollback` believes such a claim.
+        plan = self._plan_account(account)
+        updates, members = self._plan_memberships(account)
+        # The IDENTITY the declaration is calculated for: the uid the account
+        # will have and the groups it will be in. Both are decided BEFORE the
+        # host is observed, because a uid that is in no passwd database may
+        # still own a directory — and the account is created WITH the uid, so
+        # the calculation and the playbook talk about the same person.
+        self._planned_uid = self._planned_agent_uid(account)
+        self._planned_groups = self._planned_agent_groups(account, updates)
         # The shared toolchain belongs to the HOST: the agent reads it and runs it,
         # and never writes it. A shared path the agent can write is a path it can
         # replace the toolchain in — and the read-only ACL on the toolchain does
@@ -162,10 +205,6 @@ class Provisioner:
         # leaves the agent the ordinary traverse permission, so it is refused
         # here, BEFORE the first write.
         self._refuse_traversable_home()
-        # Every refusal and every record happens BEFORE the playbook runs, so a
-        # refused host is untouched and rollback has a record to work from.
-        removed = self._record_account(account)
-        updates = self._record_memberships(account, removed)
         # The DECLARATION is computed ONCE, BEFORE the first thing that touches
         # the host. The observations it needs are the host's own, so a host that
         # cannot be observed — a git metadata directory that cannot be read, a
@@ -173,7 +212,6 @@ class Provisioner:
         # host is still untouched, instead of after the account, the groups and
         # the private directories are already in place. The same immutable
         # declaration is what both playbook phases are given.
-        self._planned_groups = self._planned_agent_groups(account, updates)
         self._grants()
         # Sudo preflight before provisioning: adopted accounts are checked before
         # any write. Newly created accounts are checked after identity/group setup
@@ -181,6 +219,12 @@ class Provisioner:
         if account is not None:
             self.audit_sudo(preflight=True)
         self._snapshot_targets(agent_home_dir)
+        # The BASELINE is recorded NOW: every reading has succeeded, and the
+        # first mutation has not happened yet. A record written earlier would
+        # claim an account this script may never create — and a later rollback
+        # would delete an account somebody else made, because the claim is
+        # STICKY.
+        self._persist_plan(plan, members)
         self._install_sudoers()
         group_exists = self.accounts.group(cfg.agent_group) is not None
         if cfg.dry_run and not group_exists:
@@ -193,6 +237,14 @@ class Provisioner:
                     continue
                 state = " --append" if update.get("append") else ""
                 print(f"usermod{state} --groups {','.join(update['groups'])} {update['name']}")
+        if cfg.dry_run and account is None:
+            # The uid and the primary group the account will have: both are
+            # DECIDED here, and the plan says so, because they are what the
+            # calculation was done for.
+            print(
+                f"note: {cfg.agent_user} will be created with uid {self._agent_uid()} "
+                f"and the private group {cfg.agent_user}"
+            )
         if cfg.dry_run:
             if account is None:
                 # `setfacl` resolves the entry's NAME while it plans, so a host without
@@ -248,9 +300,34 @@ class Provisioner:
         return sorted({*self.accounts.groups_of(self.cfg.agent_user), self.cfg.agent_group})
 
     def _agent_uid(self) -> int | None:
-        """The agent's uid on this host, or None when the account is not there yet."""
+        """The uid the agent has — or will have, when it is reserved already.
+
+        The RESERVED uid is what the calculation is done for: the account is
+        created with it, so a directory the agent will own is a directory this
+        apply can see while the host is still untouched.
+        """
+        if self._planned_uid is not None:
+            return self._planned_uid
         agent = self.accounts.passwd(self.cfg.agent_user)
         return agent.uid if agent is not None else None
+
+    def _planned_agent_uid(self, account: PasswdEntry | None) -> int | None:
+        """The uid the account WILL have, decided BEFORE the grants are calculated.
+
+        A uid that is in no passwd database is NOT a uid nobody owns: the files
+        of a deleted account keep its numbers, and the next account created
+        takes them. So the number is not predicted — it is RESERVED here, and
+        the playbook creates the account WITH it. The calculation and the
+        account then talk about the same identity, and a directory the agent
+        will own is caught by the preflight instead of discovered afterwards.
+        """
+        if account is not None:
+            return account.uid
+        used = {entry.uid for entry in self.accounts.all_passwd()}
+        candidate = FIRST_FREE_UID
+        while candidate in used:
+            candidate += 1
+        return candidate
 
     def _planned_agent_groups(
         self, account: PasswdEntry | None, updates: list[dict[str, object]]
@@ -265,8 +342,11 @@ class Provisioner:
 
         The PRIMARY group counts too: `check` reads it as part of the agent's
         groups, and a directory owned by it opens the way for the agent. A NEW
-        account gets the private group `useradd` makes for it, named after the
-        user; an account whose primary group is privileged is given one here too.
+        account is given the PRIVATE group — the one named after the user —
+        and the playbook says so BY NAME, so the answer does not depend on the
+        host's `USERGROUPS_ENAB` or on its default group. An account whose
+        primary group is privileged is given the private group here too, and the
+        playbook ensures that group exists before it moves the account onto it.
         """
         cfg = self.cfg
         primary = self.accounts.primary_group(cfg.agent_user) if account is not None else cfg.agent_user
@@ -310,17 +390,17 @@ class Provisioner:
         mode says no.
         """
         cfg = self.cfg
-        agent_groups = self._agent_groups()
+        agent_groups = self._declared_agent_groups()
         try:
             status = os.stat(cfg.dev_home)
         except OSError:
             return
         mode = status.st_mode
         reason: str | None = None
-        agent = self.accounts.passwd(cfg.agent_user)
-        if agent is not None and status.st_uid == agent.uid:
+        agent_uid = self._agent_uid()
+        if agent_uid is not None and status.st_uid == agent_uid:
             reason = (
-                f"is owned by {cfg.agent_user} (uid {agent.uid}), so the agent is its owner and "
+                f"is owned by {cfg.agent_user} (uid {agent_uid}), so the agent is its owner and "
                 f"traverses it with the owner bit (mode {mode & 0o777:04o})"
             )
         elif mode & 0o001:
@@ -374,8 +454,8 @@ class Provisioner:
         this is the only place the answer can come from.
         """
         cfg = self.cfg
-        agent = self.accounts.passwd(cfg.agent_user)
-        agent_groups = self._agent_groups()
+        agent_uid = self._agent_uid()
+        agent_groups = self._declared_agent_groups()
         problems: list[str] = []
         for path in cfg.shared_paths:
             try:
@@ -383,7 +463,7 @@ class Provisioner:
             except OSError:
                 continue
             mode = status.st_mode
-            if agent is not None and status.st_uid == agent.uid:
+            if agent_uid is not None and status.st_uid == agent_uid:
                 problems.append(f"{path} is owned by {cfg.agent_user}")
                 continue
             entries = self._acl_entries(path, f"{cfg.agent_user} may write it")
@@ -440,7 +520,7 @@ class Provisioner:
             for writable in writable_paths(
                 facts,
                 cfg.agent_user,
-                agent.uid if agent is not None else None,
+                agent_uid,
                 agent_groups,
             ):
                 problems.append(f"{writable.path} (under {target}) {writable.reason}")
@@ -761,9 +841,7 @@ class Provisioner:
         second and persistent way in — and it would outlive the operator closing
         that directory again.
         """
-        cfg = self.cfg
-        agent = self.accounts.passwd(cfg.agent_user)
-        groups = sorted({*self.accounts.groups_of(cfg.agent_user), cfg.agent_group})
+        groups = self._declared_agent_groups()
         try:
             status = path.stat()
             entries = self._acl_entries(path, "whether the agent can traverse it")
@@ -780,31 +858,35 @@ class Provisioner:
             group_name=self._group_name(status.st_gid),
             entries=tuple(entries),
         )
-        return traverses_without_ours(
-            facts, agent.uid if agent is not None else None, groups
-        )
+        return traverses_without_ours(facts, self._agent_uid(), groups)
 
-    def _record_account(self, account: PasswdEntry | None) -> list[RemovedGroup]:
-        """Everything about the ACCOUNT that must be known before it is written."""
+    def _plan_account(self, account: PasswdEntry | None) -> AccountPlan:
+        """Everything about the ACCOUNT that must be known before it is written.
+
+        Nothing is recorded here: this is the plan, and the plan becomes a
+        record only once every reading of the host has succeeded.
+        """
         cfg = self.cfg
+        ownership: list[tuple[str, str]] = []
         if account is None:
-            self.journal.owned("user", "created")
+            ownership.append(("user", "created"))
             # The group is INDEPENDENT of the account: a host may carry the collaboration group
             # and no `agent`. Recording it as created without asking made rollback
             # delete a group this script never made.
-            self.journal.owned("group", "created" if self.accounts.group(cfg.agent_group) is None else "adopted")
-            # `useradd --user-group` creates a group named `agent`; it is recorded
-            # like any other adoption, BEFORE the account that will own it.
-            self.journal.owned("own-group", "created" if self.accounts.group(cfg.agent_user) is None else "adopted")
-            return []
+            ownership.append(("group", "created" if self.accounts.group(cfg.agent_group) is None else "adopted"))
+            # The PRIVATE group — the one named after the user — is created by the
+            # playbook, and it is recorded like any other adoption, BEFORE the
+            # account that will own it.
+            ownership.append(("own-group", "created" if self.accounts.group(cfg.agent_user) is None else "adopted"))
+            return AccountPlan(tuple(ownership), None, ())
 
         print(
             f"account exists: {account.name} (uid {account.uid}, home {account.home}, shell {account.shell})"
             " — adopted, not created by this script"
         )
-        self.journal.owned("user", "adopted")
-        self.journal.owned("group", "created" if self.accounts.group(cfg.agent_group) is None else "adopted")
-        self.journal.owned("own-group", "adopted" if self.accounts.group(cfg.agent_user) else "created")
+        ownership.append(("user", "adopted"))
+        ownership.append(("group", "created" if self.accounts.group(cfg.agent_group) is None else "adopted"))
+        ownership.append(("own-group", "adopted" if self.accounts.group(cfg.agent_user) else "created"))
         if account.shell.endswith(("/nologin", "/false")):
             raise AgentAccountError(f"{cfg.agent_user} has no shell ({account.shell}); an agent cannot run in it")
 
@@ -813,10 +895,8 @@ class Provisioner:
         # recorded, because a lock is not undone by symmetry either. An unreadable
         # or unknown state refuses here: this is the record rollback restores from,
         # and a guessed baseline would unlock an account that was never locked.
-        self.journal.passwd(
-            parse_password_status(
-                self.runner.capture("passwd", "--status", cfg.agent_user), cfg.agent_user
-            )
+        passwd_code = parse_password_status(
+            self.runner.capture("passwd", "--status", cfg.agent_user), cfg.agent_user
         )
 
         # A pre-existing account that still holds a privileged group is the whole
@@ -829,11 +909,12 @@ class Provisioner:
                 continue
             entry = self.accounts.group(group)
             held_as_primary = primary == group
-            self.journal.removed_group(group, entry.gid if entry else None, held_as_primary)
             removed.append(RemovedGroup(group=group, gid=entry.gid if entry else None, primary=held_as_primary))
-        return removed
+        return AccountPlan(tuple(ownership), passwd_code, tuple(removed))
 
-    def _record_memberships(self, account: PasswdEntry | None, removed: list[RemovedGroup]) -> list[dict[str, object]]:
+    def _plan_memberships(
+        self, account: PasswdEntry | None
+    ) -> tuple[list[dict[str, object]], tuple[tuple[str, str, bool], ...]]:
         """The `user` facets the playbook applies, computed here because the DECISION
         (which group may stay, what it was before) is the journal's, not Ansible's."""
         cfg = self.cfg
@@ -848,11 +929,13 @@ class Provisioner:
                 f"it is documented as {cfg.dev_name} and {cfg.agent_user} only"
             )
         subjects = (cfg.dev_name, cfg.agent_user)
-        # Recorded BEFORE the membership changes: a rollback that deleted a
-        # membership this script did not add would remove the developer from a group
-        # they chose.
-        for subject in subjects:
-            self.journal.observe_member(subject, cfg.agent_group, in_group(self.accounts, cfg.agent_group, subject))
+        # The membership BASELINE: what was true before this apply changed it. A
+        # rollback that deleted a membership this script did not add would remove
+        # the developer from a group they chose.
+        members = tuple(
+            (subject, cfg.agent_group, in_group(self.accounts, cfg.agent_group, subject))
+            for subject in subjects
+        )
 
         updates: list[dict[str, object]] = []
         # The agent is RECONCILED to exactly {seam} minus the privileged groups: that
@@ -879,7 +962,8 @@ class Provisioner:
             primary = self.accounts.primary_group(cfg.agent_user)
             if primary in PRIVILEGED_GROUPS:
                 # The new primary group has to exist; an account somebody else
-                # created may not have one of its own.
+                # created may not have one of its own. The playbook ensures it —
+                # by name, before the account is moved onto it.
                 updates.append({"name": cfg.agent_user, "primary_group": cfg.agent_user})
             # BOTH usable states are locked, and `NP` is the one that used to slip
             # through: "no password" is not "locked", it is one `nullok` line in the
@@ -891,7 +975,26 @@ class Provisioner:
             )
             if state in LOCKABLE_PASSWORD_STATES:
                 updates.append({"name": cfg.agent_user, "password_lock": True})
-        return updates
+        return updates, members
+
+    def _persist_plan(
+        self, plan: AccountPlan, members: tuple[tuple[str, str, bool], ...]
+    ) -> None:
+        """The baseline, recorded NOW — after every reading, before the first write.
+
+        The record is what `rollback` acts on, and it is STICKY: a "created" that
+        was written for an account this script never created makes a later
+        rollback delete somebody else's account. So it is written when the plan
+        is about to be REALISED, and not one moment earlier.
+        """
+        for key, how in plan.ownership:
+            self.journal.owned(key, how)
+        if plan.passwd_code is not None:
+            self.journal.passwd(plan.passwd_code)
+        for removed in plan.removed:
+            self.journal.removed_group(removed.group, removed.gid, removed.primary)
+        for subject, group, is_member in members:
+            self.journal.observe_member(subject, group, is_member)
 
     def _snapshot_targets(self, agent_home_dir: str) -> None:
         """`getfacl`'s own output BEFORE the playbook writes, so rollback can put it back.
@@ -1035,7 +1138,7 @@ class Provisioner:
     ) -> dict:
         cfg = self.cfg
         created = account is None
-        return {
+        variables = {
             "agent_account_state": "present",
             "agent_user": cfg.agent_user,
             "agent_group": cfg.agent_group,
@@ -1051,7 +1154,33 @@ class Provisioner:
             "agent_user_exists": account is not None,
             "agent_user_updates": updates,
             "agent_acl_grants": list(playbook_grants(self._grants())) if include_acl_grants else [],
+            # The PRIVATE group — the primary group of a new account, and the
+            # group an adopted account is moved onto when its primary group is
+            # privileged. It is declared BY NAME, so the primary group does not
+            # depend on the host's own account-creation policy.
+            "agent_create_own_group": self._needs_own_group(created, updates),
+            "agent_own_group_exists": self.accounts.group(cfg.agent_user) is not None,
         }
+        if created:
+            # The uid a NEW account is created with. It is RESERVED before the
+            # grants are calculated, so the calculation and the account are the
+            # same identity — and it is only sent when an account is created:
+            # an adopted account keeps the uid it has.
+            variables["agent_uid"] = self._agent_uid()
+        return variables
+
+    def _needs_own_group(self, created: bool, updates: list[dict[str, object]]) -> bool:
+        """Does the private group have to be CREATED for this apply?
+
+        A new account needs it — it is the account's primary group. An adopted
+        account needs it only when its primary group is being changed onto it,
+        because `usermod` refuses a group that does not exist.
+        """
+        if self.accounts.group(self.cfg.agent_user) is not None:
+            return False
+        if created:
+            return True
+        return any("primary_group" in update for update in updates)
 
     def audit_sudo(self, *, preflight: bool = False, account_expected: bool = False) -> None:
         """The escalation this change forbids: a sudo rule for `agent`, or one that

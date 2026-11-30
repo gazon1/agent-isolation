@@ -9,6 +9,7 @@ import pytest
 from agent_isolation.accounts import GroupEntry, PasswdEntry, parse_sudo_rules
 from agent_isolation.check import Report
 from agent_isolation.errors import AgentAccountError
+from agent_isolation.provision import Provisioner
 from agent_isolation.runner import Result
 from agent_isolation.state import State, StateStore
 from support.builders import AGENT, DEV, SEAM, build_checker, build_provisioner, build_rollback, declared_grants
@@ -1372,7 +1373,11 @@ class TestInterruptedApply:
             assert index <= first_write, 'a mutation happened before the journal recorded it'
         # And the record actually names the account, not an empty state. The
         # fixture's account pre-exists, so the correct record is `adopted`.
-        assert observed[0][1].owned.get('user') == 'adopted'
+        # The SNAPSHOTS are recorded before it — they are observations too — so
+        # the account record is the first one that names the account, not the
+        # first record of the apply.
+        records = [state for _index, state in observed if state.owned.get('user') == 'adopted']
+        assert records, [state.owned for _index, state in observed]
 
     def test_a_failure_in_the_identity_phase_still_leaves_the_account_recorded(self, tree, quiet):
         ctx = tree.context(roots=(tree.wt,))
@@ -1688,6 +1693,206 @@ class TestStaleGrants:
         quiet(build_provisioner(ctx, store).apply)
         saved = State.from_json(store.path.read_text())
         assert saved.grants == [], 'the plan recorded grants it never wrote'
+
+
+class TestTheBaselineFollowsTheObservations:
+    """The baseline is recorded when the plan is REALISED, not before it is read.
+
+    The record says what this tool CREATED, and `rollback` believes it: a
+    "created" written for an account this script never created makes a later
+    rollback delete somebody else's account — the record is STICKY, so the
+    mistake survives every later apply. So the plan is computed first (it is a
+    reading of the host), and the record is written only once every reading has
+    succeeded and the first mutation is about to happen.
+    """
+
+    def _unreadable_worktree(self, ctx, tree):
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(tree.wt)), Result(1, '', 'permission denied')),
+        )
+
+    def test_an_observation_failure_records_no_ownership(self, tree, quiet):
+        """The host could not be observed, so nothing is claimed about it."""
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        self._unreadable_worktree(ctx, tree)
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError):
+            quiet(build_provisioner(ctx, store).apply)
+        saved = State.from_json(store.path.read_text()) if store.path.exists() else State()
+        assert not saved.owned, saved.owned
+
+    def test_an_account_created_after_a_failed_apply_is_not_removed_by_a_rollback(
+        self, tree, quiet
+    ):
+        """The whole chain the early record used to break.
+
+        The apply failed while it observed the host, so it created nothing. An
+        administrator then creates the account by hand, and a later rollback
+        must not delete it: the tool never created it.
+        """
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        self._unreadable_worktree(ctx, tree)
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError):
+            quiet(build_provisioner(ctx, store).apply)
+
+        # The administrator creates the account by hand, and the host can be
+        # observed again.
+        ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 2001, 2001, str(tree.agent_home), '/bin/bash')
+        ctx.accounts.groups[AGENT] = GroupEntry(AGENT, 2001, ())
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        quiet(build_provisioner(ctx, store).apply)
+
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned.get('user') == 'adopted', saved.owned
+        rollback = build_rollback(ctx, store)
+        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        assert not ctx.ansible.variables['agent_remove_user'], 'a hand-made account would be deleted'
+
+
+class TestTheReservedUid:
+    """The uid the account WILL have is decided before the grants are calculated.
+
+    A uid that is in no passwd database is not a uid nobody owns: the files of a
+    deleted account keep its numbers, and the next account created takes them.
+    So the number is not predicted — it is reserved, and the account is created
+    WITH it. Then the calculation and the account are the same identity, and a
+    directory the agent will own is caught by the preflight instead of
+    discovered afterwards.
+    """
+
+    def test_the_account_is_created_with_the_reserved_uid(self, tree, quiet):
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        variables = ctx.ansible.calls[0]['variables']
+        assert variables['agent_uid'] == 1001, variables['agent_uid']
+
+    def test_the_reserved_uid_is_free_on_the_host(self, tree, quiet):
+        """A uid that is taken would hand the account somebody's files."""
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        reserved = ctx.ansible.calls[0]['variables']['agent_uid']
+        taken = {entry.uid for entry in ctx.accounts.all_passwd()}
+        assert reserved not in taken, reserved
+
+    def test_the_reserved_uid_is_the_agent_in_the_acl_reader(self, tree):
+        """A numeric ACL entry for the reserved uid is an entry for the AGENT.
+
+        The reader resolves a uid through the name the caller gives it, and the
+        caller maps the reserved uid to the agent's name — so an entry the
+        kernel still holds under a number is recognised as the agent's own.
+        The PRODUCTION reader is the one that resolves names, so this test
+        builds the provisioner the way `bootstrap` does — without the fake.
+        """
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = Provisioner(ctx.cfg, ctx.runner, ctx.accounts, ctx.git, ctx.ansible, store)
+        reserved = provisioner._planned_agent_uid(None)
+        assert reserved == 1001, reserved
+        assert provisioner.acls.user_name(reserved) == AGENT
+        assert provisioner.acls.user_name(reserved + 1) != AGENT, 'a free uid is nobody'
+
+    def test_a_shared_directory_owned_by_the_reserved_uid_is_refused(self, tree, quiet, monkeypatch):
+        """The agent would own a toolchain it is supposed to only read.
+
+        The owner of a directory writes it as its owner, whatever the mode says
+        — so a shared toolchain the future agent owns is a toolchain the agent
+        can replace. The uid is known now, so the preflight sees it.
+        """
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        reserved = 1001
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            status = real_stat(path, *args, **kwargs)
+            if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(tree.shared / 'mise'):
+                return os.stat_result(
+                    (
+                        status.st_mode,
+                        status.st_ino,
+                        status.st_dev,
+                        status.st_nlink,
+                        reserved,
+                        status.st_gid,
+                        status.st_size,
+                        status.st_atime,
+                        status.st_mtime,
+                        status.st_ctime,
+                    )
+                )
+            return status
+
+        monkeypatch.setattr(os, 'stat', fake_stat)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert f'is owned by {AGENT}' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was provisioned anyway'
+
+    def test_an_adopted_account_keeps_the_uid_it_has(self, tree, quiet):
+        """An existing account is not renumbered: only a NEW account is created
+        with the reserved uid."""
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        for call in ctx.ansible.calls:
+            assert 'agent_uid' not in call['variables'], call['variables']
+
+
+class TestThePrivateGroupIsNamed:
+    """The primary group is the private one, BY NAME.
+
+    `useradd`'s own choice is the HOST's business: with USERGROUPS_ENAB set to
+    `no`, or with a configured default group, the account would get a primary
+    group nobody here named — and the calculation that decides what the agent
+    may write is done for a NAMED identity. So the group is declared, and the
+    account is given it explicitly.
+    """
+
+    def test_the_private_group_is_declared_for_a_new_account(self, tree, quiet):
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        variables = ctx.ansible.calls[0]['variables']
+        assert variables['agent_create_own_group'] is True, variables
+        assert variables['agent_own_group_exists'] is False, variables
+
+    def test_the_private_group_is_not_declared_when_it_is_there(self, tree, quiet):
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        variables = ctx.ansible.calls[0]['variables']
+        assert variables['agent_own_group_exists'] is True, variables
+        assert variables['agent_create_own_group'] is False, variables
+
+    def test_the_declaration_is_calculated_for_the_private_group(self, tree, quiet):
+        """The primary group of a new account is the private one, and the
+        declaration is calculated for the identity that has it."""
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        quiet(provisioner.apply)
+        assert AGENT in provisioner._declared_agent_groups(), provisioner._declared_agent_groups()
+
+    def test_an_adopted_account_is_moved_onto_the_private_group(self, tree, quiet):
+        """An account whose primary group is PRIVILEGED is moved onto the private
+        one — and that group has to exist first, or `usermod` refuses."""
+        ctx = tree.context(roots=(tree.wt,))
+        # The primary group is the privileged `docker`, and the account has no
+        # group of its own — the shape a hand-made account has.
+        ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 2001, 969, str(tree.agent_home), '/bin/bash')
+        ctx.accounts.groups.pop(AGENT, None)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        variables = ctx.ansible.calls[0]['variables']
+        updates = [u for u in variables['agent_user_updates'] if 'primary_group' in u]
+        assert updates, variables['agent_user_updates']
+        assert updates[0]['primary_group'] == AGENT, updates
+        assert variables['agent_create_own_group'] is True, variables
+        assert variables['agent_own_group_exists'] is False, variables
 
 
 class TestObservationsBeforeMutation:

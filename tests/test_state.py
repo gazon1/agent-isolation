@@ -241,8 +241,8 @@ class TestJournal:
         ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 2001, 969, str(tree.agent_home), '/bin/bash')
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
-        removed = provisioner._record_account(ctx.accounts.passwd(AGENT))
-        primary = [r for r in removed if r.primary]
+        plan = provisioner._plan_account(ctx.accounts.passwd(AGENT))
+        primary = [r for r in plan.removed if r.primary]
         assert [r.group for r in primary] == ['docker']
 
     def test_the_password_state_is_recorded_before_the_lock(self, tree, quiet):
@@ -311,7 +311,7 @@ class TestPasswordState:
     def _updates(self, tree, ctx):
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
-        return provisioner._record_memberships(ctx.accounts.passwd(AGENT), [])
+        return provisioner._plan_memberships(ctx.accounts.passwd(AGENT))[0]
 
     def _locked(self, tree, ctx) -> bool:
         return any(u.get('password_lock') is True for u in self._updates(tree, ctx))
