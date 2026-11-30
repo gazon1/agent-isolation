@@ -97,6 +97,10 @@ class Launcher:
         #: Whether one of OUR ancestors already holds a slot of the shared pool,
         #: so the agent's command is covered by it and takes no second one.
         self.covered: bool = False
+        #: Whether one of OUR ancestors really holds a slot of the shared pool —
+        #: the KERNEL's answer, kept for the reporting below. In the unit
+        #: `build` this is what covers the agent's own `heavy` runs.
+        self.reserved: bool = False
         #: The unit the session runs in, or "" when it runs in none.
         self.unit: str = ""
 
@@ -261,13 +265,28 @@ class Launcher:
         which is the whole point of that unit. With the unit `command` (the
         default) the session IS the workload, the marker goes in, and a nested
         command is the same workload and takes no second slot.
+
+        BUT A SESSION NESTED UNDER A HELD SLOT IS COVERED BY IT, IN BOTH
+        UNITS. MEASURED on `heavy` v0.1.2: a command that sees its own pool
+        named in `HEAVY_HELD` runs at once WITHOUT taking a slot. So without
+        the marker the agent's own `heavy` runs would WAIT for a slot that the
+        ancestor holds — and the ancestor waits for the agent: a deadlock, on a
+        pool with one slot and a developer who launched the agent inside their
+        own `heavy` run. The marker is therefore passed on whenever the KERNEL
+        proves that an ancestor holds a slot of the shared pool, and the unit
+        still decides whether the SESSION takes a slot of its own.
         """
         if self.shared is None:
             return []
-        if self._unit() == "build":
-            return []
-        claimed = self.environ.get("HEAVY_HELD") == self.shared["HEAVY_POOL"]
         reserved = self._reservation()
+        self.reserved = reserved
+        if self._unit() == "build":
+            # The session takes no slot in this unit, but it is still COVERED
+            # by an ancestor's slot when there is one: the marker goes in, so
+            # the `heavy` runs inside the sandbox do not wait for a slot the
+            # ancestor is holding.
+            return [f"HEAVY_HELD={self.shared['HEAVY_POOL']}"] if reserved else []
+        claimed = self.environ.get("HEAVY_HELD") == self.shared["HEAVY_POOL"]
         if claimed and not reserved:
             raise AgentAccountError(
                 f"HEAVY_HELD names the shared pool ({self.shared['HEAVY_POOL']}) but no ancestor of "
@@ -306,15 +325,18 @@ class Launcher:
 
         WITH THE UNIT `build` THE SESSION IS NOT A WORKLOAD AT ALL: it takes
         no slot, and the `heavy` runs the agent makes inside it each take one
-        of their own. That is the unit for a long-running coding agent, whose
-        session is not one build — see `_unit`.
+        of their own — unless an ancestor already holds a slot of the shared
+        pool, in which case they are covered by it and take none. That is the
+        unit for a long-running coding agent, whose session is not one build
+        — see `_unit`.
         """
         if self.pool is None:
             return list(argv)
         if self._unit() == "build":
             # The builds are the workloads, so the session must not be one of
-            # them: it takes no slot, and the marker is not passed on (see
-            # `_counted`), so every `heavy` inside it counts on its own.
+            # them: it takes no slot, and every `heavy` inside it counts on its
+            # own — unless an ancestor holds a slot of the shared pool, which
+            # covers them all (see `_counted`).
             #
             # And the mode is only honest when the agent CAN run `heavy`: with
             # no `heavy` on the agent's PATH, no build of its could ever take
@@ -609,6 +631,11 @@ class Launcher:
             eprint(
                 f"{SELF_NAME}: heavy: shared pool {self.pool} — the unit is the BUILD: the agent's "
                 "command takes no slot, and every heavy build it runs takes one of its own"
+                + (
+                    " — except the ones an ancestor's slot already covers"
+                    if self.reserved
+                    else ""
+                )
             )
         elif self.covered:
             eprint(

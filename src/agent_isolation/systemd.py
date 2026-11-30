@@ -40,6 +40,7 @@ kernel's answer back.
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import stat
@@ -167,30 +168,6 @@ def scope_name(unit: str) -> str:
     return f"{unit}{SCOPE_SUFFIX}"
 
 
-def manager_runtime_dirs(uid: int) -> list[Path]:
-    """Every directory that could hold UID's manager, in the order to try them.
-
-    The order is a PREFERENCE, not a proof. A socket owned by the user is the
-    manager's MARK, and a mark can be stale: a socket left behind by a manager
-    that is gone still looks exactly like one. So the truth about a directory
-    is established by ASKING it, and the asking is the creation of a scope —
-    the same question the launcher asks when it puts a session in one.
-
-    For the user this process RUNS as, the session's own `XDG_RUNTIME_DIR`
-    leads: that is the manager the launcher will really reach. For anybody
-    else the candidates are the conventional path and the directories that
-    user's own processes carry, and the ones that carry the manager's mark
-    come first.
-    """
-    candidates = _runtime_dir_candidates(uid)
-    if uid == os.getuid():
-        ambient = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}")
-        return [ambient] + [candidate for candidate in candidates if candidate != ambient]
-    marked = [candidate for candidate in candidates if _carries_a_manager_socket(candidate, uid)]
-    unmarked = [candidate for candidate in candidates if candidate not in marked]
-    return marked + unmarked
-
-
 def runtime_dir_for(uid: int) -> Path:
     """The runtime directory of the session that belongs to UID.
 
@@ -220,7 +197,8 @@ def runtime_dir_for(uid: int) -> Path:
 
     A MARK IS NOT A PROOF — a stale socket looks exactly like a live one — so
     this function returns the PREFERENCE, and the truth about the manager is
-    established by asking it. `manager_runtime_dirs` is the list to ask.
+    established by asking it. `session_runtime_dir` is the directory the
+    session itself will reach.
     """
     if uid == os.getuid():
         return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}")
@@ -238,7 +216,7 @@ def _runtime_dir_candidates(uid: int) -> list[Path]:
     a hint that holds no manager is dropped by the caller.
     """
     candidates = [Path(f"/run/user/{uid}")]
-    for value in _runtime_dirs_of_the_processes(uid):
+    for value in _runtime_dirs_of_the_processes(uid) or []:
         candidate = Path(value)
         if candidate not in candidates:
             candidates.append(candidate)
@@ -272,11 +250,14 @@ def _carries_a_manager_socket(directory: Path, uid: int) -> bool:
     return stat.S_ISSOCK(info.st_mode) and info.st_uid == uid
 
 
-def _runtime_dirs_of_the_processes(uid: int) -> list[str]:
+def _runtime_dirs_of_the_processes(uid: int) -> list[str] | None:
     """Every `XDG_RUNTIME_DIR` one of UID's own processes was started with.
 
-    Empty when the kernel will not say: the processes belong to another user,
-    and a reader that may not look is told nothing rather than guessing.
+    `None` when the answer cannot be established: the processes belong to
+    another user, and a reader that may not look is told nothing rather than
+    guessing. A process that DISAPPEARED is not that — it is gone, and it
+    cannot be holding an answer — so only an error that is not ENOENT means
+    "I could not look".
 
     Every distinct value is returned, not the first one: a process of another
     user may carry an `XDG_RUNTIME_DIR` that holds no manager at all, and the
@@ -285,7 +266,7 @@ def _runtime_dirs_of_the_processes(uid: int) -> list[str]:
     try:
         entries = list(os.scandir("/proc"))
     except OSError:
-        return []
+        return None
     found: list[str] = []
     for entry in entries:
         if not entry.name.isdigit():
@@ -293,14 +274,58 @@ def _runtime_dirs_of_the_processes(uid: int) -> list[str]:
         try:
             if entry.stat().st_uid != uid:
                 continue
+        except OSError:
+            # The process went away between the listing and the stat: it is
+            # gone, and it was not one of UID's processes to ask.
+            continue
+        try:
             with open(f"/proc/{entry.name}/environ", encoding="utf-8", errors="replace") as handle:
                 for line in handle.read().split("\0"):
                     name, _, value = line.partition("=")
                     if name == "XDG_RUNTIME_DIR" and value and value not in found:
                         found.append(value)
-        except OSError:
-            continue
+        except OSError as error:
+            if error.errno == errno.ENOENT:
+                # Gone: it cannot be holding an answer.
+                continue
+            # It could not be read: the answer is incomplete, and an
+            # incomplete answer is not an answer.
+            return None
     return found
+
+
+def session_runtime_dir(uid: int) -> Path | None:
+    """The runtime directory the user's own SESSION will reach, or None.
+
+    The launcher puts the agent's scope in the manager of the session it runs
+    in — `runtime_dir_for` of the user it runs as — so a check that runs as
+    root has to answer about THAT manager, and not about any manager the host
+    happens to have. A verdict about another session's manager certifies a
+    launch that cannot start: the launch will reach the session's own manager,
+    and that one may be gone.
+
+    The session is what the user's own processes carry: every distinct
+    `XDG_RUNTIME_DIR` among them. ONE value means one session, and that value
+    is the manager the launch will reach. SEVERAL values mean SEVERAL
+    sessions, and the launch will happen in one of them — which one cannot be
+    known from here — so the answer is None: the question cannot be asked, and
+    a question that cannot be asked is not a yes.
+
+    NO value at all means the user's processes carry no variable, so the
+    launcher falls back to the conventional path — which is the answer.
+    """
+    found = _runtime_dirs_of_the_processes(uid)
+    if found is None:
+        # The reader could not look: the question cannot be asked.
+        return None
+    if len(found) > 1:
+        # Several sessions: the launch will happen in one of them, and which
+        # one cannot be known from here.
+        return None
+    if found:
+        return Path(found[0])
+    # No value at all: the launcher falls back to the conventional path.
+    return Path(f"/run/user/{uid}")
 
 
 def manager_socket(uid: int) -> Path:

@@ -73,6 +73,11 @@ directory = args[args.index('--dir') + 1]
 pool = args[args.index('--pool') + 1]
 slots = int(args[args.index('--slots') + 1])
 command = args[args.index('--') + 1:]
+if os.environ.get('HEAVY_HELD') == pool:
+    # MEASURED on `heavy` v0.1.2: a command that sees its own pool named in
+    # HEAVY_HELD runs at once, WITHOUT taking a slot — that is how a nested
+    # command never deadlocks.
+    sys.exit(subprocess.run(command).returncode)
 for number in range(slots):
     path = os.path.join(directory, pool, 'slot-%d' % number)
     handle = os.open(path, os.O_RDWR)
@@ -617,6 +622,102 @@ class TestTheAgentsSlot:
         heavy_for_the_agent(tree)
         with pytest.raises(AgentAccountError, match='HEAVY_HELD names the shared pool'):
             build_launcher(ctx, environ={'HEAVY_HELD': 'default'}).command(('make',))
+
+    def test_a_build_session_under_a_held_slot_is_covered_by_it(self, tree):
+        """The same nesting in the unit `build`: the outer run holds the only
+        slot of the pool, and the agent's own `heavy` builds would wait for a
+        slot the ancestor holds — while the ancestor waits for the agent. A
+        deadlock.
+
+        MEASURED on `heavy` v0.1.2: a command that sees its own pool named in
+        `HEAVY_HELD` runs at once, WITHOUT taking a slot. So the marker goes
+        in when the KERNEL proves the reservation, and the builds inside are
+        covered by the ancestor's slot.
+        """
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=1)
+        binary = heavy_for_the_agent(tree)
+        limits = HostLimits(heavy_accounting='build')
+        slot = heavy.pool_dir(ctx.cfg) / 'slot-0'
+        handle = os.open(slot, os.O_RDWR)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            command = build_launcher(ctx, limits=limits, environ={'HEAVY_HELD': 'default'}).command(('make',))
+        finally:
+            os.close(handle)
+        # The SESSION takes no slot in this unit ...
+        assert str(binary) not in command, command
+        # ... but it is covered by the ancestor's slot, and the marker says so.
+        assert 'HEAVY_HELD=default' in command, command
+
+    def test_a_build_under_a_held_slot_does_not_wait_for_a_slot_that_is_taken(self, tree):
+        """The deadlock itself, run for real: ONE slot, held by the outer run,
+        and the agent's `heavy` build inside it.
+
+        Without the marker the build waits for the slot the outer run holds,
+        and the outer run waits for the build. With it, MEASURED on `heavy`
+        v0.1.2, the build runs at once.
+        """
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=1)
+        binary = heavy_for_the_agent(tree)
+        limits = HostLimits(heavy_accounting='build')
+        slot = heavy.pool_dir(ctx.cfg) / 'slot-0'
+        handle = os.open(slot, os.O_RDWR)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            command = build_launcher(ctx, limits=limits, environ={'HEAVY_HELD': 'default'}).command(('make',))
+            env = {entry.split('=', 1)[0]: entry.split('=', 1)[1] for entry in command if entry.startswith('HEAVY_')}
+            covered = subprocess.run(
+                [
+                    str(binary),
+                    '--dir', env['HEAVY_DIR'],
+                    '--pool', env['HEAVY_POOL'],
+                    '--slots', env['HEAVY_SLOTS'],
+                    '--no-skip-ci',
+                    '--', 'true',
+                ],
+                capture_output=True,
+                text=True,
+                env={**os.environ, 'HEAVY_HELD': env.get('HEAVY_HELD', '')},
+                timeout=30,
+            )
+        finally:
+            os.close(handle)
+        assert covered.returncode == 0, covered
+        assert 'busy' not in covered.stderr, covered
+
+    def test_a_build_with_no_slot_held_takes_one_of_its_own(self, tree):
+        """The other half of the rule: with nothing held, the agent's builds
+        count on their own — that is what the unit `build` is for."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=1)
+        binary = heavy_for_the_agent(tree)
+        limits = HostLimits(heavy_accounting='build')
+        command = build_launcher(ctx, limits=limits).command(('make',))
+        env = {entry.split('=', 1)[0]: entry.split('=', 1)[1] for entry in command if entry.startswith('HEAVY_')}
+        assert 'HEAVY_HELD' not in env, env
+        slot = heavy.pool_dir(ctx.cfg) / 'slot-0'
+        handle = os.open(slot, os.O_RDWR)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            busy = subprocess.run(
+                [
+                    str(binary),
+                    '--dir', env['HEAVY_DIR'],
+                    '--pool', env['HEAVY_POOL'],
+                    '--slots', env['HEAVY_SLOTS'],
+                    '--no-skip-ci',
+                    '--', 'true',
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        finally:
+            os.close(handle)
+        assert busy.returncode == 75, busy
+        assert 'busy' in busy.stderr, busy
 
 
 class TestTheAgentsSlotAndTheDevelopers:

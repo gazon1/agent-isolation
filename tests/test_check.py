@@ -2078,14 +2078,15 @@ class TestTheScopeProbe:
         assert any('XDG_RUNTIME_DIR=/run/wherever' in part for part in asked[0]), asked[0]
         assert any('/run/user/' in part for part in asked[0]) is False, asked[0]
 
-    def test_a_candidate_that_cannot_hold_a_scope_is_not_the_end_of_the_list(self, tree, monkeypatch):
-        """A stale socket looks exactly like a live one, so the first candidate
-        may not be the manager that answers — and a check that stopped there
-        would report a host as broken while the developer's manager answers
-        somewhere else.
+    def test_the_root_probe_asks_the_developers_session_manager_and_does_not_fall_back(
+        self, tree, monkeypatch
+    ):
+        """The launcher reaches the manager of the session the launch happens
+        in, so the check must ask THAT manager — and when it cannot hold a
+        scope, the answer is that the launch will refuse.
 
-        So the candidates are ASKED, one after the other, and the first that
-        holds a scope is the answer.
+        There is no fallback to another manager: a check that answered about
+        somebody else's manager would certify a launch that cannot start.
         """
         ctx = tree.context()
         checker = build_checker(ctx)
@@ -2094,19 +2095,42 @@ class TestTheScopeProbe:
         class Recorder:
             def capture(self, *argv, **kwargs):
                 asked.append(argv)
-                return Result(rc=1 if len(asked) == 1 else 0, out='', err='no manager here')
+                return Result(rc=1, out='', err='no manager here')
 
         checker.runner = Recorder()
         monkeypatch.setattr(os, 'geteuid', lambda: 0)
         monkeypatch.setattr(
-            'agent_isolation.check.manager_runtime_dirs',
-            lambda uid: [Path('/run/stale'), Path('/run/live')],
+            'agent_isolation.check.session_runtime_dir',
+            lambda uid: Path('/run/session'),
         )
         result = checker._scope_probe(())
-        assert result.rc == 0, result
-        assert len(asked) == 2, asked
-        assert any('XDG_RUNTIME_DIR=/run/stale' in part for part in asked[0]), asked[0]
-        assert any('XDG_RUNTIME_DIR=/run/live' in part for part in asked[1]), asked[1]
+        assert result.rc == 1, result
+        assert len(asked) == 1, asked
+        assert any('XDG_RUNTIME_DIR=/run/session' in part for part in asked[0]), asked[0]
+
+    def test_several_sessions_leave_the_manager_unverified(self, tree, monkeypatch):
+        """The developer's sessions do not agree on one runtime directory, so
+        the manager the launch will reach is not known here: the boundary was
+        not examined.
+
+        UNVERIFIED, not a pass: a check that answers about another session's
+        manager certifies a launch that cannot start.
+        """
+        ctx = tree.context()
+        checker = build_checker(ctx)
+        asked = []
+
+        class Recorder:
+            def capture(self, *argv, **kwargs):
+                asked.append(argv)
+                return Result(rc=0, out='', err='')
+
+        checker.runner = Recorder()
+        monkeypatch.setattr(os, 'geteuid', lambda: 0)
+        monkeypatch.setattr('agent_isolation.check.session_runtime_dir', lambda uid: None)
+        result = checker._scope_probe(())
+        assert result.rc == 3, result
+        assert asked == [], asked
 
     def test_a_session_asks_only_the_manager_the_launcher_will_reach(self, tree, monkeypatch):
         """The developer's own session may NOT fall back to another manager: the
@@ -2125,10 +2149,6 @@ class TestTheScopeProbe:
         checker.runner = Recorder()
         monkeypatch.setattr(os, 'geteuid', lambda: os.getuid())
         monkeypatch.setattr('agent_isolation.check.runtime_dir_for', lambda uid: Path('/run/wherever'))
-        monkeypatch.setattr(
-            'agent_isolation.check.manager_runtime_dirs',
-            lambda uid: [Path('/run/stale'), Path('/run/live')],
-        )
         result = checker._scope_probe(())
         assert result.rc == 1, result
         assert len(asked) == 1, asked

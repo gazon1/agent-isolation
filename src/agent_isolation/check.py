@@ -54,11 +54,11 @@ from .state import StateStore
 from .systemd import (
     CONTROL_FILES,
     expected_value,
-    manager_runtime_dirs,
     probe_command,
     runtime_dir_for,
     scope_argv,
     scope_creatable,
+    session_runtime_dir,
 )
 
 #: Representative files in the developer's home that are world-readable on an
@@ -1425,22 +1425,22 @@ class Checker:
         the launcher creates the agent's scope in, and a verdict about a
         different manager would be about a different host.
 
-        So the manager is ADDRESSED the way the launcher will address it: the
-        developer's own `XDG_RUNTIME_DIR` when this session is the developer's,
-        and the directory the developer's manager really listens in when it is
-        not. A probe that hard-codes `/run/user/<uid>` would answer about a
-        directory the launch may never use — and a check that answers about
-        the wrong manager certifies a host whose `run` refuses.
-        wrong manager certifies a host whose `run` refuses.
+        So the manager is ADDRESSED the way the launcher will address it, and
+        THERE IS EXACTLY ONE SUCH MANAGER: the developer's own
+        `XDG_RUNTIME_DIR` when this session is the developer's, and the
+        developer's own SESSION's directory when it is not. A probe that
+        hard-codes `/run/user/<uid>` would answer about a directory the launch
+        may never use — and a check that answers about the wrong manager
+        certifies a host whose `run` refuses.
 
-        AND A CANDIDATE THAT CANNOT ANSWER IS NOT THE END OF THE LIST. A
-        directory that carries the manager's MARK may carry a STALE one — a
-        socket left behind by a manager that is gone looks exactly like a live
-        one, and the check would then report a host as broken while the
-        developer's manager answers somewhere else. So the candidates are
-        ASKED, one after the other, and the first that holds a scope is the
-        answer. That asking is the very thing the check was going to do
-        anyway: a scope is created, the cgroup is read, the scope is gone.
+        AND THERE IS NO FALLBACK. A check that answers about a manager the
+        launch will never reach certifies a launch that cannot start: the
+        launch reaches the session's own manager, and if that one is gone the
+        launch refuses. So the probe asks the session's manager and reports
+        what it says — and when the session's manager cannot be ESTABLISHED
+        at all (several sessions, and the launch will happen in one of them;
+        or a reader that may not look), the answer is UNVERIFIED, not a pass
+        about somebody else's manager.
         """
         cfg = self.cfg
         dev = self.accounts.passwd(cfg.dev_name)
@@ -1453,27 +1453,29 @@ class Checker:
             # is the one the launcher will reach — so it is the only one the
             # probe may ask. A fallback would certify a manager the launch
             # will never use.
-            directories = [str(runtime_dir_for(dev.uid))]
+            directory = runtime_dir_for(dev.uid)
+            argv = ("/usr/bin/env", f"XDG_RUNTIME_DIR={directory}", *scope)
         else:
             # As root: the developer's manager, reached as the developer —
-            # systemd's user manager only answers the user it belongs to.
-            directories = [str(directory) for directory in manager_runtime_dirs(dev.uid)]
-        failure: Result | None = None
-        for directory in directories:
-            if os.geteuid() == dev.uid:
-                argv = ("/usr/bin/env", f"XDG_RUNTIME_DIR={directory}", *scope)
-            else:
-                argv = (
-                    "sudo", "--non-interactive", f"--user={cfg.dev_name}", "--",
-                    "/usr/bin/env", "-i", f"XDG_RUNTIME_DIR={directory}", *scope,
+            # systemd's user manager only answers the user it belongs to — and
+            # the manager of the developer's own SESSION, which is the one the
+            # launch will reach.
+            session = session_runtime_dir(dev.uid)
+            if session is None:
+                return Result(
+                    rc=3,
+                    out="",
+                    err=(
+                        f"the runtime directory {cfg.dev_name}'s session will reach cannot be "
+                        "established — their sessions do not agree on one, or their processes could "
+                        "not be read, so the manager the launch will use is not known here"
+                    ),
                 )
-            result = self.runner.capture(*argv)
-            if result.rc == 0:
-                return result
-            failure = result
-        if failure is None:
-            return Result(rc=1, out="", err=f"no runtime directory to ask {cfg.dev_name}'s manager in")
-        return failure
+            argv = (
+                "sudo", "--non-interactive", f"--user={cfg.dev_name}", "--",
+                "/usr/bin/env", "-i", f"XDG_RUNTIME_DIR={session}", *scope,
+            )
+        return self.runner.capture(*argv)
 
     def _resource_limits(self) -> None:
         """Whether the limits the host policy declares are ENFORCED.
@@ -1507,6 +1509,15 @@ class Checker:
             # and a check that passes such a host certifies a lifecycle
             # management that does not work.
             result = self._scope_probe(())
+            if result.rc == 3:
+                # The manager the launch will reach could not be established:
+                # the boundary was not examined, and that is not a pass and
+                # not a failure.
+                report.unverified(
+                    f"the scope could not be examined here: {(result.err or result.out).strip()} — "
+                    "the manager the launch will reach is not known to this check"
+                )
+                return
             if result.rc != 0:
                 detail = (result.err or result.out).strip() or f"exit {result.rc}"
                 report.fail(
@@ -1520,6 +1531,12 @@ class Checker:
             report.ok("a scope can be created here, so the agent's process tree is one unit")
             return
         result = self._scope_probe(limits.systemd_properties())
+        if result.rc == 3:
+            report.unverified(
+                f"the declared limits could not be examined here: {(result.err or result.out).strip()} — "
+                "the manager the launch will reach is not known to this check"
+            )
+            return
         if result.rc != 0:
             detail = (result.err or result.out).strip() or f"exit {result.rc}"
             report.fail(f"the declared limits could not be enforced here: systemd-run failed ({detail})")

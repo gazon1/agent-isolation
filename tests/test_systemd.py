@@ -438,27 +438,37 @@ class TestTheVerdict:
 class TestTheManager:
     """Whether this session can hold a scope at all."""
 
-    def test_the_candidates_to_ask_are_every_directory_the_manager_may_live_in(self, monkeypatch):
-        """A socket owned by the user is the manager's MARK, and a mark can be
-        stale — so the list of directories to ASK is longer than the one the
-        mark picks, and the marked ones come first.
+    def test_the_session_of_another_user_is_the_one_the_launch_will_reach(self, monkeypatch):
+        """The launcher reaches the manager of the session the launch happens
+        in, so the check has to ask THAT manager — and the session is what the
+        user's own processes carry.
         """
         monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: ['/run/elsewhere'])
-        monkeypatch.setattr(
-            systemd,
-            '_carries_a_manager_socket',
-            lambda directory, uid: directory == systemd.Path('/run/elsewhere'),
-        )
-        directories = systemd.manager_runtime_dirs(4242)
-        assert directories[0] == systemd.Path('/run/elsewhere')
-        assert systemd.Path('/run/user/4242') in directories
+        assert systemd.session_runtime_dir(4242) == systemd.Path('/run/elsewhere')
 
-    def test_the_session_own_directory_leads_the_candidates(self, tree, monkeypatch):
-        """For the user of this session the launcher will reach the session's
-        own manager, so that directory is asked first."""
-        runtime = tree.tmp / 'run'
-        monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
-        assert systemd.manager_runtime_dirs(os.getuid())[0] == runtime
+    def test_several_sessions_leave_the_manager_unknown(self, monkeypatch):
+        """Several sessions mean several managers, and the launch will happen
+        in one of them — which one cannot be known from here. So the answer is
+        None: the question cannot be asked, and a question that cannot be asked
+        is not a yes.
+        """
+        monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: ['/tmp/other', '/run/elsewhere'])
+        assert systemd.session_runtime_dir(4242) is None
+
+    def test_a_user_with_no_variable_falls_back_to_the_conventional_path(self, monkeypatch):
+        """No variable in any of the user's processes means the launcher will
+        fall back to the conventional path — so that is the answer.
+        """
+        monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: [])
+        assert systemd.session_runtime_dir(4242) == systemd.Path('/run/user/4242')
+
+    def test_a_reader_that_may_not_look_has_no_answer(self, monkeypatch):
+        """"I could not look" is not "there is none": the scan that could not
+        be made leaves the manager unknown, and the check says UNVERIFIED
+        rather than guessing the conventional path.
+        """
+        monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: None)
+        assert systemd.session_runtime_dir(4242) is None
 
     def test_the_socket_belongs_to_one_user(self):
         """A user manager answers the user it belongs to, so the check asks the
