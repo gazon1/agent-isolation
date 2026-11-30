@@ -1,5 +1,6 @@
 """What `apply` writes, in the order it writes it."""
 
+import fcntl
 import pathlib
 
 import pytest
@@ -892,3 +893,77 @@ class TestTheSharedPool:
         self._pool(tree).mkdir(parents=True)
         ctx, _ = self._apply(tree, quiet)
         assert ctx.ansible.variables['agent_heavy_budget']['content'] == '4'
+
+
+class TestAShrinkingPool:
+    """A budget that SHRINKS has to take the surplus slot files with it.
+
+    The pool's ceiling is the NUMBER OF SLOT FILES: `heavy` creates the ones
+    that are missing and the pool directory is not writable, so a pool of four
+    slot files with a budget of two still hands out four slots and the number
+    the operator edited is a number nobody enforces.
+
+    So the surplus files are retired — and a slot a participant holds is a
+    REFUSAL, because removing a file somebody holds does not take the lock away
+    from them: their build keeps running against an inode nobody else can open,
+    and the next pool with a fresh file of the same name is a second lock for
+    one logical slot.
+    """
+
+    @staticmethod
+    def _pool(tree):
+        return tree.tmp / 'state' / 'heavy' / 'default'
+
+    def _apply(self, tree, quiet, **kwargs):
+        ctx = tree.context(**kwargs)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        return ctx, store
+
+    def _pool_of_four_with_a_budget_of_two(self, tree):
+        pool = self._pool(tree)
+        pool.mkdir(parents=True)
+        for number in range(4):
+            (pool / f'slot-{number}').touch()
+        (pool / 'slots').write_text('2\n', encoding='utf-8')
+        return pool
+
+    def test_the_slot_files_the_budget_no_longer_covers_are_retired(self, tree, quiet):
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        ctx, _ = self._apply(tree, quiet)
+        assert ctx.ansible.variables['agent_heavy_surplus_slots'] == [
+            str(pool / 'slot-2'),
+            str(pool / 'slot-3'),
+        ]
+
+    def test_the_retirement_happens_before_the_budget_is_written(self, tree, quiet):
+        """A pool that cannot shrink keeps the budget it had: the operator's
+        number and the pool's capacity then still agree."""
+        self._pool_of_four_with_a_budget_of_two(tree)
+        ctx, _ = self._apply(tree, quiet)
+        assert ctx.ansible.variables['agent_heavy_budget']['content'] == '2'
+        names = sorted(entry['path'].rsplit('/', 1)[-1] for entry in ctx.ansible.variables['agent_heavy_slot_files'])
+        assert names == ['slot-0', 'slot-1'], names
+
+    def test_a_pool_that_cannot_shrink_is_refused_and_nothing_is_played(self, tree, quiet):
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        handle = open(pool / 'slot-2', 'r+')  # noqa: SIM115
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            ctx = tree.context()
+            store = StateStore(tree.tmp / 'state')
+            with pytest.raises(AgentAccountError) as caught:
+                quiet(build_provisioner(ctx, store).apply)
+            assert 'cannot shrink' in str(caught.value), str(caught.value)
+            assert ctx.ansible.calls == [], 'nothing was played: the host is untouched'
+        finally:
+            handle.close()
+
+    def test_a_plan_only_says_what_it_would_retire_and_holds_nothing(self, tree, quiet):
+        """A plan changes nothing, so it must not keep a participant out of the
+        pool either."""
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        ctx = tree.context(dry_run=True)
+        store = StateStore(tree.tmp / 'state')
+        _, out, _ = quiet(build_provisioner(ctx, store).apply)
+        assert f'rm {pool / "slot-2"}' in out, out

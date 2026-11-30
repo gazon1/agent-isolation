@@ -1,7 +1,11 @@
 """Rollback removes only what the journal says this run created."""
 
+import fcntl
+
+import pytest
 
 from agent_isolation.accounts import GroupEntry
+from agent_isolation.errors import AgentAccountError
 from agent_isolation.heavy import base_dir, pool_dir
 from agent_isolation.runner import Result
 from agent_isolation.state import State, StateStore, TargetRecord
@@ -321,3 +325,44 @@ class TestTheSharedPool:
         quiet(rollback.run)
         assert seen == [True], 'the record must still be there when the playbook is asked to remove the pool'
         assert not store.exists(), 'and it is gone afterwards'
+
+    def test_a_pool_that_is_in_use_is_not_removed(self, tree, quiet):
+        """Removing a slot file somebody holds does not take the lock away from
+        them: their build keeps running against an inode nobody else can open,
+        and the next pool with a fresh file of the same name is a second lock
+        for one logical slot — which is exactly how a pool oversubscribes.
+
+        So the pool goes only when the KERNEL says no participant holds a slot
+        of it, and the answer is read before anything is changed.
+        """
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        slot = pool / 'slot-0'
+        slot.touch()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        handle = open(slot, 'r+')  # noqa: SIM115
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            rollback = build_rollback(ctx, store)
+            with pytest.raises(AgentAccountError) as caught:
+                quiet(rollback.run)
+            assert 'in use' in str(caught.value), str(caught.value)
+            assert not ctx.ansible.calls, 'nothing was played: the host is untouched'
+        finally:
+            handle.close()
+
+    def test_a_quiescent_pool_is_removed(self, tree, quiet):
+        """The refusal is about a pool that is IN USE: a pool nobody holds is
+        removed as before, and its slot files are locked while the playbook
+        removes them, so a participant cannot arrive in the gap."""
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        (pool / 'slot-0').touch()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        rollback = build_rollback(ctx, store)
+        quiet(rollback.run)
+        assert ctx.ansible.variables['agent_heavy_remove_pool'] is True

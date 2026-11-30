@@ -158,15 +158,10 @@ class TestTheVerdict:
     def _with_limits(self, tree, monkeypatch, limits=LIMITS, manager=True, answer=None):
         """A host that declares limits, with the manager and the answer faked."""
         monkeypatch.setattr(check_module, 'read_host_limits', lambda path: limits)
-        socket = tree.tmp / 'systemd' / 'private'
-        if manager:
-            socket.parent.mkdir(parents=True, exist_ok=True)
-            socket.touch()
-        monkeypatch.setattr(
-            check_module,
-            'manager_socket',
-            lambda uid: socket if manager else tree.tmp / 'nothing',
-        )
+        # The SAME predicate the launcher asks, so `check` cannot certify a host
+        # whose `run` refuses: the tool that creates the scope AND the manager
+        # that would hold it.
+        monkeypatch.setattr(check_module, 'scope_creatable', lambda uid: manager)
         ctx = tree.context()
         ctx.runner.responses = (
             (('/usr/bin/env',), Result(0, answer or '', '')),
@@ -179,9 +174,7 @@ class TestTheVerdict:
         can hold the scope every launch needs."""
         checker = self._checker(tree)
         monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
-        monkeypatch.setattr(check_module, 'manager_socket', lambda uid: tree.tmp / 'systemd' / 'private')
-        (tree.tmp / 'systemd').mkdir(parents=True, exist_ok=True)
-        (tree.tmp / 'systemd' / 'private').touch()
+        monkeypatch.setattr(check_module, 'scope_creatable', lambda uid: True)
         _, out, _ = quiet(checker._resource_limits)
         assert 'NOTE' in out, out
         assert 'FAIL' not in out, out
@@ -192,7 +185,7 @@ class TestTheVerdict:
         refuses without it."""
         checker = self._checker(tree)
         monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
-        monkeypatch.setattr(check_module, 'manager_socket', lambda uid: tree.tmp / 'nothing')
+        monkeypatch.setattr(check_module, 'scope_creatable', lambda uid: False)
         _, out, _ = quiet(checker._resource_limits)
         assert 'FAIL' in out, out
         assert 'no systemd user manager' in out, out
@@ -203,6 +196,24 @@ class TestTheVerdict:
         _, out, _ = quiet(checker._resource_limits)
         assert 'FAIL' in out, out
         assert 'no systemd user manager' in out, out
+
+    def test_a_scope_that_cannot_be_created_without_limits_is_a_failure(self, tree, quiet, monkeypatch):
+        """The scope is not only the cap, it is the UNIT that owns the agent's
+        process tree. A host that cannot hold one is a host whose `run`
+        refuses, and a check that passes such a host certifies a lifecycle
+        management that does not work."""
+        checker = self._checker(tree)
+        monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
+        monkeypatch.setattr(check_module, 'scope_creatable', lambda uid: True)
+        ctx = tree.context()
+        ctx.runner.responses = (
+            (('/usr/bin/env',), Result(1, '', 'Failed to create scope')),
+            (('sudo',), Result(1, '', 'Failed to create scope')),
+        )
+        checker = build_checker(ctx)
+        _, out, _ = quiet(checker._resource_limits)
+        assert 'FAIL' in out, out
+        assert 'a scope cannot be created here' in out, out
 
     def test_the_kernel_is_the_authority(self, tree, quiet, monkeypatch):
         """The declaration is a request; the cgroup files are the answer."""
@@ -233,11 +244,8 @@ class TestTheVerdict:
         assert 'not what the kernel enforces' in out, out
 
     def test_a_scope_that_cannot_be_created_is_a_failure(self, tree, quiet, monkeypatch):
-        socket = tree.tmp / 'systemd' / 'private'
-        socket.parent.mkdir(parents=True, exist_ok=True)
-        socket.touch()
         monkeypatch.setattr(check_module, 'read_host_limits', lambda path: LIMITS)
-        monkeypatch.setattr(check_module, 'manager_socket', lambda uid: socket)
+        monkeypatch.setattr(check_module, 'scope_creatable', lambda uid: True)
         ctx = tree.context()
         ctx.runner.responses = (
             (('/usr/bin/env',), Result(1, '', 'Failed to create scope')),
@@ -298,3 +306,30 @@ class TestTheManager:
         agent's PATH would resolve to."""
         assert systemd.SYSTEMD_RUN == '/usr/bin/systemd-run'
         assert isinstance(systemd.systemd_run_available(), bool)
+
+    def test_a_scope_needs_the_tool_and_the_manager(self, tree, monkeypatch):
+        """A socket on its own is not enough: the tool that creates the scope
+        has to be there too, at the absolute path the launcher puts in its
+        argv."""
+        runtime = tree.tmp / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        (runtime / 'systemd' / 'private').touch()
+        monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
+        monkeypatch.setattr(systemd, 'SYSTEMD_RUN', str(tree.tmp / 'systemd-run'))
+        assert not systemd.scope_creatable(os.getuid()), 'no systemd-run: no scope'
+        (tree.tmp / 'systemd-run').touch()
+        assert systemd.scope_creatable(os.getuid())
+
+    def test_the_check_and_the_launcher_ask_the_same_question(self, tree, monkeypatch):
+        """A check that certifies a host whose `run` refuses is a check that
+        lies, so the two predicates have to answer the same."""
+        runtime = tree.tmp / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
+        monkeypatch.setattr(systemd, 'SYSTEMD_RUN', str(tree.tmp / 'systemd-run'))
+        (tree.tmp / 'systemd-run').touch()
+        assert not systemd.user_manager_available()
+        assert not systemd.scope_creatable(os.getuid())
+        (runtime / 'systemd' / 'private').touch()
+        assert systemd.user_manager_available()
+        assert systemd.scope_creatable(os.getuid())

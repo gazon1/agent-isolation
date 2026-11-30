@@ -6,7 +6,9 @@ What is removed is what the JOURNAL says this tool created. An account that pred
 
 from __future__ import annotations
 
+import fcntl
 import os
+from typing import IO
 
 from .accounts import (
     LOCKABLE_PASSWORD_STATES,
@@ -20,7 +22,7 @@ from .acl import dump_paths, walk_below
 from .ansible import Ansible
 from .config import Config
 from .errors import AgentAccountError, eprint
-from .heavy import base_dir, pool_dir
+from .heavy import base_dir, existing_slots, held_slots, pool_dir
 from .runner import Runner
 from .state import StateStore, TargetRecord
 
@@ -43,6 +45,9 @@ class Rollback:
         self.ansible = ansible
         self.store = store
         self.state = store.load()
+        #: The shared pool's slot files, held open (and locked) while the
+        #: playbook removes the pool.
+        self._pool_locks: list[IO[bytes]] = []
 
     def run(self) -> None:
         cfg, state, accounts = self.cfg, self.state, self.accounts
@@ -59,6 +64,12 @@ class Rollback:
             return
         if existing is None:
             eprint(f"the {cfg.agent_user} account is already gone; undoing this script's remaining writes")
+
+        # The shared pool is removed only when it is demonstrably QUIESCENT.
+        # This check comes BEFORE any change, so a refused rollback leaves the
+        # host exactly as it was.
+        if state.owns("heavy-pool"):
+            self._refuse_a_busy_pool()
 
         # The roots passed to `rollback` are NOT a licence to clean them: a target is
         # this script's only when the RECORD says so.
@@ -89,6 +100,66 @@ class Rollback:
         # next rollback falls back to REMOVING entries instead of restoring them.
         self.store.destroy()
         print("=== rolled back; the worktrees, their branches and their git data were not touched ===")
+
+    def _refuse_a_busy_pool(self) -> None:
+        """Refuse to remove the shared pool while a participant is in it.
+
+        Removing a slot file that somebody holds does not take the lock away
+        from them: their build keeps running against an inode nobody else can
+        open, and the next pool with a fresh file of the same name is a second
+        lock for one logical slot — which is exactly how a pool oversubscribes.
+
+        So the pool is removed only when the kernel says no participant holds a
+        slot of it. The kernel's answer is the one that counts, and it is read
+        before anything is changed.
+        """
+        held = held_slots(self.cfg)
+        if not held:
+            return
+        busy = ", ".join(f"slot-{number} (pid {pid})" for number, pid in sorted(held.items()))
+        raise AgentAccountError(
+            f"the shared heavy pool is in use: {busy}. Removing the pool now would leave that build "
+            "counting against a slot nobody can see. Stop the agent sessions and the developer builds "
+            "that use the pool, and roll back again."
+        )
+
+    def _lock_the_pool(self) -> None:
+        """Take every slot file of the shared pool, so it cannot be removed under a participant.
+
+        The check above reads the kernel; this asks the kernel to HOLD the
+        files, which closes the gap between the check and the removal: a
+        participant that arrives in that gap waits for the slot instead of
+        taking it. A file that is already locked is a REFUSAL — the same one,
+        asked of the kernel itself rather than of a reading of it.
+
+        The locks are held until the playbook has removed the pool.
+        """
+        cfg = self.cfg
+        for number in existing_slots(cfg):
+            path = pool_dir(cfg) / f"slot-{number}"
+            try:
+                # Not a context manager: the file has to stay open (and
+                # locked) for the whole run.
+                handle = open(path, "r+")  # noqa: SIM115
+            except OSError as error:
+                self._release_pool()
+                raise AgentAccountError(f"cannot open {path} to check whether the pool is in use: {error}") from error
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                handle.close()
+                self._release_pool()
+                raise AgentAccountError(
+                    f"the shared heavy pool is in use: slot-{number} is held by a participant. Removing "
+                    "the pool now would leave that build counting against a slot nobody can see. Stop "
+                    "the agent sessions and the developer builds that use the pool, and roll back again."
+                ) from error
+            self._pool_locks.append(handle)
+
+    def _release_pool(self) -> None:
+        """Let go of the shared pool's slot files."""
+        while self._pool_locks:
+            self._pool_locks.pop().close()
 
     def _restore(self, key: str, record: TargetRecord) -> bool:
         """Put a snapshot back. A path named in the dump may be gone by now — a file
@@ -255,7 +326,14 @@ class Rollback:
             "agent_heavy_remove_base": state.owns("heavy-base"),
             "agent_heavy_remove_pool": state.owns("heavy-pool"),
         }
-        self.ansible.run(variables, check=cfg.dry_run)
+        # The pool's slot files are held while the playbook removes the pool, so
+        # the removal cannot happen under a participant that arrives now.
+        if state.owns("heavy-pool") and not cfg.dry_run:
+            self._lock_the_pool()
+        try:
+            self.ansible.run(variables, check=cfg.dry_run)
+        finally:
+            self._release_pool()
 
     def _password_state(self) -> str:
         """The CURRENT state, read the same fail-closed way `apply` reads it.

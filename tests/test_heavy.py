@@ -356,6 +356,58 @@ def _cfg(tmp_path):
     )
 
 
+class TestTheHeldSlots:
+    """What the KERNEL says about the pool, not what a participant claims.
+
+    The pool's ceiling is the number of slot FILES, so anything that removes a
+    slot file has to know whether somebody is holding it. The answer comes from
+    `/proc/locks` — the kernel's own list — and not from a marker in the
+    environment, which is only a claim.
+    """
+
+    def test_a_slot_that_is_locked_is_reported_as_held(self, tmp_path):
+        """A real `flock` on the slot file, taken by this process."""
+        cfg = _cfg(tmp_path)
+        pool = make_pool(cfg, slots=2)
+        handle = open(pool / 'slot-1', 'r+')  # noqa: SIM115
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            held = heavy.held_slots(cfg)
+            assert held.get(1) == os.getpid(), held
+            assert 0 not in held, 'the other slot is free'
+        finally:
+            handle.close()
+
+    def test_a_free_slot_is_not_reported_as_held(self, tmp_path):
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=2)
+        assert heavy.held_slots(cfg) == {}
+
+    def test_a_lock_on_another_file_is_not_a_held_slot(self, tmp_path):
+        """The inode alone does not identify a file, so the holder has to hold
+        THIS file open."""
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=2)
+        other = tmp_path / 'elsewhere'
+        other.write_text('', encoding='utf-8')
+        handle = open(other, 'r+')  # noqa: SIM115
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            assert heavy.held_slots(cfg) == {}
+        finally:
+            handle.close()
+
+    def test_the_surplus_is_the_files_a_smaller_budget_no_longer_covers(self, tmp_path):
+        """The ceiling is the number of FILES: a pool of four slot files with a
+        budget of two can still hand out four slots, and the number the
+        operator edited would be a number nobody enforces."""
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=4)
+        assert heavy.surplus_slots(cfg, 2) == [2, 3]
+        assert heavy.surplus_slots(cfg, 4) == []
+        assert heavy.surplus_slots(cfg, 9) == [], 'a bigger budget covers every file there is'
+
+
 class TestTheRefusals:
     """The cases in which the command would not count."""
 

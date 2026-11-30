@@ -54,6 +54,7 @@ import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from . import heavy
 from .accounts import SystemAccounts
 from .config import Config
 from .errors import SELF_NAME, AgentAccountError
@@ -95,53 +96,18 @@ def _ancestor_pids() -> set[int]:
 def _flock_holders() -> list[tuple[int, int]]:
     """Every exclusive `flock` the kernel knows about: (pid, inode).
 
-    `/proc/locks` is the kernel's own answer to "who holds this file", so it is
-    the proof a claim in the environment cannot give.
-
-    The inode is the one the kernel has for the file itself (`st_ino`), which
-    is what makes it comparable with `stat`. The device in that line is the
-    SUPERBLOCK's, not the file's — `st_dev` of a file on tmpfs or overlayfs
-    is a different number entirely — so it is not compared here.
+    See `heavy.flock_holders`: the kernel's own answer to "who holds this
+    file", and the proof a claim in the environment cannot give.
     """
-    holders: list[tuple[int, int]] = []
-    try:
-        lines = Path("/proc/locks").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return holders
-    for line in lines:
-        # "137: FLOCK  ADVISORY  WRITE 2286544 00:24:148986341 0 EOF"
-        fields = line.split()
-        if len(fields) < 6 or fields[1] != "FLOCK":
-            continue
-        try:
-            pid = int(fields[4])
-            inode = int(fields[5].split(":")[-1])
-        except ValueError:
-            continue
-        holders.append((pid, inode))
-    return holders
+    return heavy.flock_holders()
 
 
 def _holds_open(pid: int, path: Path) -> bool:
     """Does `pid` hold an open descriptor on `path`?
 
-    The inode alone is not enough to identify a file — inode numbers repeat
-    across filesystems — so the holder of a lock is only believed when it
-    also holds the file open, and the kernel's own path for that descriptor
-    is the path of the slot.
+    See `heavy.holds_open`: the inode alone does not identify a file.
     """
-    try:
-        entries = os.listdir(f"/proc/{pid}/fd")
-    except OSError:
-        return False
-    for entry in entries:
-        try:
-            target = os.readlink(f"/proc/{pid}/fd/{entry}")
-        except OSError:
-            continue
-        if target == str(path):
-            return True
-    return False
+    return heavy.holds_open(pid, path)
 
 
 

@@ -60,6 +60,7 @@ Neither directory is writable by the group, and that is the whole design:
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from .config import Config
@@ -275,3 +276,125 @@ def existing_slots(cfg: Config) -> list[int]:
         if suffix.isdigit():
             numbers.append(int(suffix))
     return sorted(numbers)
+
+
+def surplus_slots(cfg: Config, slots: int) -> list[int]:
+    """The slot files a budget of `slots` no longer covers.
+
+    The pool's ceiling is the NUMBER OF SLOT FILES, so a budget that shrinks
+    has to take the surplus files with it: a pool of four slot files with a
+    budget of two can still hand out four slots, and the file the operator
+    edited would be a number nobody enforces.
+
+    So the surplus is not "the files that happen to be there" — it is exactly
+    the files the new budget no longer covers.
+    """
+    return [number for number in existing_slots(cfg) if number >= slots]
+
+
+#: Every exclusive `flock` the kernel knows about, as (pid, inode).
+def flock_holders() -> list[tuple[int, int]]:
+    """Every exclusive `flock` the kernel knows about: (pid, inode).
+
+    `/proc/locks` is the kernel's own answer to "who holds this file", so it is
+    the proof a claim in the environment cannot give.
+
+    The inode is the one the kernel has for the file itself (`st_ino`), which
+    is what makes it comparable with `stat`. The device in that line is the
+    SUPERBLOCK's, not the file's — `st_dev` of a file on tmpfs or overlayfs is
+    a different number entirely — so it is not compared here.
+    """
+    holders: list[tuple[int, int]] = []
+    try:
+        lines = Path("/proc/locks").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return holders
+    for line in lines:
+        # "137: FLOCK  ADVISORY  WRITE 2286544 00:24:148986341 0 EOF"
+        fields = line.split()
+        if len(fields) < 6 or fields[1] != "FLOCK":
+            continue
+        try:
+            pid = int(fields[4])
+            inode = int(fields[5].split(":")[-1])
+        except ValueError:
+            continue
+        holders.append((pid, inode))
+    return holders
+
+
+def _descriptor_paths(pid: int) -> list[str] | None:
+    """The paths `pid` has open, or None when the kernel will not say.
+
+    None means "cannot be told": the process belongs to another user and the
+    reader may not look. A caller that has to be sure treats that as "it may
+    hold it".
+    """
+    try:
+        entries = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return None
+    paths: list[str] = []
+    for entry in entries:
+        try:
+            paths.append(os.readlink(f"/proc/{pid}/fd/{entry}"))
+        except OSError:
+            continue
+    return paths
+
+
+def holds_open(pid: int, path: Path) -> bool:
+    """Does `pid` hold an open descriptor on `path`?
+
+    The inode alone is not enough to identify a file — inode numbers repeat
+    across filesystems — so the holder of a lock is only believed when it also
+    holds the file open, and the kernel's own path for that descriptor is the
+    path of the slot.
+
+    A process whose descriptors cannot be read is NOT believed: this answers
+    "does it hold it", and only a proof counts as a yes.
+    """
+    paths = _descriptor_paths(pid)
+    if paths is None:
+        return False
+    return str(path) in paths
+
+
+def held_slots(cfg: Config) -> dict[int, int]:
+    """The slots of this pool that a participant holds RIGHT NOW: {slot: pid}.
+
+    A slot is held when somebody holds the exclusive `flock` on its file AND
+    still has that file open — the two facts together, because the inode alone
+    does not identify a file.
+
+    It is what tells `apply` that a pool cannot shrink under a running build,
+    and `rollback` that a pool cannot be removed under one: removing a slot
+    file that somebody holds does not take the lock away from them, and the
+    next pool with a fresh file of the same name is a second lock for one
+    logical slot — which is exactly how a pool oversubscribes.
+    """
+    locks = set(flock_holders())
+    if not locks:
+        return {}
+    held: dict[int, int] = {}
+    for number in existing_slots(cfg):
+        slot = pool_dir(cfg) / f"slot-{number}"
+        try:
+            inode = os.lstat(slot).st_ino
+        except OSError:
+            continue
+        for pid, locked in locks:
+            if locked != inode:
+                continue
+            paths = _descriptor_paths(pid)
+            if paths is None:
+                # The kernel will not say what this holder has open, so the
+                # file cannot be proven free: it is treated as held. A
+                # removal that cannot prove a slot is free is a removal that
+                # must not happen.
+                held[number] = pid
+                break
+            if str(slot) in paths:
+                held[number] = pid
+                break
+    return held

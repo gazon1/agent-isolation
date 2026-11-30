@@ -284,6 +284,25 @@
       loop_control:
         label: "{{ item.path }} ({{ item.mode }})"
 
+    # A budget that SHRINKS has to take the surplus slot files with it: the
+    # number of slot files IS the ceiling the filesystem enforces, so a pool of
+    # four slot files with a budget of two can still hand out four slots, and
+    # the number the operator edited would be a number nobody enforces.
+    #
+    # The removal happens BEFORE the budget is written, so a pool that cannot
+    # be retired keeps the budget it had: the operator's number and the pool's
+    # capacity then still agree. `apply` holds the lock on every surplus file
+    # while this runs, so a participant can never hold a file that is being
+    # removed under it.
+    - name: Retire the slot files the budget no longer covers
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ agent_heavy_surplus_slots | default([]) }}"
+      when: agent_account_state == 'present'
+      loop_control:
+        label: "{{ item }}"
+
     - name: Record the shared heavy pool's slot budget
       ansible.builtin.copy:
         content: "{{ agent_heavy_budget.content }}"
@@ -294,7 +313,6 @@
       when:
         - agent_account_state == 'present'
         - agent_heavy_budget | length > 0
-
     # The pool and the base that holds it are SEPARATE ownership units, and
     # they are removed separately: a base directory that predated `apply` is
     # the host's own, and only the pool this tool created inside it goes.

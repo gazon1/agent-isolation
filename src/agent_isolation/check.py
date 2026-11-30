@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import stat
+from collections.abc import Sequence
 from pathlib import Path
 
 from .accounts import (
@@ -38,7 +39,7 @@ from .git import Git
 from .heavy import base_dir, budget_path, existing_slots, pool_dir, read_budget
 from .policy import read_host_limits
 from .runner import Result, Runner
-from .systemd import CONTROL_FILES, expected_value, manager_socket, probe_command, scope_argv
+from .systemd import CONTROL_FILES, expected_value, probe_command, scope_argv, scope_creatable
 
 
 class Report:
@@ -690,13 +691,45 @@ class Checker:
     # -- the resource limits ------------------------------------------------
 
     def _manager_available(self) -> bool:
-        """Whether the developer has a user manager to hold the agent's scope.
+        """Whether the developer can hold the agent's scope.
 
         The scope is what makes the agent's process tree a unit, so the manager
         is needed for every launch — with or without limits.
+
+        It is the SAME predicate the launcher uses: the tool that creates the
+        scope has to be there, at the absolute path the launcher puts in its
+        argv, AND the manager has to be there. A socket on its own is not
+        enough, and a check that certifies a host whose `run` refuses is a
+        check that lies.
         """
         dev = self.accounts.passwd(self.cfg.dev_name)
-        return dev is not None and manager_socket(dev.uid).exists()
+        return dev is not None and scope_creatable(dev.uid)
+
+    def _scope_probe(self, properties: Sequence[tuple[str, str]]) -> Result:
+        """Create a scope as the DEVELOPER and run the probe inside it.
+
+        The probe runs in the developer's own user manager: that is the manager
+        the launcher creates the agent's scope in, and a verdict about a
+        different manager would be about a different host.
+        """
+        cfg = self.cfg
+        dev = self.accounts.passwd(cfg.dev_name)
+        if dev is None:
+            return Result(rc=1, out="", err=f"no {cfg.dev_name} account")
+        runtime = f"/run/user/{dev.uid}"
+        unit = f"agent-check-{os.getpid()}"
+        scope = scope_argv(unit, properties, probe_command())
+        if os.geteuid() == dev.uid:
+            # The developer's own session: the manager is right there.
+            argv = ("/usr/bin/env", f"XDG_RUNTIME_DIR={runtime}", *scope)
+        else:
+            # As root: the developer's manager, reached as the developer —
+            # systemd's user manager only answers the user it belongs to.
+            argv = (
+                "sudo", "--non-interactive", f"--user={cfg.dev_name}", "--",
+                "/usr/bin/env", "-i", f"XDG_RUNTIME_DIR={runtime}", *scope,
+            )
+        return self.runner.capture(*argv)
 
     def _resource_limits(self) -> None:
         """Whether the limits the host policy declares are ENFORCED.
@@ -717,38 +750,32 @@ class Checker:
         except AgentAccountError as error:
             report.fail(f"the host policy's resource limits cannot be trusted: {error}")
             return
+        if not self._manager_available():
+            report.fail(
+                "the developer has no systemd user manager (or no systemd-run to reach it with), so an "
+                "agent session cannot be tracked and terminated as a unit — `run` will refuse"
+            )
+            return
         if limits is None:
+            # The scope is checked even when the policy declares no limits: it is
+            # not only the cap, it is the unit that owns the agent's process
+            # tree. A host that cannot hold one is a host whose `run` refuses,
+            # and a check that passes such a host certifies a lifecycle
+            # management that does not work.
+            result = self._scope_probe(())
+            if result.rc != 0:
+                detail = (result.err or result.out).strip() or f"exit {result.rc}"
+                report.fail(
+                    f"a scope cannot be created here: systemd-run failed ({detail}) — `run` will refuse"
+                )
+                return
             report.note(
                 "the host policy declares no resource limits — an agent session runs in a scope "
                 "without a cap (`heavy` coordinates, it does not cap)"
             )
-            if not self._manager_available():
-                report.fail(
-                    "the developer has no systemd user manager, so an agent session cannot be tracked "
-                    "and terminated as a unit — `run` will refuse"
-                )
+            report.ok("a scope can be created here, so the agent's process tree is one unit")
             return
-        dev = self.accounts.passwd(cfg.dev_name)
-        if dev is None or not manager_socket(dev.uid).exists():
-            report.fail(
-                "the host policy declares resource limits, but the developer has no systemd user "
-                "manager to enforce them in — a session launched now would run uncapped"
-            )
-            return
-        runtime = f"/run/user/{dev.uid}"
-        unit = f"agent-check-{os.getpid()}"
-        scope = scope_argv(unit, limits.systemd_properties(), probe_command())
-        if dev and os.geteuid() == dev.uid:
-            # The developer's own session: the manager is right there.
-            argv = ("/usr/bin/env", f"XDG_RUNTIME_DIR={runtime}", *scope)
-        else:
-            # As root: the developer's manager, reached as the developer —
-            # systemd's user manager only answers the user it belongs to.
-            argv = (
-                "sudo", "--non-interactive", f"--user={cfg.dev_name}", "--",
-                "/usr/bin/env", "-i", f"XDG_RUNTIME_DIR={runtime}", *scope,
-            )
-        result = self.runner.capture(*argv)
+        result = self._scope_probe(limits.systemd_properties())
         if result.rc != 0:
             detail = (result.err or result.out).strip() or f"exit {result.rc}"
             report.fail(f"the declared limits could not be enforced here: systemd-run failed ({detail})")

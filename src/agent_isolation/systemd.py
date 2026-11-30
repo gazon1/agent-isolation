@@ -139,6 +139,18 @@ def scope_argv(unit: str, properties: Sequence[tuple[str, str]], command: Sequen
     return argv + ["--", *command]
 
 
+def runtime_socket() -> Path:
+    """The private socket of the manager this session belongs to.
+
+    `XDG_RUNTIME_DIR` is where the session's own manager listens; without the
+    variable the conventional place is `/run/user/<uid>`, and a login that has
+    a manager has set the variable. Both are asked, because a container may
+    have one without the other.
+    """
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(runtime, "systemd", "private")
+
+
 def user_manager_available() -> bool:
     """Whether this session can talk to a user manager at all.
 
@@ -148,13 +160,32 @@ def user_manager_available() -> bool:
     """
     if not Path(SYSTEMD_RUN).is_file():
         return False
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if not runtime:
-        # No XDG_RUNTIME_DIR: the user manager's socket is still at the
-        # conventional place, and a login that has one has set it. Both are
-        # checked, because a container may have one without the other.
-        runtime = f"/run/user/{os.getuid()}"
-    return Path(runtime, "systemd", "private").exists()
+    return runtime_socket().exists()
+
+
+def scope_creatable(uid: int) -> bool:
+    """Whether a scope can be created for the user `uid`.
+
+    The SAME two things the launcher needs, asked the same way: the tool that
+    creates the scope — at the ABSOLUTE path the launcher puts in its argv, so
+    the answer is about the tool that will really run — and the manager that
+    would hold it.
+
+    A socket alone is not enough. `check` asks this question before it certifies
+    a host, and a host whose `run` refuses is a host the check must not pass.
+
+    For the user who runs the launch this is EXACTLY `user_manager_available`:
+    the developer's own session and the developer's own manager are the same
+    thing, and a caller whose `XDG_RUNTIME_DIR` points somewhere else is
+    answered by the socket the launcher would really use. For anybody else the
+    manager's socket is at its conventional place, because a manager belongs to
+    ONE user.
+    """
+    if not Path(SYSTEMD_RUN).is_file():
+        return False
+    if uid == os.getuid():
+        return runtime_socket().exists()
+    return manager_socket(uid).exists()
 
 
 def systemd_run_available() -> bool:

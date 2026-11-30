@@ -569,8 +569,25 @@ replace it with a number of its own, because the developer and the agent would t
 against a budget neither of them chose. Put the slot count back into it, or remove it and
 re-run `apply`.
 
+**A budget that shrinks retires the slot files it no longer covers.** The ceiling is the
+number of slot *files*, so a pool of four slot files with a budget of two can still hand out
+four slots — and the number the operator edited would be a number nobody enforces. `apply`
+therefore removes the surplus files, and it does so **before** it writes the new budget: a
+pool that cannot shrink keeps the budget it had, so the operator's number and the pool's
+capacity still agree. A surplus slot that **a participant holds** is a **refusal** (exit
+code `2`), and the host is left untouched: removing a file somebody holds does not take the
+lock away from them, their build would keep running against an inode nobody else can open,
+and the next pool with a fresh file of the same name would be a second lock for one logical
+slot. `apply` locks every surplus file itself while the playbook removes it, and asks the
+**kernel** (`/proc/locks`) who holds what — a marker in the environment is a claim, not a
+proof.
+
 `rollback` treats the two directories as **separate ownership units**: a base directory that
 predated `apply` is the host's own and stays, while a pool this tool created inside it goes.
+A pool that is **in use** is not removed at all: `rollback` reads the kernel first and
+refuses, changing nothing, when a participant holds a slot — and it locks every slot file
+while the playbook removes the pool, so nobody can arrive in the gap between the check and
+the removal.
 
 `check` verifies all of it: the ownership, the modes, the slot numbering, the budget, and —
 with the kernel rather than with the modes — that the agent can really open a slot read/write.
@@ -644,10 +661,11 @@ what it may **consume**. The two do not overlap.
 | Question | Answer |
 |---|---|
 | A limit that was declared but cannot be applied — a note? | **No, a refusal.** A host with no user manager cannot hold a scope, and a cap that was promised and cannot be applied is not a cap |
-| No limits in the policy? | The session still runs **in a scope** — the scope is what tracks the process tree as a unit — and it is simply uncapped. `check` says in a NOTE that no ceiling is declared. Nothing is promised that cannot be delivered |
+| No limits in the policy? | The session still runs **in a scope** — the scope is what tracks the process tree as a unit — and it is simply uncapped. `check` says in a NOTE that no ceiling is declared, and it still **creates a real scope** to prove the unit can be held: a host whose `run` refuses must not pass `check`. Nothing is promised that cannot be delivered |
 | No user manager at all? | **A refusal, limits or not.** The scope is not only the cap; it is the unit that owns the agent's process tree. A tree that nothing owns outlives the session, and that is the lifecycle management the launch promises. There is no flag that turns the scope off |
 | How does `check` know the limits are **enforced**? | It creates a scope with the SAME properties and reads `memory.max`, `memory.high`, `pids.max` and `cpu.max` back from **inside** it. The declaration is a request; the cgroup file is the answer. A scope cannot be told to stay after its command exits (`--remain-after-exit` is refused in scope mode), so it is gone before `systemctl show` could ask it anything |
 | Whose manager does the check ask? | The developer's. A user manager only answers the user it belongs to, so a check run as root asks the developer's manager *as the developer* |
+| Is the check's question the launcher's question? | **Yes, and it is the same predicate.** Both ask for the tool that creates the scope — at the absolute path `/usr/bin/systemd-run`, never whatever a `PATH` would resolve to — **and** the manager that would hold it. A socket on its own is not enough: a host that has the manager but no `systemd-run` cannot hold a scope, and `check` must not certify a host whose `run` refuses |
 
 ### The limits are not a boundary between agents
 
