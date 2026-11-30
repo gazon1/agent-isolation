@@ -73,6 +73,33 @@ CONTROL_FILES = {
     "TasksMax": "pids.max",
 }
 
+#: The kernel's page size, in bytes. MEASURED on this host:
+#: `os.sysconf('SC_PAGE_SIZE')` is 4096 — and it is the unit the kernel
+#: rounds a memory limit to.
+PAGE_SIZE = os.sysconf('SC_PAGE_SIZE')
+
+
+def _page_floor(value: int) -> int:
+    """The kernel holds a memory limit as a WHOLE NUMBER OF PAGES.
+
+    MEASURED on this host (systemd 259), eighteen sizes declared to systemd
+    and read back from the cgroup it created: the cgroup's `memory.max` and
+    `memory.high` hold the declared size FLOORED to a multiple of 4096 —
+    `1.234G` is declared 1324997410 and the kernel holds 1324994560;
+    `192.192T` is declared 211317338765524 and the kernel holds
+    211317338763264; and a plain `9007199254740993` is declared exactly and
+    held as 9007199254740992. The kernel cannot enforce a limit that is not
+    a whole number of pages, so it rounds the limit DOWN to one — it never
+    holds more than was declared.
+
+    So a check that compares the declaration with the kernel's answer has to
+    compare the declaration with what the kernel CAN hold: without the floor
+    it would report a mismatch that does not exist on every limit that is not
+    page-aligned — and that mismatch is the whole reason the limit is
+    measured instead of assumed.
+    """
+    return value - (value % PAGE_SIZE)
+
 #: systemd's default CPU quota period, in microseconds, and the smallest quota
 #: the kernel can express over it, live in `config.py`: the policy that refuses
 #: a quota and the check that compares the cgroup's answer with the
@@ -89,6 +116,12 @@ def expected_value(property_name: str, value: str) -> str:
     `cpu.max` holds a quota AND a period; the period is systemd's default one.
     The memory files hold plain bytes, and systemd's suffixes are binary
     (`1G` is 1024**3 — measured: `MemoryMax=1G` reads 1073741824).
+
+    A MEMORY LIMIT IS HELD AS A WHOLE NUMBER OF PAGES, so the value written
+    into `memory.max` and `memory.high` is the declared size floored to the
+    page size — see `_page_floor` for the measurement. A limit that is not
+    page-aligned (`1.234G`) is therefore held as a slightly SMALLER number
+    than the declaration, and the kernel never holds more than was declared.
 
     THE QUOTA IS ONLY EXACT FOR A QUOTA THAT SYSTEMD DOES NOT RESCALE.
     MEASURED on this host (systemd 259): `CPUQuota=50%` reads
@@ -114,7 +147,7 @@ def expected_value(property_name: str, value: str) -> str:
         percent = Decimal(value.removesuffix("%"))
         return f"{int(percent * 1000)} {QUOTA_PERIOD_US}"
     if property_name in ("MemoryHigh", "MemoryMax"):
-        return str(systemd_size_bytes(value))
+        return str(_page_floor(systemd_size_bytes(value)))
     return value
 
 

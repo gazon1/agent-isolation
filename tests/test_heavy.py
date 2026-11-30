@@ -214,6 +214,46 @@ class TestTheLayout:
         cfg = _cfg(tmp_path)
         assert heavy.shared_environment(cfg) is None
 
+    def test_a_pool_that_is_a_file_is_a_broken_pool_and_not_an_absent_one(self, tmp_path):
+        """`Path.is_dir()` answers False for a file, a link AND for every
+        error it meets, so a pool replaced by a regular file looked exactly
+        like a host with no shared pool. The launcher then fell back to the
+        agent's private pool and the agent's build ran with no slot, next to
+        a developer's build that held one: the two ran concurrently against a
+        budget neither of them was counting."""
+        cfg = _cfg(tmp_path)
+        heavy.pool_dir(cfg).parent.mkdir(parents=True)
+        heavy.pool_dir(cfg).write_text('not a pool', encoding='utf-8')
+        with pytest.raises(AgentAccountError, match='not a real directory'):
+            heavy.shared_environment(cfg)
+
+    def test_a_dangling_link_at_the_pools_path_is_a_broken_pool(self, tmp_path):
+        """A link to nothing is a link that exists, and a link is not a
+        directory: the question is asked about the ENTRY."""
+        cfg = _cfg(tmp_path)
+        heavy.pool_dir(cfg).parent.mkdir(parents=True)
+        heavy.pool_dir(cfg).symlink_to(tmp_path / 'gone')
+        with pytest.raises(AgentAccountError, match='not a real directory'):
+            heavy.shared_environment(cfg)
+
+    def test_a_pool_this_reader_cannot_inspect_is_not_an_absent_pool(self, tmp_path, monkeypatch):
+        """"I could not look" is not "it is not there".
+
+        An uninspectable pool used to read as an absent one, and the agent's
+        build ran outside the shared budget for the same reason."""
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=2)
+        real_lstat = os.lstat
+
+        def refusing_lstat(path, *args, **kwargs):
+            if os.fspath(path) == os.fspath(heavy.pool_dir(cfg)):
+                raise PermissionError(errno.EACCES, 'Permission denied', os.fspath(path))
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'lstat', refusing_lstat)
+        with pytest.raises(AgentAccountError, match='cannot inspect the shared heavy pool'):
+            heavy.shared_environment(cfg)
+
     def test_a_broken_budget_is_a_refusal_and_not_a_default(self, tmp_path):
         """A pool whose budget cannot be read is a pool the two identities would
         disagree about. That is worse than a pool that does not exist."""
@@ -509,6 +549,23 @@ class TestTheAgentsSlot:
         command = build_launcher(ctx).command(('make',))
         assert command[-1] == 'make', command
         assert 'heavy' not in [entry.rsplit('/', 1)[-1] for entry in command], command
+
+    def test_a_broken_pool_is_refused_and_not_a_private_pool(self, tree):
+        """A BROKEN pool is not an ABSENT one.
+
+        The launcher fell back to the agent's private pool whenever the pool
+        was not a directory, so a pool that had been replaced by a file left
+        the agent's build running with no slot — next to a developer's build
+        that held one, against a budget neither of them was counting. A
+        command that does not count is worse than a command that never
+        started.
+        """
+        ctx = tree.context()
+        heavy_for_the_agent(tree)
+        heavy.pool_dir(ctx.cfg).parent.mkdir(parents=True)
+        heavy.pool_dir(ctx.cfg).write_text('not a pool', encoding='utf-8')
+        with pytest.raises(AgentAccountError, match='not a real directory'):
+            build_launcher(ctx).command(('make',))
 
     def test_a_shared_pool_without_a_heavy_the_agent_can_run_is_refused(self, tree):
         """A command that does not count is worse than a command that never

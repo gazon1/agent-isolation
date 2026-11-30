@@ -176,6 +176,46 @@ def budget_entry(cfg: Config) -> os.stat_result | None:
     return entry
 
 
+def pool_entry(cfg: Config) -> os.stat_result | None:
+    """The shared pool's own ENTRY, or None when there is genuinely no pool.
+
+    The question is asked about the ENTRY, with `lstat`: `Path.is_dir()`
+    follows links AND answers False for every error it meets — so a pool
+    replaced by a regular file, a dangling link, or a directory this reader
+    may not look at all looked exactly like a host with no shared pool. The
+    launcher then fell back to the agent's private pool and the agent's build
+    ran with no slot, next to a developer's build that held one: the two ran
+    concurrently against a budget neither of them was counting.
+
+    So the three answers are told apart:
+
+    * the entry is NOT THERE — there is no shared pool, and the caller falls
+      back to a private one and says so;
+    * the entry IS there and is not a real directory — a REFUSAL, because a
+      pool's path that is a file or a link is a broken pool, and a broken pool
+      must not read as an absent one;
+    * the entry CANNOT BE INSPECTED — also a REFUSAL: "I could not look" is
+      not "it is not there".
+    """
+    try:
+        entry = os.lstat(pool_dir(cfg))
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise AgentAccountError(
+            f"cannot inspect the shared heavy pool {pool_dir(cfg)}: {error.strerror or error}. A pool "
+            "this reader cannot inspect is not an absent pool, and an agent that counts against a "
+            "private pool while the developer counts against the shared one runs unaccounted."
+        ) from None
+    if not stat.S_ISDIR(entry.st_mode):
+        raise AgentAccountError(
+            f"the shared heavy pool {pool_dir(cfg)} is not a real directory — a file, a link or a "
+            "device there is a broken pool, and a broken pool must not read as an absent one. Remove "
+            "it and re-run apply, or restore the directory."
+        )
+    return entry
+
+
 def shared_environment(cfg: Config) -> dict[str, str] | None:
     """The `heavy` environment both identities use, or None when there is no
     shared pool to use.
@@ -186,7 +226,7 @@ def shared_environment(cfg: Config) -> dict[str, str] | None:
     budget the two identities would disagree about, and two identities that
     disagree about the size of the pool oversubscribe it.
     """
-    if not pool_dir(cfg).is_dir():
+    if pool_entry(cfg) is None:
         return None
     if budget_entry(cfg) is None:
         raise AgentAccountError(

@@ -7,6 +7,7 @@ this module has to ask whether a root is absolute or a name is a system name.
 from __future__ import annotations
 
 import os
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
 
@@ -113,12 +114,39 @@ def systemd_size_bytes(value: str) -> int:
     `policy.py` compares two sizes with each other and `systemd.py` compares a
     size with what the kernel wrote, and the two may not disagree about what
     `1G` means.
+
+    THE SIZE IS CONVERTED IN DECIMAL, NOT IN BINARY FLOATING POINT — for the
+    same reason the CPU quota is (see `systemd.py`): a binary float cannot
+    hold every decimal fraction exactly, so the product rounds and the
+    truncation to an integer lands one byte off.
+
+    MEASURED on this host (systemd 259), eighteen sizes declared to systemd
+    and read back from the scope it created: systemd parses a memory size in
+    EXACT DECIMAL and truncates the fraction — `1.234G` is 1324997410, which
+    is `int(Decimal('1.234') * 1024**3)`. In all eighteen the decimal value
+    is the value systemd holds, and the float value is a different one in
+    three: `192.192T` is 211317338765524 in decimal and ...525 in a float;
+    `9007199254740993` is exact in decimal and ...992 in a float; and
+    `10000000000000001` is exact in decimal and ...000 in a float. A check
+    that compares the declaration with the cgroup would then report a
+    mismatch that does not exist — and would miss a real one.
+
+    (systemd takes UPPERCASE suffixes: `192.192T` parses, and `192.192t` is
+    "Failed to parse MemoryMax= value '192.192t': Invalid argument". The
+    size compared here is the one systemd was given, so it is written the way
+    systemd writes it.)
+
+    WHAT THIS ANSWERS IS WHAT THE DECLARATION MEANT — it is exact, and it is
+    what the policy compares two limits with. The value the kernel can
+    actually hold is a further step, floored to a whole page, and that step
+    belongs where the kernel's own answer is compared (see
+    `systemd.expected_value`).
     """
     text = value.strip()
     suffix = text[-1].lower()
     if suffix in SYSTEMD_UNITS:
-        return int(float(text[:-1]) * SYSTEMD_UNITS[suffix])
-    return int(float(text))
+        return int(Decimal(text[:-1]) * SYSTEMD_UNITS[suffix])
+    return int(Decimal(text))
 
 
 #: systemd's default CPU quota period, in microseconds. A quota is a share of

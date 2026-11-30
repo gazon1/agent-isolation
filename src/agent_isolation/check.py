@@ -1269,18 +1269,40 @@ class Checker:
         # directory behind it would be reported as "not provisioned" — a note —
         # and a link with one would be inspected as if it were the pool.
         # `apply` refuses such a path, and so does this.
+        #
+        # The three answers are told apart: an entry that is NOT THERE is
+        # absence, an entry that is there and is not a real directory is a
+        # FAILURE, and an entry this reader CANNOT INSPECT is neither — it is
+        # UNVERIFIED, because "I could not look" is not "it is not there". The
+        # old handler caught every `OSError` and carried on, so an
+        # uninspectable pool fell through to the "not provisioned" NOTE and a
+        # broken pool was reported as an ordinary unprovisioned host.
+        absent: list[Path] = []
         for path in (base, pool):
             try:
                 info = os.lstat(path)
-            except OSError:
+            except FileNotFoundError:
+                absent.append(path)
                 continue
+            except OSError as error:
+                report.unverified(
+                    f"cannot inspect {path} ({error.strerror or error}) — whether the shared heavy "
+                    "pool is provisioned is unverified"
+                )
+                return
             if stat.S_ISLNK(info.st_mode):
                 report.fail(
                     f"{path} is a symlink — the pool's path has to be a real directory, and a link "
                     "there would have the ownership and the mode of whatever it points at changed"
                 )
                 return
-        if not base.is_dir() or not pool.is_dir():
+            if not stat.S_ISDIR(info.st_mode):
+                report.fail(
+                    f"{path} is not a real directory — the pool's path has to be a directory, and a "
+                    "file, a link or a device there is a broken pool, not an absent one"
+                )
+                return
+        if absent:
             report.note(
                 f"the shared heavy pool is not provisioned ({pool}) — the agent counts against its own "
                 f"private pool, so the developer and the agent do NOT share a budget; run "

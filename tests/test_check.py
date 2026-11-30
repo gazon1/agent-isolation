@@ -1,5 +1,6 @@
 """What `check` may certify, and what it must refuse to certify."""
 
+import errno
 import os
 import shutil
 import subprocess
@@ -1410,6 +1411,55 @@ class TestTheSharedPool:
         _, out, _ = quiet(checker._shared_pool)
         assert 'is a symlink' in out, out
         assert 'FAIL' in out, out
+
+    def test_a_pool_that_is_a_file_is_a_failure_not_a_note(self, tree, quiet):
+        """A pool that is THERE and is not a directory is a broken pool, and a
+        broken pool must not read as an absent one.
+
+        The old code asked the question with `Path.is_dir()`, which answers
+        False for a file — so a pool that had been replaced by a regular file
+        was reported as an ordinary unprovisioned host, a NOTE, and the
+        launcher quietly fell back to the agent's private pool while the
+        developer still counted against the shared one.
+        """
+        from agent_isolation import heavy
+
+        ctx = tree.context()
+        pool = heavy.pool_dir(ctx.cfg)
+        pool.parent.mkdir(parents=True)
+        pool.write_text('not a pool', encoding='utf-8')
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'not a real directory' in out, out
+        assert 'FAIL' in out, out
+        assert 'NOTE' not in out, out
+
+    def test_a_pool_this_reader_cannot_inspect_is_unverified_not_a_note(self, tree, quiet, monkeypatch):
+        """"I could not look" is not "it is not there".
+
+        The old handler caught every `OSError` and carried on, so an
+        uninspectable pool fell through to the "not provisioned" NOTE — and a
+        NOTE is not a failure, so `check` exited 0 and the broken pool was
+        reported as an ordinary unprovisioned host.
+        """
+        from agent_isolation import heavy
+
+        ctx = tree.context()
+        self._pool(ctx)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        real_lstat = os.lstat
+
+        def refusing_lstat(path, *args, **kwargs):
+            if os.fspath(path) == os.fspath(heavy.pool_dir(ctx.cfg)):
+                raise PermissionError(errno.EACCES, 'Permission denied', os.fspath(path))
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'lstat', refusing_lstat)
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'UNVERIFIED' in out, out
+        assert 'NOTE' not in out, out
 
     def test_a_pool_that_is_not_root_owned_is_a_failure(self, tree, quiet):
         """A pool either identity can REPLACE is a pool the budget is not

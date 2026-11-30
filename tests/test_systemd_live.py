@@ -94,6 +94,53 @@ class TestARealScope:
                 f'{control} is {observed.get(control)!r}, not {expected_value(name, value)!r}'
             )
 
+    def test_a_limit_that_is_not_a_whole_number_of_pages_is_held_as_whole_pages(self):
+        """MEASURED on this host (systemd 259): systemd keeps the declared
+        size EXACTLY, and the kernel holds the same limit floored to the page
+        size. `MemoryMax=1.234G` is declared 1324997410, systemd's own
+        property says 1324997410, and the cgroup's `memory.max` holds
+        1324994560 — the whole pages the kernel can enforce. The check
+        compares the declaration with what the kernel CAN hold, so it has to
+        know both rules."""
+        unit = f'agent-live-{os.getpid()}-page'
+        properties = (('MemoryMax', '1.234G'),)
+        scope = scope_argv(unit, properties, [sys.executable, '-c', 'import time; time.sleep(10)'])
+        process = subprocess.Popen(scope, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            shown = ''
+            answer = None
+            for _ in range(50):
+                answer = _run([
+                    '/usr/bin/systemctl',
+                    '--user',
+                    'show',
+                    systemd.scope_name(unit),
+                    '-p',
+                    'LoadState',
+                    '-p',
+                    'MemoryMax',
+                    '-p',
+                    'ControlGroup',
+                ])
+                if answer.returncode == 0 and 'LoadState=loaded' in answer.stdout:
+                    shown = answer.stdout
+                    break
+                time.sleep(0.1)
+            assert shown, f'the scope was never visible to the manager: {answer.stdout}{answer.stderr}'
+            properties_seen = dict(line.split('=', 1) for line in shown.strip().splitlines())
+            # systemd's OWN answer: the declaration, in exact decimal.
+            assert properties_seen['MemoryMax'] == '1324997410', shown
+            # and the kernel's own answer: the same limit, floored to a page.
+            cgroup = properties_seen['ControlGroup']
+            assert cgroup, shown
+            held = open(f'/sys/fs/cgroup{cgroup}/memory.max').read().strip()
+            assert held == '1324994560', held
+            assert int(held) <= int(properties_seen['MemoryMax'])
+            assert int(properties_seen['MemoryMax']) - int(held) < systemd.PAGE_SIZE
+        finally:
+            process.terminate()
+            process.wait(timeout=30)
+
     def test_the_unit_is_a_scope_and_not_a_service(self):
         """The name an operator is told to stop has to be the unit's own.
 

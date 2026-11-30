@@ -89,6 +89,47 @@ class TestTheCgroupSpelling:
         assert systemd.expected_value('MemoryMax', '1G') == '1073741824'
         assert systemd.expected_value('MemoryHigh', '512M') == '536870912'
 
+    def test_a_size_is_converted_in_decimal(self):
+        """systemd parses a memory size in EXACT DECIMAL, and a binary float
+        loses whole bytes where a decimal does not. MEASURED on this host
+        (systemd 259): `192.192T` is 211317338765524 as systemd holds it, and
+        211317338765525 through a float; `9007199254740993` is exact in
+        decimal and ...992 through a float; and a fraction is TRUNCATED the
+        way systemd truncates it — `1.234G` is 1324997410, which is
+        `int(Decimal('1.234') * 1024**3)`. A check that compared the
+        declaration with the cgroup through a float would report a mismatch
+        that does not exist — and would miss a real one."""
+        assert systemd.systemd_size_bytes('192.192T') == 211317338765524
+        assert systemd.systemd_size_bytes('9007199254740993') == 9007199254740993
+        assert systemd.systemd_size_bytes('10000000000000001') == 10000000000000001
+        assert systemd.systemd_size_bytes('1.234G') == 1324997410
+        assert systemd.systemd_size_bytes('192.192T') != int(192.192 * 1024**4)
+        assert systemd.systemd_size_bytes('9007199254740993') != int(float('9007199254740993'))
+
+    def test_a_memory_limit_is_held_as_whole_pages(self):
+        """The kernel cannot enforce a limit that is not a whole number of
+        pages, so it holds the declared size FLOORED to one. MEASURED on this
+        host (systemd 259): `MemoryMax=1.234G` is declared 1324997410 and the
+        cgroup's `memory.max` holds 1324994560; `MemoryMax=192.192T` is
+        declared 211317338765524 and holds 211317338763264; and a plain
+        `9007199254740993` is declared exactly and holds ...992. Without the
+        floor the check would report a mismatch on every limit that is not
+        page-aligned."""
+        assert systemd.expected_value('MemoryMax', '1.234G') == '1324994560'
+        assert systemd.expected_value('MemoryHigh', '1.234G') == '1324994560'
+        assert systemd.expected_value('MemoryMax', '192.192T') == '211317338763264'
+        assert systemd.expected_value('MemoryMax', '9007199254740993') == '9007199254740992'
+
+    def test_the_kernel_never_holds_more_than_was_declared(self):
+        """The floor rounds the limit DOWN, so the enforced limit is never
+        larger than the declaration — the page rounding may cost a fraction
+        of a page, but it may never buy one."""
+        for value in ('1G', '512M', '1.234G', '192.192T', '9007199254740993', '10000000000000001'):
+            declared = systemd.systemd_size_bytes(value)
+            held = int(systemd.expected_value('MemoryMax', value))
+            assert held <= declared, (value, held, declared)
+            assert declared - held < systemd.PAGE_SIZE, (value, held, declared)
+
     def test_the_task_limit_is_the_number_itself(self):
         assert systemd.expected_value('TasksMax', '64') == '64'
 
