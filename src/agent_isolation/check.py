@@ -36,6 +36,7 @@ from .acl import (
     owner_group_of,
     path_facts,
     revoked_grants,
+    self_contained_index,
     symlink_targets,
     system_user_name,
     traverses_without_ours,
@@ -545,7 +546,7 @@ class Checker:
                 "take it back"
             )
 
-    def _declared_grants(self) -> list[AclGrant] | None:
+    def _declared_grants(self) -> tuple[AclGrant, ...] | None:
         """The ACL entries the current configuration declares.
 
         The calculation is the production one, run over the FACTS this check has
@@ -938,12 +939,16 @@ class Checker:
             #
             # The DEFAULT entry is asked for only where `apply` writes one: a plain
             # worktree keeps its index at `.git/index`, a linked one under
-            # `worktrees/` (already granted). Same predicate as `calculate_grants`, so a
+            # `worktrees/` (already granted). The SAME predicate `apply` uses, so a
             # correct host cannot fail `check` — measured on the live run.
+            #
+            # The root is the REAL one: the configuration resolves it once, so a
+            # worktree reached through a symlink is compared with the common
+            # directory git reports for that same real path.
             read = AclSpec("group", group, "r-x")
-            self_contained_index = common == Path(os.path.realpath(root)) / ".git"
+            own_index = self_contained_index(common, root)
             self.check_grant(
-                common, read, read.as_default() if self_contained_index else None, "git"
+                common, read, read.as_default() if own_index else None, "git"
             )
             # ...while the directories git actually writes must be writable.
             for writable in ("objects", "refs", "logs", "worktrees"):
@@ -954,7 +959,7 @@ class Checker:
             # them and a check that never looks would certify the escalation.
             self.check_denied(common / "config", AclSpec("group", group, "rwX"))
             self.check_denied(common / "hooks", AclSpec("group", group, "rwX"))
-            dot_git = Path(os.path.realpath(root)) / ".git"
+            dot_git = root / ".git"
             if dot_git.is_file() and not dot_git.is_symlink():
                 self.check_denied(dot_git, AclSpec("group", group, "rwX"))
                 self.check_denied(dot_git, AclSpec("user", agent, "rwX"))

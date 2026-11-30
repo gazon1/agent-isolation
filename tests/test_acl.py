@@ -119,6 +119,49 @@ class TestAclGrant:
         for grant in grants:
             assert grant.recursive
 
+    def test_a_worktree_reached_through_a_symlink_is_the_same_worktree(self, tree, tmp_path):
+        """A root that is a symlink names ONE worktree through TWO paths.
+
+        Git reports the common directory of the REAL path, so a calculation
+        that compared the typed path with it would answer about a worktree that
+        does not exist: the default entry on the common directory would be
+        skipped, and `check` would then ask for an entry nobody wrote.
+
+        The root is resolved once — when the configuration is validated — so
+        the calculation and `check` compare the same two real paths.
+        """
+        link = tmp_path / 'link'
+        link.symlink_to(tree.wt, target_is_directory=True)
+        ctx = tree.context(roots=(link,))
+        assert ctx.cfg.roots == (tree.wt,), 'the root is resolved once, at the configuration'
+        grants = [
+            g for g in declared_grants(ctx)
+            if g.path == str(tree.common) and not g.recursive
+        ]
+        assert any(g.default for g in grants), 'a plain worktree needs a default entry for its index'
+
+    def test_a_root_nobody_could_observe_is_a_refusal_not_a_crash(self, tree):
+        """The calculation is over the FACTS it is given.
+
+        A root whose ACL could not be read has no facts, and a calculation that
+        indexed them would raise `KeyError` — a traceback where a refusal
+        belongs. The question is refused instead, and `check` turns that into
+        UNVERIFIED rather than a traceback.
+        """
+        ctx = tree.context(roots=(tree.wt,))
+        with pytest.raises(AgentAccountError) as caught:
+            acl.calculate_grants(
+                ctx.cfg,
+                common_dirs={tree.wt: tree.common},
+                toolchain_parents=(),
+                shared=[],
+                facts={},
+                agent_uid=2001,
+                agent_groups=(SEAM,),
+                missing_required=(),
+            )
+        assert 'could not be read' in str(caught.value), str(caught.value)
+
 
 class TestAclParsing:
     def test_the_sticky_bit_exempts_a_directory_the_agent_does_not_own(self):
@@ -982,7 +1025,7 @@ class TestRevokedGrants:
 
     def test_a_grant_that_is_still_declared_is_kept(self):
         grant = self._grant()
-        assert revoked_grants([grant], [grant]) == []
+        assert revoked_grants([grant], [grant]) == ()
 
     def test_a_grant_that_is_no_longer_declared_is_removed(self):
         revoked = revoked_grants([self._grant()], [])
@@ -998,7 +1041,7 @@ class TestRevokedGrants:
     def test_the_permissions_are_not_part_of_the_identity(self):
         """An entry whose rights changed is still the same entry: the new grant
         overwrites it, and removing it first would revoke what is declared."""
-        assert revoked_grants([self._grant(permissions="rX")], [self._grant(permissions="rwX")]) == []
+        assert revoked_grants([self._grant(permissions="rX")], [self._grant(permissions="rwX")]) == ()
 
     def test_a_tree_entry_and_a_node_entry_are_different_entries(self):
         """One path can carry both, and each of them is removed on its own."""
@@ -1014,4 +1057,4 @@ class TestRevokedGrants:
     def test_a_repair_entry_counts_as_current(self):
         """`state: absent` says the entry must NOT be there: the removal is
         already declared, so it is not a stale grant to remove."""
-        assert revoked_grants([self._grant()], [self._grant(state="absent")]) == []
+        assert revoked_grants([self._grant()], [self._grant(state="absent")]) == ()

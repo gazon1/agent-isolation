@@ -1260,7 +1260,7 @@ def grant_identity(grant: AclGrant) -> tuple[str, str, str, bool, bool]:
 def revoked_grants(
     previous: Sequence[AclGrant],
     current: Sequence[AclGrant],
-) -> list[AclGrant]:
+) -> tuple[AclGrant, ...]:
     """The entries this tool wrote before and does not write now.
 
     A toolchain the operator drops from the configuration leaves its ACL
@@ -1298,7 +1298,23 @@ def revoked_grants(
                 state="absent",
             )
         )
-    return revoked
+    return tuple(revoked)
+
+
+def self_contained_index(common: Path, root: Path) -> bool:
+    """Does this worktree keep its own git index under its own `.git`?
+
+    ONE predicate, read by `apply` and `check` alike: a plain worktree keeps
+    the index at `.git/index` and needs a default entry there, a linked one
+    keeps it under `worktrees/` (already granted recursively) and needs none.
+
+    The two paths compared here are the REAL ones: the root is resolved when
+    the configuration is validated, and the common directory is what git
+    reports for that real path. A worktree reached through a symlink is
+    therefore the same worktree on both sides — the drift that made `apply`
+    write no default entry and `check` then fail "no 'default:group:agent-dev:r-x'".
+    """
+    return common == root / ".git"
 
 
 def calculate_grants(
@@ -1312,7 +1328,7 @@ def calculate_grants(
     agent_groups: Sequence[str],
     missing_required: Sequence[Path] = (),
     state: str = "present",
-) -> list[AclGrant]:
+) -> tuple[AclGrant, ...]:
     """Every ACL this tool writes, as declared entries.
 
     The developer's home carries NO grant for the agent — not even a traverse bit.
@@ -1350,6 +1366,10 @@ def calculate_grants(
     is computed from them alone. Nothing here reads the host, runs a command or
     prints, and a path nobody could answer about is surfaced as a refusal rather
     than treated as an absence.
+
+    The answer is an IMMUTABLE collection: the entries are frozen, and so is the
+    list of them. A caller cannot extend or re-order the declaration it was
+    given — the cached answer in `apply` stays the answer it computed.
     """
     if missing_required:
         raise AgentAccountError(
@@ -1461,8 +1481,21 @@ def calculate_grants(
         # default entry: `.git/index` for a plain worktree, `.git/worktrees/<name>/`
         # (already granted recursively) for a linked one. ONE predicate, read by
         # `apply` and `check` alike.
-        common = common_dirs[root]
-        self_contained_index = common == root / ".git"
+        common = common_dirs.get(root)
+        if common is None:
+            raise AgentAccountError(
+                f"{root}: the common git directory was not resolved, so the grants for it can not be declared"
+            )
+        own_index = self_contained_index(common, root)
+        # The root's own entries are asked about — the mask question needs them —
+        # and a root nobody could observe has NO answer to give. That is a
+        # refusal, not an absence: the calculation says so instead of indexing
+        # a fact that is not there.
+        root_facts = facts.get(str(root))
+        if root_facts is None:
+            raise AgentAccountError(
+                f"{root}: the ACL of the worktree root could not be read, so the grants for it can not be declared"
+            )
         # The WORKTREE only. The common git dir is NOT granted here — it is handled
         # below, per subdirectory, because a recursive grant on `.git` itself lets
         # the agent rename a fresh `.git/config.lock` over `config` (POSIX rename
@@ -1477,7 +1510,7 @@ def calculate_grants(
                     recursive=True,
                     default=default,
                     preserve_mask=mask_covers_grant(
-                        facts[str(root)].entries,
+                        root_facts.entries,
                         "rwX",
                         True,
                         default=default,
@@ -1556,7 +1589,7 @@ def calculate_grants(
                 etype="group",
                 permissions="r-x",
                 recursive=False,
-                default=self_contained_index,
+                default=own_index,
                 state=state,
             )
         )
@@ -1604,10 +1637,10 @@ def calculate_grants(
                         state="absent",
                     )
                 )
-    return grants
+    return tuple(grants)
 
 
-def playbook_grants(grants: Iterable[AclGrant]) -> list[dict[str, object]]:
+def playbook_grants(grants: Iterable[AclGrant]) -> tuple[dict[str, object], ...]:
     """The Ansible/playbook input shape, from the typed grants.
 
     One boundary: below here a grant is an `AclGrant`, the playbook task speaks
@@ -1615,6 +1648,9 @@ def playbook_grants(grants: Iterable[AclGrant]) -> list[dict[str, object]]:
     absent`) carries no permissions — the module refuses them together — and it
     takes the mask with it (`--no-mask` is meaningless when there is nothing to
     cap).
+
+    The collection is immutable too, like the grants it comes from: the answer
+    is not re-ordered or extended on the way to the playbook.
     """
     declared: list[dict[str, object]] = []
     for grant in grants:
@@ -1632,4 +1668,4 @@ def playbook_grants(grants: Iterable[AclGrant]) -> list[dict[str, object]]:
         if grant.state != "absent" and grant.permissions:
             entry["permissions"] = grant.permissions
         declared.append(entry)
-    return declared
+    return tuple(declared)

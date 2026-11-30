@@ -1247,8 +1247,12 @@ class TestSharedGitStore:
         assert 'read = AclSpec("group", group, "r-x")' in source, source
         # ...and no longer asks for write there.
         assert 'self.check_grant(common, write, write.as_default(), "git")' not in source, source
-        # The default entry is asked for from the SAME predicate `apply` uses.
-        assert 'self_contained_index = common == Path(os.path.realpath(root)) / ".git"' in source, source
+        # The default entry is asked for from the SAME predicate `apply` uses —
+        # one function, in `acl`, so the two cannot drift.
+        assert 'own_index = self_contained_index(common, root)' in source, source
+        # The root is resolved ONCE, when the configuration is validated: a
+        # worktree reached through a symlink is the same worktree on both sides.
+        assert 'Path(os.path.realpath(root))' not in source, source
         # The writable subdirectories are still checked as writable.
         assert 'for writable in ("objects", "refs", "logs", "worktrees")' in source, source
 
@@ -1690,3 +1694,20 @@ class TestStaleGrants:
         _, out, _ = quiet(checker._stale_grants)
         assert 'FAIL' not in out, out
         assert 'UNVERIFIED' not in out, out
+
+    def test_a_root_whose_acl_cannot_be_read_is_unverified_not_a_crash(self, tree, quiet):
+        """The declaration is a calculation over the facts this check read.
+
+        A root whose ACL cannot be read has NO facts, and a calculation that
+        indexed them would raise `KeyError` — a traceback, not a verdict. The
+        question is refused instead: UNVERIFIED, exit 3, never a crash.
+        """
+        self._applied(tree, quiet, ('mise',))
+        ctx = tree.context(toolchain_specs=('bin',), roots=(tree.wt,))
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(tree.wt)), Result(1, '', 'permission denied')),
+        )
+        checker = build_checker(ctx)
+        _, out, _ = quiet(checker._stale_grants)
+        assert 'UNVERIFIED' in out, out
+        assert 'KeyError' not in out, out

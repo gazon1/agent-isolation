@@ -167,6 +167,24 @@ class TestConfig:
         assert link not in parents, 'a symlink holds no ACL of its own'
         assert home not in parents, 'the home is never on the way'
 
+    def test_the_authorized_roots_are_resolved_once(self, tmp_path):
+        """A root that is a symlink names ONE worktree through TWO paths.
+
+        Git reports the common directory of the REAL path, the ACL belongs to
+        the real inode, and a layer that compared the typed path with the real
+        one would answer about a worktree that does not exist. The root is
+        therefore resolved at the boundary — once — so `apply`, `check` and the
+        grant calculation all name the same worktree.
+        """
+        home = tmp_path / 'home'
+        home.mkdir()
+        real = tmp_path / 'real'
+        real.mkdir()
+        link = tmp_path / 'link'
+        link.symlink_to(real)
+        cfg = Config(dev_name=DEV, dev_home=home, agent_user=AGENT, roots=(link,))
+        assert cfg.roots == (real,), cfg.roots
+
     def test_the_sudoers_rule_names_the_developer_and_the_agent(self):
         cfg = Config(dev_name=DEV, dev_home=pathlib.Path('/home/x'))
         assert f'{DEV} ALL=({AGENT}) NOPASSWD: /usr/bin/env' == cfg.sudoers_rule

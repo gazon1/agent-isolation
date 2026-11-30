@@ -249,7 +249,7 @@ def _run_production_task(task: dict, grants: list) -> subprocess.CompletedProces
         "hosts": "localhost",
         "connection": "local",
         "gather_facts": False,
-        "vars": {"agent_user_exists": True, "agent_acl_grants": acl_module.playbook_grants(grants)},
+        "vars": {"agent_user_exists": True, "agent_acl_grants": list(acl_module.playbook_grants(grants))},
         "tasks": [task],
     }
     with tempfile.TemporaryDirectory(prefix="aa-ansible-task-") as td:

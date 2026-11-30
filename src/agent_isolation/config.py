@@ -15,6 +15,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     StringConstraints,
+    field_validator,
     model_validator,
 )
 
@@ -131,6 +132,7 @@ class Config(BaseModel):
     sudoers_path: AbsolutePath = DEFAULT_SUDOERS_PATH
     dev_name: SystemName
     dev_home: AbsolutePath
+    #: The authorized worktree roots, in their REAL form — see the validator.
     roots: tuple[AbsolutePath, ...] = ()
     dry_run: bool = False
     ansible_playbook: AbsolutePath = Path("/usr/bin/ansible-playbook")
@@ -146,6 +148,26 @@ class Config(BaseModel):
     #: toolchain: `rX` on the tree, and the kernel probe in `check` asks
     #: whether the agent can really read it.
     read_paths: tuple[AbsolutePath, ...] = ()
+
+    @field_validator("roots", mode="before")
+    @classmethod
+    def _roots_are_resolved(cls, roots: object) -> object:
+        """The REAL path of every authorized root, resolved ONCE, here.
+
+        A root that is a symlink names ONE worktree through TWO paths: the one
+        the operator typed and the one the kernel opens. Git reports the common
+        directory of the REAL path, the ACL belongs to the real inode, and a
+        layer that compared the typed path with the real one would answer about
+        a worktree that does not exist — `apply` would skip the default entry
+        on the common directory of a plain worktree reached through a link, and
+        `check` would then ask for an entry nobody wrote.
+
+        Resolved at the boundary, so every layer below names the same path — the
+        rule `grant_target` already follows for a shared resource.
+        """
+        if isinstance(roots, (str, Path)):
+            roots = (roots,)
+        return tuple(_resolved(Path(root)) for root in roots)
 
     @model_validator(mode="after")
     def _the_agent_is_somebody_else(self) -> Config:

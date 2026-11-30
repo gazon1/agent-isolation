@@ -90,7 +90,7 @@ class Provisioner:
         # The grants are computed once and kept: the removals are the difference
         # between what the last apply wrote and what this one writes, and the
         # journal is updated with the result.
-        self._grant_list: list[AclGrant] | None = None
+        self._grant_list: tuple[AclGrant, ...] | None = None
         # The ACLs are read from the kernel's own xattr. The agent's uid is
         # mapped to the agent's name even when the account is not in the passwd
         # database yet, so a grant to it is recognised as a grant to it.
@@ -580,22 +580,23 @@ class Provisioner:
             entries=tuple(self._acl_entries(path, "whether the agent can write it")),
         )
 
-    def _grants(self) -> list[AclGrant]:
+    def _grants(self) -> tuple[AclGrant, ...]:
         """The declaration, with the two host questions this verb can answer.
 
         `common_dirs` is resolved for every authorized root ONCE: the calculation
         needs what git reports and must not run git itself.
 
-        The list is computed ONCE and kept: the removals below are the
+        The declaration is computed ONCE and kept: the removals below are the
         difference between what the last apply wrote and what this one writes,
         and the journal is updated with the result — so the second call has to
-        see the same list, not a recomputed one.
+        see the same list, not a recomputed one. It is kept as it was computed:
+        an immutable collection cannot be re-ordered on the way out.
         """
         if self._grant_list is None:
             self._grant_list = self._compute_grants()
         return self._grant_list
 
-    def _compute_grants(self) -> list[AclGrant]:
+    def _compute_grants(self) -> tuple[AclGrant, ...]:
         """What this apply writes, and what it takes back.
 
         A resource the operator drops from the configuration must not keep the
@@ -634,7 +635,7 @@ class Provisioner:
                 f"{'default:' if grant.default else ''}{grant.etype}:{grant.entity} "
                 f"on {grant.path}"
             )
-        return [*revoked, *current]
+        return (*revoked, *current)
 
     def _granted_before(self) -> list[AclGrant]:
         """The entries the last apply wrote, as the journal kept them."""
@@ -969,7 +970,7 @@ class Provisioner:
             "agent_group_exists": self.accounts.group(cfg.agent_group) is not None,
             "agent_user_exists": account is not None,
             "agent_user_updates": updates,
-            "agent_acl_grants": playbook_grants(self._grants()) if include_acl_grants else [],
+            "agent_acl_grants": list(playbook_grants(self._grants())) if include_acl_grants else [],
         }
 
     def audit_sudo(self, *, preflight: bool = False, account_expected: bool = False) -> None:
