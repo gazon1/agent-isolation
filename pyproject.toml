@@ -125,6 +125,10 @@ layers = [
     "agent_isolation.accounts",
     "agent_isolation.config | agent_isolation.runner",
     "agent_isolation.errors",
+    # The bottom row, and it stays there on purpose: `artifact` runs under the
+    # SYSTEM python, from the checkout, before anything of the project is
+    # installed. It may not import the package (or Click) at all.
+    "agent_isolation.artifact",
 ]
 
 [[tool.importlinter.contracts]]
@@ -134,6 +138,7 @@ source_modules = [
     "agent_isolation.acl",
     "agent_isolation.accounts",
     "agent_isolation.ansible",
+    "agent_isolation.artifact",
     "agent_isolation.bootstrap",
     "agent_isolation.check",
     "agent_isolation.config",
