@@ -1434,6 +1434,10 @@ class TestTheSharedPool:
         assert 'not a real directory' in out, out
         assert 'FAIL' in out, out
         assert 'NOTE' not in out, out
+        # and the VERDICT is a failure, not a clean exit: a broken pool used
+        # to be reported as an ordinary unprovisioned host, which is exit 0.
+        rc, out, _ = quiet(checker._verdict)
+        assert rc == 1, (rc, out)
 
     def test_a_pool_this_reader_cannot_inspect_is_unverified_not_a_note(self, tree, quiet, monkeypatch):
         """"I could not look" is not "it is not there".
@@ -1460,6 +1464,10 @@ class TestTheSharedPool:
         _, out, _ = quiet(checker._shared_pool)
         assert 'UNVERIFIED' in out, out
         assert 'NOTE' not in out, out
+        # and the VERDICT is 3 — "the boundary was not examined" — and never 0,
+        # which automation would read as a certified host.
+        rc, out, _ = quiet(checker._verdict)
+        assert rc == 3, (rc, out)
 
     def test_a_pool_that_is_not_root_owned_is_a_failure(self, tree, quiet):
         """A pool either identity can REPLACE is a pool the budget is not
