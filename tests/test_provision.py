@@ -594,6 +594,58 @@ class TestSharedRefusal:
         assert 'default:group::rwx' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
+    def test_a_default_group_grant_without_setgid_is_refused(self, tree, quiet):
+        """Without the setgid bit the group of a NEW file is the CREATOR's.
+
+        The creator is the host, and the host installs the toolchain with the
+        fsgid it runs under — the seam group the agent shares with the
+        developer is exactly such an fsgid. So `default:group::rwx` on a
+        directory the agent is not in hands the agent a writable toolchain the
+        moment the host installs one, and the tree reads as read-only until
+        then. `apply` refuses it.
+        """
+        ctx, store = self._provision(tree)
+        root = tree.shared / 'mise'
+        _own_as(ctx, 'root', DEV, root)
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                'user::rwx\ngroup::r-x\ndefault:user::rwx\ndefault:group::rwx\n'
+                'default:mask::rwx\ndefault:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert 'default:group::rwx' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_default_group_grant_with_setgid_follows_the_directory_group(self, tree, quiet):
+        """With the setgid bit the group of a new file is PINNED to the
+        directory's own group — so a directory the agent is not in hands it
+        nothing, and refusing it would refuse every shared root on a host that
+        has one.
+        """
+        ctx, store = self._provision(tree)
+        root = tree.shared / 'mise'
+        root.chmod(0o2755)
+        _own_as(ctx, 'root', DEV, root)
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                'user::rwx\ngroup::r-x\ndefault:user::rwx\ndefault:group::rwx\n'
+                'default:mask::rwx\ndefault:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        self._clean_sudo(ctx)
+        quiet(build_provisioner(ctx, store).apply)
+        assert len(ctx.ansible.calls) == 2, 'the host was provisioned'
+
     def test_a_sticky_shared_root_with_a_default_write_grant_is_refused(self, tree, quiet):
         """The sticky bit does not say anything about the CONTENTS of a file.
 

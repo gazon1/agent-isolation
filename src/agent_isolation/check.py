@@ -906,7 +906,11 @@ class Checker:
         # A shared toolchain is not USABLE because a directory can be listed. The
         # agent has to be able to EXECUTE a binary in it and READ a file in it —
         # that is what "the toolchain works" means, and it is what the ACL is for.
-        for directory in (*cfg.read_dirs, *present_optional):
+        # Only the TOOLCHAINS are asked for an executable: a read-only DATA
+        # resource named by the project plan holds files to read, and a
+        # directory of datasets with nothing to run in it is a perfectly good
+        # one — asking it for a binary would fail a valid configuration.
+        for directory in (*cfg.executable_dirs, *present_optional):
             if not directory.is_dir():
                 continue
             sample = sample_shared_files(directory)

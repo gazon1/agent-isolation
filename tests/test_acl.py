@@ -414,10 +414,49 @@ class TestDefaultWriteGrants:
     def test_the_owning_group_reaches_the_agent_when_it_is_in_it(self):
         """`default:group::rwx` on a resource the seam group owns."""
         entries = parse_getfacl('default:group::rwx\ndefault:mask::rwx\n')
-        assert acl.default_write_grants(entries, AGENT, ('agent-dev',), 'agent-dev') == [
+        assert acl.default_write_grants(
+            entries, AGENT, ('agent-dev',), 'agent-dev', setgid=True
+        ) == ['default:group::rwx']
+        assert acl.default_write_grants(
+            entries, AGENT, ('agent-dev',), 'root', setgid=True
+        ) == []
+
+    def test_without_setgid_the_new_file_carries_the_creator_group(self):
+        """Without the setgid bit the group of a NEW file is the creator's.
+
+        The creator is the host, and the host installs the toolchain with the
+        fsgid it runs under — the seam group the agent shares with the
+        developer is exactly such an fsgid. So the group of the new file is
+        one the agent may be in, even when the directory's own group is not:
+        the agent can rewrite the toolchain the host installs there.
+        """
+        entries = parse_getfacl('default:group::rwx\ndefault:mask::rwx\n')
+        assert acl.default_write_grants(entries, AGENT, ('agent-dev',), 'root') == [
             'default:group::rwx'
         ]
-        assert acl.default_write_grants(entries, AGENT, ('agent-dev',), 'root') == []
+
+    def test_with_setgid_the_new_file_carries_the_directory_group(self):
+        """With the setgid bit the group of a new file is PINNED to the
+        directory's own group — so a directory the agent is not in hands it
+        nothing."""
+        entries = parse_getfacl('default:group::rwx\ndefault:mask::rwx\n')
+        assert acl.default_write_grants(
+            entries, AGENT, ('agent-dev',), 'root', setgid=True
+        ) == []
+
+    def test_the_setgid_bit_is_read_from_the_directory_mode(self):
+        """`write_reason` weighs the default entries of a DIRECTORY, and the
+        setgid bit is part of that directory's mode."""
+        entries = parse_getfacl('default:group::rwx\ndefault:mask::rwx\n')
+        pinned = acl.PathFacts(
+            path='/shared/mise', uid=0, gid=0, mode=0o42755, group_name='root', entries=entries
+        )
+        assert acl.write_reason(pinned, AGENT, 2001, ('agent-dev',)) is None
+        unpinned = acl.PathFacts(
+            path='/shared/mise', uid=0, gid=0, mode=0o40755, group_name='root', entries=entries
+        )
+        reason = acl.write_reason(unpinned, AGENT, 2001, ('agent-dev',))
+        assert reason is not None and 'default:group::rwx' in reason, reason
 
     def test_the_owner_of_the_new_file_is_the_host_and_never_the_agent(self):
         """`default:user::rwx` is the creator's entry — the agent creates nothing."""

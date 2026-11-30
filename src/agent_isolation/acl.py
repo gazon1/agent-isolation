@@ -600,6 +600,7 @@ def default_write_grants(
     agent: str,
     agent_groups: Sequence[str],
     owner_group: str | None = None,
+    setgid: bool = False,
 ) -> list[str]:
     """The DEFAULT entries by which the agent could WRITE a file created here.
 
@@ -623,9 +624,14 @@ def default_write_grants(
       come out writable by everybody. The mask never caps `other`, so the
       write is real whatever `default:mask::` says.
     * `default:group::rwx` — the owning group of the NEW file. It reaches
-      the agent only if the agent is IN that group; `owner_group` is the
-      name of the group that owns this directory, which is the group the
-      files created in it carry unless the creator says otherwise.
+      the agent only if the agent is IN that group — but WHICH group the new
+      file carries depends on the directory's setgid bit: with it, the
+      directory's own group is pinned onto every file created in it
+      (`owner_group` is that group); WITHOUT it the new file carries the
+      CREATOR's fsgid, and the creator is the host, whose fsgid this tool
+      cannot know — the seam group the agent shares with the developer is
+      exactly such an fsgid. So an unpinned group is treated as one the
+      agent may be in.
     * `default:user::rwx` — the owner of the new file is whoever creates it:
       the host, never the agent, which creates nothing here. It grants
       nothing, and saying so keeps the answer explicit.
@@ -640,7 +646,12 @@ def default_write_grants(
         elif entry.tag == "other":
             reaches = True
         elif entry.tag == "group" and entry.qualifier == "":
-            reaches = owner_group is not None and owner_group in groups
+            # The group of the NEW file — and only the setgid bit says which
+            # group that is.
+            if setgid:
+                reaches = owner_group is None or owner_group in groups
+            else:
+                reaches = True
         elif entry.tag == "group":
             reaches = entry.qualifier in groups
         elif entry.tag == "user":
@@ -765,7 +776,11 @@ def write_reason(
         (
             f"{subject}has a default ACL entry that lets the agent write the files created in it: {grant}"
             for grant in default_write_grants(
-                facts.entries, agent, agent_groups, facts.group_name
+                facts.entries,
+                agent,
+                agent_groups,
+                facts.group_name,
+                setgid=bool(facts.mode & 0o2000),
             )
         ),
         None,

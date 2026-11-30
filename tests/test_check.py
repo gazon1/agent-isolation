@@ -239,6 +239,33 @@ class TestCheck:
         assert f'CAN write {root}' in out, out
         assert f'default:group:{SEAM}:rwx' in out, out
 
+    def test_a_default_group_grant_without_setgid_is_reported(self, tree, quiet):
+        """Without the setgid bit the group of a NEW file is the CREATOR's.
+
+        The creator is the host, and the host installs the toolchain with the
+        fsgid it runs under — the seam group the agent shares with the
+        developer is exactly such an fsgid. So `default:group::rwx` on a
+        directory the agent is not in still hands the agent a writable
+        toolchain the moment the host installs one, and the tree reads as
+        read-only until then. The check has to report it.
+        """
+        ctx = tree.context()
+        root = tree.shared / 'mise'
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                'user::rwx\ngroup::r-x\ndefault:user::rwx\ndefault:group::rwx\n'
+                'default:mask::rwx\ndefault:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert f'CAN write {root}' in out, out
+        assert 'default:group::rwx' in out, out
+
     def test_an_acl_the_kernel_refuses_is_reported_as_a_failure(self, tree, quiet):
         """The ACL text is not the kernel's answer.
 
@@ -1505,6 +1532,21 @@ class TestClosedHome:
         _, out, _ = quiet(checker._behaviour_probes)
         assert f'no executable file was found under {tree.shared / "bin"}' in out, out
         assert 'nothing to run' in out, out
+
+    def test_a_read_only_data_resource_needs_no_executable(self, tree, quiet):
+        """A resource the project plan names for READING is not a toolchain.
+
+        A directory of datasets with nothing to run in it is a perfectly good
+        read-only resource, and asking it for an executable would fail a valid
+        configuration — the agent reads the data, it does not run it.
+        """
+        data = tree.shared / 'datasets'
+        data.mkdir()
+        (data / 'records.csv').write_text('a,b\n', encoding='utf-8')
+        ctx = tree.context(read_paths=(data,))
+        checker = self._checker(tree, ctx)
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert f'no executable file was found under {data}' not in out, out
 
     def test_a_toolchain_too_large_for_the_probe_is_unverified_not_a_pass(self, tree, quiet):
         """The bound stopped the walk, so the tree may hold an executable further

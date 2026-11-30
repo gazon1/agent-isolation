@@ -322,7 +322,11 @@ class Provisioner:
             # It is weighed even in a sticky directory — the sticky bit says
             # nothing about the CONTENTS of a file.
             for entry in default_write_grants(
-                entries, cfg.agent_user, agent_groups, self._group_name(status.st_gid)
+                entries,
+                cfg.agent_user,
+                agent_groups,
+                self._group_name(status.st_gid),
+                setgid=bool(mode & 0o2000),
             ):
                 problems.append(
                     f"{path} has a default ACL entry that lets {cfg.agent_user} write the files "

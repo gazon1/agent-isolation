@@ -127,9 +127,18 @@ The **unnamed** default entries reach the agent as well, and they are the ones a
 named-entry check drops. `default:other::rw-` makes every file created in the
 directory writable by every user, the agent included — and the mask never caps
 `other`, so the write is real whatever `default:mask::` says. `default:group::rwx`
-hands write to the group that owns those files, which is the group that owns the
-shared root when the host installs the toolchain there — and `apply` puts the agent
-in the seam group, so a root the seam group owns is a root the agent can write.
+hands write to the group of the files created there, and **which group that is
+depends on the directory's setgid bit**:
+
+* **with** the setgid bit the group of a new file is pinned to the directory's own
+  group, so the entry reaches the agent only when the agent is in that group;
+* **without** it the new file carries the **creator's** fsgid — and the creator is
+  the host, which installs the toolchain with the fsgid it runs under. The seam
+  group the agent shares with the developer is exactly such an fsgid, so the group
+  of the new file is one the agent may be in, whatever group owns the directory.
+  A shared root the agent is not in still hands it a writable toolchain the moment
+  the host installs one, and `apply` refuses it.
+
 `default:user::rwx` is the creator's entry, and the creator is the host: it grants
 the agent nothing.
 
@@ -185,6 +194,12 @@ carry the execute bit and still be unstartable — a script whose interpreter is
 binary whose dynamic loader is gone — so only running it answers the question. A binary
 that starts but does not finish is reported as `UNVERIFIED`: it proves the kernel accepted
 it, not what it does.
+
+That probe is asked of the resources the agent **runs** — the SDK and the toolchains. A
+read-only **data** resource named by the project plan is not one of them: a directory of
+datasets with nothing to run in it is a perfectly good read-only resource, and asking it
+for an executable would fail a valid configuration. Such a resource is still granted, and
+still probed for read and traverse.
 
 A toolchain may be a **symlink** (`/opt/agent-toolchains/mise` → `/mnt/shared/mise`). A
 POSIX ACL belongs to an inode, and a symlink has none of its own to hold one, so the
@@ -357,7 +372,7 @@ that plan is what both halves of the tool use:
 
 | Plan half | What it changes |
 |---|---|
-| read-only paths | granted like an SDK: `rX` on the tree, probed by the kernel in `check` |
+| read-only paths | granted like an SDK: `rX` on the tree, probed by the kernel in `check` for read and traverse — not for an executable, a data resource has nothing to run |
 | the project tree | the only path the manifest may have written; the write itself comes from the operator's own roots, see below |
 | executables | the agent's `PATH` becomes the directories of the approved executables (plus the operator's own toolchain directories), and the system directories are gone |
 | settings | appended **last** to the environment, so the root-owned policy wins over what the tool would have chosen on its own |

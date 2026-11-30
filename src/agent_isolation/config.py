@@ -210,6 +210,20 @@ class Config(BaseModel):
         return (*configured, *self.toolchain_dirs, *self.read_paths)
 
     @property
+    def executable_dirs(self) -> tuple[Path, ...]:
+        """The shared resources that hold WHAT THE AGENT RUNS.
+
+        The SDK and the toolchains are toolchains: their usability is what
+        "the toolchain works" means, and a toolchain with nothing to run in it
+        is broken. A read-only DATA resource — the paths a project plan names
+        for reading — is not one of them: a directory of datasets with no
+        executable in it is a perfectly good read-only resource, and asking it
+        for a binary would fail a valid configuration.
+        """
+        configured = (self.sdk_dir,) if self.sdk_dir else ()
+        return (*configured, *self.toolchain_dirs)
+
+    @property
     def shared_dirs(self) -> tuple[Path, ...]:
         """Every shared resource, required and optional."""
         return (*self.read_dirs, *self.optional_toolchain_dirs)

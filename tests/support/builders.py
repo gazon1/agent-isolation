@@ -57,6 +57,7 @@ def make_context(
     sdk_dir_spec='Android/Sdk',
     toolchain_specs=('mise', 'bin'),
     optional_toolchain_specs=(),
+    read_paths=(),
 ):
     """A `Context` wired to fakes. This is the fixture every test builds on.
 
@@ -119,6 +120,7 @@ def make_context(
         sdk_dir_spec=sdk_dir_spec,
         toolchain_specs=tuple(toolchain_specs),
         optional_toolchain_specs=tuple(optional_toolchain_specs),
+        read_paths=tuple(pathlib.Path(path) for path in read_paths),
     )
     return Host(
         cfg,
