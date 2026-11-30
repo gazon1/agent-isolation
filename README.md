@@ -789,9 +789,9 @@ What runs as which identity:
 
 | Step | Runs as | Purpose |
 |---|---|---|
-| `uv build --wheel` | invoking user (`$SUDO_USER`) | build wheel from checkout without root build hooks |
+| `agent_isolation.artifact` (the preparation component) | invoking user (`$SUDO_USER`) | build the wheel from the checkout with `uv build --wheel`, without root build hooks, refuse anything that is not exactly the expected artifact, report the digest of the bytes it validated and the digest of the Ansible requirements it read out of that wheel |
 | `uv export --frozen --format requirements-txt --no-emit-project --no-dev` | invoking user (`$SUDO_USER`) | export the committed lock as hashed requirements (artifact hashes included). `--no-dev` keeps the development-only tools — `ruff`, `import-linter` — out of the **root-owned** runtime venv, which the elevated half re-executes |
-| Path/trust checks, staging, `uv venv`, `uv pip install --require-hashes --no-deps --no-build`, symlink, `chown`/`chmod`, install rollback | root | trusted filesystem and package placement into the install prefix; dependency artifacts are verified against lock hashes |
+| Path/trust checks, staging, artifact handoff and re-validation, `uv venv`, `uv pip install --require-hashes --no-deps --no-build`, symlink, `chown`/`chmod`, install rollback | root | trusted filesystem and package placement into the install prefix; dependency artifacts are verified against lock hashes |
 | `ansible-galaxy collection install` | invoking user (`$SUDO_USER`) | install collections without executing artifact code as root |
 | Post-install `python -I -c ...` / `ansible-playbook --version` checks | invoking user (`$SUDO_USER`) | verify installed artifact without executing it as root |
 
@@ -803,7 +803,50 @@ nearest existing ancestor before creating directories.
 **Artifact and dependency trust boundary:** the wheel is built from the trusted checkout
 by the invoking user, so the checkout can influence the installed artifact. Root does
 not execute build hooks or artifact verification/collection-install code during
-installation, but a compromised wheel is still a compromised install. Dependency
+installation, but a compromised wheel is still a compromised install. The preparation
+itself is `agent_isolation.artifact`: it runs as the invoking user (it refuses to run
+as root), builds into a directory of its own so a stale wheel cannot be selected, and
+accepts the result only if exactly one regular file is there and its name and version
+match the project metadata. It also reports the digest of the bytes it validated.
+Refusing to run as root is decided from the uid map, not from the
+effective uid alone: a user namespace maps its own uid 0 onto a uid of its parent namespace,
+so the parent's uid 0 says nothing about the host — a chain of namespaces of any depth can
+map a uid onto the host's uid 0. The kernel prints a uid map in the terms of the process
+that reads it, so the outer field of a map is the id in our own namespace
+that stands for a host id (4294967295 means the host's uid 0 has no id here). Our own map
+(`/proc/self/uid_map`) settles the common case on its own: a single line covering every id
+maps our ids onto the host's ids one to one, and the host's uid 0 is then our uid 0 — pid 1
+is not consulted at all. Inside a user namespace the host's own map is read through pid 1,
+and believed only when it is such a map: its outer field is then the id in our namespace
+that stands for the host's uid 0. That one number covers the whole chain: if the host's
+uid 0 has no id in our namespace, no
+process in it can be host root; if it has one, that id is the host's root and the build is
+refused exactly when its effective uid is that id. That comparison is made for every
+effective uid, not only for uid 0: the id that stands for the host's uid 0 may be any
+of ours, and it carries the host's root privileges just the same. A map that cannot be
+read, cannot be parsed, does not look like the host's own map or disagrees with our own
+map about the ids we have fails closed.
+`install.sh` starts it as a file of the trusted checkout in isolated mode
+(`python3 -I`), so neither `PYTHONPATH` nor a package of the same name in the current
+directory can replace the component.
+`install.sh` does not take that path on trust — it canonicalises it, refuses a symlink
+or anything outside the staging directory, and then copies the artifact into a
+root-owned directory the invoking user cannot write to. The copy must match the
+reported digest and is the only thing root installs: the builder owns the directory the
+wheel was built in and could otherwise replace it between the checks and the
+privileged install. The copy opens the source without following a symlink and without
+blocking, so a FIFO put in place of the wheel cannot hang the privileged install. That
+copy needs GNU coreutils `dd` (`iflag=nofollow,nonblock`, `oflag=nofollow`); a `dd` that
+does not support them fails the copy, and the installer stops rather than copying the
+file the unsafe way. The size of the artifact is not under the installer's control, so
+both the preparation and the copy are bounded: the component reads at most 256 MiB of
+the wheel into memory, the copy writes at most that many bytes into the root-owned
+directory, and a member of the wheel may not expand beyond 16 MiB — a truncated copy
+does not match the reported digest and is refused. The
+Ansible requirements are read out of the validated wheel and
+reported with their own digest; the protected copy of that sidecar must match it as
+well, so the manifest the collections are installed from is the one the artifact
+carries and cannot be swapped in afterwards. Dependency
 resolution is fixed by `uv.lock`; `install.sh` exports hashed requirements from that
 lock and installs dependencies with `uv pip install --require-hashes --no-deps
 --no-build`, so dependency artifacts are verified against lock hashes rather than
@@ -1047,6 +1090,7 @@ src/agent_isolation/
   ansible.py        playbook invocation and the trusted temp/config environment
   acl.py            ACL reading (from the kernel's xattr), mask policy and the grant calculation
   state.py          State, the atomic store, its lock, and the Journal
+  artifact.py       the wheel preparation the installer runs as the invoking user
   provision.py      apply
   check.py          check, and the three-outcome Report
   launcher.py       run
@@ -1069,6 +1113,7 @@ tests/test_rollback.py        rollback
 tests/test_state.py           State, the atomic store, its lock, and the Journal
 tests/test_kernel_acl.py      the boundary, answered by the kernel in a user namespace
 tests/test_ansible_acl.py     the declarative ACLs, matched against the kernel's answer
+tests/test_artifact.py        the wheel preparation: selection, validation, refusals
 tests/test_install_sh.py      install.sh, with root operations shimmed
 tests/test_container_install.py  install.sh end to end in a container (opt-in, fast)
 tests/test_vm_install.py      install.sh end to end on a booted VM (opt-in, authoritative)
@@ -1078,9 +1123,14 @@ install.sh                    the root-owned install
 
 Dependencies point one way: `cli` → `bootstrap` → the four workflows → the
 infrastructure leaves (`acl`, `state`, `git`, `ansible`) → `accounts` → `config`,
-`runner` → `errors`. `pyproject.toml` states that as Import Linter contracts and
+`runner` → `errors`. `pyproject.toml` states that as Import Linter
+contracts and
 `uv run lint-imports` fails when an arrow points backwards, so a workflow cannot
 quietly reach for the CLI and nothing below the composition root can import Click.
+`artifact` sits outside that graph: it is the installer's preparation script, not
+a module the package imports. It imports the standard library alone and is
+executed as a file, so it imports nothing of the package either — the Import
+Linter layers keep it in the bottom row precisely to forbid that import.
 The graph is built in `bootstrap.py` with plain factories: seven objects for
 `apply` (`Config`, `Runner`, `SystemAccounts`, `Git`, `Ansible`, `StateStore`,
 `Provisioner`), constructed once per process, with the `StateStore` lock held by

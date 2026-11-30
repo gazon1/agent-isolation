@@ -312,30 +312,240 @@ WORK=$(secure_mktemp_dir work)
 chown "$BUILD_USER:$BUILD_GROUP" "$WORK"
 chmod 0755 "$WORK"
 
-echo "Building the wheel as $BUILD_USER (no root code execution) ..."
+# Everything root writes during this run lives under ONE root-owned staging
+# directory: the protected copy of the artifact, the backup of the previous
+# install, the collections and the throwaway HOME. Created up front, because
+# the artifact handoff below needs a root-owned home the builder cannot write
+# to — and because cleanup already knows how to remove it.
+STAGE=$(secure_mktemp_dir stage)
+
+# Run a command as the BUILDER, never as root.
+#
 # `runuser` first: it does not prompt (we are root) and it preserves the
-# environment the builder needs. `su` is the fallback on systems without it; it
-# asks for a password when it cannot switch silently, which fails closed here.
-if ! runuser -u "$BUILD_USER" -- "$UV" build --wheel --out-dir "$WORK" "$SOURCE" >/dev/null 2>&1; then
-    if ! su -s /bin/sh "$BUILD_USER" -c "'$UV' build --wheel --out-dir '$WORK' '$SOURCE'" >/dev/null 2>&1; then
-        echo "install.sh: the unprivileged build failed; refusing to build as root" >&2
-        exit 1
+# environment the builder needs. `su` is the fallback on systems WITHOUT
+# runuser; it asks for a password when it cannot switch silently, which fails
+# closed here.
+#
+# The fallback is chosen by AVAILABILITY, not by the exit status. A command
+# that FAILED must not run a second time under `su`: the build may already
+# have run part of its build hooks, and the collection install may already
+# have changed its staging directory — the retry would repeat those side
+# effects and hide the error that actually happened.
+run_as_builder() {
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u "$BUILD_USER" -- "$@" && return 0
+        return $?
     fi
-fi
-WHEEL=$(ls "$WORK"/agent_isolation-*.whl 2>/dev/null | head -1)
-if [ -z "$WHEEL" ]; then
-    echo "install.sh: no wheel was produced in $WORK" >&2
+    # No runuser on this system: build the command line by hand, quoting every
+    # argument on its own. The quotes go AROUND the argument and the quotes
+    # INSIDE it are closed, reopened and escaped — quoting the whole line in
+    # one go breaks the command line as soon as an argument contains one.
+    command_line=''
+    for argument in "$@"; do
+        command_line="$command_line '$(printf '%s' "$argument" | sed "s/'/'\\\\''/g")'"
+    done
+    su -s /bin/sh "$BUILD_USER" -c "$command_line"
+}
+
+echo "Building the wheel as $BUILD_USER (no root code execution) ..."
+# The artifact is prepared by the UNPRIVILEGED caller: root only ever installs
+# a PREBUILT wheel, so no build backend, no setup.py and no hatch hook from the
+# checkout is executed with root privileges.
+#
+# `src/agent_isolation/artifact.py` is that step: it builds with `uv build --wheel`
+# into a directory of its own and refuses anything that is not exactly the
+# expected wheel. It prints the artifact's digest and path on stdout and
+# nothing else, so the shell below takes them as DATA.
+#
+# `-I` (isolated mode) is not optional here. `python3 -m` puts the CURRENT
+# directory on sys.path BEFORE PYTHONPATH, so a directory that holds an
+# `agent_isolation` package would shadow the component of the trusted
+# checkout: the hostile module would report a digest of its own wheel and the
+# installer would copy THAT wheel into the root-owned handoff. `-I` ignores
+# PYTHON* environment variables, the user site directory and the current
+# directory, so the only code that can run is the file of the trusted
+# checkout named below.
+if ! ARTIFACT=$(run_as_builder /usr/bin/python3 -I \
+        "$SOURCE/src/agent_isolation/artifact.py" \
+        --project "$SOURCE" --out-dir "$WORK" --uv "$UV"); then
+    echo "install.sh: the unprivileged build failed; refusing to build as root" >&2
     exit 1
 fi
-echo "  built $(basename "$WHEEL") ($(sha256sum "$WHEEL" | cut -c1-16)...)"
+# The report is four lines and nothing else: `sha256=`, `path=`,
+# `requirements_sha256=`, `requirements_path=`. A report the shell cannot read
+# IN FULL means the component and the shell disagree, and the installer stops
+# instead of installing from half of a report.
+if [ "$(printf '%s\n' "$ARTIFACT" | wc -l)" -ne 4 ]; then
+    echo "install.sh: the build did not report the artifact in the expected four lines" >&2
+    exit 1
+fi
+WHEEL_DIGEST=$(printf '%s\n' "$ARTIFACT" | sed -n 's/^sha256=//p')
+WHEEL=$(printf '%s\n' "$ARTIFACT" | sed -n 's/^path=//p')
+REQUIREMENTS_DIGEST=$(printf '%s\n' "$ARTIFACT" | sed -n 's/^requirements_sha256=//p')
+REQUIREMENTS_SRC=$(printf '%s\n' "$ARTIFACT" | sed -n 's/^requirements_path=//p')
+if [ "${#WHEEL_DIGEST}" -ne 64 ] || [ -z "$WHEEL" ]; then
+    echo "install.sh: the build did not report an artifact digest and a path" >&2
+    exit 1
+fi
+if [ "${#REQUIREMENTS_DIGEST}" -ne 64 ] || [ -z "$REQUIREMENTS_SRC" ]; then
+    echo "install.sh: the build did not report the ansible requirements and their digest" >&2
+    exit 1
+fi
+case "$WHEEL_DIGEST$REQUIREMENTS_DIGEST" in
+    *[!0-9a-f]*)
+        echo "install.sh: the build reported a digest that is not a sha256" >&2
+        exit 1
+        ;;
+esac
 
-# The requirements come from the SAME artifact, not from the checkout.
-/usr/bin/python3 - "$WHEEL" "$WORK/requirements.yml" <<'PYEOF'
-import sys, zipfile
-with zipfile.ZipFile(sys.argv[1]) as z:
-    with z.open('agent_isolation/ansible/requirements.yml') as src:
-        open(sys.argv[2], 'wb').write(src.read())
-PYEOF
+# The builder's word is not enough: the path came from an unprivileged process
+# and root is about to install it. Validate it again — a regular file, not a
+# symlink, inside the staging directory this script created — before anything
+# is installed.
+WHEEL_REAL=$(readlink -f -- "$WHEEL" 2>/dev/null || true)
+WORK_REAL=$(readlink -f -- "$WORK" 2>/dev/null || true)
+if [ -z "$WHEEL_REAL" ] || [ -z "$WORK_REAL" ]; then
+    echo "install.sh: cannot canonicalise the built artifact: $WHEEL" >&2
+    exit 1
+fi
+case "$WHEEL_REAL" in
+    "$WORK_REAL"/*) : ;;
+    *)
+        echo "install.sh: the built artifact is outside the staging directory: $WHEEL" >&2
+        exit 1
+        ;;
+esac
+if [ -L "$WHEEL" ] || [ ! -f "$WHEEL" ]; then
+    echo "install.sh: the built artifact is not a regular file: $WHEEL" >&2
+    exit 1
+fi
+
+# How many bytes of a builder-owned file the handoff copy is allowed to write
+# into the root-owned directory.
+#
+# The size of the artifact is not under our control: without a bound, a wheel
+# the builder made huge would fill the root-owned filesystem before the digest
+# check ever ran. `count_bytes` caps the copy; a truncated copy does not match
+# the digest and is refused.
+#
+# The environment may only LOWER this limit, never raise it: the value comes
+# from the invoking user, and a user who wants a smaller artifact size gets a
+# smaller artifact size.
+MAX_ARTIFACT_BYTES=268435456
+if [ -n "${AGENT_ISOLATION_MAX_ARTIFACT_BYTES:-}" ]; then
+    case "$AGENT_ISOLATION_MAX_ARTIFACT_BYTES" in
+        # Not a number, or too long to be an integer: ignore the override.
+        *[!0-9]*)
+            ;;
+        *)
+            if [ "${#AGENT_ISOLATION_MAX_ARTIFACT_BYTES}" -le 9 ] \
+                && [ "$AGENT_ISOLATION_MAX_ARTIFACT_BYTES" -gt 0 ] \
+                && [ "$AGENT_ISOLATION_MAX_ARTIFACT_BYTES" -lt "$MAX_ARTIFACT_BYTES" ]; then
+                MAX_ARTIFACT_BYTES=$AGENT_ISOLATION_MAX_ARTIFACT_BYTES
+            fi
+            ;;
+    esac
+fi
+
+# Copy a file the BUILDER owns into the root-owned handoff.
+#
+# The source cannot be trusted even for the moment the copy takes: the builder
+# can replace it in between. `dd` opens it with O_NOFOLLOW, so a symlink is
+# REFUSED instead of copied, and with O_NONBLOCK, so a FIFO is read instead of
+# waited on. Whatever comes out is compared with the digest afterwards.
+#
+# PLATFORM: this needs GNU coreutils `dd` — `iflag=nofollow,nonblock`,
+# `iflag=count_bytes`, `oflag=nofollow` and `status=none` are GNU options. A
+# `dd` that does not know them (busybox, a BSD userland) fails the copy, and
+# the installer stops with an error instead of copying the file the unsafe way.
+# That is the intended behaviour: there is no portable fallback for "open this
+# without following a symlink and without blocking on a FIFO".
+copy_into_handoff() {
+    dd if="$1" of="$2" bs=1M iflag=nofollow,nonblock,count_bytes \
+        count="$MAX_ARTIFACT_BYTES" oflag=nofollow status=none
+}
+
+# -- the root-controlled handoff ----------------------------------------------
+#
+# $WORK belongs to the builder, who can replace the wheel in it at any moment.
+# Checking a path and using it later is only safe when nobody can change it in
+# between — and here somebody can: between the checks above and the privileged
+# install below, the wheel can be swapped for a symlink or for another file,
+# and root would install an artifact that neither the component nor the shell
+# ever validated.
+#
+# So the artifact is COPIED into $STAGE/artifact, a directory root owns and the
+# builder cannot write to, and only THAT copy is installed. The copy is
+# checked against the digest the component computed over the wheel it
+# validated, which closes the remaining window: a wheel swapped between the
+# component's validation and this copy does not match and is refused.
+HANDOFF="$STAGE/artifact"
+install -d -m 0755 -o root -g root "$HANDOFF"
+WHEEL_NAME=$(basename -- "$WHEEL")
+# `cp -P` is NOT enough here: it copies a symlink AS a symlink, but it still
+# OPENS the source — and a source that is a FIFO blocks there forever. The
+# builder can put a FIFO where the wheel was between the checks above and this
+# copy, and root would then wait inside `cp` and never reach the digest check
+# below. `copy_into_handoff` opens the source without following a symlink and
+# without blocking on a FIFO; a truncated or empty copy is refused by the
+# digest check, exactly like any other change.
+if ! copy_into_handoff "$WHEEL" "$HANDOFF/$WHEEL_NAME"; then
+    echo "install.sh: cannot copy the built artifact into the protected directory: $WHEEL_NAME" >&2
+    exit 1
+fi
+if [ -L "$HANDOFF/$WHEEL_NAME" ] || [ ! -f "$HANDOFF/$WHEEL_NAME" ]; then
+    echo "install.sh: the protected artifact is not a regular file: $WHEEL_NAME" >&2
+    exit 1
+fi
+chmod 0644 "$HANDOFF/$WHEEL_NAME"
+if [ "$(sha256sum "$HANDOFF/$WHEEL_NAME" | cut -d' ' -f1)" != "$WHEEL_DIGEST" ]; then
+    echo "install.sh: the artifact changed after it was validated; refusing to install it" >&2
+    exit 1
+fi
+# The handoff directory and the copy in it belong to root alone.
+assert_trusted "$HANDOFF/$WHEEL_NAME"
+PROTECTED_WHEEL="$HANDOFF/$WHEEL_NAME"
+echo "  built $WHEEL_NAME ($(printf '%.16s' "$WHEEL_DIGEST")...)"
+
+# The requirements come from the SAME artifact, not from the checkout: the
+# component reads them out of the wheel it validated and reports their digest.
+# They are copied into the handoff too, and the copy is checked against that
+# digest — a sidecar the builder replaces after the preparation is refused,
+# exactly like a wheel that changed after it was validated.
+# ansible-galaxy reads them as the BUILDER, so their content is not a trust
+# boundary — but the copy is bound to the artifact it came from.
+REQUIREMENTS_SRC_REAL=$(readlink -f -- "$REQUIREMENTS_SRC" 2>/dev/null || true)
+if [ -z "$REQUIREMENTS_SRC_REAL" ] || [ -z "$WORK_REAL" ]; then
+    echo "install.sh: cannot canonicalise the ansible requirements: $REQUIREMENTS_SRC" >&2
+    exit 1
+fi
+case "$REQUIREMENTS_SRC_REAL" in
+    "$WORK_REAL"/*) : ;;
+    *)
+        echo "install.sh: the ansible requirements are outside the staging directory: $REQUIREMENTS_SRC" >&2
+        exit 1
+        ;;
+esac
+if [ -L "$REQUIREMENTS_SRC" ] || [ ! -f "$REQUIREMENTS_SRC" ]; then
+    echo "install.sh: the ansible requirements are not a regular file: $REQUIREMENTS_SRC" >&2
+    exit 1
+fi
+if ! copy_into_handoff "$REQUIREMENTS_SRC" "$HANDOFF/requirements.yml"; then
+    echo "install.sh: cannot copy the ansible requirements into the protected directory" >&2
+    exit 1
+fi
+if [ -L "$HANDOFF/requirements.yml" ] || [ ! -f "$HANDOFF/requirements.yml" ]; then
+    echo "install.sh: the protected ansible requirements are not a regular file" >&2
+    exit 1
+fi
+chmod 0644 "$HANDOFF/requirements.yml"
+if [ "$(sha256sum "$HANDOFF/requirements.yml" | cut -d' ' -f1)" != "$REQUIREMENTS_DIGEST" ]; then
+    echo "install.sh: the ansible requirements changed after they were extracted; refusing to install them" >&2
+    exit 1
+fi
+# The handoff directory and the copy in it belong to root alone.
+assert_trusted "$HANDOFF/requirements.yml"
+REQUIREMENTS_YML="$HANDOFF/requirements.yml"
 
 # THE LOCK IS THE RESOLUTION. A wheel carries RANGES (`click<9,>=8.1`), not
 # versions, so installing it alone re-resolves and can produce a different runtime
@@ -346,10 +556,15 @@ PYEOF
 #
 # Exported by the BUILDING user from the checkout, then read by root as data.
 # The file contains pinned versions and hashes, not executable code.
-REQUIREMENTS="$WORK/requirements-hashed.txt"
+#
+# It lands in the HANDOFF directory, not in $WORK: the builder owns $WORK and
+# could replace the file between this export and the privileged install, which
+# would swap the hashes the install verifies against. Root creates the file
+# here — the builder only writes to stdout — and cannot touch it afterwards.
+REQUIREMENTS="$HANDOFF/requirements-hashed.txt"
 # `--no-dev`: the lock's dev group holds the architecture checks (import-linter,
 # ruff). They are for the checkout, never for the root-owned runtime venv.
-if ! runuser -u "$BUILD_USER" -- "$UV" export \
+if ! run_as_builder "$UV" export \
         --project "$SOURCE" --format requirements-txt --frozen --no-emit-project --no-dev \
         > "$REQUIREMENTS" 2>/dev/null; then
     echo "install.sh: cannot export the dependency lock; refusing to resolve freely" >&2
@@ -380,7 +595,9 @@ fi
 # symlink. After the rename all of them point into a deleted staging path, so the
 # command is dead. Installing at the real path and rolling back on failure avoids
 # the whole class.
-STAGE=$(secure_mktemp_dir stage)
+#
+# `$STAGE` was created before the build: the artifact handoff needs a
+# root-owned directory the builder cannot write to.
 
 # Keep the previous tree aside. `$LIB` may not exist on a first install.
 if [ -L "$LIB" ] || { [ -e "$LIB" ] && [ ! -d "$LIB" ]; }; then
@@ -435,26 +652,20 @@ echo "  interpreter $PYV"
     --python "$LIB/agent-isolation/bin/python" \
     --no-deps \
     --no-build \
-    "$WHEEL" >/dev/null
+    "$PROTECTED_WHEEL" >/dev/null
 ln -sfn "$LIB/agent-isolation/bin/agent-account" "$BIN"
 
 # The installed artifact comes from the invoking user's checkout, so anything
 # that executes it runs as that user in a throwaway HOME, never as root.
 VERIFY_HOME="$STAGE/verify-home"
 install -d -m 0700 -o "$BUILD_USER" "$VERIFY_HOME"
-run_as_builder() {
-    if runuser -u "$BUILD_USER" -- env HOME="$VERIFY_HOME" "$@"; then
-        return 0
-    fi
-    su -s /bin/sh "$BUILD_USER" -c "HOME=$(printf %s "$VERIFY_HOME" | sed "s/'/'\\\\''/g") $(printf " '%s'" "$@" | sed "s/'/'\\\\''/g")"
-}
-verify_as_builder() { run_as_builder "$@" >/dev/null 2>&1; }
+verify_as_builder() { run_as_builder env HOME="$VERIFY_HOME" "$@" >/dev/null 2>&1; }
 
 echo "Installing Ansible collections ..."
 COLLECTIONS_STAGE="$STAGE/collections"
 install -d -m 0755 -o "$BUILD_USER" "$COLLECTIONS_STAGE"
 verify_as_builder "$LIB/agent-isolation/bin/ansible-galaxy" collection install \
-    -r "$WORK/requirements.yml" -p "$COLLECTIONS_STAGE" --force || {
+    -r "$REQUIREMENTS_YML" -p "$COLLECTIONS_STAGE" --force || {
     echo "install.sh: the collections failed; keeping the previous install" >&2
     exit 1
 }

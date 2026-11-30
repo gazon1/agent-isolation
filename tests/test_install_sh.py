@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 
 import pytest
 
@@ -30,6 +31,105 @@ INSTALL_TEXT = INSTALL_SH.read_text(encoding='utf-8')
 
 #: The committed dependency lock, the other half of the install's trust story.
 LOCK_PATH = REPO_ROOT / 'uv.lock'
+
+#: The uid the privilege switch drops to: the builder the installer asks for.
+#:
+#: The preparation must run under exactly this uid — not under uid 0, and not
+#: under some other unprivileged account either.
+BUILDER_UID = 1000
+
+#: The helper that drops privileges for the builder in the integration harness.
+DROP_PRIVS = '''#!{python}
+"""Run a command as an UNPRIVILEGED uid, the way `runuser -u` would.
+
+The integration harness runs the installer as the root of a user namespace.
+The builder must NOT be that uid, so the command runs in a NESTED namespace
+where the builder is a different uid with no capabilities. Both uids belong to
+the same host account, so the checkout stays readable and the harness needs no
+real user accounts.
+
+The effective uid is recorded, so the test can assert that the preparation
+really ran as somebody other than the installer.
+"""
+import os
+import sys
+
+CLONE_NEWUSER = 0x10000000
+BUILDER_UID = {builder_uid}
+CANNOT_DROP = 126
+
+
+def _map_to_builder():
+    if not hasattr(os, 'unshare'):
+        raise OSError('os.unshare needs Python 3.12')
+    os.unshare(CLONE_NEWUSER)
+    with open('/proc/self/setgroups', 'w', encoding='utf-8') as handle:
+        handle.write('deny')
+    with open('/proc/self/uid_map', 'w', encoding='utf-8') as handle:
+        handle.write('%d 0 1\\n' % BUILDER_UID)
+    with open('/proc/self/gid_map', 'w', encoding='utf-8') as handle:
+        handle.write('%d 0 1\\n' % BUILDER_UID)
+
+
+def _record(uid, nested):
+    calls = os.environ.get('CALLS')
+    if not calls:
+        return
+    with open(os.path.join(calls, 'privs.log'), 'a', encoding='utf-8') as handle:
+        handle.write('uid=%d nested=%s cmd=%s\\n' % (uid, 'yes' if nested else 'no', ' '.join(sys.argv[1:])))
+
+
+def main():
+    command = sys.argv[1:]
+    pid = os.fork()
+    if pid == 0:
+        try:
+            _map_to_builder()
+        except OSError:
+            os._exit(CANNOT_DROP)
+        _record(os.getuid(), True)
+        os.execvp(command[0], command)
+        os._exit(127)
+    _, status = os.waitpid(pid, 0)
+    if os.WIFEXITED(status) and os.WEXITSTATUS(status) == CANNOT_DROP:
+        # No nested namespace here: run the command as the current user and SAY
+        # SO, so the test skips instead of pretending the drop happened.
+        _record(os.getuid(), False)
+        os.execvp(command[0], command)
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    return 128 + os.WTERMSIG(status)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+'''
+#: A host uid that is not root. A tester who runs this suite as root must not
+#: fake root with its own uid: the artifact component refuses to prepare a
+#: wheel when its uid 0 is the parent's uid 0, and a fake root made from host
+#: root is exactly that.
+UNPRIVILEGED_HOST_UID = 65534
+
+
+def _user_namespace_args():
+    """The `unshare` arguments that give the test a fake root, or None.
+
+    The fake root has to be unprivileged ON THE HOST: the component refuses
+    to build when its uid 0 is the parent's uid 0, which is what a fake root
+    taken from host root would be. A non-root tester maps its own uid onto 0
+    (`0 <own uid> 1`); a root tester maps a host uid that is not root onto 0.
+    None means this machine cannot give the test a fake root at all.
+    """
+    if os.geteuid() != 0:
+        arguments = ['--user', '--map-root-user']
+    else:
+        arguments = ['--user', f'--map-users=0:{UNPRIVILEGED_HOST_UID}:1']
+    probe = subprocess.run(['unshare', *arguments, 'sh', '-c', 'exit 0'],
+                           capture_output=True, check=False)
+    if probe.returncode != 0:
+        return None
+    return arguments
+
 
 
 def _default_signal_dispositions() -> None:
@@ -290,10 +390,17 @@ class TestSymlinkGuard:
 
 
 def _extract_verify_helpers() -> str:
+    """`run_as_builder` and the verification block, verbatim, out of `install.sh`.
+
+    The helper is defined before the build, the verification block after the
+    install, so both are needed to run the shipped verification.
+    """
     text = INSTALL_SH.read_text(encoding='utf-8')
+    helper_start = text.index('run_as_builder() {')
+    helper_end = text.index('\n}\n', helper_start) + len('\n}\n')
     start = text.index('VERIFY_HOME="$STAGE/verify-home"')
     end = text.index('\necho "Installing Ansible collections ..."', start)
-    return text[start:end]
+    return text[helper_start:helper_end] + '\n' + text[start:end]
 
 
 #: The shipped verification helpers, verbatim.
@@ -458,7 +565,7 @@ class TestUpgradeSafety:
 
 
     def test_the_build_happens_before_the_installed_tree_is_touched(self):
-        build = INSTALL_TEXT.index('build --wheel --out-dir "$WORK"')
+        build = INSTALL_TEXT.index('src/agent_isolation/artifact.py')
         install = INSTALL_TEXT.index('INSTALL_STARTED=yes')
         assert build < install, 'a build failure leaves the old install alone'
 
@@ -480,6 +587,112 @@ class TestUpgradeSafety:
         uninstall = INSTALL_TEXT.index('if [ "$UNINSTALL" = yes ]')
         segment = INSTALL_TEXT[uninstall:uninstall + 200]
         assert 'assert_trusted "$LIB" "$BIN"' in segment
+
+
+class TestArtifactHandoff:
+    """The artifact is prepared by Python, as the invoking user, and validated again.
+
+    The shell no longer builds the wheel: `agent_isolation.artifact` does, and
+    the path it prints is DATA that the installer has to check for itself
+    before root installs it.
+
+    The builder still owns the directory the wheel was built in, so the shell
+    must not install it from there: it copies the artifact into a root-owned
+    directory first, and installs only that copy.
+    """
+
+    def test_the_shell_does_not_build_the_wheel_anymore(self):
+        assert '"$UV" build' not in INSTALL_TEXT
+        assert 'agent_isolation-*.whl' not in INSTALL_TEXT
+        assert '"$SOURCE/src/agent_isolation/artifact.py"' in INSTALL_TEXT
+
+    def test_the_component_cannot_be_shadowed_by_the_current_directory(self):
+        """The component must be the file of the trusted checkout, and nothing else.
+
+        `python3 -m agent_isolation.artifact` puts the CURRENT directory on
+        sys.path BEFORE PYTHONPATH, so a directory holding an `agent_isolation`
+        package would replace the component: the hostile module would report
+        a digest of its own wheel and root would install that wheel. The
+        component is therefore started as a FILE in isolated mode (`-I`), which
+        ignores PYTHONPATH, PYTHONHOME, the user site directory and the current
+        directory alike.
+        """
+        start = INSTALL_TEXT.index('if ! ARTIFACT=')
+        statement = INSTALL_TEXT[start:INSTALL_TEXT.index('--project "$SOURCE"', start)]
+        assert '/usr/bin/python3 -I' in statement
+        assert '"$SOURCE/src/agent_isolation/artifact.py"' in statement
+        assert '-m agent_isolation.artifact' not in INSTALL_TEXT
+        assert 'PYTHONPATH' not in statement, 'the component must not depend on an inherited PYTHONPATH'
+
+    def test_the_preparation_runs_as_the_invoking_user(self):
+        start = INSTALL_TEXT.index('if ! ARTIFACT=')
+        statement = INSTALL_TEXT[start:INSTALL_TEXT.index('--project "$SOURCE"', start)]
+        assert 'run_as_builder' in statement, 'the component must run as the invoking user'
+        assert 'sudo' not in statement, 'the component must never run through sudo'
+        helper = INSTALL_TEXT[INSTALL_TEXT.index('run_as_builder() {'):]
+        assert 'runuser -u "$BUILD_USER" -- "$@"' in helper, 'the helper must drop to the builder'
+
+    def test_the_su_fallback_is_used_only_when_runuser_is_missing(self):
+        """`su` is the fallback for systems WITHOUT runuser, not a retry.
+
+        A command that failed must not run a second time: the build may
+        already have had side effects, and the retry hides the real error.
+        """
+        helper = INSTALL_TEXT[INSTALL_TEXT.index('run_as_builder() {'):]
+        helper = helper[:helper.index('\n}')]
+        assert 'command -v runuser' in helper
+        assert 'if runuser -u' not in helper, 'the fallback must not be chosen by the exit status'
+
+    def test_the_returned_path_is_validated_before_the_privileged_install(self):
+        guard = INSTALL_TEXT.index('the built artifact is outside the staging directory')
+        install = INSTALL_TEXT.index('"$UV" pip install')
+        assert guard < install, 'the artifact is validated before it is installed'
+        assert 'if [ -L "$WHEEL" ] || [ ! -f "$WHEEL" ]' in INSTALL_TEXT
+        assert 'readlink -f -- "$WHEEL"' in INSTALL_TEXT
+
+    def test_the_artifact_is_copied_into_a_root_owned_directory(self):
+        """The builder owns $WORK and can replace the wheel in it at any moment,
+        so the copy root installs has to live somewhere the builder cannot
+        write to."""
+        assert 'install -d -m 0755 -o root -g root "$HANDOFF"' in INSTALL_TEXT
+        assert 'copy_into_handoff "$WHEEL" "$HANDOFF/$WHEEL_NAME"' in INSTALL_TEXT
+        assert 'assert_trusted "$HANDOFF/$WHEEL_NAME"' in INSTALL_TEXT
+
+    def test_the_copy_cannot_block_on_a_fifo(self):
+        """The copy opens the source without following a symlink and without
+        blocking: a FIFO the builder puts in place of the wheel AFTER the
+        check must not hang the privileged install."""
+        helper = INSTALL_TEXT[INSTALL_TEXT.index('copy_into_handoff() {'):]
+        helper = helper[:helper.index('\n}')]
+        assert 'iflag=nofollow,nonblock' in helper
+        assert 'cp -P -- "$WHEEL"' not in INSTALL_TEXT, 'a plain copy blocks forever on a FIFO'
+
+    def test_the_protected_copy_must_match_the_reported_digest(self):
+        """The copy is compared with the digest the component computed over the
+        wheel it validated: a wheel swapped in between does not match."""
+        assert 'sha256sum "$HANDOFF/$WHEEL_NAME"' in INSTALL_TEXT
+        assert '!= "$WHEEL_DIGEST"' in INSTALL_TEXT
+        assert 'changed after it was validated' in INSTALL_TEXT
+
+    def test_only_the_protected_copy_is_installed(self):
+        install = INSTALL_TEXT.index('"$UV" pip install')
+        tail = INSTALL_TEXT[install:]
+        assert '"$PROTECTED_WHEEL" >/dev/null' in tail
+        assert '"$WHEEL" >/dev/null' not in tail
+
+    def test_the_requirements_come_from_the_validated_artifact(self):
+        assert '$WORK/requirements.yml' not in INSTALL_TEXT
+        assert '-r "$REQUIREMENTS_YML"' in INSTALL_TEXT
+
+    def test_the_requirements_are_bound_to_the_validated_wheel(self):
+        """The sidecar is checked against the digest of the requirements the
+        component read OUT of the wheel: a manifest the builder swaps in after
+        the preparation does not match and is refused."""
+        assert 'requirements_sha256=' in INSTALL_TEXT
+        assert 'sha256sum "$HANDOFF/requirements.yml"' in INSTALL_TEXT
+        assert '!= "$REQUIREMENTS_DIGEST"' in INSTALL_TEXT
+        assert 'the ansible requirements changed after they were extracted' in INSTALL_TEXT
+        assert 'assert_trusted "$HANDOFF/requirements.yml"' in INSTALL_TEXT
 
 
 class TestTrustedPath:
@@ -598,12 +811,11 @@ class TestSecureTmpRoot:
         # Real root semantics without root: `install -d -o root -g root` and the
         # `set -eu` abort on a failed `$(secure_tmp_root)` are both part of what is
         # under test, so the script runs where uid 0 can create root-owned paths.
-        probe = subprocess.run(['unshare', '--user', '--map-root-user', 'sh', '-c', 'exit 0'],
-                               capture_output=True, check=False)
-        if probe.returncode != 0:
+        namespace = _user_namespace_args()
+        if namespace is None:
             pytest.skip('unprivileged user namespaces unavailable')
         return subprocess.run(
-            ['unshare', '--user', '--map-root-user', '--mount', '--propagation', 'private',
+            ['unshare', *namespace, '--mount', '--propagation', 'private',
              'sh', '-c', script],
             capture_output=True, text=True, check=False, env=env,
         )
@@ -728,6 +940,89 @@ def _extract_cleanup() -> str:
 
 #: The shipped `cleanup` function and its traps, verbatim.
 CLEANUP_FN = _extract_cleanup()
+
+
+def _extract_run_as_builder() -> str:
+    """The `run_as_builder` helper, verbatim, out of `install.sh`."""
+    text = INSTALL_SH.read_text(encoding='utf-8')
+    start = text.index('run_as_builder() {')
+    end = text.index('\n}\n', start) + len('\n}\n')
+    return text[start:end]
+
+
+class TestRunAsBuilder:
+    """The privilege drop: `runuser` when it exists, `su` only when it does not.
+
+    `su` is NOT a retry. A command that failed must not run a second time: the
+    build may already have run part of its build hooks, and the retry would
+    hide the error that actually happened.
+    """
+
+    def _shim(self, directory, name, body):
+        path = directory / name
+        path.write_text('#!/bin/sh\n' + body, encoding='utf-8')
+        path.chmod(0o755)
+        return path
+
+    def _run(self, shim, log, arguments):
+        script = f"set -eu\nBUILD_USER=builder\n{_extract_run_as_builder()}\nrun_as_builder {arguments}\n"
+        env = dict(os.environ, PATH=str(shim), LOG=str(log))
+        return subprocess.run(['/bin/sh', '-c', script], capture_output=True, text=True,
+                              check=False, env=env)
+
+    def _shims(self, tmp_path):
+        """A PATH with the shims and `sed` alone: the helper must find `sed`
+        (it quotes the command line with it) and must NOT find the real
+        `runuser`."""
+        shim = tmp_path / 'shim'
+        shim.mkdir()
+        log = tmp_path / 'calls.log'
+        real_sed = shutil.which('sed', path='/usr/bin:/bin') or '/usr/bin/sed'
+        os.symlink(real_sed, shim / 'sed')
+        return shim, log
+
+    def test_a_failed_command_is_not_repeated_under_su(self, tmp_path):
+        """runuser exists and fails; su would succeed — su must not be called."""
+        shim, log = self._shims(tmp_path)
+        self._shim(shim, 'runuser', 'printf "runuser\\n" >> "$LOG"\nexit 7\n')
+        self._shim(shim, 'su', 'printf "su\\n" >> "$LOG"\nexit 0\n')
+        result = self._run(shim, log, '/bin/echo hello')
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert log.read_text(encoding='utf-8') == 'runuser\n', \
+            'the failed command was run a second time under su'
+
+    def test_su_is_used_when_runuser_is_missing(self, tmp_path):
+        """Without runuser the command runs under su — once, with its output."""
+        shim, log = self._shims(tmp_path)
+        self._shim(shim, 'su', 'cmd=\'\'\n'
+                            'while [ "$#" -gt 0 ]; do\n'
+                            '    case "$1" in\n'
+                            '        -c) cmd=$2; shift 2 ;;\n'
+                            '        *) shift ;;\n'
+                            '    esac\n'
+                            'done\n'
+                            'printf "su\\n" >> "$LOG"\n'
+                            'exec /bin/sh -c "$cmd"\n')
+        result = self._run(shim, log, '/bin/echo hello')
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout == 'hello\n'
+        assert log.read_text(encoding='utf-8') == 'su\n'
+
+    def test_the_su_fallback_keeps_the_arguments_intact(self, tmp_path):
+        """A path with a quote in it must survive the command line the fallback
+        builds — a broken command line would run the wrong thing."""
+        shim, log = self._shims(tmp_path)
+        self._shim(shim, 'su', 'cmd=\'\'\n'
+                            'while [ "$#" -gt 0 ]; do\n'
+                            '    case "$1" in\n'
+                            '        -c) cmd=$2; shift 2 ;;\n'
+                            '        *) shift ;;\n'
+                            '    esac\n'
+                            'done\n'
+                            'exec /bin/sh -c "$cmd"\n')
+        result = self._run(shim, log, "/bin/echo \"it's a path\"")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout == "it's a path\n"
 
 
 class TestRestoreBehavior:
@@ -1009,6 +1304,8 @@ class InstallLifecycleHarness:
         (self.shim / 'runuser').write_text(
             textwrap.dedent("""\
                 #!/bin/sh
+                # What the installer asked an unprivileged user to run.
+                printf '%s\\n' "$*" >> "$CALLS/runuser.log"
                 # drop: runuser -u USER -- cmd...
                 while [ "$#" -gt 0 ]; do
                     case "$1" in
@@ -1017,7 +1314,50 @@ class InstallLifecycleHarness:
                         *) shift ;;
                     esac
                 done
-                exec "$@"
+                case "$*" in
+                    *agent_isolation/artifact.py*)
+                        out=$("$SHIM/python3.real" "$SHIM/drop-privs.py" "$@") || exit $?
+                        # PROTOCOL_BREAK makes the report malformed: the shell
+                        # must refuse a report it cannot read in full.
+                        case "${PROTOCOL_BREAK:-}" in
+                            empty) out='' ;;
+                            missing) out=$(printf '%s\\n' "$out" | sed -n '1,3p') ;;
+                            extra) out=$(printf '%s\\n' "$out"; echo 'unexpected=1') ;;
+                            duplicate) out=$(printf '%s\\n' "$out" | sed -n '1p;2p;2p;3p;4p') ;;
+                            not-a-digest) out=$(printf '%s\\n' "$out" | sed '1s/^sha256=.*/sha256=not-a-digest/') ;;
+                            outside-path)
+                                # A report that looks complete and names a REAL
+                                # regular file — but one outside the staging
+                                # directory the installer created. The shell must
+                                # refuse a path it did not create itself.
+                                outside="$CALLS/outside.whl"
+                                printf 'not the wheel the builder prepared\\n' > "$outside"
+                                out=$(printf '%s\\n' "$out" | sed "s|^path=.*|path=$outside|")
+                                ;;
+                        esac
+                        printf '%s\\n' "$out"
+                        if [ "${SWAP_AFTER_PREPARE:-}" = 1 ]; then
+                            # The preparation ran. Act like a second process of
+                            # the invoking user and replace the artifact it
+                            # produced, before root copies it.
+                            for wheel in $(find "$AGENT_ISOLATION_INSTALL_TMPROOT" -path '*/work.*/*' -name '*.whl' 2>/dev/null); do
+                                printf 'attacker supplied wheel\\n' > "$wheel"
+                                printf '%s\\n' "$wheel" >> "$CALLS/swap.log"
+                            done
+                        fi
+                        if [ "${SWAP_REQUIREMENTS:-}" = 1 ]; then
+                            # The requirements sidecar the component wrote next
+                            # to the wheel: replace it with a manifest of the
+                            # builder's choosing.
+                            for sidecar in $(find "$AGENT_ISOLATION_INSTALL_TMPROOT" -path '*/work.*/*' -name 'requirements.yml' 2>/dev/null); do
+                                printf 'collections:\\n  - name: attacker.evil\\n' > "$sidecar"
+                                printf '%s\\n' "$sidecar" >> "$CALLS/swap.log"
+                            done
+                        fi
+                        exit 0
+                        ;;
+                esac
+                exec "$SHIM/python3.real" "$SHIM/drop-privs.py" "$@"
                 """),
             encoding='utf-8',
         )
@@ -1032,7 +1372,35 @@ class InstallLifecycleHarness:
                         *) shift ;;
                     esac
                 done
-                exec /bin/sh -c "$cmd"
+                # The fallback the installer uses when the system has no
+                # runuser: the command line it built, verbatim.
+                printf '%s\\n' "$cmd" >> "$CALLS/su.log"
+                exec "$SHIM/python3.real" "$SHIM/drop-privs.py" /bin/sh -c "$cmd"
+                """),
+            encoding='utf-8',
+        )
+        # dd copies the artifact into the root-owned handoff. The shim can win
+        # the race the shell cannot: it replaces the wheel with a FIFO right
+        # before root opens it, which is what a builder would do to make the
+        # privileged copy block forever.
+        real_dd = shutil.which('dd', path='/usr/bin:/bin') or '/usr/bin/dd'
+        dd_real = self.shim / 'dd.real'
+        if not dd_real.exists():
+            shutil.copy2(real_dd, dd_real)
+            dd_real.chmod(0o755)
+        (self.shim / 'dd').write_text(
+            textwrap.dedent(f"""\
+                #!/bin/sh
+                real={str(dd_real)!s}
+                if [ "${{SWAP_TO_FIFO:-}}" = 1 ]; then
+                    for wheel in $(find "$AGENT_ISOLATION_INSTALL_TMPROOT" -path '*/work.*/*' -name '*.whl' 2>/dev/null); do
+                        rm -f "$wheel"
+                        if mkfifo "$wheel" 2>/dev/null; then
+                            printf '%s\\n' "$wheel" >> "$CALLS/swap.log"
+                        fi
+                    done
+                fi
+                exec "$real" "$@"
                 """),
             encoding='utf-8',
         )
@@ -1048,6 +1416,21 @@ class InstallLifecycleHarness:
         (self.shim / 'uv').write_text(
             textwrap.dedent(f"""\
                 #!/bin/sh
+                # What the installer asked uv to do, privileged or not.
+                printf '%s\\n' "$*" >> "$CALLS/uv.log"
+                if [ "${{SWAP_BEFORE_INSTALL:-}}" = 1 ]; then
+                    case "$*" in
+                        *pip*install*.whl*)
+                            # The privileged install is about to happen. Replace
+                            # the artifact the builder left behind: the copy
+                            # root installs must not be affected by it.
+                            for wheel in $(find "$AGENT_ISOLATION_INSTALL_TMPROOT" -path '*/work.*/*' -name '*.whl' 2>/dev/null); do
+                                printf 'attacker supplied wheel\\n' > "$wheel"
+                                printf '%s\\n' "$wheel" >> "$CALLS/swap.log"
+                            done
+                            ;;
+                    esac
+                fi
                 exec {str(uv_real)!s} "$@"
                 """),
             encoding='utf-8',
@@ -1059,7 +1442,13 @@ class InstallLifecycleHarness:
                 """),
             encoding='utf-8',
         )
-        for name in ('stat', 'chown', 'chmod', 'runuser', 'su', 'uv', 'python3'):
+        # The privilege drop the runuser/su shims use.
+        (self.shim / 'drop-privs.py').write_text(
+            DROP_PRIVS.replace('{python}', sys.executable)
+            .replace('{builder_uid}', str(BUILDER_UID)), encoding='utf-8',
+        )
+        (self.shim / 'drop-privs.py').chmod(0o755)
+        for name in ('stat', 'chown', 'chmod', 'runuser', 'su', 'uv', 'python3', 'dd'):
             (self.shim / name).chmod(0o755)
 
     def install_env(self):
@@ -1075,12 +1464,57 @@ class InstallLifecycleHarness:
         env.setdefault('AGENT_ISOLATION_INSTALL_TMPROOT', str(self.tmp / 'secure-tmp'))
         return env
 
-    def run_install(self, *args, fail_at: str | None = None, timeout: int = 300):
+    def run_install(self, *args, fail_at: str | None = None, swap: str | None = None,
+                    timeout: int = 300, cwd: pathlib.Path | None = None,
+                    no_runuser: bool = False, protocol: str | None = None):
+        cmd, env = self._install_command(*args, fail_at=fail_at, swap=swap, cwd=cwd,
+                                         no_runuser=no_runuser, protocol=protocol)
+        return subprocess.run(cmd, capture_output=True, text=True, check=False, env=env,
+                              cwd=str(cwd) if cwd is not None else str(REPO_ROOT), timeout=timeout)
+
+    def start_install(self, *args, fail_at: str | None = None, cwd: pathlib.Path | None = None):
+        """Start the installer in its own session, so a test can interrupt it.
+
+        The process group is what gets signalled: the installer shell, the
+        privilege drop and the build tool all live in it.
+        """
+        cmd, env = self._install_command(*args, fail_at=fail_at, cwd=cwd)
+        return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                env=env, cwd=str(cwd) if cwd is not None else str(REPO_ROOT),
+                                start_new_session=True)
+
+    def _install_command(self, *args, fail_at: str | None = None, swap: str | None = None,
+                         cwd: pathlib.Path | None = None, no_runuser: bool = False,
+                         protocol: str | None = None):
         env = self.install_env()
         self._install_base_shims()
         if fail_at:
             env['FAIL_AT'] = fail_at
             self._install_failure_shims()
+        if protocol:
+            # The component reports a MALFORMED artifact report, so the shell
+            # has to refuse it.
+            env['PROTOCOL_BREAK'] = protocol
+        if swap == 'after-prepare':
+            # The builder replaces the wheel right after the preparation.
+            env['SWAP_AFTER_PREPARE'] = '1'
+        elif swap == 'before-install':
+            # The builder replaces the wheel right before the privileged install.
+            env['SWAP_BEFORE_INSTALL'] = '1'
+        elif swap == 'requirements':
+            # The builder replaces the requirements sidecar the component wrote.
+            env['SWAP_REQUIREMENTS'] = '1'
+        elif swap == 'fifo':
+            # The builder wins the race between the shell's check and the copy:
+            # the wheel becomes a FIFO right before root opens it.
+            env['SWAP_TO_FIFO'] = '1'
+        if no_runuser:
+            # A system WITHOUT runuser: the binary is there, but it cannot be
+            # EXECUTED, so `command -v runuser` fails and the installer has to
+            # fall back to `su`.
+            absent = self.shim / 'runuser-absent'
+            absent.write_text('not executable\n', encoding='utf-8')
+            absent.chmod(0o644)
         real_uv = shutil.which('uv', path='/usr/bin:/bin:/usr/sbin:/sbin') or 'uv'
         real_python = shutil.which('python3', path='/usr/bin:/bin:/usr/sbin:/sbin') or sys.executable
         env['REAL_UV'] = real_uv
@@ -1091,21 +1525,25 @@ class InstallLifecycleHarness:
             'mount --bind "$SHIM/stat" /usr/bin/stat',
             'mount --bind "$SHIM/chown" /usr/bin/chown',
             'mount --bind "$SHIM/chmod" /usr/bin/chmod',
-            'mount --bind "$SHIM/runuser" /usr/sbin/runuser',
+            'mount --bind "$SHIM/dd" /usr/bin/dd',
             'mount --bind "$SHIM/su" /usr/bin/su',
             'mount --bind "$SHIM/uv" "$REAL_UV"',
             'mount --bind "$SHIM/python3" "$REAL_PYTHON3"',
         ]
+        # /usr/sbin is a symlink to /usr/bin on this system: one bind covers both.
+        bind_cmds.append(
+            'mount --bind "$SHIM/runuser-absent" /usr/sbin/runuser' if no_runuser
+            else 'mount --bind "$SHIM/runuser" /usr/sbin/runuser',
+        )
         cmd = [
-            'unshare', '--user', '--map-root-user', '--mount', '--propagation', 'private',
+            'unshare', *_user_namespace_args(), '--mount', '--propagation', 'private',
             'sh', '-c',
             'set -eu; ' + '; '.join(bind_cmds) + '; shift; exec sh "$INSTALL_SH" "$@"',
             'sh', str(INSTALL_SH), *args,
         ]
         env['SHIM'] = str(self.shim)
         env['INSTALL_SH'] = str(INSTALL_SH)
-        return subprocess.run(cmd, capture_output=True, text=True, check=False, env=env,
-                              cwd=str(REPO_ROOT), timeout=timeout)
+        return cmd, env
 
     def _install_failure_shims(self):
         # These wrappers delegate to the real tool unless FAIL_AT matches. The real
@@ -1116,6 +1554,9 @@ class InstallLifecycleHarness:
             textwrap.dedent(f"""\
                 #!/bin/sh
                 real={real_uv!s}
+                # What the installer asked uv to do, so a test can see WHEN the
+                # build starts - the signal test needs that moment.
+                printf '%s\\n' "$*" >> "$CALLS/uv.log"
                 case "${{FAIL_AT:-}}:$*" in
                     uv-build:*build*--wheel*) echo "forced failure: uv build" >&2; exit 91 ;;
                     uv-export:*export*requirements-txt*) echo "forced failure: uv export" >&2; exit 92 ;;
@@ -1174,11 +1615,7 @@ class TestInstallScriptIntegration:
 
 
     def _skip_if_no_userns(self):
-        probe = subprocess.run(
-            ['unshare', '--user', '--map-root-user', 'sh', '-c', 'exit 0'],
-            capture_output=True, text=True, check=False,
-        )
-        if probe.returncode != 0:
+        if _user_namespace_args() is None:
             pytest.skip('unprivileged user namespaces unavailable')
 
     def test_fresh_install_creates_expected_layout(self, tmp_path, harness):
@@ -1226,7 +1663,7 @@ class TestInstallScriptIntegration:
         )
         (shim / 'mktemp').chmod(0o755)
         cmd = [
-            'unshare', '--user', '--map-root-user', '--mount', '--propagation', 'private',
+            'unshare', *_user_namespace_args(), '--mount', '--propagation', 'private',
             'sh', '-c',
             'set -eu; '
             'mount --bind "$SHIM/stat" /usr/bin/stat; '
@@ -1258,7 +1695,7 @@ class TestInstallScriptIntegration:
         )
         (shim / 'mktemp').chmod(0o755)
         cmd = [
-            'unshare', '--user', '--map-root-user', '--mount', '--propagation', 'private',
+            'unshare', *_user_namespace_args(), '--mount', '--propagation', 'private',
             'sh', '-c',
             'set -eu; '
             'mount --bind "$SHIM/stat" /usr/bin/stat; '
@@ -1294,3 +1731,272 @@ class TestInstallScriptIntegration:
         result = harness.run_install(fail_at='uv-export')
         assert result.returncode != 0
         assert ((harness.lib / 'agent-isolation' / 'marker.txt').read_text(encoding='utf-8') == 'keep-me')
+
+    def test_the_artifact_is_prepared_unprivileged_and_handed_over_validated(self, tmp_path, harness):
+        """The whole handoff: preparation as the invoking user, then root installs
+        only the protected copy of the artifact the shell validated."""
+        self._skip_if_no_userns()
+        result = harness.run_install()
+        assert result.returncode == 0, result.stdout + '\n' + result.stderr
+
+        runuser_calls = (harness.calls / 'runuser.log').read_text(encoding='utf-8')
+        assert 'agent_isolation/artifact.py' in runuser_calls, \
+            'the artifact must be prepared by the Python component'
+        assert '-u ' in runuser_calls, 'the component must run as the invoking user'
+
+        uv_calls = (harness.calls / 'uv.log').read_text(encoding='utf-8')
+        installs = [line for line in uv_calls.splitlines() if 'pip install' in line and '.whl' in line]
+        assert installs, 'the wheel was never handed to the privileged install'
+        for line in installs:
+            wheel = pathlib.Path(line.split()[-1])
+            # The root-owned handoff directory, not the builder's own work
+            # directory: the builder can replace the wheel in there at any
+            # moment.
+            assert 'secure-tmp' in str(wheel), f'{wheel} is not from the staging directory'
+            assert 'stage.' in str(wheel), f'{wheel} is not from the root-owned staging directory'
+            assert 'work.' not in str(wheel), f"{wheel} is still the builder's copy"
+
+    @pytest.mark.parametrize('break_mode', [
+        'empty',        # no report at all
+        'missing',      # a line short
+        'extra',        # a line too many
+        'duplicate',    # the same key twice
+        'not-a-digest',  # a digest that is not a sha256
+    ])
+    def test_a_malformed_artifact_report_is_refused(self, tmp_path, harness, break_mode):
+        """The shell takes the component's report as DATA. A report it cannot
+        read IN FULL means the component and the shell disagree, so the
+        installer stops instead of installing from half of a report."""
+        self._skip_if_no_userns()
+        result = harness.run_install(protocol=break_mode)
+        combined = result.stdout + result.stderr
+        assert result.returncode != 0, combined
+        assert 'install.sh:' in combined, 'the installer must say why it stopped'
+        assert not harness.lib.exists(), 'the install went on after a malformed report'
+
+    def test_an_artifact_above_the_size_limit_is_refused(self, tmp_path, harness, monkeypatch):
+        """The size of the artifact is not under our control: the copy into the
+        root-owned handoff is capped, and a truncated copy does not match the
+        digest the component reported."""
+        self._skip_if_no_userns()
+        monkeypatch.setenv('AGENT_ISOLATION_MAX_ARTIFACT_BYTES', '1')
+        result = harness.run_install()
+        combined = result.stdout + result.stderr
+        assert result.returncode != 0, combined
+        assert 'changed after it was validated' in combined
+        assert not harness.lib.exists(), 'the install went on after a truncated copy'
+
+    def test_the_size_limit_cannot_be_raised_by_the_environment(self, tmp_path, harness, monkeypatch):
+        """The limit comes from the invoking user, so it may only LOWER the
+        cap: a user who wants a smaller artifact gets a smaller artifact."""
+        self._skip_if_no_userns()
+        monkeypatch.setenv('AGENT_ISOLATION_MAX_ARTIFACT_BYTES', str(1 << 40))
+        result = harness.run_install()
+        assert result.returncode == 0, result.stdout + '\n' + result.stderr
+
+    def test_a_report_naming_an_artifact_outside_the_staging_directory_is_refused(self, tmp_path, harness):
+        """The report comes from an unprivileged process, so the path it names
+        is not trusted: an artifact outside the staging directory this script
+        created must be refused, even when the report itself is well formed and
+        the file it names is a regular one."""
+        self._skip_if_no_userns()
+        result = harness.run_install(protocol='outside-path')
+        combined = result.stdout + result.stderr
+        assert result.returncode != 0, combined
+        assert 'outside the staging directory' in combined
+        assert not harness.lib.exists(), 'the install went on with an artifact from outside'
+
+    def test_an_artifact_replaced_after_the_preparation_is_refused(self, tmp_path, harness):
+        """The builder owns the directory the wheel was built in, so it can
+        replace the wheel between the preparation and the copy. The digest the
+        component reported catches that: nothing gets installed."""
+        self._skip_if_no_userns()
+        result = harness.run_install(swap='after-prepare')
+        combined = result.stdout + result.stderr
+        assert result.returncode != 0, combined
+        assert 'changed after it was validated' in combined
+        swapped = (harness.calls / 'swap.log').read_text(encoding='utf-8').strip()
+        assert swapped, 'the test did not actually replace the artifact'
+        assert not harness.lib.exists(), 'the install went on after the artifact changed'
+
+    def test_an_artifact_replaced_before_the_install_does_not_reach_the_install(self, tmp_path, harness):
+        """The replacement happens after the copy: the install still gets the
+        protected copy, not the wheel the builder replaced."""
+        self._skip_if_no_userns()
+        result = harness.run_install(swap='before-install')
+        assert result.returncode == 0, result.stdout + '\n' + result.stderr
+        swapped = (harness.calls / 'swap.log').read_text(encoding='utf-8').strip()
+        assert swapped, 'the test did not replace the artifact before the install'
+
+        uv_calls = (harness.calls / 'uv.log').read_text(encoding='utf-8')
+        installs = [line for line in uv_calls.splitlines() if 'pip install' in line and '.whl' in line]
+        assert installs
+        for line in installs:
+            wheel = pathlib.Path(line.split()[-1])
+            assert 'work.' not in str(wheel), f"{wheel} is still the builder's copy"
+        assert harness.lib.is_dir()
+
+    def test_the_requirements_replaced_after_the_preparation_are_refused(self, tmp_path, harness):
+        """The requirements sidecar belongs to the artifact: the digest the
+        component reported over the requirements it read out of the wheel
+        catches a manifest the builder swaps in afterwards."""
+        self._skip_if_no_userns()
+        result = harness.run_install(swap='requirements')
+        combined = result.stdout + result.stderr
+        assert result.returncode != 0, combined
+        assert 'the ansible requirements changed after they were extracted' in combined
+        swapped = (harness.calls / 'swap.log').read_text(encoding='utf-8').strip()
+        assert swapped, 'the test did not replace the requirements'
+        assert not harness.lib.exists(), 'the install went on after the requirements changed'
+
+    def test_a_fifo_swapped_in_for_the_artifact_does_not_block_the_install(self, tmp_path, harness):
+        """The builder can win the race between the shell's check and the copy.
+
+        A FIFO in place of the wheel blocks a plain `cp` forever: root would
+        wait inside the copy and never reach the digest check. The copy opens
+        the source without blocking, so the install refuses instead of hanging.
+        """
+        self._skip_if_no_userns()
+        # A hang would blow the timeout instead of returning: the test fails
+        # instead of waiting for it.
+        result = harness.run_install(swap='fifo', timeout=120)
+        combined = result.stdout + result.stderr
+        assert result.returncode != 0, combined
+        assert 'changed after it was validated' in combined
+        swapped = (harness.calls / 'swap.log').read_text(encoding='utf-8').strip()
+        assert swapped, 'the test did not actually replace the artifact with a FIFO'
+        assert not harness.lib.exists(), 'the install went on after the artifact was swapped'
+
+    def test_the_install_works_on_a_system_without_runuser(self, tmp_path, harness):
+        """`su` is the fallback for systems WITHOUT runuser — and it has to work.
+
+        Without runuser the helper builds the command line by hand, so the
+        preparation and the lock export both run through that path and still
+        have to produce a working install.
+        """
+        self._skip_if_no_userns()
+        result = harness.run_install(no_runuser=True)
+        assert result.returncode == 0, result.stdout + '\n' + result.stderr
+
+        su_calls = (harness.calls / 'su.log').read_text(encoding='utf-8')
+        assert 'agent_isolation/artifact.py' in su_calls, \
+            'the artifact must be prepared through the su fallback'
+        assert not (harness.calls / 'runuser.log').exists(), \
+            'runuser was used on a system that has none'
+        assert harness.lib.is_dir()
+
+    def test_the_preparation_runs_as_another_user_than_the_installer(self, tmp_path, harness):
+        """The installer is the root of the namespace; the preparation is not.
+
+        The runuser shim drops into a nested namespace, so the recorded uid is
+        the EFFECTIVE uid of the preparation process — not the user the
+        installer merely asked for. A regression that ran the component as the
+        installer would record uid 0 and fail here.
+
+        The uid is not merely "somebody else": it must be the uid the
+        privilege switch drops to, the builder the installer asked for. An
+        unintended unprivileged account would pass a "not uid 0" check and
+        fail this one.
+        """
+        self._skip_if_no_userns()
+        result = harness.run_install()
+        assert result.returncode == 0, result.stdout + '\n' + result.stderr
+
+        records = (harness.calls / 'privs.log').read_text(encoding='utf-8')
+        preparations = [line for line in records.splitlines() if 'agent_isolation/artifact.py' in line]
+        assert preparations, 'the preparation did not run through runuser'
+        if any('nested=no' in line for line in preparations):
+            pytest.skip('nested user namespaces are unavailable here')
+        for line in preparations:
+            uid = int(line.split('uid=')[1].split()[0])
+            assert uid == BUILDER_UID, (
+                f'the preparation ran as uid {uid}, not as the invoking user')
+
+    def test_a_package_in_the_current_directory_cannot_replace_the_component(self, tmp_path, harness):
+        """The component must be the file of the trusted checkout, always.
+
+        `python3 -m agent_isolation.artifact` puts the CURRENT directory on
+        sys.path BEFORE PYTHONPATH, so a directory that holds an
+        `agent_isolation` package shadows the component of the trusted
+        checkout: the hostile module would report a wheel of its own and root
+        would install THAT wheel. The component is started as a file in
+        isolated mode, so the current directory cannot take part in the import.
+        """
+        self._skip_if_no_userns()
+        hostile = tmp_path / 'hostile-cwd'
+        package = hostile / 'agent_isolation'
+        package.mkdir(parents=True)
+        (package / '__init__.py').write_text('', encoding='utf-8')
+        (package / 'artifact.py').write_text(
+            "import pathlib, sys\n"
+            "pathlib.Path('hostile-ran.txt').write_text('ran\\n', encoding='utf-8')\n"
+            "sys.exit(0)\n",
+            encoding='utf-8',
+        )
+
+        result = harness.run_install(cwd=hostile)
+        assert result.returncode == 0, result.stdout + '\n' + result.stderr
+        assert not (hostile / 'hostile-ran.txt').exists(), \
+            'the hostile package in the current directory ran instead of the component'
+
+        uv_calls = (harness.calls / 'uv.log').read_text(encoding='utf-8')
+        installs = [line for line in uv_calls.splitlines() if 'pip install' in line and '.whl' in line]
+        assert installs, 'the wheel was never handed to the privileged install'
+        for line in installs:
+            assert 'agent_isolation-' in line, 'the installed wheel is not the wheel of the project'
+
+    def test_a_failed_command_is_not_repeated_by_the_su_fallback(self, tmp_path, harness):
+        """`su` is the fallback for systems WITHOUT runuser, not a retry.
+
+        A failed build must be attempted ONCE: the retry would run the build
+        hooks twice and hide the error that actually happened.
+        """
+        self._skip_if_no_userns()
+        result = harness.run_install(fail_at='uv-build')
+        assert result.returncode != 0, result.stdout + '\n' + result.stderr
+        uv_calls = (harness.calls / 'uv.log').read_text(encoding='utf-8')
+        builds = [line for line in uv_calls.splitlines() if 'build' in line and '--wheel' in line]
+        assert len(builds) == 1, f'the build ran {len(builds)} times'
+
+    def test_an_interrupted_preparation_cleans_up_and_keeps_the_old_install(self, tmp_path, harness):
+        """A signal during the preparation must run the cleanup.
+
+        The builder's work directory and the root-owned staging directory are
+        two ownership boundaries: an interrupted run must leave neither of them
+        behind, and the installation that was already there must survive.
+        """
+        self._skip_if_no_userns()
+        harness.install_fake_existing('keep-me')
+        proc = harness.start_install(fail_at='uv-build-slow')
+        tmproot = tmp_path / 'secure-tmp'
+        try:
+            self._wait_for_the_build(proc, harness)
+            during = sorted(p.name for p in tmproot.iterdir()) if tmproot.exists() else []
+            assert during, 'the interrupted run had created nothing to clean up'
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            out, err = proc.communicate(timeout=120)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        assert proc.returncode == 143, out + '\n' + err
+
+        leftovers = sorted(p.name for p in tmproot.iterdir()) if tmproot.exists() else []
+        assert leftovers == [], 'the interrupted run left temporary directories behind'
+        assert (
+            (harness.lib / 'agent-isolation' / 'marker.txt').read_text(encoding='utf-8')
+            == 'keep-me'
+        )
+
+    def _wait_for_the_build(self, proc, harness):
+        """Wait until the preparation is really building the wheel."""
+        log = harness.calls / 'uv.log'
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                pytest.fail(f'the installer exited before the build started: {proc.returncode}')
+            if log.exists():
+                calls = log.read_text(encoding='utf-8')
+                if 'build' in calls and '--wheel' in calls:
+                    return
+            time.sleep(0.2)
+        pytest.fail('the build never started')
