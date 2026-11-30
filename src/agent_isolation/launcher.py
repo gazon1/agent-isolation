@@ -21,8 +21,10 @@ def bin_dirs(cfg: Config) -> str:
     `run` deliberately drops. The install tree needs nothing but the filesystem,
     which is what the ACL grants.
 
-    Derived from `cfg.toolchain_dirs`, so a host with no configured toolchain gets
-    the system PATH and nothing else — nothing here knows what mise is.
+    Derived from `cfg.toolchain_dirs` — the SHARED toolchains, under the host's
+    shared root and not in the developer's home (issue #9) — so a host with no
+    configured toolchain gets the system PATH and nothing else. Nothing here
+    knows what mise is.
     """
     dirs: list[str] = []
     for directory in cfg.toolchain_dirs:
@@ -172,13 +174,19 @@ class Launcher:
         ]
         # Only when a consumer configured an SDK: an agent with no Android work must
         # not be handed `ANDROID_HOME=None`.
+        #
+        # The launcher's environment is NOT this issue's business: issue #9 moved
+        # the SDK out of the developer's home, and a caller whose inherited
+        # `ANDROID_HOME` still points there has to point it at the shared SDK
+        # itself. The README says so; the tool does not rewrite the caller's
+        # environment behind their back.
         sdk = self.environ.get("ANDROID_HOME") or cfg.sdk_dir
         if sdk:
             env.append(f"ANDROID_HOME={sdk}")
         # The host policy's bounded settings come LAST, so what the root-owned
         # policy fixes wins over what this tool would have chosen on its own.
         if self.plan:
-            env += [f"{name}={value}" for name, value in self.plan.settings]
+            env += [f"{setting.name}={setting.value}" for setting in self.plan.settings]
         # Git's ownership guard, for the agent's own git calls. See
         # `_safe_directories`.
         safe = self._safe_directories(common_dirs)

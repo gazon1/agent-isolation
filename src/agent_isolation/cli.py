@@ -41,8 +41,9 @@ WHAT IT CREATES, AND NOTHING ELSE
                     agent has to run commands
   group `agent-dev`  narrow: the developer and `agent`. It is the collaboration
                     seam for the authorized worktrees
-  ACLs              --x to traverse the developer home (path access, never a
-                    listing), rX on the Android SDK and the toolchain, and
+  ACLs              NOTHING on the developer's home: no traverse bit, no read
+                    bit. rX on the shared SDK and the shared toolchains, --x on
+                    the explicitly approved directories on the way to them, and
                     rwX + a default rwX on the authorized worktree roots
   sudoers           one line: the DEVELOPER may re-execute /usr/bin/env AS
                     `agent`, which is what `run` uses. `agent` gets no sudo rule
@@ -53,8 +54,9 @@ WHAT IT DELIBERATELY DOES NOT DO
   - It does not share the developer's Gradle home. `run` points GRADLE_USER_HOME
     at the agent's own home: the honest price of "the agent cannot write what the
     developer's build reads".
-  - It does not move, copy or re-own an SDK or a toolchain. They are read where they
-    live, and a host with neither configures neither.
+  - It does not move, copy or re-own an SDK or a toolchain, and it does not create
+    the shared root. It reads them where the HOST put them, under the shared root,
+    and a host with neither configures neither.
   - It does not change any agent's launcher IN THIS REPOSITORY. The desktop
     application's PTY daemon and `gazon1/pi-afk-runner` live in their own
     repositories; what they must do is stated in README.md ("Coding-agent
@@ -62,12 +64,14 @@ WHAT IT DELIBERATELY DOES NOT DO
 
 THE ONE COST, STATED
 
-Traversing `$HOME` (--x) lets `agent` open any file under it whose own mode
-allows it — `.gitconfig`, `.envrc`, the mode-0644 dotfiles. It does not let it
-list the home. The secrets stay shut (the home is 0700, `~/.ssh` and `.gnupg` are
-0700), but a dotfile that was unreachable from outside becomes reachable, which is
-why the authorized worktree root is recommended outside the home
-(`--allow-in-home` opts in, loudly). It goes away when the home needs no shared SDK.
+The developer's home is closed to the agent, and that is the point: a traverse
+grant there made every world-readable file under it reachable (`.gitconfig`,
+`.envrc`, the mode-0644 dotfiles) to an agent that had no business reading them.
+The price is that a toolchain the agent needs cannot live in the home any more.
+It has to live under the shared root -- `/opt/agent-toolchains` by default --
+either moved there or bind-mounted there, and it is granted `rX` there: read and
+execute, never write. A worktree inside the developer's home is refused for the
+same reason: reaching it would mean traversing the home.
 
 Exit codes: 0 every invariant holds and every security boundary was verified;
 1 at least one invariant does not hold; 2 usage/error; 3 nothing failed but at
@@ -141,6 +145,7 @@ import click
 
 from . import bootstrap
 from .accounts import require_boundary, require_unprivileged_uid
+from .config import DEFAULT_SHARED_ROOT
 from .errors import SELF_NAME, AgentAccountError
 from .git import validate_roots
 
@@ -175,12 +180,21 @@ def agent_options(command: Callable) -> Callable:
         click.option("--agent-user", envvar="AGENT_USER", default="agent", show_default=True, show_envvar=True),
         click.option("--agent-group", envvar="AGENT_GROUP", default="agent-dev", show_default=True, show_envvar=True),
         click.option(
-            "--sdk-dir", "sdk_dir_rel", envvar="SDK_DIR_REL", default=None,
-            help="A read-only SDK the agent needs, relative to the developer's home. Default: none.",
+            "--toolchain-root", "toolchain_root", default=str(DEFAULT_SHARED_ROOT),
+            type=click.Path(), show_default=True,
+            help="The host-managed directory the shared toolchains live in. A relative --sdk-dir/--toolchain resolves here.",
         ),
         click.option(
-            "--toolchain", "toolchain_rels", multiple=True, envvar="AGENT_TOOLCHAIN",
-            metavar="REL", help="A read-only toolchain directory, relative to the developer's home. Repeatable.",
+            "--sdk-dir", "sdk_dir_spec", envvar="SDK_DIR", default=None,
+            help="A REQUIRED read-only SDK the agent needs: an absolute path, or one relative to the shared root.",
+        ),
+        click.option(
+            "--toolchain", "toolchain_specs", multiple=True, envvar="AGENT_TOOLCHAIN",
+            metavar="PATH", help="A REQUIRED read-only toolchain: an absolute path, or one relative to the shared root. Repeatable.",
+        ),
+        click.option(
+            "--optional-toolchain", "optional_toolchain_specs", multiple=True, envvar="AGENT_OPTIONAL_TOOLCHAIN",
+            metavar="PATH", help="A read-only toolchain that may be absent. Repeatable.",
         ),
     ]  # fmt: skip
     for option in reversed(options):
@@ -222,14 +236,10 @@ def cli(ctx: click.Context) -> None:
 @cli.command()
 @agent_options
 @dry_run_option
-@click.option(
-    "--allow-in-home", is_flag=True,
-    help="Accept a worktree inside the developer's home (opens its world-readable dotfiles to the agent).",
-)  # fmt: skip
 @project_option()
 @roots_argument
 @click.pass_obj
-def apply(deps: bootstrap.Deps, dry_run: bool, allow_in_home: bool, roots: tuple[Path, ...],
+def apply(deps: bootstrap.Deps, dry_run: bool, roots: tuple[Path, ...],
          project: Path | None, **identity: object) -> None:
     """Create or reconcile the account and authorize the worktree ROOTS.
 
@@ -239,10 +249,10 @@ def apply(deps: bootstrap.Deps, dry_run: bool, allow_in_home: bool, roots: tuple
     # The plan is resolved BEFORE the configuration, because it says which hosts
     # the agent may read: the read-only half of the plan is granted like an SDK.
     plan = bootstrap.project_plan(deps, project, roots)
-    cfg, runner = bootstrap.build_config(
-        deps, roots=roots, dry_run=dry_run, allow_in_home=allow_in_home,
-        project=project, plan=plan, **identity
+    built = bootstrap.build_config(
+        deps, roots=roots, dry_run=dry_run, project=project, plan=plan, **identity
     )
+    cfg, runner = built.config, built.runner
     require_unprivileged_uid(cfg, deps.accounts)
     # Everything that can refuse, refuses before the first write.
     validate_roots(cfg, bootstrap.git(deps, cfg, runner))
@@ -266,9 +276,10 @@ def check(deps: bootstrap.Deps, roots: tuple[Path, ...], project: Path | None,
     another user's sudo rules needs root. Run through sudo to get a 0.
     """
     plan = bootstrap.project_plan(deps, project, roots)
-    cfg, runner = bootstrap.build_config(
+    built = bootstrap.build_config(
         deps, roots=roots, needs_ansible=False, project=project, plan=plan, **identity
     )
+    cfg, runner = built.config, built.runner
     click.get_current_context().exit(bootstrap.checker(deps, cfg, runner).run())
 
 
@@ -291,14 +302,10 @@ def plan(deps: bootstrap.Deps, project: Path) -> None:
 
 @cli.command(context_settings={"ignore_unknown_options": True, "allow_interspersed_args": False})
 @agent_options
-@click.option(
-    "--allow-in-home", is_flag=True,
-    help="Accept a worktree inside the developer's home (opens its world-readable dotfiles to the agent).",
-)  # fmt: skip
 @project_option()
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
 @click.pass_obj
-def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, allow_in_home: bool, **identity: object) -> None:
+def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, **identity: object) -> None:
     """Run COMMAND as the agent (needs no root, gains none): run -- CMD [ARGS...]
 
     Refuses to start when the agent's sudo rights cannot be INSPECTED — a
@@ -309,15 +316,15 @@ def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, al
     With `--project`, the agent's PATH and environment come from the resolved
     plan, so the manifest decides what the launched process may run.
 
-    `--allow-in-home` is the same opt-in `apply` demands for a root inside the
-    developer's home: without it the ACL layer refuses that root, and the
-    namespace refuses to bind it writable — the launch says so.
+    A worktree inside the developer's home is never launched: the ACL layer
+    refuses that root, and the namespace refuses to bind it writable — the
+    launch says so. There is no opt-in: the home is closed to the agent.
     """
     plan = bootstrap.project_plan(deps, project, None)
-    cfg, runner = bootstrap.build_config(
-        deps, roots=(), needs_ansible=False, allow_in_home=allow_in_home,
-        project=project, plan=plan, **identity
+    built = bootstrap.build_config(
+        deps, roots=(), needs_ansible=False, project=project, plan=plan, **identity
     )
+    cfg, runner = built.config, built.runner
     # The invariant belongs on the verb that EXECUTES, not only on the one that
     # provisions: `run -- id` must not answer uid 0 — and must not start an agent
     # that acquired `docker` since `apply` ran.
@@ -334,7 +341,8 @@ def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, al
 def rollback(deps: bootstrap.Deps, dry_run: bool, roots: tuple[Path, ...],
             **identity: object) -> None:
     """Undo what apply did, from the record it left. Needs root."""
-    cfg, runner = bootstrap.build_config(deps, roots=roots, dry_run=dry_run, **identity)
+    built = bootstrap.build_config(deps, roots=roots, dry_run=dry_run, **identity)
+    cfg, runner = built.config, built.runner
     bootstrap.elevate(deps, cfg, "rollback")
     store = bootstrap.store(cfg)
     with store.lock():

@@ -11,8 +11,10 @@ from __future__ import annotations
 import contextlib
 import os
 import shlex
+import stat
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 from .accounts import (
     LOCKABLE_PASSWORD_STATES,
@@ -26,13 +28,41 @@ from .accounts import (
     parse_sudo_rules,
     require_own_home,
 )
-from .acl import calculate_grants, mask_covers_grant, parse_getfacl
+from .acl import (
+    AclEntry,
+    AclReader,
+    PathFacts,
+    calculate_grants,
+    default_write_grants,
+    hard_linked_paths,
+    mask_covers_grant,
+    parse_getfacl,
+    path_facts,
+    revoked_grants,
+    symlink_targets,
+    system_user_name,
+    traverses_without_ours,
+    ungranted_directory_links,
+    writable_paths,
+    write_grants,
+)
 from .ansible import Ansible
-from .config import SUDO_COMMAND, Config, require_storable
+from .config import SUDO_COMMAND, Config, is_absent, is_inside_home, require_storable
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
 from .runner import Runner
-from .state import Journal, RemovedGroup, StateStore
+from .state import GrantRecord, Journal, RemovedGroup, StateStore
+
+
+class SnapshotTarget(NamedTuple):
+    """One path `apply` snapshots before it writes, and how deeply.
+
+    `path` is the path the ACL is read from. `kind` is `node` for a single
+    path's ACL and `tree` for a recursive dump of the directory under it.
+    """
+
+    path: Path
+    kind: str
 
 
 class Provisioner:
@@ -56,6 +86,19 @@ class Provisioner:
         self.store = store
         self.state = store.load()
         self.journal = Journal(store, self.state)
+        # The grants are computed once and kept: the removals are the difference
+        # between what the last apply wrote and what this one writes, and the
+        # journal is updated with the result.
+        self._grant_list: list[dict[str, object]] | None = None
+        # The ACLs are read from the kernel's own xattr. The agent's uid is
+        # mapped to the agent's name even when the account is not in the passwd
+        # database yet, so a grant to it is recognised as a grant to it.
+        agent = accounts.passwd(cfg.agent_user)
+        agent_uid = agent.uid if agent is not None else None
+        self.acls = AclReader(
+            user_name=lambda uid: cfg.agent_user if uid == agent_uid else system_user_name(uid),
+            group_name=self._group_name,
+        )
 
     def apply(self) -> None:
         cfg = self.cfg
@@ -66,6 +109,51 @@ class Provisioner:
         print(f"=== agent account: {cfg.agent_user} (group {cfg.agent_group}) for {cfg.dev_name} ===")
 
         account = self.accounts.passwd(cfg.agent_user)
+        # A REQUIRED shared resource that is not there is a refusal, and it happens
+        # BEFORE the first write: the host asked for a toolchain the agent needs,
+        # and skipping it silently left a provisioned-looking host whose agent
+        # could not run its toolchain.
+        missing = cfg.missing_required
+        if missing:
+            raise AgentAccountError(
+                "required shared path is missing: "
+                + ", ".join(str(directory) for directory in missing)
+                + f" — a toolchain the agent needs has to live under {cfg.shared_root} "
+                "(move it there, or bind-mount it there), not in the developer's home"
+            )
+        for directory in cfg.optional_toolchain_dirs:
+            if is_absent(directory):
+                print(f"note: optional shared path is absent, as declared: {directory}")
+            elif not directory.is_dir():
+                # Present, but NOT a directory: a malformed declaration. An
+                # optional resource may be ABSENT; it may not be something else,
+                # and skipping it silently would hide the mistake. A DANGLING
+                # symlink is such a mistake too: the link is there, the
+                # toolchain behind it is not, and `Path.exists()` follows the
+                # link — so absence is asked about the entry, not the target.
+                raise AgentAccountError(
+                    f"optional shared path is not a directory: {directory} — a toolchain has to be a directory"
+                )
+        # The shared toolchain belongs to the HOST: the agent reads it and runs it,
+        # and never writes it. A shared path the agent can write is a path it can
+        # replace the toolchain in — and the read-only ACL on the toolchain does
+        # not protect its parent, because a rename needs write on the DIRECTORY.
+        # `apply` never changes the shared root's ownership or mode (that is the
+        # host's business), so the only honest answer to a path the agent can
+        # write is to refuse and name it — BEFORE the first write.
+        #
+        # The shared tree is weighed FIRST: a toolchain the agent can replace is
+        # the more urgent of the two refusals, and the agent's OWN uid is what
+        # both questions are asked about — a host whose agent owns the developer's
+        # home would otherwise be reported as a home problem while the writable
+        # toolchain underneath it went unnamed.
+        self._refuse_writable_shared()
+        # The developer's home is the boundary this whole change is about: the
+        # old grant on it is removed below, and that only closes the home when
+        # the home is closed for everybody else too. A world-traversable home
+        # leaves the agent the ordinary traverse permission, so it is refused
+        # here, BEFORE the first write.
+        self._refuse_traversable_home()
         # Every refusal and every record happens BEFORE the playbook runs, so a
         # refused host is untouched and rollback has a record to work from.
         removed = self._record_account(account)
@@ -123,23 +211,400 @@ class Provisioner:
             self._variables(agent_home_dir, self.accounts.passwd(cfg.agent_user), updates, include_acl_grants=True),
             check=False,
         )
+        # The journal remembers what was granted — AFTER the playbook ran, so a
+        # failed apply leaves the previous record in place and the next apply
+        # reconciles against it. A record written before the run would claim
+        # grants that were never written and forget the ones that were.
+        self._record_grants()
         # Defense in depth: final audit after all provisioning.
         self.audit_sudo()
         roots = " ".join(shlex.quote(str(r)) for r in cfg.roots)
         print(f"=== done; verify with: {SELF_NAME} check {roots} ===")
+
+    def _agent_groups(self) -> list[str]:
+        """Every group the agent is in AFTER this apply.
+
+        The seam group counts even when it does not exist yet: `apply` puts the
+        agent IN it, so a root the seam group owns is a root the agent can
+        write the moment the apply is done.
+        """
+        return sorted({*self.accounts.groups_of(self.cfg.agent_user), self.cfg.agent_group})
+
+    def _refuse_traversable_home(self) -> None:
+        """The developer's home must not be traversable by the agent.
+
+        This apply removes the OLD traverse grant on the home — but on a home
+        that is world-traversable (0755) the agent keeps the ORDINARY traverse
+        permission, and every world-readable file under it (`.gitconfig`,
+        `.envrc`, the mode-0644 dotfiles) is reachable anyway. Removing the
+        grant is not enough: the home itself has to be closed, and `apply` says
+        so BEFORE the first write instead of provisioning a boundary that does
+        not hold and reporting success.
+
+        The agent's OWN entry is not counted: this apply removes it, so it
+        cannot be the way in afterwards. What stays is what the MODE and the
+        other named entries grant — and those are the host's business, not this
+        tool's, so they are named and refused rather than silently fixed.
+
+        The OWNERSHIP counts too: a home the agent owns is a home the agent
+        walks into with the OWNER's traverse bit, whatever the mode says about
+        the world and the group — and it can re-chmod its own directory if the
+        mode says no.
+        """
+        cfg = self.cfg
+        agent_groups = self._agent_groups()
+        try:
+            status = os.stat(cfg.dev_home)
+        except OSError:
+            return
+        mode = status.st_mode
+        reason: str | None = None
+        agent = self.accounts.passwd(cfg.agent_user)
+        if agent is not None and status.st_uid == agent.uid:
+            reason = (
+                f"is owned by {cfg.agent_user} (uid {agent.uid}), so the agent is its owner and "
+                f"traverses it with the owner bit (mode {mode & 0o777:04o})"
+            )
+        elif mode & 0o001:
+            reason = f"is world-traversable (mode {mode & 0o777:04o})"
+        elif mode & 0o010:
+            owner = self.accounts.group_by_gid(status.st_gid)
+            name = owner.name if owner is not None else str(status.st_gid)
+            if name in agent_groups:
+                reason = f"is traversable by the group {name} (mode {mode & 0o777:04o}), and {cfg.agent_user} is in it"
+        if reason is None:
+            for entry in self._acl_entries(cfg.dev_home, f"{cfg.agent_user} may traverse it"):
+                if entry.default:
+                    continue
+                if (
+                    entry.tag == "group"
+                    and entry.qualifier
+                    and entry.qualifier in agent_groups
+                    and "x" in entry.effective_perms
+                ):
+                    reason = f"has an ACL entry that lets {entry.qualifier} traverse it: {entry}"
+                    break
+        if reason is None:
+            return
+        raise AgentAccountError(
+            f"the developer's home must not be traversable by {cfg.agent_user}: {cfg.dev_home} {reason}. "
+            "The agent may walk into the home and open every world-readable file under it, so close the "
+            "home (0700, or 0750 with a group the agent is not in) before applying"
+        )
+
+    def _refuse_writable_shared(self) -> None:
+        """A shared path the agent can write is refused, before the first write.
+
+        Four ways to get there, and all of them are the HOST's mistake rather
+        than ours:
+
+        * the path is WORLD-WRITABLE, so the agent may put a file of its own in
+          it. A sticky directory (`/tmp`) is exempt: there, only the owner of an
+          entry may rename it, so the agent cannot replace somebody else's
+          toolchain.
+        * the path is GROUP-WRITABLE and the agent is in the owning group. The
+          agent keeps its non-privileged supplementary groups, so a shared root
+          of `root:developers 0775` hands the agent the directory. The seam
+          group counts too: `apply` puts the agent IN it, so a root the seam
+          group owns and can write is writable by the agent after the apply.
+        * the path is OWNED BY THE AGENT, so the agent may write it as its owner.
+        * a NAMED ACL entry gives the agent (or one of its groups) write —
+          `user:agent:rw-` does it whatever the mode says.
+
+        The mode, the owner and the ACL are read from the host, not from the ACL
+        text this tool writes: an ACL grant cannot take a write bit away, so
+        this is the only place the answer can come from.
+        """
+        cfg = self.cfg
+        agent = self.accounts.passwd(cfg.agent_user)
+        agent_groups = self._agent_groups()
+        problems: list[str] = []
+        for path in cfg.shared_paths:
+            try:
+                status = os.stat(path)
+            except OSError:
+                continue
+            mode = status.st_mode
+            if agent is not None and status.st_uid == agent.uid:
+                problems.append(f"{path} is owned by {cfg.agent_user}")
+                continue
+            entries = self._acl_entries(path, f"{cfg.agent_user} may write it")
+            # A DEFAULT entry hands write to the files created in this directory
+            # NEXT: the toolchain the host installs in the shared root would be
+            # writable by the agent, while the tree reads as read-only now.
+            # It is weighed even in a sticky directory — the sticky bit says
+            # nothing about the CONTENTS of a file.
+            for entry in default_write_grants(
+                entries,
+                cfg.agent_user,
+                agent_groups,
+                self._group_name(status.st_gid),
+                setgid=bool(mode & 0o2000),
+            ):
+                problems.append(
+                    f"{path} has a default ACL entry that lets {cfg.agent_user} write the files "
+                    f"created in it: {entry}"
+                )
+            if mode & 0o1000 and stat.S_ISDIR(mode):
+                # A sticky directory: an entry there may only be removed or
+                # renamed by the owner of THAT entry, so the agent cannot
+                # replace the host's toolchain whatever the write bits say.
+                # The default entry above is still weighed: the files the host
+                # creates here are writable by the agent when the default ACL
+                # says so.
+                continue
+            if mode & 0o002:
+                problems.append(f"{path} is world-writable (mode {mode & 0o777:04o})")
+            if mode & 0o020:
+                owner = self.accounts.group_by_gid(status.st_gid)
+                name = owner.name if owner is not None else str(status.st_gid)
+                if name in agent_groups:
+                    problems.append(
+                        f"{path} is group-writable by {name} (mode {mode & 0o777:04o}), "
+                        f"and {cfg.agent_user} is in that group"
+                    )
+            for entry in write_grants(entries, cfg.agent_user, agent_groups):
+                problems.append(f"{path} has an ACL entry that lets {cfg.agent_user} write: {entry}")
+        # The grant on a shared resource is RECURSIVE: the agent reaches
+        # everything under it. A grant cannot TAKE AWAY a write bit that was
+        # already there, so a world-writable file INSIDE the toolchain stays
+        # writable — and a writable toolchain file is a toolchain the agent can
+        # replace, however careful the root of that toolchain is.
+        home_problems: list[str] = []
+        ungranted: list[str] = []
+        hard_links: list[str] = []
+        granted = [str(cfg.grant_target(directory)) for directory in cfg.shared_dirs]
+        for directory in cfg.shared_dirs:
+            if not directory.is_dir():
+                continue
+            target = cfg.grant_target(directory)
+            facts = self._shared_tree_facts(target)
+            for writable in writable_paths(
+                facts,
+                cfg.agent_user,
+                agent.uid if agent is not None else None,
+                agent_groups,
+            ):
+                problems.append(f"{writable.path} (under {target}) {writable.reason}")
+            # A HARD-LINKED file shares its inode, and the grant on a shared
+            # resource is written on the inode: the file's other name — the one
+            # in the developer's home, say — would carry the agent's entry too,
+            # and the agent would read that file THROUGH the toolchain. The
+            # other name is not something this tool can see.
+            for path in hard_linked_paths(facts):
+                hard_links.append(f"{path} (under {target})")
+            # A SYMLINK inside the toolchain that points at the home hands the
+            # agent the home's files THROUGH the toolchain: the kernel follows
+            # the link, and the grant on the resource is recursive.
+            for link in symlink_targets(facts):
+                if is_inside_home(link.target, cfg.dev_home):
+                    home_problems.append(
+                        f"{link.path} (under {target}) is a symlink to {link.target}, which is inside the "
+                        f"developer's home ({cfg.dev_home})"
+                    )
+            # A directory symlink that leaves the granted trees: the recursive
+            # grant covers the tree it was applied to and nothing else, so the
+            # target is a tree the agent was never granted — and cannot
+            # traverse either, because no grant of ours reaches it.
+            for link in ungranted_directory_links(facts, granted):
+                if is_inside_home(link.target, cfg.dev_home):
+                    continue
+                ungranted.append(
+                    f"{link.path} (under {target}) is a symlink to {link.target}, which is not inside "
+                    "any shared resource this apply grants"
+                )
+        if problems:
+            raise AgentAccountError(
+                "the shared toolchain must not be writable by the agent: "
+                + "; ".join(problems)
+                + " — the shared root belongs to the host (root:root 0755): the agent reads and "
+                "executes the toolchain, and never writes it"
+            )
+        if home_problems:
+            raise AgentAccountError(
+                "a shared resource must not reach into the developer's home: "
+                + "; ".join(home_problems)
+                + " — the grant on a shared resource is recursive and the kernel follows a symlink, "
+                f"so a link into the home would hand {cfg.agent_user} the home's files; remove the "
+                "link or move the resource out of the way of the home"
+            )
+        if hard_links:
+            raise AgentAccountError(
+                "a shared resource must not hold a hard-linked file: "
+                + "; ".join(hard_links)
+                + " — a hard link shares its inode, and the grant on a shared resource is written on "
+                f"the inode: the file's other name — the one in the developer's home, say — would "
+                f"carry {cfg.agent_user}'s entry too, and the agent would read that file through the "
+                "toolchain; copy the file instead of linking it"
+            )
+        if ungranted:
+            raise AgentAccountError(
+                "a shared resource must not reach outside the granted trees: "
+                + "; ".join(ungranted)
+                + " — the grant on a shared resource is recursive and covers that tree only, so a "
+                f"directory link to anywhere else — or to a directory that merely holds it — gives "
+                f"{cfg.agent_user} a tree it was never granted (and cannot traverse it either); "
+                f"move the target under {cfg.shared_root} or point the configuration at it"
+            )
+
+    def _shared_tree_facts(self, target: Path) -> list[PathFacts]:
+        """The facts of every path UNDER a shared resource.
+
+        A tree whose ACL cannot be read is a REFUSAL, not an empty tree: the
+        mode bits do not say whether a named entry hands the agent write, so
+        an unreadable tree is a toolchain whose permissions were never
+        examined — the same question `mask_covers_grant` refuses to guess.
+        """
+        return path_facts(target, self._group_name, self.acls)
+
+    def _acl_of(self, path: str) -> tuple[AclEntry, ...]:
+        """The ACL entries of ONE path, read from the host.
+
+        The source is the kernel's own xattr — one syscall, no subprocess. It
+        is asked for every path of the audited tree, and for the TARGET of a
+        symlink, which usually lies outside that tree and whose entries are the
+        ones that decide whether the agent can write THROUGH the link.
+        """
+        return self.acls.entries(path)
+
+    def _group_name(self, gid: int) -> str:
+        """The name of the group with this gid — the gid itself when unknown."""
+        owner = self.accounts.group_by_gid(gid)
+        return owner.name if owner is not None else str(gid)
+
+    def _acl_entries(self, path: Path, question: str) -> list[AclEntry]:
+        """The directory's OWN ACL entries — or a REFUSAL.
+
+        Read from the host, because the mode bits do not tell the whole story:
+        a named entry hands the agent write access whatever the mode says.
+
+        An ACL that cannot be read is NOT an empty ACL. The mode bits do not
+        say whether a named entry hands the agent traversal or write, and
+        "not read" is not "clean" — so an unreadable ACL stops the apply
+        instead of passing it: the preflights below weigh these entries to
+        decide whether the agent may reach the home or write the toolchain,
+        and a guess there is a boundary that does not hold.
+        """
+        try:
+            return list(self.acls.entries(str(path)))
+        except AgentAccountError as error:
+            raise AgentAccountError(
+                f"{path}: its ACL cannot be read ({error}), so whether {question} is unverified"
+            ) from error
 
     def _grants(self) -> list[dict[str, object]]:
         """The declaration, with the two host questions this verb can answer.
 
         `common_dirs` is resolved for every authorized root ONCE: the calculation
         needs what git reports and must not run git itself.
+
+        The list is computed ONCE and kept: the removals below are the
+        difference between what the last apply wrote and what this one writes,
+        and the journal is updated with the result — so the second call has to
+        see the same list, not a recomputed one.
         """
-        return calculate_grants(
+        if self._grant_list is None:
+            self._grant_list = self._compute_grants()
+        return self._grant_list
+
+    def _compute_grants(self) -> list[dict[str, object]]:
+        """What this apply writes, and what it takes back.
+
+        A resource the operator drops from the configuration must not keep the
+        agent's entry: the entry IS the way the agent reaches it, so a resource
+        nobody authorizes any more would still be reachable — the agent keeps
+        capabilities the configuration no longer declares. The journal says what
+        the last apply wrote, and the difference is written FIRST: a tree
+        removal takes the entry off the tree's root as well, and a grant written
+        afterwards puts back what the configuration still declares.
+        """
+        current = calculate_grants(
             self.cfg,
             common_dirs={root: self.git.common_dir(root) for root in self.cfg.roots},
             covered=lambda path, needed, default: mask_covers_grant(
-                self.runner, self.cfg, path, needed, default
+                self._acl_of, self.cfg, path, needed, default
             ),
+            traversable=self._traversable,
+        )
+        revoked = [
+            grant
+            for grant in revoked_grants(self._granted_before(), current)
+            # A path that is not there has nothing to revoke, and Ansible would
+            # fail the whole task on a path that does not exist.
+            if Path(str(grant["path"])).exists()
+        ]
+        for grant in revoked:
+            print(
+                f"revoking a grant this tool wrote earlier: "
+                f"{'default:' if grant['default'] else ''}{grant['etype']}:{grant['entity']} "
+                f"on {grant['path']}"
+            )
+        return [*revoked, *current]
+
+    def _granted_before(self) -> list[dict[str, object]]:
+        """The entries the last apply wrote, as the journal kept them."""
+        return [
+            {
+                "path": record.path,
+                "entity": record.entity,
+                "etype": record.etype,
+                "recursive": record.recursive,
+                "default": record.default,
+            }
+            for record in self.state.grants
+        ]
+
+    def _record_grants(self) -> None:
+        """The journal remembers what this apply granted.
+
+        Only the entries that were GRANTED are recorded: a removal is not a
+        grant, and a repair entry (`state: absent`) says the entry must not be
+        there. The next apply compares this list with what it declares and
+        takes back what is no longer declared.
+        """
+        self.journal.grants(
+            [
+                GrantRecord(
+                    path=str(grant["path"]),
+                    entity=str(grant["entity"]),
+                    etype=str(grant["etype"]),
+                    recursive=bool(grant["recursive"]),
+                    default=bool(grant["default"]),
+                )
+                for grant in self._grants()
+                if grant.get("state") != "absent"
+            ]
+        )
+
+    def _traversable(self, path: Path) -> bool:
+        """Whether the agent already walks through this directory on the host's own.
+
+        The answer decides whether a traverse grant of ours is written there at
+        all: where the host opens the way by itself, an entry of ours would be a
+        second and persistent way in — and it would outlive the operator closing
+        that directory again.
+        """
+        cfg = self.cfg
+        agent = self.accounts.passwd(cfg.agent_user)
+        groups = sorted({*self.accounts.groups_of(cfg.agent_user), cfg.agent_group})
+        try:
+            status = path.stat()
+            entries = self._acl_entries(path, "whether the agent can traverse it")
+        except (OSError, AgentAccountError) as error:
+            raise AgentAccountError(
+                f"{path}: the directory on the way to the shared toolchain could not be read ({error}), "
+                "so whether the agent can traverse it is unknown"
+            ) from error
+        facts = PathFacts(
+            path=str(path),
+            uid=status.st_uid,
+            gid=status.st_gid,
+            mode=status.st_mode,
+            group_name=self._group_name(status.st_gid),
+            entries=tuple(entries),
+        )
+        return traverses_without_ours(
+            facts, agent.uid if agent is not None else None, groups
         )
 
     def _record_account(self, account: PasswdEntry | None) -> list[RemovedGroup]:
@@ -265,21 +730,26 @@ class Provisioner:
         `default:` block with it. The dump is the inverse.
         """
         cfg = self.cfg
-        targets: list[tuple[Path, str]] = [(cfg.dev_home, "node")]  # the `--x` grant is not recursive
+        targets: list[SnapshotTarget] = [
+            SnapshotTarget(cfg.dev_home, "node")
+        ]  # the removed grant is not recursive
         # The intermediate directories get a `--x` grant too, so they are snapshotted
         # as a node: a tree dump would be enormous and is not what is written.
         for parent in cfg.toolchain_parents:
-            if parent.is_dir() and (parent, "node") not in targets:
-                targets.append((parent, "node"))
-        for directory in cfg.read_dirs:
+            if parent.is_dir() and SnapshotTarget(parent, "node") not in targets:
+                targets.append(SnapshotTarget(parent, "node"))
+        for directory in cfg.shared_dirs:
             if directory.is_dir():
-                targets.append((directory, "tree"))
+                # The REAL directory, like the grant: `getfacl --physical` on a
+                # symlink fails with ELOOP, and the grant lands on the target —
+                # so the snapshot has to be of the target.
+                targets.append(SnapshotTarget(cfg.grant_target(directory), "tree"))
         for root in cfg.roots:
             for target in (root, self.git.common_dir(root)):
-                if (target, "tree") not in targets:
-                    targets.append((target, "tree"))
-        for target, kind in targets:
-            self._snapshot(target, kind)
+                if SnapshotTarget(target, "tree") not in targets:
+                    targets.append(SnapshotTarget(target, "tree"))
+        for snapshot in targets:
+            self._snapshot(snapshot.path, snapshot.kind)
 
     def _snapshot(self, target: Path, kind: str) -> None:
         flags = ["--absolute-names", "--physical"] + (["--recursive"] if kind == "tree" else [])

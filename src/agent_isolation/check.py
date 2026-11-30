@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import shutil
 from pathlib import Path
+from typing import NamedTuple
 
 from .accounts import (
     PRIVILEGED_GROUPS,
@@ -23,17 +24,132 @@ from .accounts import (
 )
 from .acl import (
     AclEntry,
+    AclReader,
     AclSpec,
+    PathFacts,
     bits_cover,
+    calculate_grants,
     find_entry,
+    hard_linked_paths,
     home_read_grant,
     owner_group_of,
-    parse_getfacl,
+    path_facts,
+    revoked_grants,
+    symlink_targets,
+    system_user_name,
+    traverses_without_ours,
+    ungranted_directory_links,
+    writable_paths,
 )
-from .config import Config
+from .config import Config, is_absent, is_inside_home
 from .errors import SELF_NAME, AgentAccountError
 from .git import Git
 from .runner import Result, Runner
+from .state import StateStore
+
+#: Representative files in the developer's home that are world-readable on an
+#: ordinary host. They are the EVIDENCE for "the agent cannot open a known file in
+#: the home": a denied directory listing is not enough, because a listing can be
+#: denied for the wrong reason while the file itself is still open.
+HOME_PROBE_FILES = (".gitconfig", ".bashrc", ".profile", ".envrc", ".netrc")
+
+
+#: How many files the toolchain probe looks at. A toolchain tree is large and
+#: `check` must not become a disk scan — but a bounded scan that finds nothing
+#: is a finding, not a skip.
+SAMPLE_LIMIT = 500
+
+#: How long the execute probe waits for a toolchain binary. The binary is
+#: started to see whether the kernel accepts it, not to get work done, so a
+#: program that waits for input must not hang `check`.
+EXECUTE_TIMEOUT = 10
+
+#: What a refused exec looks like. The exit code alone cannot tell it apart
+#: from a program that ran and exited with the same code, so the wording the
+#: shell and `env` use is read too.
+EXEC_REFUSED = (
+    "No such file or directory",
+    "cannot execute",
+    "Exec format error",
+    "Permission denied",
+    "failed to run command",
+)
+
+
+class SharedSample(NamedTuple):
+    """The files the kernel probe asks about, taken from a shared tree.
+
+    `binary` is an executable file in the tree, `runtime` is a NON-executable
+    one, and `whole_tree` says the walk saw the WHOLE tree. `whole_tree` False
+    means the bound stopped it — and then "no executable found" is not the same
+    answer as "there is none here", because the executable may sit further down.
+    """
+
+    binary: Path | None
+    runtime: Path | None
+    whole_tree: bool
+
+
+class SharedTreeFacts(NamedTuple):
+    """The audited facts of a shared tree, and why there are none.
+
+    `facts` are the facts of every path UNDER the tree. `problem` is the reason
+    the answer could not be given — a tree whose ACL could not be read is not a
+    tree without writable files.
+    """
+
+    facts: list[PathFacts]
+    problem: str | None
+
+
+def sample_shared_files(
+    directory: Path, limit: int = SAMPLE_LIMIT
+) -> SharedSample:
+    """One executable and one regular file inside a shared tree, for the kernel probe.
+
+    A grant that says "the agent may read this directory" is a claim about a
+    DIRECTORY. What the agent actually needs is to run a binary and to read a
+    runtime file, so the probe asks about files. The walk is bounded: a toolchain
+    tree is large and `check` must not become a disk scan.
+
+    The runtime file is the one the tree actually holds — a NON-executable file.
+    When there is none, the answer is `None`, not the executable standing in for
+    it: a probe that reports "the agent can read the runtime file" while it read
+    the binary itself is a claim nobody made.
+    """
+    binary: Path | None = None
+    runtime: Path | None = None
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(directory):
+        dirnames.sort()
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            try:
+                mode = path.stat().st_mode
+            except OSError:
+                continue
+            seen += 1
+            if binary is None and mode & 0o111:
+                binary = path
+            if runtime is None and not mode & 0o111:
+                runtime = path
+            if binary is not None and runtime is not None:
+                # Both samples found: the rest of the tree cannot change the answer.
+                return SharedSample(binary, runtime, True)
+            if seen >= limit:
+                return SharedSample(binary, runtime, False)
+    return SharedSample(binary, runtime, True)
+
+
+class Verdict(NamedTuple):
+    """One line of the report: its level and what it says.
+
+    `level` is `PASS`, `FAIL`, `NOTE` or `UNVERIFIED`. `message` is the text
+    printed for it.
+    """
+
+    level: str
+    message: str
 
 
 class Report:
@@ -51,10 +167,10 @@ class Report:
     """
 
     def __init__(self) -> None:
-        self.verdicts: list[tuple[str, str]] = []
+        self.verdicts: list[Verdict] = []
 
     def _add(self, level: str, message: str) -> None:
-        self.verdicts.append((level, message))
+        self.verdicts.append(Verdict(level, message))
         print(f"{level} {message}")
 
     def ok(self, message: str) -> None:
@@ -71,7 +187,7 @@ class Report:
 
     @property
     def failures(self) -> list[str]:
-        return [m for level, m in self.verdicts if level == "FAIL"]
+        return [verdict.message for verdict in self.verdicts if verdict.level == "FAIL"]
 
     @property
     def failed(self) -> bool:
@@ -79,10 +195,10 @@ class Report:
 
     @property
     def unverified_checks(self) -> list[str]:
-        return [m for level, m in self.verdicts if level == "UNVERIFIED"]
+        return [verdict.message for verdict in self.verdicts if verdict.level == "UNVERIFIED"]
 
     def count(self, level: str) -> int:
-        return sum(1 for name, _ in self.verdicts if name == level)
+        return sum(1 for verdict in self.verdicts if verdict.level == level)
 
 
 class Checker:
@@ -95,6 +211,16 @@ class Checker:
         self.accounts = accounts
         self.git = git
         self.report = Report()
+        # The ACLs are read from the kernel's own xattr — one syscall per path,
+        # no subprocess. The agent's uid is mapped to the agent's name even when
+        # the account is not in the passwd database, so a grant to it is
+        # recognised as a grant to it.
+        agent = accounts.passwd(cfg.agent_user)
+        agent_uid = agent.uid if agent is not None else None
+        self.acls = AclReader(
+            user_name=lambda uid: cfg.agent_user if uid == agent_uid else system_user_name(uid),
+            group_name=self._group_name,
+        )
         # Set by the first probe that shows the transition itself works. Every "the
         # agent could NOT do X" verdict is meaningless without it: an agent that can
         # run nothing at all also cannot run `sudo`, and reporting that as a PASS
@@ -111,6 +237,7 @@ class Checker:
         self._seam()
         self._sudo_rules()
         self._acls()
+        self._stale_grants()
         self._transition()
         # And now ask the KERNEL, not `getfacl`: access(2) also weighs SELinux, the
         # modes of every parent directory and the mount options.
@@ -230,11 +357,13 @@ class Checker:
         # `rc == 0` is not an answer by itself: the TEXT has to be understood before
         # it certifies anything. An empty or unrecognised successful answer used to
         # report PASS, which is a boundary this run never examined.
-        rules, understood = classify_sudo_listing(result.out)
-        if rules:
-            self.report.fail(f"{agent} holds a sudo rule — it can leave its account: " + "; ".join(rules))
+        listing = classify_sudo_listing(result.out)
+        if listing.rules:
+            self.report.fail(
+                f"{agent} holds a sudo rule — it can leave its account: " + "; ".join(listing.rules)
+            )
             return
-        if not understood:
+        if not listing.understood:
             self.report.unverified(
                 f"{agent}'s sudo rights UNVERIFIED: the listing is not one this check "
                 f"recognises — run as root and inspect `sudo -n -l -U {agent}` by hand"
@@ -246,19 +375,43 @@ class Checker:
     # -- ACLs ---------------------------------------------------------------
 
     def read_acl(self, path: Path) -> list[AclEntry]:
-        result = self.runner.capture("getfacl", "--absolute-names", str(path))
-        if result.rc != 0:
-            detail = (result.err or result.out).strip() or f"exit {result.rc}"
-            raise AgentAccountError(f"{path}: cannot read ACLs with getfacl ({detail})")
-        # Output that is neither entries nor `# file:` headers is not an empty ACL:
-        # it is an answer we could not read, and calling it "no entry" reported a
-        # FAIL for the wrong reason on a host where `getfacl` misbehaved.
-        entries = parse_getfacl(result.out)
-        if result.out.strip() and not entries and "# file:" not in result.out:
-            raise AgentAccountError(
-                f"{path}: cannot read ACLs with getfacl (unexpected output)"
+        """The ACL of one path, read from the kernel's own xattr.
+
+        A path whose ACL cannot be read is an answer this check does not have:
+        the mode bits do not say whether a named entry hands the agent write, so
+        the caller is told rather than handed an empty ACL.
+        """
+        return list(self.acls.entries(str(path)))
+
+    def _group_name(self, gid: int) -> str:
+        """The name of the group with this gid — the gid itself when unknown."""
+        owner = self.accounts.group_by_gid(gid)
+        return owner.name if owner is not None else str(gid)
+
+    def _parent_facts(self, parent: Path) -> PathFacts | None:
+        """The facts of ONE intermediate directory — or None when unreadable.
+
+        An ACL that cannot be read is not an empty ACL: the mode bits do not
+        say whether a named entry hands the agent traversal, so an unreadable
+        directory is reported UNVERIFIED rather than weighed on a guess.
+        """
+        try:
+            status = parent.stat()
+            entries = self.read_acl(parent)
+        except (OSError, AgentAccountError) as error:
+            self.report.unverified(
+                f"{parent}: the ACL of the directory on the way to the shared toolchain could not be "
+                f"read ({error}), so whether the agent can traverse it is unverified"
             )
-        return entries
+            return None
+        return PathFacts(
+            path=str(parent),
+            uid=status.st_uid,
+            gid=status.st_gid,
+            mode=status.st_mode,
+            group_name=self._group_name(status.st_gid),
+            entries=tuple(entries),
+        )
 
     def check_grant(
         self,
@@ -331,19 +484,134 @@ class Checker:
         else:
             self.report.ok(f"{target}: no write grant for '{grant.tag}:{grant.qualifier}'")
 
+    def _stale_grants(self) -> None:
+        """A grant this tool wrote earlier that the configuration no longer declares.
+
+        The tool remembers what it granted: a toolchain the operator moves or
+        drops must not keep the agent's entry, because the entry IS the way the
+        agent reaches it. `apply` takes those entries back; this is the READ
+        side of the same question — a host where one is still there is a host
+        where the agent keeps capabilities nobody authorized any more.
+
+        The journal says what was written, and the current declaration says
+        what is declared now. Without the journal there is nothing to compare,
+        and the check says nothing rather than certifying a host it cannot see.
+        """
+        try:
+            state = StateStore(self.cfg.state_dir).load()
+        except (OSError, AgentAccountError) as error:
+            self.report.unverified(
+                f"the journal in {self.cfg.state_dir} could not be read ({error}), so whether a grant "
+                "from an earlier configuration is still in place is unverified"
+            )
+            return
+        if not state.grants:
+            return
+        current = self._declared_grants()
+        if current is None:
+            return
+        history = [
+            {
+                "path": record.path,
+                "entity": record.entity,
+                "etype": record.etype,
+                "recursive": record.recursive,
+                "default": record.default,
+            }
+            for record in state.grants
+        ]
+        for grant in revoked_grants(history, current):
+            path = Path(str(grant["path"]))
+            if not path.exists():
+                # Nothing there, nothing to revoke.
+                continue
+            try:
+                entries = self.read_acl(path)
+            except AgentAccountError as error:
+                self.report.unverified(
+                    f"{path}: the ACL could not be read ({error}), so whether the grant of an earlier "
+                    "configuration is still in place is unverified"
+                )
+                continue
+            spec = AclSpec(str(grant["etype"]), str(grant["entity"]), "", bool(grant["default"]))
+            entry = find_entry(entries, spec)
+            if entry is None:
+                continue
+            self.report.fail(
+                f"{path}: '{entry}' is a grant from an earlier configuration that is no longer declared "
+                f"— {self.cfg.agent_user} keeps access nobody authorized; run '{SELF_NAME} apply' to "
+                "take it back"
+            )
+
+    def _declared_grants(self) -> list[dict[str, object]] | None:
+        """The ACL entries the current configuration declares.
+
+        Only their IDENTITY matters here — where, who, which kind, and the two
+        shapes an entry can have — so the two host questions `calculate_grants`
+        asks (does a mask already cover the grant, does the host open the way
+        by itself) are answered with constants: neither of them changes the
+        identity of an entry.
+        """
+        try:
+            return calculate_grants(
+                self.cfg,
+                common_dirs={root: self.git.common_dir(root) for root in self.cfg.roots},
+                covered=lambda path, needed, default: True,
+                traversable=lambda path: False,
+            )
+        except AgentAccountError as error:
+            self.report.unverified(
+                f"the current configuration could not be turned into its ACL declarations ({error}), "
+                "so a grant from an earlier configuration cannot be told apart from a current one"
+            )
+            return None
+
     def _acls(self) -> None:
         cfg, report = self.cfg, self.report
         agent, group = cfg.agent_user, cfg.agent_group
-        self.check_grant(cfg.dev_home, AclSpec("user", agent, "--x"))
-        # What a NEW file in the home inherits, not a scan for named `r` entries:
-        # the named-only predicate was measured to pass a home carrying
-        # `default:other::r--`, which makes every file created there mode 644
-        # through the traverse grant. See `home_read_grant`.
+        # The developer's home carries NO grant for the agent. Not a traverse bit,
+        # not a read bit, nothing: a traverse grant there made every world-readable
+        # file under it reachable (`.gitconfig`, `.envrc`), which is the broad
+        # access this design removed.
         try:
             home_entries = self.read_acl(cfg.dev_home)
         except AgentAccountError as error:
             report.fail(str(error))
             home_entries = []
+        reaching = [
+            str(entry)
+            for entry in home_entries
+            if (entry.tag, entry.qualifier) in (("user", agent), ("group", group))
+        ]
+        if reaching:
+            report.fail(
+                f"{cfg.dev_home} grants {agent} access ({', '.join(reaching)}) — the developer's home "
+                f"must stay closed; run '{SELF_NAME} apply' to remove the grant"
+            )
+        else:
+            report.ok(f"{cfg.dev_home} carries no grant for {agent}, access or default")
+        # A home the AGENT owns is a home the agent walks into with the
+        # OWNER's traverse bit, whatever the mode says about the world and the
+        # group — and it can re-chmod its own directory. No ACL entry is
+        # needed for that, so the scan above cannot see it.
+        agent_account = self.accounts.passwd(agent)
+        try:
+            home_status = cfg.dev_home.stat()
+        except OSError:
+            home_status = None
+        if (
+            agent_account is not None
+            and home_status is not None
+            and home_status.st_uid == agent_account.uid
+        ):
+            report.fail(
+                f"{cfg.dev_home} is owned by {agent} (uid {agent_account.uid}) — the agent is the owner "
+                "of the developer's home, so it traverses it with the owner bit and can re-chmod it"
+            )
+        # What a NEW file in the home inherits, not a scan for named `r` entries:
+        # the named-only predicate was measured to pass a home carrying
+        # `default:other::r--`, which makes every file created there mode 644
+        # through the traverse grant. See `home_read_grant`.
         read_grants = home_read_grant(
             home_entries,
             agent,
@@ -359,17 +627,203 @@ class Checker:
             report.ok(f"{cfg.dev_home} carries no read grant, access or default")
 
         read = AclSpec("user", agent, "r-x")
+        agent_account = self.accounts.passwd(agent)
+        agent_groups = sorted({*self.accounts.groups_of(agent), group})
         for parent in cfg.toolchain_parents:
-            if parent.is_dir():
-                # The traverse grant on an intermediate directory; without it the
-                # leaf is unreachable and only the kernel probe notices.
-                self.check_grant(parent, AclSpec("user", agent, "--x"))
+            if not parent.is_dir():
+                continue
+            # The traverse grant on an intermediate directory, where the host's
+            # own permissions do not open the way. Where they DO open it, an
+            # entry of ours would be a second, persistent way in — and it would
+            # keep the agent walking a directory the operator closed afterwards.
+            facts = self._parent_facts(parent)
+            if facts is None:
+                continue
+            if traverses_without_ours(
+                facts, agent_account.uid if agent_account is not None else None, agent_groups
+            ):
+                entry = find_entry(facts.entries, AclSpec("user", agent, "--x"))
+                if entry is None:
+                    report.ok(f"{parent}: the host's own permissions open the way")
+                else:
+                    report.fail(
+                        f"{parent}: '{entry}' is an entry of ours on a path the host already opens — "
+                        "it holds the way open after the operator closes that directory again"
+                    )
+                continue
+            # Without the grant the leaf is unreachable and only the kernel probe notices.
+            self.check_grant(parent, AclSpec("user", agent, "--x"))
         for directory in cfg.read_dirs:
-            if directory.is_dir():
-                # The DEFAULT entry too: `apply` writes it, and a host whose default
-                # was removed still passes an access-only check while every file the
-                # toolchain installs next is unreachable.
-                self.check_grant(directory, read, read.as_default(), "read-only tool")
+            if not directory.is_dir():
+                # A REQUIRED shared resource that is not there. `apply` refuses it;
+                # a host that lost it must not read as provisioned.
+                report.fail(
+                    f"required shared path is missing: {directory} — a toolchain the agent needs "
+                    f"has to live under {cfg.shared_root}"
+                )
+                continue
+            # The DEFAULT entry too: `apply` writes it, and a host whose default
+            # was removed still passes an access-only check while every file the
+            # toolchain installs next is unreachable.
+            # The REAL directory, like the grant: the ACL of a symlinked
+            # toolchain lives on its target, and that is the object to ask about.
+            self.check_grant(cfg.grant_target(directory), read, read.as_default(), "read-only tool")
+        for directory in cfg.optional_toolchain_dirs:
+            if is_absent(directory):
+                # OPTIONAL: absent on purpose, so its absence is not a failure.
+                # `is_absent` asks about the ENTRY, not the target: a dangling
+                # symlink is present-but-broken, and `Path.exists()` follows
+                # the link — so it would be reported as absent and the broken
+                # installation would stay hidden.
+                report.ok(f"optional shared path is absent, as declared: {directory}")
+                continue
+            if not directory.is_dir():
+                # Present, but NOT a directory: a malformed declaration, not an
+                # absent one — reported as absent, the mistake stays hidden.
+                report.fail(
+                    f"optional shared path is not a directory: {directory} — a toolchain has to be a directory"
+                )
+                continue
+            self.check_grant(cfg.grant_target(directory), read, read.as_default(), "read-only tool")
+
+        # The grant on a shared resource is RECURSIVE: the agent reaches
+        # everything under it. A grant cannot TAKE AWAY a write bit that was
+        # already there, so a world-writable file INSIDE the toolchain stays
+        # writable — and the root of the toolchain cannot see it. The toolchain
+        # the agent is given is the host's, all the way down.
+        granted = [str(cfg.grant_target(directory)) for directory in cfg.shared_dirs]
+        for directory in cfg.shared_dirs:
+            if not directory.is_dir():
+                continue
+            # The REAL directory, like the grant: the ACL of a symlinked
+            # toolchain lives on its target, and `getfacl --physical` on the
+            # link itself fails with ELOOP.
+            tree = self._shared_tree_facts(cfg.grant_target(directory))
+            if tree.problem is not None:
+                report.unverified(
+                    f"{directory}: the ACL of the shared toolchain could not be read ({tree.problem}), "
+                    "so whether the agent can write inside it is unverified"
+                )
+                continue
+            # The ROOT's own facts: the tree audit walks what is UNDER the shared
+            # root, and the root's own entries are weighed by `apply` — a
+            # default entry there says what the toolchain the host installs in
+            # it NEXT will carry. A check that skipped the root would read the
+            # very tree `apply` refuses as clean.
+            target = cfg.grant_target(directory)
+            try:
+                root_status = target.stat()
+                root_entries = self.read_acl(target)
+            except (OSError, AgentAccountError) as error:
+                report.unverified(
+                    f"{target}: the ACL of the shared toolchain could not be read ({error}), "
+                    "so whether the agent can write inside it is unverified"
+                )
+                continue
+            facts = [
+                PathFacts(
+                    path=str(target),
+                    uid=root_status.st_uid,
+                    gid=root_status.st_gid,
+                    mode=root_status.st_mode,
+                    group_name=self._group_name(root_status.st_gid),
+                    entries=tuple(root_entries),
+                ),
+                *tree.facts,
+            ]
+            agent_account = self.accounts.passwd(agent)
+            agent_groups = sorted({*self.accounts.groups_of(agent), group})
+            for writable in writable_paths(
+                facts,
+                agent,
+                agent_account.uid if agent_account is not None else None,
+                agent_groups,
+            ):
+                report.fail(
+                    f"{agent} CAN write {writable.path} ({writable.reason}) — it is inside the shared "
+                    "toolchain, and a writable file there is a toolchain the agent can replace"
+                )
+            # A HARD-LINKED file shares its inode, and the grant on a shared
+            # resource is written on the inode: the file's other name — the one
+            # in the developer's home, say — would carry the agent's entry too,
+            # and the agent would read that file THROUGH the toolchain. The
+            # other name is not something this tool can see, so the file is a
+            # refusal rather than a grant.
+            for linked in hard_linked_paths(facts):
+                report.fail(
+                    f"{linked} is a hard-linked file (it has another name elsewhere) — the grant on a "
+                    f"shared resource is written on the inode, so {agent} would read that file "
+                    "through the toolchain; copy the file instead of linking it"
+                )
+            # A SYMLINK inside the toolchain that points at the home hands the
+            # agent the home's files THROUGH the toolchain: the kernel follows
+            # the link, and the grant on the resource is recursive.
+            for link in symlink_targets(facts):
+                if is_inside_home(link.target, cfg.dev_home):
+                    report.fail(
+                        f"{link.path} is a symlink to {link.target}, which is inside the developer's home "
+                        f"({cfg.dev_home}) — the grant on a shared resource is recursive and the kernel "
+                        f"follows the link, so {agent} would reach the home's files through the toolchain"
+                    )
+            # A directory symlink that LEAVES the granted trees: the recursive
+            # grant covers the tree it was applied to and nothing else, so the
+            # target is a tree the agent was never granted — and cannot traverse
+            # either, because no grant of ours reaches it.
+            for link in ungranted_directory_links(facts, granted):
+                if is_inside_home(link.target, cfg.dev_home):
+                    continue
+                report.fail(
+                    f"{link.path} is a symlink to {link.target}, which is not inside any shared "
+                    f"resource the agent is granted — the recursive grant covers the tree it is "
+                    f"applied to, so {agent} reaches a tree it was never granted (and cannot "
+                    f"traverse it either)"
+                )
+
+        # The paths the agent is given access to, but NOT the roots of the trees
+        # audited above: the shared root and the directories on the way to it.
+        # `apply` weighs every one of them, and a check that weighed less would
+        # read the very tree `apply` refuses as clean. The shared root is where
+        # the host installs the toolchain, so a default entry there says what the
+        # toolchain files created in it NEXT will carry.
+        audited = {cfg.grant_target(directory) for directory in cfg.shared_dirs}
+        extra_paths = [
+            path for path in cfg.shared_paths if cfg.grant_target(path) not in audited
+        ]
+        if extra_paths:
+            agent_account = self.accounts.passwd(agent)
+            agent_groups = sorted({*self.accounts.groups_of(agent), group})
+            extra_facts: list[PathFacts] = []
+            for path in extra_paths:
+                target = cfg.grant_target(path)
+                try:
+                    status = target.stat()
+                    entries = self.read_acl(target)
+                except (OSError, AgentAccountError) as error:
+                    report.unverified(
+                        f"{target}: the ACL could not be read ({error}), so whether the agent can "
+                        "write there is unverified"
+                    )
+                    continue
+                extra_facts.append(
+                    PathFacts(
+                        path=str(target),
+                        uid=status.st_uid,
+                        gid=status.st_gid,
+                        mode=status.st_mode,
+                        group_name=self._group_name(status.st_gid),
+                        entries=tuple(entries),
+                    )
+                )
+            for writable in writable_paths(
+                extra_facts,
+                agent,
+                agent_account.uid if agent_account is not None else None,
+                agent_groups,
+            ):
+                report.fail(
+                    f"{agent} CAN write {writable.path} ({writable.reason}) — it is a path on the way "
+                    "to the shared toolchain, and `apply` refuses a shared path the agent can write"
+                )
 
         # A writable worktree over a read-only object store is a worktree an agent
         # cannot commit in, so the common git dir is checked too.
@@ -430,12 +884,24 @@ class Checker:
 
     # -- behaviour ----------------------------------------------------------
 
-    def _as_agent(self, *argv: str) -> Result:
+    def _as_agent(self, *argv: str, stdin_text: str | None = None) -> Result:
         cfg = self.cfg
         return self.runner.capture(
             "sudo", "--non-interactive", f"--user={cfg.agent_user}", "--",
             SUDO_COMMAND, "-i", f"HOME={agent_home(self.cfg, self.accounts)}", "PATH=/usr/local/bin:/usr/bin:/bin", *argv,
+            input_text=stdin_text,
         )
+
+    def _shared_tree_facts(self, target: Path) -> SharedTreeFacts:
+        """The facts of every path UNDER a shared resource.
+
+        The second value is the reason the answer could not be given — a tree
+        whose ACL could not be read is not a tree without writable files.
+        """
+        try:
+            return SharedTreeFacts(path_facts(target, self._group_name, self.acls), None)
+        except AgentAccountError as error:
+            return SharedTreeFacts([], str(error))
 
     def agent_can(self, path: Path, bits: str) -> bool:
         """Ask `access(2)` — through `test` as the agent — one bit at a time.
@@ -444,6 +910,42 @@ class Checker:
         all, so READ and TRAVERSE are separate questions.
         """
         return all(self._as_agent("test", f"-{bit}", str(path)).rc == 0 for bit in bits)
+
+    def _execute_as_agent(self, binary: Path) -> str:
+        """Did the kernel EXECUTE this binary as the agent? `executed`/`cannot`/`unknown`.
+
+        The binary is STARTED, not asked about: `access(2)` answers about the
+        permission bits, and a file can carry them and still be unstartable — a
+        script with no interpreter, a binary whose dynamic loader is gone, a
+        file that is not an executable at all.
+
+        It is started with no arguments and with a deadline, because the point
+        is whether the kernel accepts it, not what it does. A program that
+        waits for input must not hang `check`, so it is killed; a program that
+        was killed proves it STARTED, which is the question here, so that is
+        not a failure but an UNVERIFIED answer.
+
+        Its stdin is an EMPTY pipe, not the terminal: the binary belongs to the
+        agent, not to the developer's session, and it must not eat what the
+        developer is typing.
+
+        The verdict is read from the exit code AND the wording: a refused exec
+        is `126`/`127` with the shell's "cannot execute" wording, while a
+        program that ran and exited on its own may well use those codes too.
+        """
+        timeout = shutil.which("timeout")
+        if timeout is None:
+            # Without a deadline there is no safe way to start a program.
+            return "unknown"
+        result = self._as_agent(
+            timeout, "--kill-after=2", str(EXECUTE_TIMEOUT), str(binary), stdin_text=""
+        )
+        if result.rc in (126, 127) and any(word in result.err for word in EXEC_REFUSED):
+            return "cannot"
+        if result.rc in (124, 137):
+            # `timeout` killed it: it started, and it did not finish.
+            return "unknown"
+        return "executed"
 
     def _transition(self) -> None:
         agent = self.cfg.agent_user
@@ -463,9 +965,25 @@ class Checker:
         agent = cfg.agent_user
         if not self.transition_ok:
             report.note("behavioural permissions unverified: the transition itself does not work yet")
+            # A boundary that was not examined is not a boundary that holds. The
+            # write access to the shared toolchain is one, so it is named as
+            # UNVERIFIED rather than quietly left out of the report.
+            report.unverified(
+                f"{agent}'s write access to the shared toolchain is UNVERIFIED (needs root to run "
+                f"a command as the agent): sudo -n -u {agent} test -w <shared path>"
+            )
             return
 
-        for path in cfg.read_dirs:
+        # An OPTIONAL toolchain that is PRESENT is a toolchain like any other:
+        # it is granted, it is audited for writes, so the kernel has to be asked
+        # whether the agent can actually USE it. Only its ABSENCE is optional —
+        # a present one that SELinux, a mount option or a missing interpreter
+        # makes unusable is a broken toolchain, and a check that never asked
+        # would report success.
+        present_optional = tuple(
+            directory for directory in cfg.optional_toolchain_dirs if directory.is_dir()
+        )
+        for path in (*cfg.read_dirs, *present_optional):
             if not path.exists():
                 continue
             if self.agent_can(path, "rx"):
@@ -475,6 +993,83 @@ class Checker:
                     f"{agent} cannot read or traverse {path} — the ACL is present but the kernel refuses "
                     "(SELinux, a parent directory's mode, or a mount option)"
                 )
+        # A shared toolchain is not USABLE because a directory can be listed. The
+        # agent has to be able to EXECUTE a binary in it and READ a file in it —
+        # that is what "the toolchain works" means, and it is what the ACL is for.
+        # Only the TOOLCHAINS are asked for an executable: a read-only DATA
+        # resource named by the project plan holds files to read, and a
+        # directory of datasets with nothing to run in it is a perfectly good
+        # one — asking it for a binary would fail a valid configuration.
+        for directory in (*cfg.executable_dirs, *present_optional):
+            if not directory.is_dir():
+                continue
+            sample = sample_shared_files(directory)
+            if sample.binary is None:
+                # The probe found NOTHING to run. Skipping the two checks below
+                # would certify a toolchain whose usability was never shown — a
+                # check that could not answer must not pass. Measured on a shared
+                # directory holding only data files: the ACL half said PASS and
+                # nothing had been executed.
+                #
+                # An OPTIONAL resource that is PRESENT is not exempt: only its
+                # ABSENCE is optional. It is granted, it is audited, and a
+                # toolchain with nothing to run in it is a broken toolchain —
+                # certifying it would report success for a resource that cannot
+                # do its job.
+                if sample.whole_tree:
+                    report.fail(
+                        f"no executable file was found under {directory} — the toolchain is granted, "
+                        "but there is nothing to run, so its usability is not proven. Point the "
+                        "toolchain at the directory that holds the executables, or declare the "
+                        "resource optional"
+                    )
+                else:
+                    report.unverified(
+                        f"no executable file was found in the first {SAMPLE_LIMIT} files under "
+                        f"{directory} — the tree is larger than the probe looks at, so the "
+                        "toolchain's usability is not proven either way"
+                    )
+                continue
+            binary = sample.binary
+            if not self.agent_can(binary, "x"):
+                report.fail(
+                    f"{agent} cannot execute {binary} — the toolchain is granted but not usable"
+                )
+            else:
+                report.ok(f"{agent} can execute {binary} (kernel, not ACL text)")
+                # `test -x` asks `access(2)`, which answers about the PERMISSION
+                # BITS and not about the file: a script whose interpreter is
+                # missing and a binary whose loader is gone both pass it and
+                # fail when they run. Only running it answers the question the
+                # toolchain is actually asked about.
+                verdict = self._execute_as_agent(binary)
+                if verdict == "cannot":
+                    report.fail(
+                        f"{agent} cannot START {binary} — the kernel refused to execute it "
+                        "(missing interpreter, missing loader, or not an executable file)"
+                    )
+                elif verdict == "unknown":
+                    report.unverified(
+                        f"{binary} started as {agent} but did not finish — it proves the kernel "
+                        "could start it, not what it does, so its usability is not proven either way"
+                    )
+                else:
+                    report.ok(f"{agent} ran {binary} (the kernel started it, not just the ACL text)")
+            runtime = sample.runtime
+            if runtime is None:
+                # The tree holds ONLY executables — there is no runtime file to
+                # read. The executable is what there is, so the read probe asks
+                # about it, and says that is what it asked about.
+                report.note(
+                    f"no non-executable file under {directory}; the read probe used the executable {binary}"
+                )
+                runtime = binary
+            if not self.agent_can(runtime, "r"):
+                report.fail(
+                    f"{agent} cannot read {runtime} — the toolchain is granted but not usable"
+                )
+            else:
+                report.ok(f"{agent} can read {runtime} (kernel, not ACL text)")
         for root in cfg.roots:
             if not root.is_dir():
                 continue
@@ -482,6 +1077,53 @@ class Checker:
                 report.ok(f"{agent} can write and traverse {root} (kernel, not ACL text)")
             else:
                 report.fail(f"{agent} cannot write or traverse {root} — the grant is present but the kernel refuses")
+
+        # The shared toolchain is the HOST's data: the agent reads it and runs it,
+        # and never writes it. A shared root the agent can write is a shared root
+        # it can put its own files in — and a toolchain directory the agent can
+        # write is a toolchain it can replace. The read-only ACL on the toolchain
+        # does NOT protect its parent: a rename needs write on the DIRECTORY, not
+        # on the file it replaces. The README's `root:root 0755` is an instruction
+        # to the operator, not an invariant this tool enforces, so the kernel is
+        # asked about every directory the agent is given access to.
+        for path in cfg.shared_paths:
+            if self.agent_can(path, "w"):
+                report.fail(
+                    f"{agent} CAN write {path} — it can replace the host's toolchain there; the "
+                    "shared root has to belong to the host (root:root 0755) and be writable by "
+                    "nobody but the host"
+                )
+            else:
+                report.ok(f"{agent} cannot write {path} (kernel, not ACL text)")
+
+        # The developer's home. A traverse grant there made every world-readable
+        # file under it reachable, so the agent must not be able to traverse it AT
+        # ALL — and the evidence is a KNOWN file it cannot open, not a listing it
+        # failed to get.
+        if self.agent_can(cfg.dev_home, "x"):
+            report.fail(
+                f"{agent} CAN traverse {cfg.dev_home} — every world-readable file under it is then reachable. "
+                "The home must not be world-traversable (0700 or 0750) and must carry no ACL entry for the agent"
+            )
+        else:
+            report.ok(f"{agent} cannot traverse {cfg.dev_home}")
+        probed = 0
+        for name in HOME_PROBE_FILES:
+            candidate = cfg.dev_home / name
+            if not candidate.is_file():
+                continue
+            probed += 1
+            if self.agent_can(candidate, "r"):
+                report.fail(f"{agent} CAN read {candidate} — the boundary does not hold")
+            else:
+                report.ok(f"{agent} cannot read {candidate}")
+        if not probed:
+            # Nothing to open. The traverse probe above still answers the question,
+            # but it is a NOTE: the file-level evidence was not collected.
+            report.note(
+                f"no representative file in {cfg.dev_home} to probe "
+                f"({', '.join(HOME_PROBE_FILES)}); the traverse check above still applies"
+            )
 
         # What the traverse grant on `$HOME` means for a secret directory: `test -r`
         # on the DIRECTORY answers "can it list this", so traversal is checked

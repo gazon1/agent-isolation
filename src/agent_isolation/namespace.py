@@ -1,11 +1,10 @@
 """What the agent may SEE: one mount namespace, built from the resolved plan.
 
 The ACL layer decides what the agent may ACCESS. This decides what it may SEE,
-and the difference is not academic: the developer's home is granted `--x` (path
-access, never a listing), so a mode-0644 dotfile in it is OPENABLE by the
-agent today. A filesystem view closes that — the developer's home is an empty
-directory inside the namespace, and only the approved resources are bound back
-into it.
+and the difference is not academic: the developer's home carries NO grant for the
+agent (issue #9) — not even a traverse bit — so the home is an empty directory
+inside the namespace, and only the approved resources are visible. A filesystem
+view makes that the case even where the ACL alone would leave a hole.
 
 THE MECHANISM, AND WHY IT IS THIS ONE
 
@@ -35,8 +34,11 @@ WHAT THE NAMESPACE CONTAINS
 * the whole host filesystem, READ-ONLY — so the system directories, the
   toolchain and everything else the host owns stays usable;
 * a private `/tmp`;
-* the developer's home as an empty tmpfs, with the approved read-only
-  resources bound back into it at their own paths;
+* the developer's home as an empty tmpfs — nothing of it comes back, because
+  the ACL layer grants nothing inside it (issue #9);
+* the approved read-only resources (the SDK, the toolchain, the plan's own
+  read-only paths), bound at their own paths — they live under the shared
+  root, OUTSIDE the home, and they are read-only;
 * the approved project trees, read-write — the plan's trees, or, when the plan
   names none, the tree the launch is for: the project when one was named, and
   the tree the launch starts in when none was;
@@ -143,9 +145,12 @@ def launch_tree(cfg: Config, candidate: Path | None) -> Path | None:
     namespace mirrors it and must not take a write away that the ACL granted:
 
     * a root must be a git worktree — `validate_roots` refuses anything else;
-    * a root inside the developer's home needs the operator's opt-in —
-      `in_home_guard` refuses it, because the traverse grant it needs opens
-      the home's world-readable files.
+    * a root inside the developer's home is refused outright — the ACL layer
+      refuses it, because the traverse grant it needs opens the home's
+      world-readable files, and issue #9 removed the opt-in that used to
+      bring it back: the home is closed to the agent, with no consent to
+      reopen it. The namespace mirrors the layer, so it refuses the same
+      tree.
 
     The developer's home itself is never a tree, whatever the plan says: it is
     the tmpfs the namespace hides behind, and a bind would put the home back —
@@ -159,7 +164,7 @@ def launch_tree(cfg: Config, candidate: Path | None) -> Path | None:
     if not (tree / ".git").exists():
         return None
     home = Path(os.path.realpath(cfg.dev_home))
-    if tree == home or (tree.is_relative_to(home) and not cfg.allow_in_home):
+    if tree == home or tree.is_relative_to(home):
         return None
     if home.is_relative_to(tree):
         # The home is INSIDE this tree: binding the tree mounts over the tmpfs
@@ -241,9 +246,10 @@ def writable_paths(cfg: Config, plan: ExecutionPlan | None, cwd: Path | None) ->
     """The trees THIS launch may write.
 
     The trees it asked for, each one filtered through `launch_tree` — the ACL
-    layer's own rules: a root must be a git worktree, it must never be the
-    developer's home itself, and inside the home it needs the operator's
-    opt-in. A tree the ACL layer would not authorize is not mounted writable
+    layer's own rules: a root must be a git worktree, and it must never be
+    inside the developer's home — the home carries no grant for the agent, and
+    the opt-in that used to reopen it is gone (issue #9). A tree the ACL layer
+    would not authorize is not mounted writable
     at all: the ACL is the authority on what the agent may change, and it never
     granted that tree. A plan that names a tree the ACL layer refuses gets
     NOTHING writable, not the launch's own tree: substituting another one
@@ -288,10 +294,9 @@ def namespace_argv(
       the empty developer's home go in BEFORE the binds that live under them,
       or they would erase them;
     * the SOURCE of a bind is resolved in the ORIGINAL root — so an approved
-      resource under the developer's home is still found after the tmpfs went
-      over it. Measured: `--tmpfs /tmp` followed by `--bind /tmp/x /tmp/x`
-      binds the real directory, and the same holds for a source under the
-      developer's home.
+      resource is still found after the tmpfs went over the developer's home.
+      Measured: `--tmpfs /tmp` followed by `--bind /tmp/x /tmp/x`
+      binds the real directory.
     """
     dev_home = Path(cfg.dev_home)
     writable = writable_paths(cfg, plan, cwd)
@@ -315,10 +320,16 @@ def namespace_argv(
         str(dev_home),
     ]
     for path in approved:
-        if path.is_relative_to(dev_home) and path.exists():
-            # The tmpfs hid it; only the approved resource comes back, and it
-            # comes back read-only. A FILE is approved resource too: the tmpfs
-            # hides it exactly as it hides a directory.
+        if path.is_relative_to(dev_home):
+            # The home is CLOSED: the ACL layer grants nothing inside it, so
+            # binding an approved resource back would widen the view past the
+            # layer. The approved resources live under the shared root, outside
+            # the home, and they are named here so the argv says what the agent
+            # may read.
+            continue
+        if path.exists():
+            # A FILE is an approved resource too: it is bound read-only, at its
+            # own path.
             argv += ["--ro-bind", str(path), str(path)]
     for path in writable:
         argv += ["--bind", str(path), str(path)]

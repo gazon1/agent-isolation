@@ -21,7 +21,12 @@ from agent_isolation.accounts import (
     require_own_home,
     require_unprivileged_uid,
 )
-from agent_isolation.acl import calculate_grants, mask_covers_grant
+from agent_isolation.acl import (
+    PathFacts,
+    calculate_grants,
+    mask_covers_grant,
+    traverses_without_ours,
+)
 from agent_isolation.check import Checker
 from agent_isolation.config import Config
 from agent_isolation.git import Git
@@ -29,12 +34,13 @@ from agent_isolation.launcher import Launcher
 from agent_isolation.provision import Provisioner
 from agent_isolation.rollback import Rollback
 from agent_isolation.runner import Result
-from support.fakes import AGENT, DEV, SEAM, FakeAccounts, FakeRunner, RecordingAnsible
+from support.fakes import AGENT, DEV, SEAM, FakeAccounts, FakeAclReader, FakeRunner, RecordingAnsible
 
 
 def make_context(
     *,
     dev_home,
+    shared_root=None,
     agent_home='/home/agent',
     agent_exists=True,
     seam_exists=True,
@@ -43,20 +49,25 @@ def make_context(
     roots=(),
     project=None,
     dry_run=False,
-    allow_in_home=False,
     is_worktree=True,
     common_dir=None,
     playbook='/usr/bin/ansible-playbook',
     state_dir='/var/lib/agent-account',
     sudoers_path='/etc/sudoers.d/50-agent-account',
-    sdk_dir_rel='Android/Sdk',
-    toolchain_rels=('.local/share/mise', '.local/bin'),
+    sdk_dir_spec='Android/Sdk',
+    toolchain_specs=('mise', 'bin'),
+    optional_toolchain_specs=(),
+    read_paths=(),
 ):
     """A `Context` wired to fakes. This is the fixture every test builds on.
 
     The SDK and the toolchain are named HERE because the tool assumes neither:
     they are `--sdk-dir`/`--toolchain` flags, and an unset one is skipped. A test
-    that wants a host without them passes `sdk_dir_rel=None, toolchain_rels=()`.
+    that wants a host without them passes `sdk_dir_spec=None, toolchain_specs=()`.
+
+    The paths are relative to the SHARED ROOT, not to the developer's home: the
+    home is closed to the agent (issue #9), so a toolchain there would be
+    unreachable. `shared_root` is where they actually live.
     """
     users = {
         DEV: PasswdEntry(DEV, 1000, 1000, str(dev_home), '/bin/bash'),
@@ -97,17 +108,19 @@ def make_context(
     cfg = Config(
         dev_name=DEV,
         dev_home=dev_home,
+        shared_root=pathlib.Path(shared_root) if shared_root else pathlib.Path('/opt/agent-toolchains'),
         agent_user=AGENT,
         agent_group=SEAM,
         roots=tuple(roots),
         project=project,
         dry_run=dry_run,
-        allow_in_home=allow_in_home,
         state_dir=pathlib.Path(state_dir),
         sudoers_path=pathlib.Path(sudoers_path),
         ansible_playbook=pathlib.Path(playbook),
-        sdk_dir_rel=sdk_dir_rel,
-        toolchain_rels=toolchain_rels,
+        sdk_dir_spec=sdk_dir_spec,
+        toolchain_specs=tuple(toolchain_specs),
+        optional_toolchain_specs=tuple(optional_toolchain_specs),
+        read_paths=tuple(pathlib.Path(path) for path in read_paths),
     )
     return Host(
         cfg,
@@ -158,19 +171,43 @@ class Host:
 class Tree:
     """The on-disk tree a test starts from.
 
-    The developer's home (with an SDK and a toolchain), the agent's home, one
-    worktree and the common git dir that belongs to it. `context()` wires a
-    host around this tree; the paths are named so a test can say "the home" and
-    mean it.
+    The developer's home (closed to the agent), the SHARED ROOT the toolchains
+    live in, the agent's home, one worktree and the common git dir that belongs
+    to it. `context()` wires a host around this tree; the paths are named so a
+    test can say "the home" and mean it.
     """
 
     def __init__(self, tmp_path):
         self.tmp = tmp_path
         self.home = tmp_path / 'home'
+        self.home.mkdir(mode=0o700)
+        # A representative WORLD-READABLE file in the developer's home. The agent
+        # must not be able to open it: that is the evidence the boundary holds,
+        # and a denied directory listing is not.
+        dotfile = self.home / '.gitconfig'
+        dotfile.write_text('[user]\n\tname = devel\n', encoding='utf-8')
+        dotfile.chmod(0o644)
         self.agent_home = tmp_path / 'agent'
         self.agent_home.mkdir(mode=0o700, parents=True)
-        for rel in ('Android/Sdk', '.local/share/mise', '.local/bin'):
-            (self.home / rel).mkdir(parents=True)
+        # The SHARED ROOT: where the toolchains live, now that the developer's
+        # home is closed to the agent (issue #9). It is a host-owned directory
+        # OUTSIDE the home, and it is where a toolchain is moved into (or
+        # bind-mounted into).
+        self.shared = tmp_path / 'shared'
+        for rel in ('Android/Sdk', 'mise', 'bin'):
+            (self.shared / rel).mkdir(parents=True)
+            # Every shared resource holds something the agent can RUN and
+            # something it can READ. A required resource with nothing to run in
+            # it is a misconfiguration, and `check` says so — so the fixture is
+            # a realistic one rather than an empty directory.
+            tools = self.shared / rel / 'bin'
+            tools.mkdir()
+            tool = tools / 'tool'
+            tool.write_text('#!/bin/sh\n', encoding='utf-8')
+            tool.chmod(0o755)
+            runtime = tools / 'tool.ini'
+            runtime.write_text('[settings]\n', encoding='utf-8')
+            runtime.chmod(0o644)
         self.wt = tmp_path / 'wt'
         self.wt.mkdir()
         self.common = tmp_path / 'wt' / '.git'
@@ -184,6 +221,7 @@ class Tree:
 
     def context(self, **kwargs):
         kwargs.setdefault('dev_home', self.home)
+        kwargs.setdefault('shared_root', self.shared)
         kwargs.setdefault('agent_home', str(self.agent_home))
         kwargs.setdefault('agent_exists', True)
         kwargs.setdefault('common_dir', self.common)
@@ -199,11 +237,15 @@ class Tree:
 
 
 def build_provisioner(host, store):
-    return Provisioner(host.cfg, host.runner, host.accounts, host.git, host.ansible, store)
+    provisioner = Provisioner(host.cfg, host.runner, host.accounts, host.git, host.ansible, store)
+    provisioner.acls = FakeAclReader(host.runner)
+    return provisioner
 
 
 def build_checker(host):
-    return Checker(host.cfg, host.runner, host.accounts, host.git)
+    checker = Checker(host.cfg, host.runner, host.accounts, host.git)
+    checker.acls = FakeAclReader(host.runner)
+    return checker
 
 
 def build_rollback(host, store):
@@ -227,14 +269,42 @@ def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, g
     return Launcher(host.cfg, host.accounts, environ or {}, **kwargs)
 
 
+def host_traversable(host):
+    """Whether the agent already walks through a directory on the host's own.
+
+    The question `Provisioner._traversable` asks, answered the way the fake
+    host answers it: the directory's own permissions are what say it.
+    """
+    cfg = host.cfg
+    agent = host.accounts.passwd(cfg.agent_user)
+    groups = sorted({*host.accounts.groups_of(cfg.agent_user), cfg.agent_group})
+
+    def traversable(path):
+        status = path.stat()
+        entries = FakeAclReader(host.runner).entries(str(path))
+        owner = host.accounts.group_by_gid(status.st_gid)
+        facts = PathFacts(
+            path=str(path),
+            uid=status.st_uid,
+            gid=status.st_gid,
+            mode=status.st_mode,
+            group_name=owner.name if owner is not None else str(status.st_gid),
+            entries=tuple(entries),
+        )
+        return traverses_without_ours(facts, agent.uid if agent is not None else None, groups)
+
+    return traversable
+
+
 def declared_grants(host):
     """The declaration `apply` writes, with the host questions resolved as it does."""
     return calculate_grants(
         host.cfg,
         common_dirs={root: host.git.common_dir(root) for root in host.cfg.roots},
         covered=lambda path, needed, default: mask_covers_grant(
-            host.runner, host.cfg, path, needed, default
+            FakeAclReader(host.runner).entries, host.cfg, path, needed, default
         ),
+        traversable=host_traversable(host),
     )
 
 

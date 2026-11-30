@@ -125,6 +125,31 @@ class TestRun:
         assert f'--user={AGENT}' in argv, argv
 
 
+class TestAndroidHome:
+    """The launcher exports the caller's `ANDROID_HOME` — this issue does not change that.
+
+    Issue #9 moved the SDK out of the developer's home, so an inherited value
+    now names a path the agent cannot open. That is a MIGRATION for the caller
+    (`export ANDROID_HOME=/opt/agent-toolchains/Android/Sdk`), not a launcher
+    change: the issue says the agent launcher is out of scope, and a tool that
+    rewrites the caller's environment behind their back is a different tool.
+    """
+
+    def test_the_inherited_android_home_is_exported_as_it_is(self, tree):
+        """The caller's value wins, exactly as before this issue."""
+        ctx = tree.context()
+        launcher = build_launcher(ctx, environ={'ANDROID_HOME': str(tree.home / 'Android' / 'Sdk')})
+        argv = launcher.command(('true',))
+        assert f'ANDROID_HOME={tree.home / "Android" / "Sdk"}' in argv, argv
+
+    def test_the_configured_sdk_is_exported_when_the_caller_has_none(self, tree):
+        """No inherited value: the SDK the configuration names is what the agent gets."""
+        ctx = tree.context()
+        launcher = build_launcher(ctx, environ={})
+        argv = launcher.command(('true',))
+        assert f'ANDROID_HOME={tree.shared / "Android" / "Sdk"}' in argv, argv
+
+
 class TestRunPath:
     """`run` must put the REAL install tree before the shims.
 
@@ -137,7 +162,10 @@ class TestRunPath:
 
     def test_the_real_install_dirs_come_before_the_shims(self, tree):
 
-        installs = tree.home / '.local' / 'share' / 'mise' / 'installs'
+        # The toolchain is a SHARED one, under the host's shared root: the
+        # developer's home is closed to the agent (issue #9), so nothing the
+        # agent may run can live there any more.
+        installs = tree.shared / 'mise' / 'installs'
         binary_tool = installs / 'heavy' / '0'
         binary_tool.mkdir(parents=True)
         (binary_tool / 'heavy').write_text('#!/bin/sh\n', encoding='utf-8')
@@ -151,7 +179,7 @@ class TestRunPath:
         assert entries.index(str(toolchain)) < 1_000
 
     def test_the_shims_are_still_present_but_later(self, tree):
-        installs = tree.home / '.local' / 'share' / 'mise' / 'installs'
+        installs = tree.shared / 'mise' / 'installs'
         version = installs / 'heavy' / '0'
         version.mkdir(parents=True)
         # The single-binary layout is recognised BY the binary being there.

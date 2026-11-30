@@ -137,13 +137,24 @@ def repository(tmp_path):
 
 def host_for(repository, roots=()):
     """A host around a real repository: the developer's home, the agent's home
-    and the toolchain the operator configured."""
+    and the SHARED ROOT the toolchains live in.
+
+    The toolchains are under the shared root and not in the developer's home:
+    the home carries no grant for the agent (issue #9), so a resource inside it
+    would be unreachable.
+    """
     home = repository.tmp / 'home'
     agent_home = repository.tmp / 'agent'
-    for relative in ('Android/Sdk', '.local/share/mise', '.local/bin'):
-        (home / relative).mkdir(parents=True)
+    shared = repository.tmp / 'shared'
+    for relative in ('Android/Sdk', 'mise', 'bin'):
+        (shared / relative).mkdir(parents=True)
     agent_home.mkdir(mode=0o700)
-    return make_context(dev_home=home, agent_home=str(agent_home), roots=roots)
+    return make_context(
+        dev_home=home,
+        agent_home=str(agent_home),
+        shared_root=shared,
+        roots=roots,
+    )
 
 
 def real_git(host):
@@ -273,8 +284,13 @@ class TestTheWritableTrees:
         assert ('--tmpfs', str(tree.home), str(tree.home)) in asked, asked
 
     def test_a_plan_cannot_bind_a_piece_of_the_home_writable(self, tree):
-        """A tree inside the home needs the operator's opt-in — from the plan
-        exactly as from the launch's own directory."""
+        """A tree inside the home is refused — from the plan exactly as from the
+        launch's own directory.
+
+        The ACL layer refuses such a root outright, and the opt-in that used to
+        bring it back is gone with the grant it paid for (issue #9): the home is
+        closed to the agent, with no consent to reopen it.
+        """
         project = tree.home / 'project'
         project.mkdir()
         (project / '.git').mkdir()
@@ -283,12 +299,6 @@ class TestTheWritableTrees:
         asked = mounts(namespace_of(build_launcher(ctx, plan=plan).command(('true',)))[0])
 
         assert ('--bind', str(project), str(project)) not in asked, asked
-
-        # With the opt-in, the same tree comes back — writable, and only it.
-        ctx = tree.context(allow_in_home=True)
-        asked = mounts(namespace_of(build_launcher(ctx, plan=plan).command(('true',)))[0])
-
-        assert ('--bind', str(project), str(project)) in asked, asked
         assert ('--bind', str(tree.home), str(tree.home)) not in asked, asked
 
     def test_a_plan_cannot_bind_a_tree_that_is_not_a_worktree(self, tree, tmp_path):
@@ -373,15 +383,14 @@ class TestTheWritableTrees:
 
         assert str(project) in capsys.readouterr().err
 
-    def test_the_run_verb_takes_the_same_in_home_opt_in_as_apply(self):
-        """`apply` refuses a root inside the home without the operator's
-        consent, so `run` has to be able to accept that consent — otherwise the
-        launch of an in-home worktree could never be writable."""
+    def test_the_run_verb_offers_no_in_home_opt_in(self):
+        """`apply` refuses a root inside the home outright, so `run` must not
+        offer a way back in: the option is gone with the grant it paid for."""
         from agent_isolation.cli import cli
 
         options = {param.name for param in cli.commands['run'].params}
 
-        assert 'allow_in_home' in options, options
+        assert 'allow_in_home' not in options, options
 
     def test_a_refused_plan_tree_does_not_fall_back_to_the_launchs_own_tree(self, tree):
         """The plan named a tree; substituting another one would hand the agent
@@ -411,17 +420,17 @@ class TestTheWritableTrees:
 
         assert ('--bind', str(project), str(project)) not in asked, asked
 
-    def test_the_opt_in_brings_the_worktree_back(self, tree, monkeypatch):
-        """`--allow-in-home` is the operator's word, and the namespace honours
-        it exactly as the ACL layer does."""
+    def test_nothing_brings_the_worktree_back(self, tree, monkeypatch):
+        """There is no opt-in left to speak for the home: the ACL layer refuses
+        an in-home root, and the namespace refuses it the same way."""
         project = tree.home / 'project'
         project.mkdir()
         (project / '.git').mkdir()
         monkeypatch.chdir(project)
-        ctx = tree.context(allow_in_home=True)
+        ctx = tree.context()
         asked = mounts(namespace_of(build_launcher(ctx).command(('true',)))[0])
 
-        assert ('--bind', str(project), str(project)) in asked, asked
+        assert ('--bind', str(project), str(project)) not in asked, asked
 
     def test_the_git_boundary_is_the_one_the_acl_layer_grants(self, tree):
         """The common directory is `r-x` for the ACL layer, and the namespace
@@ -491,7 +500,7 @@ class TestTheRealBoundary:
         """The known path the agent may not see is gone; the tree it may write
         is not."""
         (tree.home / 'secret').write_text('the developer token\n', encoding='utf-8')
-        (tree.home / '.local' / 'bin' / 'tool').write_text('#!/bin/sh\n', encoding='utf-8')
+        tool = tree.shared / 'bin' / 'bin' / 'tool'
         (tree.wt / 'file.txt').write_text('work\n', encoding='utf-8')
         (tree.common / 'objects').mkdir(exist_ok=True)
 
@@ -501,8 +510,8 @@ class TestTheRealBoundary:
             command,
             f"""
             echo "secret=$(cat {tree.home}/secret 2>&1)"
-            echo "tool=$(cat {tree.home}/.local/bin/tool 2>&1)"
-            echo "write-tool=$(echo x >> {tree.home}/.local/bin/tool 2>&1 && echo ok)"
+            echo "tool=$(cat {tool} 2>&1)"
+            echo "write-tool=$(echo x >> {tool} 2>&1 && echo ok)"
             echo "write-worktree=$(echo x >> {tree.wt}/file.txt 2>&1 && echo ok)"
             echo "write-config=$(echo x >> {tree.common}/config 2>&1 && echo ok)"
             echo "write-objects=$(echo x > {tree.common}/objects/blob 2>&1 && echo ok)"
@@ -745,6 +754,7 @@ class TestTheGitWorkflow:
             host.cfg,
             common_dirs={repository.main: repository.common},
             covered=lambda path, needed, default: False,
+            traversable=lambda path: False,
         )
         common = [
             grant

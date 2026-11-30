@@ -1,25 +1,36 @@
 """What `apply` writes, in the order it writes it."""
 
+import os
 import pathlib
+import shutil
 
 import pytest
 
-from agent_isolation.accounts import parse_sudo_rules
+from agent_isolation.accounts import GroupEntry, PasswdEntry, parse_sudo_rules
 from agent_isolation.check import Report
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.runner import Result
 from agent_isolation.state import State, StateStore
-from support.builders import AGENT, DEV, build_checker, build_provisioner, build_rollback, declared_grants
+from support.builders import AGENT, DEV, SEAM, build_checker, build_provisioner, build_rollback, declared_grants
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-#: The ways reading an ACL can fail: a missing binary, a permission error and
-#: output in an unexpected shape are all the same question.
+#: The ways reading an ACL can fail: a missing binary and a permission error are
+#: the same question — did we read the ACL at all. Output in an unexpected shape
+#: is NOT one of them: the reader parses what it gets, and an ACL that carries
+#: no named entry is a real ACL, not a failed read.
 GETFACL_FAILURES = {
     'missing binary': Result(127, '', 'getfacl: command not found'),
     'permission denied': Result(1, '', 'getfacl: Permission denied'),
-    'unexpected output': Result(0, 'garbage, not an ACL\n', ''),
 }
+
+#: The SNAPSHOT is the one reader that still asks `getfacl`: its text is what
+#: `setfacl --restore` reads back, so it has to stay exactly as `getfacl` prints
+#: it — and an output in an unexpected shape is a refusal THERE and only there.
+SNAPSHOT_FAILURES = dict(
+    GETFACL_FAILURES,
+    **{'unexpected output': Result(0, 'garbage, not an ACL\n', '')},
+)
 
 #: The rule lines `sudo -l` prints under "may run the following commands".
 RULE_SHAPES = {
@@ -189,14 +200,20 @@ class TestSudoPreflight:
 
 
 class TestGetfaclFailure:
-    """Every `getfacl` call site fails CLOSED.
+    """Every ACL read fails CLOSED.
 
-    There are three, and each once treated "no answer" as "no entry": the mask
-    computation in `acl_grants`, the snapshot that rollback restores from, and the
-    `check` reader. A missing binary, a permission error and output in an
-    unexpected shape are all the same question — did we read the ACL — and the only
-    safe answer to "no" is to stop. Certifying a host from output that could not be
-    parsed is how a missing grant reads as a pass.
+    There are three readers, and each once treated "no answer" as "no entry": the
+    mask computation in `acl_grants`, the snapshot that rollback restores from, and
+    the `check` reader. A missing binary and a permission error are the same
+    question — did we read the ACL — and the only safe answer to "no" is to stop.
+    Certifying a host from output that could not be read is how a missing grant
+    reads as a pass.
+
+    The mask computation and the `check` reader ask the KERNEL for the ACL (the
+    xattr it keeps), so their failures are the reader's: an unreadable path is an
+    unreadable path, whatever asked for it. The SNAPSHOT still runs `getfacl`,
+    because its text is what `setfacl --restore` reads back — and there an output
+    in an unexpected shape is a refusal too.
     """
 
     def _mask_ctx(self, tree):
@@ -209,14 +226,22 @@ class TestGetfaclFailure:
         ctx.runner.responses = ((('getfacl',), result),)
         with pytest.raises(AgentAccountError) as caught:
             declared_grants(ctx)
-        assert 'refusing to compute mask changes' in str(caught.value), str(caught.value)
+        assert 'cannot read ACLs' in str(caught.value), str(caught.value)
 
-    @pytest.mark.parametrize(('label', 'result'), sorted(GETFACL_FAILURES.items()))
+    @pytest.mark.parametrize(('label', 'result'), sorted(SNAPSHOT_FAILURES.items()))
     def test_the_snapshot_refuses_every_failure(self, tree, quiet, label, result):
         """A snapshot that could not be read cannot be restored from, and a partial
-        one would make `rollback` reintroduce a grant."""
-        ctx = tree.context(roots=(tree.wt,))
-        ctx.runner.responses = ((('getfacl',), result),)
+        one would make `rollback` reintroduce a grant.
+
+        The host has NO shared toolchain here: the tree of a shared resource is
+        read earlier — that read is a refusal of its own — so a host with one
+        would never reach the snapshot.
+        """
+        ctx = tree.context(roots=(tree.wt,), sdk_dir_spec=None, toolchain_specs=())
+        # ONLY the snapshot's own `getfacl` fails: the reader asks with a
+        # different argument list, and a reader that fails is a refusal of its
+        # own (see the two preflight refusals above).
+        ctx.runner.responses = ((('getfacl', '--absolute-names', '--physical'), result),)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
             quiet(build_provisioner(ctx, store).apply)
@@ -258,6 +283,688 @@ class TestGetfaclFailure:
         store = StateStore(tree.tmp / 'state')
         quiet(build_provisioner(ctx, store).apply)
         assert store.path.exists(), 'the apply recorded its snapshot'
+
+    def _unreadable_only_at(self, ctx, path):
+        """Make exactly ONE path's ACL unreadable; every other path answers."""
+        base = ctx.runner._exec
+
+        def exec_(argv, input_text, capture):
+            argv = list(argv)
+            if argv[:1] == ['getfacl'] and len(argv) > 2 and argv[2] == str(path):
+                return Result(1, '', 'getfacl: cannot open directory')
+            return base(argv, input_text, capture)
+
+        ctx.runner._exec = exec_
+
+    def test_the_home_preflight_refuses_an_unreadable_acl(self, tree, quiet):
+        """An ACL that could not be read is not an ACL with nothing in it.
+
+        The home's mode does not tell whether a named entry hands a group of
+        the agent traversal, and the apply removes only the agent's OWN entry:
+        a home whose ACL cannot be read may carry a grant that survives the
+        apply, and the agent would walk into it. So the preflight refuses
+        instead of reading "not read" as "clean".
+        """
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        self._unreadable_only_at(ctx, tree.home)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'cannot read ACLs' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_the_shared_preflight_refuses_an_unreadable_acl(self, tree, quiet):
+        """The same question about the shared root, and the same answer.
+
+        The shared root is where the host installs the toolchain, so an
+        unreadable ACL there is an unknown boundary: the write grant the
+        preflight weighs may be there, and the preflight runs before the
+        first write.
+        """
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        self._unreadable_only_at(ctx, tree.shared)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'cannot read ACLs' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+
+def _own_as(ctx, group, member, directory):
+    """The fake group database learns the REAL gid of a directory.
+
+    The directory belongs to the account running the tests, so its gid is the
+    host's — and the fake groups have their own gids. The colliding one is
+    dropped, so `group_by_gid` answers with the group named here.
+    """
+    gid = directory.stat().st_gid
+    for name, entry in list(ctx.accounts.groups.items()):
+        if entry.gid == gid:
+            del ctx.accounts.groups[name]
+    ctx.accounts.groups[group] = GroupEntry(group, gid, (member,))
+
+
+class TestSharedRefusal:
+    """The shared toolchain belongs to the HOST: the agent reads it and never writes it.
+
+    Every refusal here happens BEFORE the first write, so a refused host is
+    untouched — no account, no sudoers rule, no grant. The accounts half of the
+    same story (a worktree inside the home, the home itself, a bare repository,
+    a missing root, a root account) lives in `tests/test_accounts.py`, where the
+    predicates it uses are owned.
+    """
+
+    def _provision(self, tree, **kwargs):
+        ctx = tree.context(roots=(tree.wt,), **kwargs)
+        return ctx, StateStore(tree.tmp / 'state')
+
+    def _clean_sudo(self, ctx):
+        """The adopted account holds no sudo rule, so the preflight passes."""
+        ctx.runner.responses = (
+            (('sudo', '--non-interactive', '--list'),
+             Result(0, 'User agent is not allowed to run sudo\n', '')),
+        )
+
+    def test_a_world_writable_shared_root_is_refused_before_any_write(self, tree, quiet):
+        """The shared root belongs to the HOST: the agent reads and runs the
+        toolchain and never writes it.
+
+        A world-writable shared root is a shared root the agent can put its own
+        files in — and a toolchain it can replace, because a rename needs write
+        on the DIRECTORY, not on the file it replaces. `apply` never changes the
+        root's mode (that is the host's business), so it refuses and names it.
+        """
+        tree.shared.chmod(0o777)
+        ctx, store = self._provision(tree)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert str(tree.shared) in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+        writes = [
+            argv for argv in ctx.runner.executed
+            if argv and argv[0] in ('useradd', 'usermod', 'groupadd', 'setfacl')
+        ]
+        assert writes == [], 'a refused host was modified'
+
+    def test_a_sticky_world_writable_directory_is_not_refused(self, tree, quiet):
+        """`/tmp` is world-writable on purpose, and its sticky bit is what keeps
+        it harmless: there, only the owner of an entry may rename it."""
+        tree.shared.chmod(0o1777)
+        ctx, store = self._provision(tree)
+        self._clean_sudo(ctx)
+        quiet(build_provisioner(ctx, store).apply)
+        assert len(ctx.ansible.calls) == 2, 'the host was provisioned'
+
+    def test_a_sticky_world_writable_file_inside_the_toolchain_is_refused(self, tree, quiet):
+        """The sticky bit protects the ENTRIES of a DIRECTORY — it says nothing
+        about a regular file.
+
+        A toolchain file with the sticky bit set is still a file the agent may
+        rewrite, and a rewritten toolchain file runs with the developer's
+        credentials. The exemption is for directories, so this one is weighed
+        like any other writable file.
+        """
+        tool = tree.shared / 'mise' / 'bin' / 'tool'
+        tool.chmod(0o1666)
+        ctx, store = self._provision(tree)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert str(tool) in message, message
+        assert 'world-writable' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_hard_linked_file_in_the_shared_tree_is_refused(self, tree, quiet):
+        """A hard link shares the INODE, and the grant on a shared resource is
+        written on the inode.
+
+        So a file in the toolchain that is also named in the developer's home —
+        `~/.ssh/config`, `~/.gitconfig` — would carry the agent's entry under
+        BOTH names, and the agent would read that private file through the
+        toolchain. The other name is not something this tool can see: the
+        inode does not say where it is. So the file is refused instead.
+        """
+        secret = tree.home / '.ssh-config'
+        secret.write_text('Host *\n', encoding='utf-8')
+        linked = tree.shared / 'mise' / 'bin' / 'config'
+        os.link(secret, linked)
+        ctx, store = self._provision(tree)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'hard-linked file' in message, message
+        assert str(linked) in message, message
+        assert 'copy the file instead of linking it' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_sticky_directory_the_agent_owns_is_refused(self, tree, quiet):
+        """The sticky bit protects an entry against everyone but the DIRECTORY's
+        owner — so a sticky directory the AGENT owns is a directory the agent
+        may empty and refill, and the toolchain files in it are replaceable.
+
+        The owner check has to run for such a directory, which means the sticky
+        exemption cannot come first.
+        """
+        owned = tree.shared / 'mise' / 'bin' / 'owned'
+        owned.mkdir()
+        owned.chmod(0o1777)
+        ctx, store = self._provision(tree)
+        # The agent account's uid IS the uid that owns the directory. The
+        # developer's uid moves out of the way first, or the account would be
+        # refused for sharing the developer's identity — a different refusal.
+        owner = owned.stat().st_uid
+        ctx.accounts.users[DEV] = PasswdEntry(DEV, owner + 1, ctx.accounts.users[DEV].gid,
+                                               ctx.accounts.users[DEV].home, '/bin/bash')
+        ctx.accounts.users[AGENT] = PasswdEntry(AGENT, owner, 2001, str(tree.agent_home), '/bin/bash')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert str(owned) in message, message
+        assert f'is owned by {AGENT}' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_group_writable_shared_root_the_agent_is_in_is_refused(self, tree, quiet):
+        """A shared root of `root:developers 0775` hands the agent the directory.
+
+        The agent keeps its non-privileged supplementary groups, so the group
+        bit is a real write bit for it — and a writable toolchain is a replaced
+        toolchain. `apply` cannot fix the mode (that is the host's business), so
+        it refuses and names it.
+        """
+        tree.shared.chmod(0o775)
+        ctx, store = self._provision(tree)
+        _own_as(ctx, 'devs', AGENT, tree.shared)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert 'group-writable' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_group_writable_shared_root_the_agent_is_not_in_is_not_refused(self, tree, quiet):
+        """The same mode, a group the agent is not in: the group bit is nobody's
+        write bit, and refusing it would refuse every shared root on a host
+        that has one."""
+        tree.shared.chmod(0o775)
+        ctx, store = self._provision(tree)
+        _own_as(ctx, 'devs', DEV, tree.shared)
+        self._clean_sudo(ctx)
+        quiet(build_provisioner(ctx, store).apply)
+        assert len(ctx.ansible.calls) == 2, 'the host was provisioned'
+
+    def test_a_named_acl_entry_that_gives_the_agent_write_is_refused(self, tree, quiet):
+        """The mode is not the whole answer: `user:agent:rw-` hands the agent
+        the directory whatever the bits say, and an ACL grant cannot take a
+        write bit away."""
+        ctx, store = self._provision(tree)
+        ctx.runner.responses = (
+            (('getfacl',), Result(
+                0,
+                f'user::rwx\ngroup::r-x\nuser:{AGENT}:rw-\nmask::rwx\nother::r-x\n',
+                '',
+            )),
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert f'user:{AGENT}:rw-' in message, message
+
+    def test_a_default_acl_entry_that_gives_the_agent_write_is_refused(self, tree, quiet):
+        """The toolchain the host installs NEXT would be writable by the agent.
+
+        `default:group:agent-dev:rwx` on a shared resource says what every
+        file created in it will carry: the developer installs a toolchain
+        there afterwards and the agent may rewrite it, while the tree reads
+        as read-only until those files exist.
+        """
+        ctx, store = self._provision(tree)
+        root = tree.shared / 'mise'
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                f'user::rwx\ngroup::r-x\ndefault:group:{SEAM}:rwx\ndefault:mask::rwx\n'
+                'default:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert f'default:group:{SEAM}:rwx' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_default_acl_that_hands_write_to_everybody_is_refused(self, tree, quiet):
+        """`default:other::rw-` makes every file created in the shared root
+        writable by EVERY user — the agent included.
+
+        The named entries are not the only ones that reach the agent: for a
+        file the host creates there, the agent is "other". The mask never caps
+        `other`, so the write is real whatever `default:mask::` says.
+        """
+        ctx, store = self._provision(tree)
+        root = tree.shared / 'mise'
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                'user::rwx\ngroup::r-x\ndefault:user::rwx\ndefault:group::r-x\n'
+                'default:mask::rwx\ndefault:other::rw-\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert 'default:other::rw-' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_default_acl_that_hands_write_to_the_owning_group_is_refused(self, tree, quiet):
+        """`default:group::rwx` hands write to the group that owns the files
+        created in the shared root — and the agent is in the seam group.
+
+        The unnamed group entry is the one a named-entry predicate drops: it
+        names no group, so it looks like nobody's entry.
+        """
+        ctx, store = self._provision(tree)
+        root = tree.shared / 'mise'
+        _own_as(ctx, SEAM, DEV, root)
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                'user::rwx\ngroup::r-x\ndefault:user::rwx\ndefault:group::rwx\n'
+                'default:mask::rwx\ndefault:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert 'default:group::rwx' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_default_group_grant_without_setgid_is_refused(self, tree, quiet):
+        """Without the setgid bit the group of a NEW file is the CREATOR's.
+
+        The creator is the host, and the host installs the toolchain with the
+        fsgid it runs under — the seam group the agent shares with the
+        developer is exactly such an fsgid. So `default:group::rwx` on a
+        directory the agent is not in hands the agent a writable toolchain the
+        moment the host installs one, and the tree reads as read-only until
+        then. `apply` refuses it.
+        """
+        ctx, store = self._provision(tree)
+        root = tree.shared / 'mise'
+        _own_as(ctx, 'root', DEV, root)
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                'user::rwx\ngroup::r-x\ndefault:user::rwx\ndefault:group::rwx\n'
+                'default:mask::rwx\ndefault:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert 'default:group::rwx' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_default_group_grant_with_setgid_follows_the_directory_group(self, tree, quiet):
+        """With the setgid bit the group of a new file is PINNED to the
+        directory's own group — so a directory the agent is not in hands it
+        nothing, and refusing it would refuse every shared root on a host that
+        has one.
+        """
+        ctx, store = self._provision(tree)
+        root = tree.shared / 'mise'
+        root.chmod(0o2755)
+        _own_as(ctx, 'root', DEV, root)
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                'user::rwx\ngroup::r-x\ndefault:user::rwx\ndefault:group::rwx\n'
+                'default:mask::rwx\ndefault:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        self._clean_sudo(ctx)
+        quiet(build_provisioner(ctx, store).apply)
+        assert len(ctx.ansible.calls) == 2, 'the host was provisioned'
+
+    def test_a_sticky_shared_root_with_a_default_write_grant_is_refused(self, tree, quiet):
+        """The sticky bit does not say anything about the CONTENTS of a file.
+
+        A sticky directory (`/tmp`-like) protects its ENTRIES: an entry may only
+        be renamed or removed by its owner, so the agent cannot replace what it
+        does not own. It says nothing about a file created in it NEXT — and a
+        default entry that hands the agent write says exactly that. The toolchain
+        the host installs in that directory would be writable by the agent, while
+        the tree reads as read-only until those files exist.
+
+        So the default entry is weighed even in a sticky directory, and the
+        sticky exemption does not swallow it.
+        """
+        root = tree.shared
+        root.chmod(0o1777)
+        ctx, store = self._provision(tree)
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                f'user::rwx\ngroup::r-x\ndefault:group:{SEAM}:rwx\ndefault:mask::rwx\n'
+                'default:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert f'default:group:{SEAM}:rwx' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_world_writable_file_inside_the_toolchain_is_refused(self, tree, quiet):
+        """The grant on a shared toolchain is RECURSIVE: the agent reaches
+        everything under it. A grant cannot take a write bit away, so a
+        world-writable file INSIDE the toolchain stays writable — and a
+        writable toolchain file is a toolchain the agent can replace, however
+        careful the root of that toolchain is.
+
+        The root of the toolchain is 0755 here and passes; the file below it
+        does not, and `apply` names the file rather than the directory it
+        lives in.
+        """
+        tool = tree.shared / 'mise' / 'bin' / 'tool'
+        tool.chmod(0o777)
+        ctx, store = self._provision(tree)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert str(tool) in message, message
+        assert 'world-writable' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_group_writable_directory_inside_the_toolchain_is_refused(self, tree, quiet):
+        """The same file, writable through the group the agent is in: the agent
+        keeps its supplementary groups, so the group bit is a real write bit
+        for it."""
+        directory = tree.shared / 'mise' / 'bin'
+        directory.chmod(0o775)
+        ctx, store = self._provision(tree)
+        _own_as(ctx, 'devs', AGENT, directory)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert 'group-writable' in message, message
+
+    def test_a_toolchain_whose_acl_cannot_be_read_is_refused(self, tree, quiet):
+        """A tree whose ACL could not be read is NOT a tree without writable
+        files: the mode bits do not say whether a named entry hands the agent
+        write.
+
+        `apply` may not answer the question it was asked with a guess, so it
+        refuses — the same way the mask computation refuses to guess a mask
+        change.
+        """
+        ctx, store = self._provision(tree)
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names'),
+             Result(1, '', 'getfacl: cannot open directory')),
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'cannot read ACLs' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_toolchain_with_a_directory_that_cannot_be_listed_is_refused(self, tree, quiet):
+        """A tree the walk could not read is NOT a tree without writable files.
+
+        The mode bits do not say whether a named entry hands the agent write,
+        so a subtree the audit could not examine is an unknown subtree — and
+        an unknown subtree must not pass for a clean one. `apply` refuses
+        instead of skipping what it could not read.
+        """
+        if os.geteuid() == 0:
+            pytest.skip('root may list any directory; the refusal cannot be shown')
+        hidden = tree.shared / 'mise' / 'bin' / 'hidden'
+        hidden.mkdir()
+        (hidden / 'tool').write_text('#!/bin/sh\n', encoding='utf-8')
+        hidden.chmod(0o000)
+        try:
+            ctx, store = self._provision(tree)
+            with pytest.raises(AgentAccountError) as caught:
+                quiet(build_provisioner(ctx, store).apply)
+            assert 'could not be read' in str(caught.value), str(caught.value)
+            assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+        finally:
+            hidden.chmod(0o755)
+
+    def test_a_symlink_in_the_toolchain_to_a_writable_target_is_refused(self, tree, quiet):
+        """A symlink inside the toolchain is weighed by its TARGET.
+
+        The dump of the tree is `--physical`: it says nothing about a link,
+        while `stat` follows one. Reading the mode from the target and the
+        ACL entries from the link described the target with the LINK's ACL —
+        and missed the grant that lets the agent write THROUGH the link
+        (`user:agent:rw-` on the target).
+
+        The target is OUTSIDE the tree, so its ACL is not read with the rest:
+        it is read on its own.
+        """
+        outside = tree.tmp / 'outside.txt'
+        outside.write_text('data\n', encoding='utf-8')
+        outside.chmod(0o644)
+        link = tree.shared / 'mise' / 'bin' / 'link'
+        link.symlink_to(outside)
+        ctx, store = self._provision(tree)
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', '--physical', '--recursive'), Result(0, '', '')),
+            (('getfacl', '--absolute-names', str(outside)),
+             Result(0, f'user::rw-\ngroup::r--\nuser:{AGENT}:rw-\nmask::rwx\nother::r--\n', '')),
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert 'is a symlink to' in message, message
+        assert f'user:{AGENT}:rw-' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_symlinked_directory_with_a_writable_file_inside_is_refused(self, tree, quiet):
+        """A link to a DIRECTORY reaches everything under that directory.
+
+        The walk does not descend into a link, so a writable file under the
+        target escaped the audit while the agent reaches it through the link —
+        the toolchain file the agent can replace. The tree under the target is
+        audited as well.
+        """
+        outside = tree.tmp / 'outside'
+        (outside / 'bin').mkdir(parents=True)
+        compiler = outside / 'bin' / 'compiler'
+        compiler.write_text('#!/bin/sh\n', encoding='utf-8')
+        compiler.chmod(0o777)
+        link = tree.shared / 'mise' / 'bin' / 'ext'
+        link.symlink_to(outside)
+        ctx, store = self._provision(tree)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not be writable by the agent' in message, message
+        assert str(compiler) in message, message
+        assert 'world-writable' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_symlink_in_the_toolchain_into_the_home_is_refused(self, tree, quiet):
+        """The grant on a shared resource is recursive and the kernel follows a
+        symlink: a link inside the toolchain that points at the home hands the
+        agent the home's files THROUGH the toolchain, whatever the home says
+        about the agent."""
+        link = tree.shared / 'mise' / 'bin' / 'home'
+        link.symlink_to(tree.home)
+        ctx, store = self._provision(tree)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert "must not reach into the developer's home" in message, message
+        assert str(tree.home) in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_world_traversable_home_is_refused(self, tree, quiet):
+        """The old grant on the home is removed by this apply — but on a home
+        that is world-traversable (0755) the agent keeps the ORDINARY traverse
+        permission, and every world-readable file under it (`.gitconfig`,
+        `.envrc`) is reachable anyway.
+
+        Removing the grant is not enough, so `apply` refuses before the first
+        write instead of provisioning a boundary that does not hold and
+        reporting success.
+        """
+        tree.home.chmod(0o755)
+        ctx, store = self._provision(tree)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert "must not be traversable" in message, message
+        assert str(tree.home) in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_home_traversable_through_the_seam_group_is_refused(self, tree, quiet):
+        """0750 is closed enough — unless the owning group is one the agent is
+        IN, and `apply` puts the agent in the seam group itself. The home may
+        then be walked into as soon as the apply is done, so it is refused."""
+        tree.home.chmod(0o750)
+        ctx, store = self._provision(tree)
+        _own_as(ctx, SEAM, DEV, tree.home)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert "must not be traversable" in message, message
+        assert SEAM in message, message
+
+    def test_a_home_owned_by_the_agent_is_refused(self, tree, quiet, monkeypatch):
+        """A home the AGENT owns is a home the agent walks into.
+
+        The owner of a directory traverses it with the owner bit, whatever the
+        mode says about the world and the group — and the agent may re-chmod
+        its own directory. No ACL entry is involved, so the scan for one cannot
+        see it: the OWNER is the question this ask is about.
+
+        The home's owner is the one thing faked here: every directory a test
+        may create belongs to the user running the tests, and giving that uid
+        to the agent would make the SHARED tree agent-owned too — a refusal of
+        its own, which would hide this one.
+        """
+        ctx, store = self._provision(tree)
+        agent = ctx.accounts.passwd(AGENT)
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            status = real_stat(path, *args, **kwargs)
+            if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(tree.home):
+                return os.stat_result(
+                    (
+                        status.st_mode,
+                        status.st_ino,
+                        status.st_dev,
+                        status.st_nlink,
+                        agent.uid,
+                        status.st_gid,
+                        status.st_size,
+                        status.st_atime,
+                        status.st_mtime,
+                        status.st_ctime,
+                    )
+                )
+            return status
+
+        monkeypatch.setattr(os, 'stat', fake_stat)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert "must not be traversable" in message, message
+        assert f"is owned by {AGENT}" in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_directory_link_out_of_the_shared_tree_is_refused(self, tree, quiet):
+        """A link to a directory OUTSIDE the granted trees reaches a tree the
+        agent was never granted.
+
+        The recursive grant covers the tree it was applied to and nothing else,
+        so such a target carries no grant of ours: the agent cannot traverse
+        it, and the toolchain behind the link is unusable — while `apply`
+        reported success. The audit followed the link (a writable file under
+        the target would otherwise escape the audit), and the grant does not:
+        the two have to agree, and this is where they are made to.
+        """
+        outside = tree.tmp / 'outside'
+        (outside / 'bin').mkdir(parents=True)
+        (outside / 'bin' / 'tool').write_text('#!/bin/sh\n', encoding='utf-8')
+        link = tree.shared / 'mise' / 'bin' / 'current'
+        link.symlink_to(outside)
+        ctx, store = self._provision(tree)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not reach outside the granted trees' in message, message
+        assert str(link) in message, message
+        assert str(outside) in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_directory_link_to_an_ancestor_of_a_shared_tree_is_refused(
+        self, tree, quiet
+    ):
+        """A link to a directory that merely HOLDS a granted tree hands the
+        agent that directory itself.
+
+        Only the toolchain below it was approved: the traverse grant we add on
+        the way down says nothing about the ancestor's own contents, so a
+        world-readable `/opt` would let the agent read unrelated entries
+        through the link. A path to a toolchain is not a grant of the tree it
+        is spelled in.
+        """
+        link = tree.shared / 'mise' / 'bin' / 'current'
+        link.symlink_to(tree.shared / 'Android')
+        ctx, store = self._provision(tree)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'must not reach outside the granted trees' in message, message
+        assert str(link) in message, message
+        assert str(tree.shared / 'Android') in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
+    def test_a_directory_link_inside_the_shared_tree_is_allowed(self, tree, quiet):
+        """A link to a directory the recursive grant already reaches is not a
+        problem: the refusal is about links that LEAVE the granted trees.
+
+        A `current` pointer to a version inside the shared root is exactly the
+        layout the shared root is meant for, and refusing it would make the
+        root unusable for its own purpose.
+        """
+        link = tree.shared / 'mise' / 'bin' / 'current'
+        link.symlink_to(tree.shared / 'Android' / 'Sdk')
+        ctx, store = self._provision(tree)
+        ctx.runner.responses = ((('getfacl',), Result(0, 'user::rwx\nother::---\n')),)
+        quiet(build_provisioner(ctx, store).apply)
+        assert ctx.ansible.calls, 'the host was provisioned'
 
 
 class TestSudoers:
@@ -452,16 +1159,20 @@ class TestSnapshot:
         assert State.from_json(store.path.read_text()).targets[str(tree.wt)].kind == 'tree'
 
     def test_a_failed_getfacl_stops_the_run(self, tree, quiet):
-        ctx = tree.context(roots=(tree.wt,))
-        ctx.runner.responses = ((('getfacl',), Result(1, '', 'not permitted')),)
+        # No shared toolchain: the tree of a shared resource is read earlier, and
+        # that read is a refusal of its own — the snapshot has to be reached.
+        ctx = tree.context(roots=(tree.wt,), sdk_dir_spec=None, toolchain_specs=())
+        ctx.runner.responses = ((('getfacl', '--absolute-names', '--physical'),
+                                 Result(1, '', 'not permitted')),)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
             quiet(build_provisioner(ctx, store).apply)
         assert 'could not snapshot' in str(caught.value), str(caught.value)
 
     def test_a_partial_or_unexpected_getfacl_output_stops_the_run(self, tree, quiet):
-        ctx = tree.context(roots=(tree.wt,))
-        ctx.runner.responses = ((('getfacl',), Result(0, 'garbage\n', '')),)
+        ctx = tree.context(roots=(tree.wt,), sdk_dir_spec=None, toolchain_specs=())
+        ctx.runner.responses = ((('getfacl', '--absolute-names', '--physical'),
+                                 Result(0, 'garbage\n', '')),)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
             quiet(build_provisioner(ctx, store).apply)
@@ -782,3 +1493,161 @@ class TestPlaybookVariables:
         assert len(ctx.ansible.calls) == 2
         assert ctx.ansible.calls[0]['variables']['agent_acl_grants'] == []
         assert ctx.ansible.calls[1]['variables']['agent_acl_grants']
+
+
+class TestSharedRoot:
+    """Issue #9: the toolchain lives under a host-managed SHARED ROOT, and the
+    tool does not own that root.
+
+    The shared root is the operator's: it is created once, outside the
+    developer's home, and everything the agent reaches under it is granted
+    `rX` — traverse, never a write. `apply` never creates or chmods it, because
+    state the journal does not record is state `rollback` cannot put back.
+    """
+
+    def test_apply_refuses_before_it_writes_anything(self, tree, quiet):
+        """A missing required toolchain is a refusal, not a warning.
+
+        The playbook must not run: a half-provisioned host that looks successful
+        is exactly what this is here to prevent.
+        """
+        shutil.rmtree(tree.shared / 'mise')
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        assert 'required shared path is missing' in str(caught.value)
+        assert ctx.ansible.calls == [], 'the playbook never ran'
+
+    def test_apply_refuses_an_optional_toolchain_that_is_not_a_directory(self, tree, quiet):
+        """OPTIONAL means "may be absent" — not "may be anything".
+
+        A regular file at the declared path is a misconfiguration, and skipping
+        it silently would hide it behind a successful `apply`.
+        """
+        (tree.shared / 'private').mkdir()
+        (tree.shared / 'private' / 'tool').write_text('not a toolchain\n', encoding='utf-8')
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/tool',))
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        assert 'optional shared path is not a directory' in str(caught.value)
+        assert ctx.ansible.calls == [], 'the playbook never ran'
+
+    def test_apply_refuses_a_dangling_optional_symlink(self, tree, quiet):
+        """A broken link is not an absent resource.
+
+        `Path.exists()` follows the link, so a dangling symlink reads as
+        absent. Skipping it as "absent, as declared" would report a broken
+        installation as a successful `apply`.
+        """
+        (tree.shared / 'private').mkdir()
+        (tree.shared / 'private' / 'tool').symlink_to(tree.shared / 'private' / 'nowhere')
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/tool',))
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        assert 'optional shared path is not a directory' in str(caught.value)
+        assert ctx.ansible.calls == [], 'the playbook never ran'
+
+    def test_the_shared_root_is_granted_traversal_and_nothing_more(self, tree):
+        """The container is the HOST's: the agent traverses it and never writes it.
+
+        The tool does not create it either — the operator does, once — so this
+        tool never changes host state the journal could not undo.
+        """
+        # The shared root is closed to the agent: where the host's own
+        # permissions open the way, there is no traverse grant of ours.
+        tree.shared.chmod(0o700)
+        ctx = tree.context()
+        grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.shared)]
+        assert grants, 'the shared root is on the way to the toolchain'
+        for grant in grants:
+            assert grant['permissions'] == '--x', 'traverse, never a write'
+            assert not grant['recursive'], 'one entry, not a tree'
+
+    def test_the_playbook_does_not_touch_the_shared_root(self):
+        """Ownership and mode of the shared root are the host's business.
+
+        A task that created or chmod'ed it would change state the journal does
+        not record, so `rollback` could not put it back.
+        """
+        playbook = (REPO_ROOT / 'src' / 'agent_isolation' / 'ansible' / 'agent-account.yml').read_text(
+            encoding='utf-8'
+        )
+        assert 'agent_shared_dirs' not in playbook
+        assert 'Ensure the shared toolchain root exists' not in playbook
+
+
+class TestStaleGrants:
+    """A toolchain the operator drops must not keep the agent's entry.
+
+    The entry IS the way the agent reaches the resource, so a resource nobody
+    authorizes any more is still reachable: the agent keeps capabilities the
+    configuration no longer declares. The journal remembers what was granted,
+    and the next apply takes back what is no longer declared.
+    """
+
+    def test_the_second_apply_takes_the_dropped_toolchain_back(self, tree, quiet):
+        store = StateStore(tree.tmp / 'state')
+        first = tree.context(toolchain_specs=('mise', 'bin'))
+        quiet(build_provisioner(first, store).apply)
+
+        second = tree.context(toolchain_specs=('mise',))
+        quiet(build_provisioner(second, store).apply)
+        grants = second.ansible.variables['agent_acl_grants']
+        removed = [
+            grant
+            for grant in grants
+            if grant.get('state') == 'absent' and grant['path'] == str(tree.shared / 'bin')
+        ]
+        assert removed, 'the dropped toolchain keeps the agent entry'
+        # And the toolchain that IS still declared is granted again, not removed.
+        kept = [
+            grant
+            for grant in grants
+            if grant.get('state') != 'absent' and grant['path'] == str(tree.shared / 'mise')
+        ]
+        assert kept, grants
+
+    def test_the_traverse_grant_on_a_dropped_way_is_taken_back(self, tree, quiet):
+        """The intermediate directory that is no longer on the way to anything
+        must not keep the `--x` the agent traversed it with."""
+        nested = tree.shared / 'nested'
+        deep = nested / 'deep'
+        (deep / 'bin').mkdir(parents=True)
+        (deep / 'bin' / 'tool').write_text('#!/bin/sh\n', encoding='utf-8')
+        (deep / 'bin' / 'tool').chmod(0o755)
+        # The host does NOT open the way itself, so the agent needs our `--x`.
+        nested.chmod(0o700)
+        store = StateStore(tree.tmp / 'state')
+        first = tree.context(toolchain_specs=('nested/deep',))
+        quiet(build_provisioner(first, store).apply)
+
+        second = tree.context(toolchain_specs=('mise',))
+        quiet(build_provisioner(second, store).apply)
+        grants = second.ansible.variables['agent_acl_grants']
+        removed = [
+            grant
+            for grant in grants
+            if grant.get('state') == 'absent' and grant['path'] == str(nested)
+        ]
+        assert removed, 'the dropped way keeps the traverse grant'
+
+    def test_the_journal_remembers_what_was_granted(self, tree, quiet):
+        store = StateStore(tree.tmp / 'state')
+        ctx = tree.context(toolchain_specs=('mise',))
+        quiet(build_provisioner(ctx, store).apply)
+        saved = State.from_json(store.path.read_text())
+        paths = {record.path for record in saved.grants}
+        assert str(tree.shared / 'mise') in paths, saved.grants
+        assert all(record.entity and record.etype for record in saved.grants)
+
+    def test_a_dry_run_records_no_grants(self, tree, quiet):
+        """A plan changes nothing, so it must not leave a record of grants that
+        were never written."""
+        store = StateStore(tree.tmp / 'state')
+        ctx = tree.context(toolchain_specs=('mise',), dry_run=True)
+        quiet(build_provisioner(ctx, store).apply)
+        saved = State.from_json(store.path.read_text())
+        assert saved.grants == [], 'the plan recorded grants it never wrote'
