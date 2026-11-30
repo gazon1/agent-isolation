@@ -392,7 +392,7 @@ class TestPasswordRollback:
         state.targets[str(tree.tmp / 'gone')] = TargetRecord(kind='tree', dump=None)
         store.save(state)
         rollback = build_rollback(ctx, store)
-        restorable, out, err = quiet(rollback.run)
+        restorable, out, _err = quiet(rollback.run)
         assert restorable, 'an account that is already gone needs no password baseline'
         assert '=== rolled back' in out, out
         assert not store.exists(), 'a complete cleanup does not keep the journal'
@@ -406,7 +406,7 @@ class TestPasswordRollback:
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'user': 'adopted', 'group': 'adopted'}, passwd='P'))
         rollback = build_rollback(ctx, store)
-        restorable, out, err = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        restorable, _out, _err = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
         assert not restorable, 'a drifted password state cannot be restored, so the rollback is incomplete'
         updates = ctx.ansible.variables['agent_user_updates']
         assert not any('password' in u for u in updates), updates
@@ -419,7 +419,7 @@ class TestPasswordRollback:
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'user': 'adopted', 'group': 'adopted'}, passwd='NP'))
         rollback = build_rollback(ctx, store)
-        restorable, out, err = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        restorable, _out, _err = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
         assert not restorable, 'a drifted password state cannot be restored, so the rollback is incomplete'
         updates = ctx.ansible.variables['agent_user_updates']
         assert not any('password' in u for u in updates), updates
