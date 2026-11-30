@@ -311,7 +311,9 @@ class TestPasswordState:
     def _updates(self, tree, ctx):
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
-        return provisioner._plan_memberships(ctx.accounts.passwd(AGENT))[0]
+        account = ctx.accounts.passwd(AGENT)
+        plan = provisioner._plan_account(account)
+        return provisioner._plan_memberships(account, plan.passwd_code)[0]
 
     def _locked(self, tree, ctx) -> bool:
         return any(u.get('password_lock') is True for u in self._updates(tree, ctx))

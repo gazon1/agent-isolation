@@ -61,6 +61,16 @@ from .state import GrantRecord, Journal, RemovedGroup, StateStore
 #: the next account created takes them.
 FIRST_FREE_UID = 1000
 
+#: The first gid the agent's OWN group may take. The same argument as the uid,
+#: one level down: a gid that is in no group database is not a gid nobody owns,
+#: and a group that owns a directory opens it for everybody in it.
+FIRST_FREE_GID = 1000
+
+#: How many paths the ownership scan may look at before it gives up. The scan
+#: is what makes the reservation trustworthy, so a scope it cannot finish
+#: reading is a REFUSAL, not a guess.
+OWNERSHIP_SCAN_LIMIT = 200_000
+
 
 class AccountPlan(NamedTuple):
     """What the apply INTENDS to do to the account, and the baseline it records.
@@ -125,6 +135,13 @@ class Provisioner:
         # The uid the agent will have AFTER this apply — the identity the
         # declaration is calculated for. See `_planned_agent_uid`.
         self._planned_uid: int | None = None
+        # The gid the agent's OWN group will have AFTER this apply. See
+        # `_planned_agent_gid`.
+        self._planned_gid: int | None = None
+        # The uids and gids that own files in the audited scope but are in no
+        # database: the numbers a DELETED account left behind. See
+        # `_stale_owner_ids`.
+        self._stale_owners: tuple[frozenset[int], frozenset[int]] | None = None
         # The ACLs are read from the kernel's own xattr. The agent's uid is
         # mapped to the agent's name even when the account is not in the passwd
         # database yet, so a grant to it is recognised as a grant to it.
@@ -177,13 +194,14 @@ class Provisioner:
         # written before the observations would claim an account this script may
         # never create — and `rollback` believes such a claim.
         plan = self._plan_account(account)
-        updates, members = self._plan_memberships(account)
+        updates, members = self._plan_memberships(account, plan.passwd_code)
         # The IDENTITY the declaration is calculated for: the uid the account
         # will have and the groups it will be in. Both are decided BEFORE the
         # host is observed, because a uid that is in no passwd database may
         # still own a directory — and the account is created WITH the uid, so
         # the calculation and the playbook talk about the same person.
         self._planned_uid = self._planned_agent_uid(account)
+        self._planned_gid = self._planned_agent_gid()
         self._planned_groups = self._planned_agent_groups(account, updates)
         # The shared toolchain belongs to the HOST: the agent reads it and runs it,
         # and never writes it. A shared path the agent can write is a path it can
@@ -219,13 +237,19 @@ class Provisioner:
         if account is not None:
             self.audit_sudo(preflight=True)
         self._snapshot_targets(agent_home_dir)
+        # The SUDOERS RULE is checked BEFORE the baseline is recorded: the file
+        # this apply installs can be refused (a symlink, a file somebody else
+        # wrote, a rule that does not parse), and a refusal after the record
+        # would leave a sticky "created" for an account this apply never made.
+        # The check itself writes nothing but a temporary file, which it removes.
+        sudoers_ownership = self._check_sudoers()
         # The BASELINE is recorded NOW: every reading has succeeded, and the
         # first mutation has not happened yet. A record written earlier would
         # claim an account this script may never create — and a later rollback
         # would delete an account somebody else made, because the claim is
         # STICKY.
         self._persist_plan(plan, members)
-        self._install_sudoers()
+        self._install_sudoers(sudoers_ownership)
         group_exists = self.accounts.group(cfg.agent_group) is not None
         if cfg.dry_run and not group_exists:
             # Ansible cannot declare this in check mode (it validates the group on
@@ -324,10 +348,113 @@ class Provisioner:
         if account is not None:
             return account.uid
         used = {entry.uid for entry in self.accounts.all_passwd()}
+        stale_uids, _ = self._stale_owner_ids()
         candidate = FIRST_FREE_UID
-        while candidate in used:
+        while candidate in used or candidate in stale_uids:
             candidate += 1
         return candidate
+
+    def _planned_agent_gid(self) -> int | None:
+        """The gid the agent's OWN group will have.
+
+        The private group is created BY NAME, and its gid is reserved here for
+        the same reason the uid is: a gid that is in no group database may still
+        own a directory, and a group that owns a directory opens it for every
+        member - the agent included. So the number is reserved, the playbook
+        creates the group WITH it, and the ACL reader resolves it to the
+        group's name while the group does not exist yet.
+        """
+        existing = self.accounts.group(self.cfg.agent_user)
+        if existing is not None:
+            return existing.gid
+        used = {group.gid for group in self.accounts.all_groups()}
+        _, stale_gids = self._stale_owner_ids()
+        candidate = FIRST_FREE_GID
+        while candidate in used or candidate in stale_gids:
+            candidate += 1
+        return candidate
+
+    def _ownership_roots(self) -> list[tuple[Path, int | None]]:
+        """The paths whose OWNERSHIP the reservation has to know, and how deep.
+
+        The scope is where the leftovers of a DELETED account are: the
+        directory that holds the homes (a home directory whose owner is in no
+        passwd database is the clearest sign of a deleted account) and the
+        shared toolchain. The homes are read ONE level deep — a home directory
+        says by itself who owns it, and a directory of a live account holds
+        that account's own files — while the toolchain is read through.
+
+        The root directory itself is never a scope: `/` holds no homes, and
+        reading it would mean reading the whole filesystem.
+        """
+        cfg = self.cfg
+        roots: list[tuple[Path, int | None]] = []
+        # The directory that holds the homes: the developer's home lives there,
+        # and so do the homes of the other accounts of the host — the leftovers
+        # of a DELETED account among them.
+        roots.append((Path(cfg.dev_home).parent, 1))
+        roots.append((Path(cfg.shared_root), None))
+        unique: list[tuple[Path, int | None]] = []
+        for path, depth in roots:
+            try:
+                resolved = path.resolve()
+            except OSError:
+                continue
+            if resolved.parent == resolved:
+                continue
+            if not resolved.is_dir():
+                continue
+            if resolved not in [known for known, _ in unique]:
+                unique.append((resolved, depth))
+        return unique
+
+    def _stale_owner_ids(self) -> tuple[frozenset[int], frozenset[int]]:
+        """The uids and gids that own files but are in NO database.
+
+        A deleted account keeps its numbers in the files it left behind, and
+        the next account created takes them. The passwd and group databases
+        do not say so - the FILES do. So the scope is read, and the numbers
+        that own something without belonging to anybody are the ones the
+        reservation has to skip.
+
+        A scope too large to read is a REFUSAL: a reservation that cannot be
+        verified is exactly the guess this code refuses to make.
+        """
+        if self._stale_owners is not None:
+            return self._stale_owners
+        known_uids = {entry.uid for entry in self.accounts.all_passwd()}
+        known_gids = {group.gid for group in self.accounts.all_groups()}
+        uids: set[int] = set()
+        gids: set[int] = set()
+        seen = 0
+        for root, depth in self._ownership_roots():
+            for level, (directory, subdirectories, files) in enumerate(
+                os.walk(root, followlinks=False)
+            ):
+                if depth is not None and level >= depth:
+                    # One level deep is enough: the directory says who owns it.
+                    subdirectories[:] = []
+                    files[:] = []
+                    continue
+                for name in list(subdirectories) + list(files):
+                    path = Path(directory) / name
+                    try:
+                        status = path.lstat()
+                    except OSError:
+                        continue
+                    seen += 1
+                    if seen > OWNERSHIP_SCAN_LIMIT:
+                        raise AgentAccountError(
+                            f"the ownership scope under {root} is too large to verify "
+                            f"({seen} paths) - the uid cannot be reserved safely; "
+                            "clean up the stale accounts or narrow the scope"
+                        )
+                    if status.st_uid not in known_uids:
+                        uids.add(status.st_uid)
+                    if status.st_gid not in known_gids:
+                        gids.add(status.st_gid)
+        self._stale_owners = (frozenset(uids), frozenset(gids))
+        return self._stale_owners
 
     def _planned_agent_groups(
         self, account: PasswdEntry | None, updates: list[dict[str, object]]
@@ -606,7 +733,15 @@ class Provisioner:
         return self.acls.entries(path)
 
     def _group_name(self, gid: int) -> str:
-        """The name of the group with this gid — the gid itself when unknown."""
+        """The name of the group with this gid — the gid itself when unknown.
+
+        The RESERVED gid of the agent's own group is mapped to that group's
+        name, exactly as the reserved uid is mapped to the agent's name: the
+        group does not exist yet, but a directory owned by the gid the group
+        WILL have is a directory the agent's group owns.
+        """
+        if self._planned_gid is not None and gid == self._planned_gid:
+            return self.cfg.agent_user
         owner = self.accounts.group_by_gid(gid)
         return owner.name if owner is not None else str(gid)
 
@@ -913,7 +1048,7 @@ class Provisioner:
         return AccountPlan(tuple(ownership), passwd_code, tuple(removed))
 
     def _plan_memberships(
-        self, account: PasswdEntry | None
+        self, account: PasswdEntry | None, passwd_code: str | None
     ) -> tuple[list[dict[str, object]], tuple[tuple[str, str, bool], ...]]:
         """The `user` facets the playbook applies, computed here because the DECISION
         (which group may stay, what it was before) is the journal's, not Ansible's."""
@@ -970,10 +1105,10 @@ class Provisioner:
             # PAM stack away from a login. `L` is left untouched — re-locking is a
             # no-op, and scheduling it would make the journal's baseline look like
             # something `apply` wrote when it did not.
-            state = parse_password_status(
-                self.runner.capture("passwd", "--status", cfg.agent_user), cfg.agent_user
-            )
-            if state in LOCKABLE_PASSWORD_STATES:
+            # The password state is the one `_plan_account` OBSERVED — it is not
+            # asked again: two reads of the same question can disagree, and the
+            # journal and the plan have to describe the same host.
+            if passwd_code in LOCKABLE_PASSWORD_STATES:
                 updates.append({"name": cfg.agent_user, "password_lock": True})
         return updates, members
 
@@ -1057,20 +1192,24 @@ class Provisioner:
             eprint(f"note: {target} was recorded as '{record.kind}'; upgraded to tree")
         self.journal.target(key, kind, self.store.write_dump(key, result.out))
 
-    def _install_sudoers(self) -> None:
-        """One rule: the DEVELOPER may re-execute /usr/bin/env AS the agent.
+    def _check_sudoers(self) -> str | None:
+        """Everything that can REFUSE the sudoers rule, asked BEFORE the record.
 
-        The account being sandboxed is the one that must hold no sudo right of its
-        own. A file this script does not own is never replaced, and the new one is
-        validated BEFORE it lands where sudo reads it.
+        The rule is checked here, while the journal still holds nothing: a
+        refusal after the baseline was recorded would leave a sticky "created"
+        for an account this apply never created — and `rollback` believes the
+        record. The check writes nothing but a temporary file, which it
+        removes again.
 
-        This one resource is NOT declared in the playbook: `template` would replace
-        the target without asking who wrote it, and the path is shared.
+        It answers the same question the install does — is the target ours to
+        replace, and does the rule parse — and returns how the file is to be
+        recorded: `adopted` when it already holds exactly this rule,
+        `created` when it is not there at all, and None when there is nothing
+        to record (a dry run).
         """
         path, rule = self.cfg.sudoers_path, self.cfg.sudoers_rule
         if self.cfg.dry_run:
-            self.runner.plan(f"printf '%s\\n' {shlex.quote(rule)} > {shlex.quote(str(path))}")
-            return
+            return None
         if path.exists() or path.is_symlink():
             if path.is_symlink():
                 raise AgentAccountError(
@@ -1087,9 +1226,45 @@ class Provisioner:
                 raise AgentAccountError(
                     f"{path} holds content this script did not write — inspect it, then remove it by hand"
                 )
-            self.journal.owned("sudoers", "adopted")
+            ownership = "adopted"
         else:
-            self.journal.owned("sudoers", "created")
+            ownership = "created"
+        # The rule has to PARSE before it lands where sudo reads it. The check
+        # runs on a temporary copy in the target's own directory, so the
+        # question is asked about the very bytes that would be installed — and
+        # the copy is gone before this method returns.
+        fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(rule + "\n")
+            if self.runner.capture("visudo", "--check", "--file", str(tmp)).rc != 0:
+                raise AgentAccountError(f"{path} does not parse")
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        return ownership
+
+    def _install_sudoers(self, ownership: str | None) -> None:
+        """One rule: the DEVELOPER may re-execute /usr/bin/env AS the agent.
+
+        The account being sandboxed is the one that must hold no sudo right of its
+        own. A file this script does not own is never replaced, and the new one is
+        validated BEFORE it lands where sudo reads it.
+
+        This one resource is NOT declared in the playbook: `template` would replace
+        the target without asking who wrote it, and the path is shared.
+
+        The refusals were already asked by `_check_sudoers`, before the
+        baseline was recorded; this method installs the rule and records who
+        owns the file.
+        """
+        path, rule = self.cfg.sudoers_path, self.cfg.sudoers_rule
+        if self.cfg.dry_run:
+            self.runner.plan(f"printf '%s\\n' {shlex.quote(rule)} > {shlex.quote(str(path))}")
+            return
+        if ownership is not None:
+            self.journal.owned("sudoers", ownership)
         # A UNIQUE temporary file, in the target's own directory (so the rename is
         # atomic on one filesystem), created with mkstemp.
         #
@@ -1161,6 +1336,12 @@ class Provisioner:
             "agent_create_own_group": self._needs_own_group(created, updates),
             "agent_own_group_exists": self.accounts.group(cfg.agent_user) is not None,
         }
+        if variables["agent_create_own_group"]:
+            # The gid the private group is CREATED with. It is reserved here for
+            # the same reason the uid is: a gid that is in no group database may
+            # still own a directory, and the group that owns a directory opens
+            # it for every member — the agent included.
+            variables["agent_gid"] = self._planned_gid
         if created:
             # The uid a NEW account is created with. It is RESERVED before the
             # grants are calculated, so the calculation and the account are the

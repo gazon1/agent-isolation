@@ -79,6 +79,15 @@ class SystemAccounts:
     def all_passwd(self) -> list[PasswdEntry]:
         return [self._pw(p) for p in pwd.getpwall()]
 
+    def all_groups(self) -> list[GroupEntry]:
+        """Every group of the host — the gids that are TAKEN.
+
+        A gid that is in no group database is not a gid nobody owns: the files
+        of a deleted group keep their number, and the next group created takes
+        it. So the numbers in use are needed before one is reserved.
+        """
+        return [self._gr(g) for g in grp.getgrall()]
+
     def groups_of(self, name: str) -> list[str]:
         """EVERY group of the identity — primary first — like `id -Gn`.
 

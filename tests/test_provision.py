@@ -1006,6 +1006,15 @@ class TestSharedRefusal:
 
 
 class TestSudoers:
+    def _install(self, provisioner):
+        """The two steps `apply` takes: the CHECK first, then the install.
+
+        The refusals belong to the check — it runs before the baseline is
+        recorded, so a refused rule leaves no sticky ownership claim behind.
+        """
+        ownership = provisioner._check_sudoers()
+        provisioner._install_sudoers(ownership)
+
     def _sudoers(self,tree,  text=None):
         path = tree.tmp / 'sudoers'
         if text is not None:
@@ -1021,7 +1030,7 @@ class TestSudoers:
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': link})
         provisioner = build_provisioner(ctx, StateStore(tree.tmp / 'state'))
         with pytest.raises(AgentAccountError) as caught:
-            provisioner._install_sudoers()
+            self._install(provisioner)
         assert 'symlink' in str(caught.value), str(caught.value)
         assert link.is_symlink()
 
@@ -1032,7 +1041,7 @@ class TestSudoers:
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': link})
         provisioner = build_provisioner(ctx, StateStore(tree.tmp / 'state'))
         with pytest.raises(AgentAccountError) as caught:
-            provisioner._install_sudoers()
+            self._install(provisioner)
         assert 'symlink' in str(caught.value), str(caught.value)
         assert link.is_symlink()
 
@@ -1049,7 +1058,7 @@ class TestSudoers:
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': path})
         provisioner = build_provisioner(ctx, StateStore(tree.tmp / 'state'))
         with pytest.raises(AgentAccountError) as caught:
-            provisioner._install_sudoers()
+            self._install(provisioner)
         assert 'this script did not write' in str(caught.value), str(caught.value)
         assert 'ALL=(ALL)' in path.read_text(), 'the other rule must survive'
 
@@ -1062,7 +1071,7 @@ class TestSudoers:
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': link})
         provisioner = build_provisioner(ctx, StateStore(tree.tmp / 'state'))
         with pytest.raises(AgentAccountError) as caught:
-            provisioner._install_sudoers()
+            self._install(provisioner)
         assert 'symlink' in str(caught.value), str(caught.value)
         assert link.is_symlink()
         assert ctx.cfg.sudoers_rule == target.read_text(encoding='utf-8').strip()
@@ -1076,7 +1085,7 @@ class TestSudoers:
         provisioner = build_provisioner(ctx, store)
         path.chmod(0o440)
         try:
-            provisioner._install_sudoers()
+            self._install(provisioner)
         except PermissionError:
             pytest.skip('the test runs unprivileged; the mode is asserted elsewhere')
         saved = State.from_json(store.path.read_text())
@@ -1088,7 +1097,7 @@ class TestSudoers:
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': path})
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
-        provisioner._install_sudoers()
+        self._install(provisioner)
         saved = State.from_json(store.path.read_text())
         assert saved.owned['sudoers'] == 'created'
         assert ctx.cfg.sudoers_rule == path.read_text().strip()
@@ -1100,7 +1109,7 @@ class TestSudoers:
         ctx.runner.responses = ((('visudo',), Result(1, '', 'syntax error')),)
         provisioner = build_provisioner(ctx, StateStore(tree.tmp / 'state'))
         with pytest.raises(AgentAccountError) as caught:
-            provisioner._install_sudoers()
+            self._install(provisioner)
         assert 'does not parse' in str(caught.value), str(caught.value)
         assert not (path.exists()), 'a failed validation must not install the file'
 
@@ -1113,7 +1122,7 @@ class TestSudoers:
         squatter = tree.tmp / 'sudoers.tmp'
         squatter.write_text('someone else\n', encoding='utf-8')
         provisioner = build_provisioner(ctx, StateStore(tree.tmp / 'state'))
-        provisioner._install_sudoers()
+        self._install(provisioner)
         assert squatter.exists(), 'the script must not delete a file it did not create'
         assert squatter.read_text(encoding='utf-8') == 'someone else\n'
 
@@ -1124,7 +1133,7 @@ class TestSudoers:
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': path})
         before = set(tree.tmp.glob('sudoers.*.tmp'))
         provisioner = build_provisioner(ctx, StateStore(tree.tmp / 'state'))
-        provisioner._install_sudoers()
+        self._install(provisioner)
         after = set(tree.tmp.glob('sudoers.*.tmp'))
         assert before == after, 'the temporary file is renamed into place, not left behind'
 
@@ -1136,7 +1145,7 @@ class TestSudoers:
         ctx.runner.responses = ((('visudo',), Result(1, '', 'syntax error')),)
         provisioner = build_provisioner(ctx, StateStore(tree.tmp / 'state'))
         with pytest.raises(AgentAccountError):
-            provisioner._install_sudoers()
+            self._install(provisioner)
         assert ctx.cfg.sudoers_rule == path.read_text(encoding='utf-8').strip(), 'the working rule survives a failed candidate'
         assert list(tree.tmp.glob('sudoers.*.tmp')) == [], 'and no temp is left behind'
 
@@ -1354,19 +1363,37 @@ class TestInterruptedApply:
 
         ctx.ansible.run = run
 
-    def test_the_record_precedes_every_mutating_command(self, tree, quiet):
+    def test_the_record_precedes_every_mutating_command(self, tree, quiet, monkeypatch):
         """The ordering the journal depends on. A record written after the write it
-        describes leaves an account nothing claims."""
+        describes leaves an account nothing claims.
+
+        The sudoers rule is VALIDATED before the record — a check that changes
+        nothing — and INSTALLED after it. So the mutations are the file that
+        lands, the playbook and the commands that change the host; the
+        validation is not one of them.
+        """
         ctx = tree.context(roots=(tree.wt,))
         ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
         store = StateStore(tree.tmp / 'state')
         self._failing_playbook(ctx, 1)
+
+        landed = []
+        real_replace = os.replace
+        def spy_replace(source, target, **kwargs):
+            # The journal's own state file is written atomically too; only the
+            # SUDOERS file landing is a mutation of the host.
+            if str(target) == str(ctx.cfg.sudoers_path):
+                landed.append(len(ctx.runner.executed))
+            return real_replace(source, target, **kwargs)
+        monkeypatch.setattr(os, 'replace', spy_replace)
+
         observed = self._apply_spying_on_writes(quiet, ctx, store)
 
         assert observed, 'apply recorded nothing before failing'
         commands = ctx.runner.commands()
         writes = [i for i, c in enumerate(commands)
-                  if c.startswith(('visudo', 'printf', 'setfacl', 'usermod', 'useradd'))]
+                  if c.startswith(('setfacl', 'usermod', 'useradd'))]
+        writes += landed
         assert writes, 'nothing was written, so the ordering is untested'
         first_write = min(writes)
         for index, _state in observed:
@@ -1893,6 +1920,159 @@ class TestThePrivateGroupIsNamed:
         assert updates[0]['primary_group'] == AGENT, updates
         assert variables['agent_create_own_group'] is True, variables
         assert variables['agent_own_group_exists'] is False, variables
+
+
+class TestTheReservedNumbers:
+    """The uid AND the gid are reserved, and the files decide what is free.
+
+    A number that is in no database is not a number nobody owns: the files of
+    a deleted account keep them. So the reservation asks the FILES — the scope
+    this apply touches — which numbers still own something, and skips them.
+    The gid matters as much as the uid: a group that owns a directory opens it
+    for every member, and the agent is a member.
+    """
+
+    def _stale(self, tree, monkeypatch, uid=None, gid=None):
+        """A leftover file in the scope, owned by numbers no database knows."""
+        leftover = tree.tmp / 'leftover'
+        leftover.write_text('old', encoding='utf-8')
+        real_lstat = os.lstat
+
+        def fake_lstat(path, *args, **kwargs):
+            status = real_lstat(path, *args, **kwargs)
+            if os.fspath(path) == str(leftover):
+                return os.stat_result(
+                    (
+                        status.st_mode,
+                        status.st_ino,
+                        status.st_dev,
+                        status.st_nlink,
+                        status.st_uid if uid is None else uid,
+                        status.st_gid if gid is None else gid,
+                        status.st_size,
+                        status.st_atime,
+                        status.st_mtime,
+                        status.st_ctime,
+                    )
+                )
+            return status
+
+        monkeypatch.setattr(os, 'lstat', fake_lstat)
+        return leftover
+
+    def test_a_uid_that_owns_a_leftover_file_is_not_reserved(self, tree, quiet, monkeypatch):
+        """The number is free in the passwd database — and still owns a file."""
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        self._stale(tree, monkeypatch, uid=1001)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        reserved = ctx.ansible.calls[0]['variables']['agent_uid']
+        assert reserved != 1001, 'the agent would inherit the leftover file'
+        assert reserved == 1002, reserved
+
+    def test_a_gid_that_owns_a_leftover_file_is_not_reserved(self, tree, quiet, monkeypatch):
+        """The group is created with a gid, and the gid owns a leftover file."""
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        self._stale(tree, monkeypatch, gid=1001)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        reserved = ctx.ansible.calls[0]['variables']['agent_gid']
+        assert reserved != 1001, 'the group would own the leftover file'
+        assert reserved == 1002, reserved
+
+    def test_the_private_group_is_created_with_the_reserved_gid(self, tree, quiet):
+        """The gid is OURS, not whatever `groupadd` would pick."""
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        variables = ctx.ansible.calls[0]['variables']
+        assert variables['agent_gid'] == 1001, variables
+        taken = {group.gid for group in ctx.accounts.all_groups()}
+        assert variables['agent_gid'] not in taken, variables['agent_gid']
+
+    def test_the_reserved_gid_is_the_private_group_in_the_acl_reader(self, tree):
+        """A numeric ACL entry for the reserved gid is an entry for the GROUP.
+
+        The group does not exist yet, so the reader cannot ask the database
+        about its gid — the caller tells it, exactly as it tells it the
+        agent's uid.
+        """
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = Provisioner(ctx.cfg, ctx.runner, ctx.accounts, ctx.git, ctx.ansible, store)
+        reserved = provisioner._planned_agent_gid()
+        # `apply` reserves it BEFORE the calculation; this is the same step.
+        provisioner._planned_gid = reserved
+        assert reserved == 1001, reserved
+        assert provisioner.acls.group_name(reserved) == AGENT
+        assert provisioner.acls.group_name(reserved + 1) != AGENT
+
+    def test_the_reserved_numbers_are_not_claimed_when_they_are_owned(self, tree, quiet):
+        """The reservation is a property of the host, not a constant."""
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        variables = ctx.ansible.calls[0]['variables']
+        taken_uids = {entry.uid for entry in ctx.accounts.all_passwd()}
+        assert variables['agent_uid'] not in taken_uids, variables['agent_uid']
+
+
+class TestThePasswordStateIsReadOnce:
+    """The password state is OBSERVED once, and the plan and the journal agree.
+
+    Two reads of the same question can answer differently — the account may be
+    locked by somebody else in between — and then the journal would describe a
+    state the plan did not see.
+    """
+
+    def test_the_password_state_is_read_once(self, tree, quiet):
+        ctx = tree.context(roots=(tree.wt,))
+        ctx.runner.responses = ((('passwd', '--status'), Result(0, 'agent P 01/01/2026\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        reads = [c for c in ctx.runner.commands() if c.startswith('passwd --status')]
+        assert len(reads) == 1, reads
+
+
+class TestTheSudoersIsCheckedBeforeTheRecord:
+    """The rule is validated BEFORE the baseline is recorded.
+
+    The record is sticky: `rollback` believes it. A rule this apply refuses
+    — a symlink, a file somebody else wrote, a rule that does not parse —
+    must not leave a "created" for an account the apply never made.
+    """
+
+    def _refused(self, tree, quiet):
+        ctx = tree.context(roots=(tree.wt,))
+        target = tree.tmp / 'real-sudoers'
+        target.write_text(ctx.cfg.sudoers_rule, encoding='utf-8')
+        link = tree.tmp / 'sudoers-link'
+        link.symlink_to(target)
+        ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': link})
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError):
+            quiet(build_provisioner(ctx, store).apply)
+        saved = State.from_json(store.path.read_text()) if store.path.exists() else State()
+        return ctx, saved
+
+    def test_a_refused_sudoers_records_no_ownership(self, tree, quiet):
+        _ctx, saved = self._refused(tree, quiet)
+        assert not saved.owned, saved.owned
+
+    def test_a_refused_sudoers_stops_the_playbook(self, tree, quiet):
+        ctx, _saved = self._refused(tree, quiet)
+        assert ctx.ansible.calls == [], 'a refused rule was provisioned anyway'
+
+    def test_an_unparseable_rule_records_no_ownership(self, tree, quiet):
+        """The rule does not parse: the refusal happens before the record."""
+        ctx = tree.context(roots=(tree.wt,))
+        ctx.runner.responses = ((('visudo',), Result(1, '', 'syntax error')),)
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError):
+            quiet(build_provisioner(ctx, store).apply)
+        saved = State.from_json(store.path.read_text()) if store.path.exists() else State()
+        assert not saved.owned, saved.owned
+        assert ctx.ansible.calls == [], 'a refused rule was provisioned anyway'
 
 
 class TestObservationsBeforeMutation:

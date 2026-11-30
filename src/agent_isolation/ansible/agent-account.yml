@@ -73,6 +73,10 @@
     #: grants are calculated, so the calculation and the account are the same
     #: identity. Unset for an adopted account, which keeps the uid it has.
     agent_uid:
+    #: The gid the private group is created with. The caller reserves it for the
+    #: same reason: a gid that is in no group database may still own a directory.
+    #: Unset when the group already exists.
+    agent_gid:
     #: The ACL tasks name their entity, and `setfacl` resolves that name while it
     #: PLANS. On a fresh host under --check the account does not exist yet, so the
     #: entry cannot be built — same shape as `agent_group_exists` above.
@@ -119,6 +123,7 @@
     - name: Ensure the agent's own private group exists
       ansible.builtin.group:
         name: "{{ agent_user }}"
+        gid: "{{ agent_gid | default(omit, true) }}"
         system: true
         state: present
       when:
