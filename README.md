@@ -23,7 +23,7 @@ $ sudo agent-account rollback                  # undo what apply wrote
 |---|---|
 | user `agent` | **locked** password — not merely absent, which is not the same thing under `nullok` — a real shell, in none of `wheel`/`docker`/`kvm` |
 | group `agent-dev` | narrow: the developer **and** `agent` — both are required, and `check` fails when either is missing. The collaboration seam for authorized worktrees |
-| ACLs | `--x` to traverse the developer home (path access, **never** a listing); `rX` + default `rX` on configured read-only trees; `rwX` + default `rwX` on authorized worktree roots and the shared Git directory |
+| ACLs | **nothing** on the developer home — no traverse bit, no read bit; `rX` + default `rX` on the shared SDK and the shared toolchains; `--x` on the explicitly approved directories on the way to them; `rwX` + default `rwX` on authorized worktree roots and the shared Git directory |
 | sudoers | one rule, and it is the **developer's**: re-execute `/usr/bin/env` AS `agent`. The agent holds no sudo right at all |
 | the shared `heavy` pool | one directory the developer and the agent both lock in, and a slot budget both of them count against — see [The shared `heavy` pool](#the-shared-heavy-pool) |
 
@@ -39,6 +39,227 @@ password at all) is locked by `apply`; `NP` matters because a PAM stack with `nu
 accepts it as a login. `L` is left alone. A status that cannot be read is a refusal, not
 a silent skip, and `rollback` restores the recorded original — `P` and `NP` are unlocked
 back, `L` is never unlocked.
+
+### The shared toolchain root
+
+The developer's home is **closed** to the agent: it carries no ACL entry for `agent` at
+all, not even a traverse bit. A traverse bit there opened every world-readable file under
+it (`.gitconfig`, `.envrc`, the mode-0644 dotfiles) to an agent that had no business
+reading them, so the grant is gone.
+
+The price is that a toolchain the agent needs can no longer live in the home. It lives
+under a **host-managed shared root**, and this tool owns nothing in it — the operator
+creates the root and moves the toolchain in:
+
+| Path | Owner | Mode | Contents |
+|---|---|---|---|
+| `/opt/agent-toolchains` | `root:root` | `0755` | the container; the **operator** creates it, and neither it nor the toolchain inside it belongs to this tool |
+
+`--toolchain-root` names the root (default `/opt/agent-toolchains`). `--sdk-dir` and
+`--toolchain` name a directory inside it — a relative path resolves against the root, an
+absolute path is taken as it is. The toolchain itself is the **host's data**: move it
+there, or bind-mount it there. `apply` never moves, copies or re-owns it, never changes
+the root's ownership or mode, and never copies the developer's private configuration
+into the agent's home.
+
+```console
+$ sudo install -d -o root -g root -m 0755 /opt/agent-toolchains
+$ sudo mv ~/.local/share/mise /opt/agent-toolchains/mise   # or: mount --bind …
+$ sudo agent-account apply --toolchain mise ~/work/wt1
+```
+
+Ownership and permissions, deliberately:
+
+| Resource | Owner | Mode | Why |
+|---|---|---|---|
+| the shared root | `root:root` | `0755` | the host's own directory; a `0755` root already opens the way for everybody, so no entry of ours is written on it, and nothing in it is writable by the agent — `apply` refuses a writable one, `check` fails it |
+| a shared toolchain | the host's | as it is | the agent gets `rX` (read + execute) and a default `rX`, never write: the agent must not install into somebody else's toolchain |
+| the directories on the way to it | the host's | `--x` for the agent, **only where the host's own permissions do not open the way** | a grant on the leaf is unreachable through an ancestor that cannot be traversed; the path is opened, never listed — and where the host opens the way itself, no entry of ours is written there |
+| the developer's home | the developer | unchanged | **no** entry for the agent: not a traverse bit, not a read bit |
+| the agent's own caches | `agent` | private | `run` points `GRADLE_USER_HOME` and the rest at the agent's own home |
+
+The traverse grant is **conditional**, and that is the point. It is written only where
+the host's own permissions do not open the way for the agent: the owner's bit, the
+owning group's bit, the world's bit, or a named group entry the agent is in. The
+`execute` bit on a directory resolves **any** name under it, so a `--x` of ours on a
+directory the host already opens is a second and persistent way in — it would keep the
+agent walking a directory the operator closed afterwards, which is the very thing the
+operator did. Where the host opens the way, `apply` therefore **removes** the entry of
+ours instead of writing it: a host provisioned by an earlier version is repaired
+instead of being left holding the path open, and `check` fails on an entry of ours
+that sits on such a directory. An entry of ours is not counted as the host's own
+permission — that would make the repair take away the very access it is meant to keep.
+
+A **required** toolchain that is not there is a refusal, before the first write: `apply`
+stops and names the path, and `check` fails. A toolchain declared with
+`--optional-toolchain` may be absent — its absence is reported and skipped, and an
+absent optional toolchain grants **nothing at all**: not even the `--x` on the
+directories on the way to it. A path that does not exist must not open the ancestors
+it does not belong to. An optional toolchain that **is** there is a toolchain like any
+other: `check` asks the kernel whether the agent can really use it, and only its
+absence is optional. "Absent" means absent: a path that is there but is **not a
+directory** is a malformed declaration, so `apply` refuses it and `check` fails on it.
+
+The shared root and the toolchains under it must not be **writable by the agent**.
+A writable toolchain is a replaced toolchain: the agent can put its own binary
+where the host's one is expected, and that binary then runs with the developer's
+credentials. So `apply` refuses before the first write when a shared path is
+world-writable without the sticky bit, is group-writable and the agent is in the
+owning group, belongs to the agent, or carries a named ACL entry (`user:agent:rw-`)
+that gives the agent write; and `check` asks the kernel whether the agent can write
+to each shared path and fails when it can. A world-writable directory **with** the
+sticky bit (mode `1777`, like `/tmp`) is exempt: the agent cannot rename or remove
+what it does not own there. `apply` never changes the shared root's ownership or
+mode — that is the host's to fix.
+
+The refusal reaches **inside** the toolchain, because the grant on it is recursive:
+a grant cannot take a write bit away, so a world-writable file below the root stays
+writable and is a binary the agent can replace even when the root itself is `0755`.
+`apply` names the file, and `check` fails on it.
+
+A **default** ACL entry counts as well, because it says what the files created in a
+directory will carry: `default:group:agent-dev:rwx` on the shared root makes every
+toolchain file the host installs there writable by the agent, while the tree reads as
+read-only until those files exist. `apply` refuses such a shared path, and `check`
+fails on it. The sticky bit does not cover it: a sticky directory protects its
+**entries** — nobody may rename or remove what it does not own — and says nothing
+about the contents of a file created in it.
+
+The **unnamed** default entries reach the agent as well, and they are the ones a
+named-entry check drops. `default:other::rw-` makes every file created in the
+directory writable by every user, the agent included — and the mask never caps
+`other`, so the write is real whatever `default:mask::` says. `default:group::rwx`
+hands write to the group of the files created there, and **which group that is
+depends on the directory's setgid bit**:
+
+* **with** the setgid bit the group of a new file is pinned to the directory's own
+  group, so the entry reaches the agent only when the agent is in that group;
+* **without** it the new file carries the **creator's** fsgid — and the creator is
+  the host, which installs the toolchain with the fsgid it runs under. The seam
+  group the agent shares with the developer is exactly such an fsgid, so the group
+  of the new file is one the agent may be in, whatever group owns the directory.
+  A shared root the agent is not in still hands it a writable toolchain the moment
+  the host installs one, and `apply` refuses it.
+
+`default:user::rwx` is the creator's entry, and the creator is the host: it grants
+the agent nothing.
+
+A **symlink inside** the toolchain is weighed by its **target**: the agent writes
+through the link, so the target's mode, owner and ACL are the facts that count. A
+target outside the toolchain is read on its own, and `apply` refuses when it cannot be
+read — an unreadable target is not a clean one. A link to a **directory** reaches
+everything under that directory, so the tree under it is audited too — a writable file
+below the target would otherwise escape the audit while the agent reaches it through
+the link. A symlink that points **into the developer's home** is refused outright: the
+grant on a shared resource is recursive and the kernel follows the link, so the agent
+would reach the home's files through the toolchain. A symlink to a **directory that is
+not inside a granted tree** is refused as well — including a link that points at a
+directory that merely *holds* a granted tree (`/opt` above `/opt/agent-toolchains/mise`):
+the recursive grant covers the tree it was applied to and nothing else, so the target
+carries no grant of ours — the agent cannot traverse it and the toolchain behind the
+link is unusable, while `apply` reported success. Such a link would hand the agent the
+ancestor's own contents too, and only the toolchain below it was approved: the traverse
+grant on the way down says nothing about them. Move such a target under the shared root,
+or point the configuration at it.
+
+A **hard link** is refused for the same reason a symlink into the home is: a hard
+link shares the **inode**, and the grant on a shared resource is written on the inode.
+A file in the toolchain that is also named in the developer's home (`~/.ssh/config`,
+`~/.gitconfig`) would therefore carry the agent's entry under **both** names, and the
+agent would read that private file through the toolchain. The other name is not
+something this tool can see — the inode does not say where it is — so `apply` refuses
+a hard-linked file in the shared tree and `check` fails on it. Copy the file instead
+of linking it.
+
+The ACL of a path is read from the **kernel's own xattr** (`system.posix_acl_access`,
+and `system.posix_acl_default` for a directory): one syscall per path, no subprocess,
+and no `getfacl --recursive` dump to parse. A path with no extended ACL has no such
+xattr at all — its ACL is then the three entries the mode already says. `getfacl` is
+still run for one thing only: the snapshot of the ACLs before `apply` writes, because
+that text is what `setfacl --restore` reads back at rollback.
+
+The mode, the owner and the ACL of a path are read through **one open descriptor**, so
+they cannot describe two different objects: a path replaced while the audit looks at it
+is either the object that was audited or a refusal. What the audit cannot read is not
+skipped either — a directory it may not list, or a path whose ACL it cannot read, is a
+refusal in `apply` and UNVERIFIED in `check`, never a silent pass.
+
+A shared resource may not be a directory that **contains** the developer's home.
+The grant on a toolchain is recursive, so `--toolchain /` would hand the agent `rX`
+over the whole filesystem, the home's readable dotfiles included — and the removal
+of the old home grant could not take it back. Name the toolchain itself, not a
+directory that holds it.
+
+`check` proves the toolchain is usable, not merely granted: it asks the kernel for the
+permission bits **and starts one of the toolchain's binaries** as the agent. A file can
+carry the execute bit and still be unstartable — a script whose interpreter is gone, a
+binary whose dynamic loader is gone — so only running it answers the question. A binary
+that starts but does not finish is reported as `UNVERIFIED`: it proves the kernel accepted
+it, not what it does.
+
+That probe is asked of the resources the agent **runs** — the SDK and the toolchains. A
+read-only **data** resource named by the project plan is not one of them: a directory of
+datasets with nothing to run in it is a perfectly good read-only resource, and asking it
+for an executable would fail a valid configuration. Such a resource is still granted, and
+still probed for read and traverse.
+
+A toolchain may be a **symlink** (`/opt/agent-toolchains/mise` → `/mnt/shared/mise`). A
+POSIX ACL belongs to an inode, and a symlink has none of its own to hold one, so the
+grant is written on the **real** directory and the agent reaches the toolchain through
+the link exactly as the operator declared it. A symlink *among the directories on the
+way* is not granted at all: the kernel checks the target's permissions, not the link's.
+
+A worktree inside the developer's home is refused: reaching it would mean traversing the
+home. `--allow-in-home` is gone with the grant it paid for.
+
+The home's own mode is part of the boundary, and `apply` refuses **before the first
+write** when the agent can traverse the home: removing this tool's ACL grant does not
+take the ordinary traverse permission away, so a world-traversable home (mode `0755`)
+still lets the agent walk in and open every world-readable file under it. A `0700`
+home keeps the agent out. A `0750` home keeps it out only while the agent is **not** a
+member of the home's owning group: `apply` preserves the agent's existing
+non-privileged supplementary groups — and puts the agent in the seam group itself, so a
+home owned by that group is refused as well. A home **owned by the agent** is refused
+too: its owner traverses it with the owner bit whatever the mode says, and may re-chmod
+its own directory. `apply` does not `chmod` somebody else's
+home: it names the path and the mode and stops. `check` asks the kernel as the agent
+and fails when the home can be traversed anyway.
+
+`run` hands the agent the SDK this tool provisioned — the one named by `--sdk-dir` under
+the shared root — but only when the caller has no `ANDROID_HOME` of their own: the
+caller's value wins, as it always has. Issue #9 moved the SDK out of the developer's
+home, so an inherited value that still points there names a path the agent cannot open,
+and the Android build dies with a permission error while provisioning and the ACL
+checks looked fine. **That is a migration for the caller, not a launcher change**: point
+the environment at the shared SDK —
+
+    export ANDROID_HOME=/opt/agent-toolchains/Android/Sdk
+
+— and the agent can open it. The launcher does not rewrite the caller's environment
+behind their back.
+
+**What this issue did not change about the launcher.** Issue #9 is about the filesystem,
+not about the command environment, and the launcher was not turned into a sandbox. The
+command the agent runs is built exactly as it was before: the caller's environment wins,
+`ANDROID_HOME` included. The search path for the toolchain binaries is the same one it
+always was, derived from the configured toolchains; only the toolchains' location
+changed, because they had to leave the home. Nothing else about how the agent's command
+is built was touched.
+
+**What a second `apply` does with the grants it wrote earlier.** The tool remembers
+what it granted: the journal keeps the identity of every ACL entry it wrote — where,
+who, which kind, and whether it covers the tree or the default entries. A toolchain
+the operator moves or drops from the configuration must not keep the agent's entry:
+the entry *is* the way the agent reaches it, so a resource nobody authorizes any more
+would still be reachable. The next `apply` therefore takes back the entries that are no
+longer declared — the recursive `rX` on the old toolchain and its default entries, and
+the `--x` traverse grant on an intermediate directory that is no longer on the way to
+anything. The removals are written **before** the new grants, so an entry the
+configuration still declares is in place again in the same run, and a removal never
+takes away what the run is about to grant. `check` asks the same question from the
+other side: a grant from an earlier configuration that is still in place is a **FAIL** —
+the agent keeps access nobody authorized — and the journal is what it compares the host
+against.
 
 ### What a worktree root may contain
 
@@ -170,7 +391,7 @@ that plan is what both halves of the tool use:
 
 | Plan half | What it changes |
 |---|---|
-| read-only paths | granted like an SDK: `rX` on the tree, probed by the kernel in `check` |
+| read-only paths | granted like an SDK: `rX` on the tree, probed by the kernel in `check` for read and traverse — not for an executable, a data resource has nothing to run |
 | the project tree | the only path the manifest may have written; the write itself comes from the operator's own roots, see below |
 | executables | the agent's `PATH` becomes the directories of the approved executables (plus the operator's own toolchain directories), and the system directories are gone |
 | settings | appended **last** to the environment, so the root-owned policy wins over what the tool would have chosen on its own |
@@ -294,7 +515,8 @@ launcher built and not the developer's. `env -i` is what makes that last part tr
 secret in the developer's shell cannot reach a descendant that the agent started.
 
 The command runs inside a **mount namespace** in which the developer's home is empty and
-only the approved resources exist inside it — see [Filesystem visibility](#filesystem-visibility). A
+nothing of it comes back; the approved resources — the SDK, the toolchain — live under the
+shared root, outside the home, and stay visible, read-only — see [Filesystem visibility](#filesystem-visibility). A
 launch that cannot be isolated is refused, never downgraded.
 
 A descendant cannot climb out of that either: the agent holds no sudo rule at all, so
@@ -316,10 +538,12 @@ A descendant cannot climb out of that either: the agent holds no sudo rule at al
 ## Filesystem visibility
 
 The ACL layer decides what the agent may **access**. It does not decide what the agent may
-**see**, and the difference is not academic: the developer's home is granted `--x` — path
-access, never a listing — so a mode-0644 dotfile in it is still *openable* by the agent
-today. `run` therefore builds a **mount namespace** for the agent: a view of the filesystem
-in which the developer's home is empty and only the approved resources exist inside it.
+**see**, and the difference is not academic: the developer's home carries **no** grant for
+the agent — not even a traverse bit — so a mode-0644 dotfile in it is already out of
+reach, but a filesystem *view* is what makes the whole home gone rather than merely
+unreadable. `run` therefore builds a **mount namespace** for the agent: the developer's home
+is an empty tmpfs, and nothing of it comes back — the approved resources live under the
+**shared root**, outside the home, and stay where they are, read-only.
 
 | What the agent sees | How |
 |---|---|
@@ -342,6 +566,22 @@ lose only the right to be changed. What the agent may *change* there is still th
 layer's business: a read-only mount is a mount flag, not a grant, and the kernel refuses a
 write the ACLs do not cover (measured: the agent could not write in a tree the ACL layer
 never covered).
+
+### What this issue changed in the namespace, and what it did not
+
+The namespace is not a second enforcement layer, and this issue did not make it one. What
+changed here is the **mirror** of the ACL layer's decision, and nothing else:
+
+- the developer's home carries no grant for the agent any more, so nothing inside it comes
+  back into the namespace — the approved resources live under the shared root, outside the
+  home;
+- a root inside the developer's home is refused, because the opt-in that used to bring it
+  back (`--allow-in-home`) is gone together with the traverse grant it paid for.
+
+The mechanism is untouched: the same Bubblewrap mount namespace, the same `--ro-bind` of the
+approved read-only paths, the same `--bind` of the writable trees, and the same refusals.
+Runtime namespace *enforcement* — the sandbox itself, and the question of what else it should
+hide — is tracked separately and is not this issue's business.
 
 The namespace does not make the agent root, so the kernel's DAC and POSIX ACLs apply inside
 it exactly as outside — the mount flags decide what is *visible*, the ACL layer still
@@ -405,16 +645,16 @@ launch used to mount nothing writable, start the agent in `/`, and leave `wt1` i
 stays invisible.
 
 Every writable tree — the plan's or the launch's — answers to the same rules, because
-the ACL layer is the authority on what the agent may change: it must be a git worktree, it
-must not be the developer's home itself, and — inside the home — it needs the operator's
-`--allow-in-home` opt-in, which the ACL layer demands for the same reason. `run` takes that
-opt-in too, because `apply` refuses an in-home root without it. A tree that **contains**
+the ACL layer is the authority on what the agent may change: it must be a git worktree, and
+it must not be inside the developer's home — the ACL layer refuses such a root outright,
+because reaching it would mean traversing the home, and the opt-in that used to bring it
+back is gone with the grant it paid for. A tree that **contains**
 the developer's home is refused for the same reason the home itself is: the writable bind
 is mounted *over* the tmpfs that hides the home, so the home would come back with it —
 visible, and writable. Measured: with a tree containing the home bound writable, the
 developer's secret was readable inside the namespace; the refusal keeps it invisible. A tree the ACL
 layer's **rules** would refuse — one that is not a git worktree, the developer's home
-itself, one inside the home without the opt-in, or one that contains it — is **not mounted writable**: a plan
+itself, one inside the home, or one that contains it — is **not mounted writable**: a plan
 that names the developer's home cannot bind it back over the tmpfs that hides it. Such a plan gets **no** writable tree
 at all — not the launch's own tree — because substituting another tree would hand the agent a
 write the resolved policy never named. `run` says so when it happens:
@@ -704,9 +944,9 @@ What runs as which identity:
 
 | Step | Runs as | Purpose |
 |---|---|---|
-| `uv build --wheel` | invoking user (`$SUDO_USER`) | build wheel from checkout without root build hooks |
+| `agent_isolation.artifact` (the preparation component) | invoking user (`$SUDO_USER`) | build the wheel from the checkout with `uv build --wheel`, without root build hooks, refuse anything that is not exactly the expected artifact, report the digest of the bytes it validated and the digest of the Ansible requirements it read out of that wheel |
 | `uv export --frozen --format requirements-txt --no-emit-project --no-dev` | invoking user (`$SUDO_USER`) | export the committed lock as hashed requirements (artifact hashes included). `--no-dev` keeps the development-only tools — `ruff`, `import-linter` — out of the **root-owned** runtime venv, which the elevated half re-executes |
-| Path/trust checks, staging, `uv venv`, `uv pip install --require-hashes --no-deps --no-build`, symlink, `chown`/`chmod`, install rollback | root | trusted filesystem and package placement into the install prefix; dependency artifacts are verified against lock hashes |
+| Path/trust checks, staging, artifact handoff and re-validation, `uv venv`, `uv pip install --require-hashes --no-deps --no-build`, symlink, `chown`/`chmod`, install rollback | root | trusted filesystem and package placement into the install prefix; dependency artifacts are verified against lock hashes |
 | `ansible-galaxy collection install` | invoking user (`$SUDO_USER`) | install collections without executing artifact code as root |
 | Post-install `python -I -c ...` / `ansible-playbook --version` checks | invoking user (`$SUDO_USER`) | verify installed artifact without executing it as root |
 
@@ -718,7 +958,50 @@ nearest existing ancestor before creating directories.
 **Artifact and dependency trust boundary:** the wheel is built from the trusted checkout
 by the invoking user, so the checkout can influence the installed artifact. Root does
 not execute build hooks or artifact verification/collection-install code during
-installation, but a compromised wheel is still a compromised install. Dependency
+installation, but a compromised wheel is still a compromised install. The preparation
+itself is `agent_isolation.artifact`: it runs as the invoking user (it refuses to run
+as root), builds into a directory of its own so a stale wheel cannot be selected, and
+accepts the result only if exactly one regular file is there and its name and version
+match the project metadata. It also reports the digest of the bytes it validated.
+Refusing to run as root is decided from the uid map, not from the
+effective uid alone: a user namespace maps its own uid 0 onto a uid of its parent namespace,
+so the parent's uid 0 says nothing about the host — a chain of namespaces of any depth can
+map a uid onto the host's uid 0. The kernel prints a uid map in the terms of the process
+that reads it, so the outer field of a map is the id in our own namespace
+that stands for a host id (4294967295 means the host's uid 0 has no id here). Our own map
+(`/proc/self/uid_map`) settles the common case on its own: a single line covering every id
+maps our ids onto the host's ids one to one, and the host's uid 0 is then our uid 0 — pid 1
+is not consulted at all. Inside a user namespace the host's own map is read through pid 1,
+and believed only when it is such a map: its outer field is then the id in our namespace
+that stands for the host's uid 0. That one number covers the whole chain: if the host's
+uid 0 has no id in our namespace, no
+process in it can be host root; if it has one, that id is the host's root and the build is
+refused exactly when its effective uid is that id. That comparison is made for every
+effective uid, not only for uid 0: the id that stands for the host's uid 0 may be any
+of ours, and it carries the host's root privileges just the same. A map that cannot be
+read, cannot be parsed, does not look like the host's own map or disagrees with our own
+map about the ids we have fails closed.
+`install.sh` starts it as a file of the trusted checkout in isolated mode
+(`python3 -I`), so neither `PYTHONPATH` nor a package of the same name in the current
+directory can replace the component.
+`install.sh` does not take that path on trust — it canonicalises it, refuses a symlink
+or anything outside the staging directory, and then copies the artifact into a
+root-owned directory the invoking user cannot write to. The copy must match the
+reported digest and is the only thing root installs: the builder owns the directory the
+wheel was built in and could otherwise replace it between the checks and the
+privileged install. The copy opens the source without following a symlink and without
+blocking, so a FIFO put in place of the wheel cannot hang the privileged install. That
+copy needs GNU coreutils `dd` (`iflag=nofollow,nonblock`, `oflag=nofollow`); a `dd` that
+does not support them fails the copy, and the installer stops rather than copying the
+file the unsafe way. The size of the artifact is not under the installer's control, so
+both the preparation and the copy are bounded: the component reads at most 256 MiB of
+the wheel into memory, the copy writes at most that many bytes into the root-owned
+directory, and a member of the wheel may not expand beyond 16 MiB — a truncated copy
+does not match the reported digest and is refused. The
+Ansible requirements are read out of the validated wheel and
+reported with their own digest; the protected copy of that sidecar must match it as
+well, so the manifest the collections are installed from is the one the artifact
+carries and cannot be swapped in afterwards. Dependency
 resolution is fixed by `uv.lock`; `install.sh` exports hashed requirements from that
 lock and installs dependencies with `uv pip install --require-hashes --no-deps
 --no-build`, so dependency artifacts are verified against lock hashes rather than
@@ -809,11 +1092,12 @@ agent-account [OPTIONS] rollback [ROOTS...]
 | `--dev USER` | the interactive developer | `$SUDO_USER`, then the caller |
 | `--agent-user NAME` | the account to create or adopt | `agent` |
 | `--agent-group NAME` | the collaboration group | `agent-dev` |
-| `--sdk-dir REL` | a read-only SDK, relative to `$HOME` | none (skipped) |
-| `--toolchain REL` | a read-only toolchain directory, repeatable | none (skipped) |
+| `--toolchain-root PATH` | the host-managed directory the shared toolchains live in | `/opt/agent-toolchains` |
+| `--sdk-dir PATH` | a **required** read-only SDK: absolute, or relative to the shared root | none (skipped) |
+| `--toolchain PATH` | a **required** read-only toolchain: absolute, or relative to the shared root; repeatable | none (skipped) |
+| `--optional-toolchain PATH` | a read-only toolchain that may be absent; repeatable | none (skipped) |
 | `--project DIR` | the project whose manifest is read and resolved against the root-owned host policy | none (no manifest, nothing changes) |
 | `--dry-run` | print the plan, change nothing | off |
-| `--allow-in-home` | accept a root inside `$HOME` (`apply` and `run`) | off |
 
 Exit codes: `0` every invariant holds **and** every security boundary was verified,
 `1` at least one invariant does not hold, `2` usage or error, `3` nothing failed but at
@@ -851,9 +1135,10 @@ privileged half resolves both from its own installation: `--ansible-collections`
 import code from a writable directory.
 
 **Nothing host-specific is assumed.** The Singularity consumer passes
-`--agent-group sing-dev --sdk-dir Android/Sdk --toolchain .local/share/mise
---toolchain .local/bin`; a plain host passes none of them and gets the account, the
-worktree grants and the sudoers rule alone.
+`--agent-group sing-dev --toolchain-root /opt/agent-toolchains --sdk-dir Android/Sdk
+--toolchain mise --toolchain bin`, against the shared root that holds those directories;
+a plain host passes none of them and gets the account, the worktree grants and the
+sudoers rule alone.
 
 ### Compatibility
 
@@ -871,6 +1156,12 @@ worktree grants and the sudoers rule alone.
   re-provisioning.
 - `--agent-group` changes what the collaboration seam is called. An existing host that
   used `sing-dev` must pass it, or `apply` will create a second group.
+- The developer's home is closed to the agent. A host that provisioned a toolchain under
+  the home has to move it under the shared root (`--toolchain-root`, default
+  `/opt/agent-toolchains`) and pass `--toolchain`/`--sdk-dir` for it; `--allow-in-home`
+  and a root inside `$HOME` are refused, because reaching either would mean traversing
+  the home. `apply` on a host provisioned by an earlier version removes the old
+  `user:agent:--x` entry from the home, and `rollback` restores the ACL the host had.
 
 ## Development
 
@@ -955,8 +1246,9 @@ src/agent_isolation/
   accounts.py       passwd/group records and the boundary predicates
   git.py            Git operations, worktree validation and refusal
   ansible.py        playbook invocation and the trusted temp/config environment
-  acl.py            ACL parsing, mask policy and the grant calculation
+  acl.py            ACL reading (from the kernel's xattr), mask policy and the grant calculation
   state.py          State, the atomic store, its lock, and the Journal
+  artifact.py       the wheel preparation the installer runs as the invoking user
   provision.py      apply
   check.py          check, and the three-outcome Report
   launcher.py       run
@@ -977,6 +1269,9 @@ tests/test_provision.py       apply
 tests/test_runner.py          Result and Runner
 tests/test_rollback.py        rollback
 tests/test_state.py           State, the atomic store, its lock, and the Journal
+tests/test_kernel_acl.py      the boundary, answered by the kernel in a user namespace
+tests/test_ansible_acl.py     the declarative ACLs, matched against the kernel's answer
+tests/test_artifact.py        the wheel preparation: selection, validation, refusals
 tests/test_install_sh.py      install.sh, with root operations shimmed
 tests/test_container_install.py  install.sh end to end in a container (opt-in, fast)
 tests/test_vm_install.py      install.sh end to end on a booted VM (opt-in, authoritative)
@@ -986,9 +1281,14 @@ install.sh                    the root-owned install
 
 Dependencies point one way: `cli` → `bootstrap` → the four workflows → the
 infrastructure leaves (`acl`, `state`, `git`, `ansible`) → `accounts` → `config`,
-`runner` → `errors`. `pyproject.toml` states that as Import Linter contracts and
+`runner` → `errors`. `pyproject.toml` states that as Import Linter
+contracts and
 `uv run lint-imports` fails when an arrow points backwards, so a workflow cannot
 quietly reach for the CLI and nothing below the composition root can import Click.
+`artifact` sits outside that graph: it is the installer's preparation script, not
+a module the package imports. It imports the standard library alone and is
+executed as a file, so it imports nothing of the package either — the Import
+Linter layers keep it in the bottom row precisely to forbid that import.
 The graph is built in `bootstrap.py` with plain factories: seven objects for
 `apply` (`Config`, `Runner`, `SystemAccounts`, `Git`, `Ansible`, `StateStore`,
 `Provisioner`), constructed once per process, with the `StateStore` lock held by

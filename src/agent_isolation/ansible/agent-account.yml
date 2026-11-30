@@ -177,6 +177,21 @@
       loop: "{{ agent_private_dirs }}"
       when: agent_account_state == 'present'
 
+    # The shared root: the host-managed directory a toolchain the agent needs is
+    # moved into, or bind-mounted into. The developer's home is closed to the
+    # agent, so this is the only place a shared toolchain can live.
+    #
+    # The tool does NOT create it, and does not change its ownership or its
+    # mode: the container and the toolchain inside it are the HOST's data, and a
+    # state change the journal cannot undo is a state change this tool must not
+    # make. The operator creates it once:
+    #
+    #     sudo install -d -o root -g root -m 0755 /opt/agent-toolchains
+    #
+    # The ACL task below grants the agent `--x` on the root and on the
+    # directories above it, so the agent reaches the toolchain whatever the
+    # root's own mode is.
+
     # -- membership, password and the account's own group ------------------
     #
     # One loop for every "change this account" step, because each of them is the

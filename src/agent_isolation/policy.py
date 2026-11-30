@@ -35,7 +35,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NamedTuple
 
 import yaml
 from pydantic import (
@@ -356,6 +356,17 @@ class ProjectManifest(BaseModel):
         return self
 
 
+class Setting(NamedTuple):
+    """One environment variable the host policy fixes for the agent.
+
+    `name` is the variable's name, `value` what it is set to. Both come from
+    the root-owned host policy, never from the project manifest.
+    """
+
+    name: str
+    value: str
+
+
 @dataclass(frozen=True)
 class ExecutionPlan:
     """What the pair resolves to: a frozen, sorted, explicit description.
@@ -368,10 +379,22 @@ class ExecutionPlan:
     resources: tuple[str, ...] = ()
     executables: tuple[str, ...] = ()
     devices: tuple[str, ...] = ()
-    settings: tuple[tuple[str, str], ...] = ()
+    settings: tuple[Setting, ...] = ()
     read_only_paths: tuple[Path, ...] = ()
     read_write_paths: tuple[Path, ...] = ()
     git_common_dir: AccessMode | None = None
+
+    def __post_init__(self) -> None:
+        # A caller may hand in plain `(name, value)` pairs; the plan keeps the
+        # named form, so every reader can say which half of the pair it means.
+        object.__setattr__(
+            self,
+            "settings",
+            tuple(
+                setting if isinstance(setting, Setting) else Setting(*setting)
+                for setting in self.settings
+            ),
+        )
 
     def as_dict(self) -> dict[str, object]:
         """The plan as plain data, for `agent-account plan` and for a test."""
@@ -785,7 +808,7 @@ def resolve(
         resources=tuple(sorted(set(manifest.resources))),
         executables=tuple(sorted(set(executables))),
         devices=tuple(sorted(set(devices))),
-        settings=tuple(sorted(settings.items())),
+        settings=tuple(sorted(Setting(name, value) for name, value in settings.items())),
         read_only_paths=tuple(sorted(set(read_only))),
         read_write_paths=tuple(sorted(set(read_write))),
         git_common_dir=git_common_dir,

@@ -48,6 +48,28 @@ class TestPolicyDocumentation:
         section = _section('### What a worktree root may contain', '\n### ')
         assert 'check' in section, 'the check half of the invariant is documented'
 
+    @pytest.mark.parametrize(
+        'phrase',
+        ('/opt/agent-toolchains', 'root:root', '0755', 'rX',
+         '--toolchain-root', '--optional-toolchain'),
+    )
+    def test_the_shared_toolchain_root_is_documented(self, phrase):
+        """An intentionally shared resource is documented with its ownership and
+        its permissions — a reader has to be able to tell what is shared and
+        what the agent may do with it."""
+        section = _section('### The shared toolchain root', '\n### ')
+        assert phrase in section, section
+
+    @pytest.mark.parametrize(
+        'phrase',
+        ('not a traverse bit, not a read bit', 'entry for the agent'),
+    )
+    def test_the_closed_home_is_documented(self, phrase):
+        """The home is closed, and the README must say so: the grant that was
+        taken away is the whole point of the shared root."""
+        section = _section('### The shared toolchain root', '\n### ')
+        assert phrase in section, section
+
     def test_the_seam_is_documented_as_both_identities(self):
         """A README that describes the group as optional for the developer would
         contradict a `check` that fails on it."""

@@ -1,6 +1,7 @@
 """Rollback removes only what the journal says this run created."""
 
 import fcntl
+import pathlib
 
 import pytest
 
@@ -10,6 +11,8 @@ from agent_isolation.heavy import base_dir, pool_dir
 from agent_isolation.runner import Result
 from agent_isolation.state import State, StateStore, TargetRecord
 from support.builders import AGENT, SEAM, build_rollback
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 class TestRollback:
@@ -366,3 +369,61 @@ class TestTheSharedPool:
         rollback = build_rollback(ctx, store)
         quiet(rollback.run)
         assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
+
+
+class TestPasswordRollback:
+    """Rollback restores the ORIGINAL state, and never unlocks what it did not lock."""
+
+    def _rollback(self, tree, quiet, baseline: str, current: str):
+        """Returns (the playbook's account updates, stdout + stderr).
+
+        Both streams: the restoration message is stdout, the `nullok` caution is
+        stderr, and a test that looked at one of them would miss half the contract.
+        """
+        ctx = tree.context()
+        ctx.runner.responses = ((('passwd', '--status'), Result(0, f'agent {current} 01/01/2026\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'user': 'adopted', 'group': 'adopted'}, passwd=baseline))
+        rollback = build_rollback(ctx, store)
+        _, out, err = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        return ctx.ansible.variables['agent_user_updates'], out + err
+
+    def test_a_baseline_of_NP_is_restored_to_empty_not_unlocked(self, tree, quiet):
+        """Restoring NP is correct — it is what was there — but it must be loud,
+        because the account returns to a state `nullok` treats as a login.
+
+        And it is NOT `password_lock: false`: measured on Fedora 43, `usermod`
+        refuses that with "unlocking the user's password would result in a
+        passwordless account", because a passwordless `L` carries no hash to restore.
+        """
+        updates, out = self._rollback(tree, quiet, 'NP', 'L')
+        assert any(u.get('password_unlock_to_empty') is True for u in updates), \
+            'NP must be restored with an empty password'
+        assert not any(u.get('password_lock') is False for u in updates), \
+            'password_lock: false cannot restore NP — usermod refuses it'
+        assert 'NO password before apply' in out
+        assert 'nullok' in out
+
+    def test_the_playbook_restores_empty_without_password_lock(self):
+        """The task that does it must exist, and must not go through `user`."""
+        playbook = (REPO_ROOT / 'src/agent_isolation/ansible/agent-account.yml').read_text(encoding='utf-8')
+        assert 'Restore an account that had no password before apply' in playbook
+        assert 'password_unlock_to_empty' in playbook
+        # It runs a real command as root, so it must be `command` with an argv list,
+        # never `shell` with a string the account name could break out of.
+        assert 'ansible.builtin.command:' in playbook
+        assert '- usermod' in playbook
+        assert '--password ", "' not in playbook, 'the empty password must not be a shell string'
+
+    def test_a_baseline_of_L_is_never_unlocked(self, tree, quiet):
+        """The regression: an account locked BEFORE this tool must stay locked."""
+        updates, out = self._rollback(tree, quiet, 'L', 'L')
+        assert not any(u.get('password_lock') is False for u in updates), \
+            'rollback unlocked an account that was locked before apply'
+        assert 'unlocking' not in out
+
+    def test_an_already_unlocked_account_is_not_unlocked_again(self, tree, quiet):
+        """The account was never locked, so there is nothing to undo — and
+        unlocking it again would be a change nobody asked for."""
+        updates, _ = self._rollback(tree, quiet, 'P', 'P')
+        assert not any(u.get('password_lock') is False for u in updates)

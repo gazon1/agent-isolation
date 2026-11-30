@@ -152,8 +152,8 @@ def guest_text(vm, *argv: str, check: bool = True) -> str:
 def worktree(vm) -> str:
     """A fresh git worktree for the builder, outside the developer's home.
 
-    Outside `$HOME` on purpose: a root inside `$HOME` needs `--allow-in-home`,
-    a separate deliberate opt-in that these cases are not about.
+    Outside `$HOME` on purpose: the developer's home is CLOSED to the agent
+    (issue #9), so a worktree there could not be reached at all.
     """
     for argv in (
         ('sudo', 'rm', '-rf', '/srv/agent-work'),
@@ -358,6 +358,51 @@ class TestVMInstall:
         )
 
         ready.ssh('sudo', 'rm', '-f', '/etc/sudoers.d/50-agent-account', check=False)
+
+    def test_a_shared_toolchain_is_usable_and_the_home_stays_closed(self, ready):
+        """The shared toolchain, provisioned and USED — the case issue #9 introduced.
+
+        The other cases provision a worktree; they say nothing about a
+        toolchain, because before this change a toolchain lived in the developer's
+        home. Now it lives under the host-managed shared root, granted `rX`, and
+        the agent has to be able to RUN a binary in it and READ a file in it — a
+        question only the kernel can answer. So this case provisions with
+        `--toolchain`, checks, and then runs the toolchain AS THE AGENT, and
+        looks at the developer's home from there.
+        """
+        shared = '/opt/agent-toolchains/demo'
+        # The shared root belongs to the HOST: the operator creates it, the tool
+        # only grants the agent access to what is inside.
+        for argv in (
+            ('sudo', 'install', '-d', '-m', '0755', '-o', 'root', '-g', 'root', '/opt/agent-toolchains'),
+            ('sudo', 'install', '-d', '-m', '0755', '-o', 'root', '-g', 'root', f'{shared}/bin'),
+            ('sudo', 'sh', '-c', f"printf '#!/bin/sh\\necho toolchain-ok\\n' > {shared}/bin/tool"),
+            ('sudo', 'chmod', '0755', f'{shared}/bin/tool'),
+            ('sudo', 'sh', '-c', f"printf 'runtime=1\\n' > {shared}/bin/tool.ini"),
+            ('sudo', 'chmod', '0644', f'{shared}/bin/tool.ini'),
+        ):
+            ready.ssh(*argv)
+
+        wt = worktree(ready)
+        applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, '--toolchain', 'demo', wt, check=False)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        checked = ready.ssh(BIN, 'check', '--dev', BUILDER, '--toolchain', 'demo', wt, check=False)
+        assert checked.returncode == 0, f'{checked.stdout}\n{checked.stderr}'
+        assert 'every invariant holds' in checked.stdout
+
+        # The kernel, not the ACL text: the agent RUNS the binary and READS the
+        # runtime file. `check` already asked the kernel; this is the same answer
+        # seen from the agent's own session.
+        ran = ready.ssh('sudo', '-u', 'agent', f'{shared}/bin/tool', check=False)
+        assert ran.returncode == 0, ran.stdout + ran.stderr
+        assert 'toolchain-ok' in ran.stdout
+        read = ready.ssh('sudo', '-u', 'agent', 'cat', f'{shared}/bin/tool.ini', check=False)
+        assert read.returncode == 0, read.stdout + read.stderr
+        assert 'runtime=1' in read.stdout
+
+        # And the developer's home is still closed, seen from the agent's side.
+        opened = ready.ssh('sudo', '-u', 'agent', 'cat', f'/home/{BUILDER}/.bashrc', check=False)
+        assert opened.returncode != 0, 'the agent can read a known file in the developer home'
 
     def test_an_upgrade_replaces_the_tree_and_keeps_it_working(self, ready):
         # The tree that is about to be replaced: captured so the upgrade has a

@@ -5,7 +5,12 @@ else. They are deliberately dumb: the behaviour under test lives in the
 production modules, not here.
 """
 
+import os
+import stat
+
+from agent_isolation.acl import ObjectFacts, parse_getfacl
 from agent_isolation.ansible import Ansible
+from agent_isolation.errors import AgentAccountError
 from agent_isolation.runner import Result, Runner
 
 DEV = 'devel'
@@ -120,3 +125,42 @@ class FakeDeps:
         self.runner = None
         self.ansible = None
         self.execvp_calls = []
+
+
+class FakeAclReader:
+    """The ACLs of a path, as the fake host answers them.
+
+    The production reader asks the KERNEL for the ACL, in the xattr the kernel
+    keeps it in, and reads it through the descriptor it opened the path with.
+    A test cannot make the kernel hold an ACL for a fake agent, so the fake
+    asks the same `getfacl` the runner would have answered, and parses the
+    answer the way the reader parses the xattr.
+    """
+
+    def __init__(self, runner):
+        self.runner = runner
+
+    def entries(self, path):
+        result = self.runner.capture('getfacl', '--absolute-names', path)
+        if result.rc != 0:
+            detail = (result.err or result.out).strip() or f'exit {result.rc}'
+            raise AgentAccountError(f'{path}: cannot read ACLs ({detail})')
+        return tuple(parse_getfacl(result.out))
+
+    def object(self, dirfd, name, path):
+        """The facts of ONE entry, the way the production reader reads them.
+
+        The production reader opens the entry inside the directory the walk
+        listed and reads the ACL through that descriptor; the fake answers for
+        the path the entry stands for — and for a SYMLINK, for its TARGET, the
+        object the agent would really write through.
+        """
+        status = os.stat(path, follow_symlinks=False)
+        target = None
+        if stat.S_ISLNK(status.st_mode):
+            target = os.path.realpath(path)
+            try:
+                status = os.stat(target)
+            except OSError as error:
+                raise AgentAccountError(f'{path}: cannot read ACLs ({error.strerror})') from error
+        return ObjectFacts(status, self.entries(target or path), target)

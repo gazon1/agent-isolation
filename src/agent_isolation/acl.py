@@ -1,29 +1,47 @@
-"""ACL entries as data: parsing, policy, and the grants `apply` writes.
+"""ACL entries as data: reading them, the policy, and the grants `apply` writes.
 
-`getfacl` output is parsed here rather than grepped. Grant CALCULATION is a pure
-function of the configuration; the one question it cannot answer alone — "does this
-path's mask already cover the grant" — is asked by `mask_covers_grant` and handed in
-as a callable, so the policy is testable without a host and `apply` and `check` read
-the same answer.
+The ACL of a path is read from the kernel's own `system.posix_acl_access`
+xattr: one syscall per path, no subprocess, and nothing to parse of somebody
+else's formatting. Grant CALCULATION is a pure function of the configuration;
+the one question it cannot answer alone — "does this path's mask already cover
+the grant" — is asked by `mask_covers_grant` and handed in as a callable, so
+the policy is testable without a host and `apply` and `check` read the same
+answer.
+
+`getfacl` is still run for one thing only: the SNAPSHOT of the ACLs before
+`apply` writes. That text is what `setfacl --restore` reads back, so it has to
+stay exactly as `getfacl` prints it.
 """
 
 from __future__ import annotations
 
+import errno
 import grp
 import os
+import pwd
 import re
+import stat
+import struct
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from .config import Config
 from .errors import AgentAccountError
-from .runner import Runner
 
 _ENTRY_RE = re.compile(
     r"^(?P<default>default:)?(?P<tag>user|group|mask|other):(?P<qual>[^:]*):"
     r"(?P<perms>[r-][w-][x-])(?:\s+#effective:(?P<eff>[r-][w-][x-]))?\s*$"
 )
+
+#: How many paths a directory may hold before the audit gives up on it.
+#:
+#: The audit reads the ACL of every file under a symlink's target, and a link
+#: to `/` would turn `apply` into a scan of the whole filesystem. Past the
+#: budget the answer is a REFUSAL — the tree was not examined, and "not
+#: examined" is not "clean".
+SCAN_BUDGET = 20_000
 
 
 @dataclass(frozen=True)
@@ -44,6 +62,278 @@ class AclEntry:
 
     def __str__(self) -> str:
         return f"{'default:' if self.default else ''}{self.tag}:{self.qualifier}:{self.perms}"
+
+
+class RawEntry(NamedTuple):
+    """One entry of an ACL xattr, as the kernel stores it.
+
+    `tag` is the entry kind (`user`, `group`, `mask`, `other`), `qualifier` the
+    name it carries (empty for the owner, the owning group, the mask and other)
+    and `perms` the permission bits.
+    """
+
+    tag: str
+    qualifier: str
+    perms: str
+
+
+#: Where the kernel keeps a POSIX ACL.
+ACL_ACCESS_XATTR = "system.posix_acl_access"
+ACL_DEFAULT_XATTR = "system.posix_acl_default"
+
+_ACL_XATTR_VERSION = 2
+_ACL_USER_OBJ = 0x01
+_ACL_USER = 0x02
+_ACL_GROUP_OBJ = 0x04
+_ACL_GROUP = 0x08
+_ACL_MASK = 0x10
+_ACL_OTHER = 0x20
+_ACL_UNDEFINED_ID = 0xFFFFFFFF
+
+
+def system_user_name(uid: int) -> str:
+    """The name of a uid, or the number itself when no account carries it.
+
+    The same answer `getfacl` gives: an id that is in no passwd database is
+    printed as the number, and a policy that compares it with a name then says
+    no — which is the honest answer.
+    """
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def system_group_name(gid: int) -> str:
+    """The name of a gid, or the number itself when no group carries it."""
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return str(gid)
+
+
+def _perms(bits: int) -> str:
+    """The three permission bits, the way `getfacl` prints them."""
+    return "".join(bit if bits & mask else "-" for bit, mask in (("r", 0o4), ("w", 0o2), ("x", 0o1)))
+
+
+def _base_entries(mode: int) -> list[AclEntry]:
+    """The ACL of a path with NO extended ACL: the three entries the mode says.
+
+    Such a path has no `system.posix_acl_access` xattr at all — the kernel
+    reports ENODATA — and `getfacl` prints exactly these three lines for it.
+    """
+    return [
+        AclEntry("user", "", _perms((mode >> 6) & 0o7)),
+        AclEntry("group", "", _perms((mode >> 3) & 0o7)),
+        AclEntry("other", "", _perms(mode & 0o7)),
+    ]
+
+
+@dataclass(frozen=True)
+class ObjectFacts:
+    """What the host says about ONE object, read through ONE descriptor.
+
+    The mode, the owner and the ACL all come from the same open file, so they
+    cannot describe two different objects: a path that is replaced while the
+    audit looks at it is either the object that was audited or a REFUSAL,
+    never a mixture of two.
+
+    `target` is set when the object was reached through a SYMLINK: it names
+    what the link points at, and then the status and the entries are the
+    TARGET's — a link is written through its target, never through itself.
+    """
+
+    status: os.stat_result
+    entries: tuple[AclEntry, ...]
+    target: str | None = None
+
+
+def _open_or_refuse(name: str, flags: int, dir_fd: int | None = None, label: str | None = None) -> int:
+    """Open a path, or refuse: a path that cannot be opened is not a clean path.
+
+    `O_PATH` asks the kernel for a descriptor without touching the file's
+    contents, which is what the ACL read needs: the descriptor alone pins the
+    object, so the mode and the ACL that are read through it belong together.
+    """
+    try:
+        if dir_fd is None:
+            return os.open(name, flags)
+        return os.open(name, flags, dir_fd=dir_fd)
+    except OSError as error:
+        raise AgentAccountError(
+            f"{label or name}: cannot read ACLs ({error.strerror}); refusing to guess whether the agent "
+            "can write it"
+        ) from error
+
+
+def _fd_path(fd: int, label: str) -> str:
+    """The path the KERNEL gives for an open file.
+
+    `os.path.realpath` resolves the NAME again, and the name may lead
+    somewhere else by then: the directory that held the link may have been
+    renamed or replaced. The descriptor pins the object, and the kernel's own
+    answer for that descriptor names the object that was audited — which is
+    what the scan below and the home check have to walk.
+    """
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except OSError as error:
+        raise AgentAccountError(
+            f"{label}: cannot name the object that was audited ({error.strerror}); refusing to guess"
+        ) from error
+
+
+class AclReader:
+    """The ACLs of paths, read from the host.
+
+    The source is the kernel's own xattr — one syscall per path. `getfacl` is
+    not needed to answer the question, and a `getfacl --recursive` dump is not
+    needed to answer it for a whole tree either: reading the xattr of each path
+    is both quicker and simpler than parsing a dump of somebody else's
+    formatting, and it cannot be fooled by a path the dump escaped.
+
+    A directory may also carry a DEFAULT ACL, which says what a NEW file under
+    it would carry — read from `system.posix_acl_default`, and only for
+    directories.
+
+    The names are resolved by the caller: the agent's own uid is mapped to the
+    agent's name even when the account is not in the passwd database yet, so a
+    grant to it is recognised as a grant to it.
+    """
+
+    def __init__(
+        self,
+        user_name: Callable[[int], str] = system_user_name,
+        group_name: Callable[[int], str] = system_group_name,
+    ):
+        self.user_name = user_name
+        self.group_name = group_name
+
+    def entries(self, path: str) -> tuple[AclEntry, ...]:
+        """The ACCESS and DEFAULT entries of one path.
+
+        A path whose ACL cannot be read is a REFUSAL, not an empty ACL: the
+        mode bits do not say whether a named entry hands the agent write, and
+        "not read" is not "clean".
+        """
+        fd = _open_or_refuse(path, os.O_PATH)
+        try:
+            return self._entries_of(fd, path)
+        finally:
+            os.close(fd)
+
+    def object(self, dirfd: int, name: str, path: str) -> ObjectFacts:
+        """The facts of ONE entry of a directory, read through ONE descriptor.
+
+        The entry is opened INSIDE the directory the walk listed, so a
+        directory swapped for another one between the listing and the
+        examination does not decide what the audit saw. The mode, the owner
+        and the ACL then come from that same descriptor: they cannot describe
+        two different objects, which a `stat` by one name and an ACL read by
+        another could.
+
+        A SYMLINK holds no ACL of its own — what the agent writes through it
+        is the TARGET's. The kernel resolves the link in the one call that
+        opens the target, so the target cannot change under the audit either;
+        and the link is checked afterwards, so a link that was changed while
+        it was audited is a REFUSAL rather than a fact about another object.
+        The target is named by the KERNEL, through that descriptor, so the
+        scan that follows it walks the object that was audited.
+        """
+        fd = _open_or_refuse(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=dirfd, label=path)
+        try:
+            status = os.fstat(fd)
+            target: str | None = None
+            if stat.S_ISLNK(status.st_mode):
+                target_fd = _open_or_refuse(name, os.O_PATH, dir_fd=dirfd, label=path)
+                os.close(fd)
+                fd = target_fd
+                status = os.fstat(fd)
+                current = os.stat(name, dir_fd=dirfd)
+                if (current.st_dev, current.st_ino) != (status.st_dev, status.st_ino):
+                    raise AgentAccountError(
+                        f"{path}: the link changed while it was audited; refusing to guess what it points at"
+                    )
+                target = _fd_path(fd, path)
+            return ObjectFacts(status, self._entries_of(fd, path), target)
+        finally:
+            os.close(fd)
+
+    def _entries_of(self, fd: int, path: str) -> tuple[AclEntry, ...]:
+        """The entries of an OPEN file: its own ACL, and the default one of a directory."""
+        status = os.fstat(fd)
+        access = self._xattr(fd, ACL_ACCESS_XATTR, path)
+        entries = list(_base_entries(status.st_mode)) if access is None else self._entries(access, False)
+        if stat.S_ISDIR(status.st_mode):
+            default = self._xattr(fd, ACL_DEFAULT_XATTR, path)
+            if default is not None:
+                entries.extend(self._entries(default, True))
+        return tuple(entries)
+
+    def _xattr(self, fd: int, name: str, path: str) -> bytes | None:
+        """The raw xattr of an OPEN file, or None when it has no extended ACL.
+
+        The xattr is read THROUGH the descriptor, not through the path: the
+        descriptor names the object that was audited, and a path may name
+        another one by the time it is read.
+        """
+        try:
+            return os.getxattr(f"/proc/self/fd/{fd}", name)
+        except OSError as error:
+            if error.errno in (errno.ENODATA, errno.EOPNOTSUPP):
+                return None
+            raise AgentAccountError(
+                f"{path}: cannot read ACLs ({error.strerror}); refusing to guess whether the agent "
+                "can write it"
+            ) from error
+
+    def _entries(self, data: bytes, default: bool) -> list[AclEntry]:
+        """The entries of one xattr, in the order `getfacl` prints them.
+
+        The xattr holds the version, then one eight-byte record per entry: the
+        tag, the permission bits and the id the tag names. The id is the uid
+        for a named user, the gid for a named group, and undefined for the
+        owner, the owning group, the mask and other.
+
+        The MASK caps the group class: a named entry and the owning group's
+        entry are what it limits, and the effective permissions are the ones
+        that count. `getfacl` prints the capped ones as `#effective:`.
+        """
+        version = int.from_bytes(data[:4], "little")
+        if version != _ACL_XATTR_VERSION:
+            raise AgentAccountError(
+                f"unsupported ACL version {version}; refusing to guess what the ACL of this path allows"
+            )
+        raw: list[RawEntry] = []
+        mask: str | None = None
+        for offset in range(4, len(data) - 7, 8):
+            tag, bits, ident = struct.unpack_from("<HHI", data, offset)
+            perms = _perms(bits)
+            if tag == _ACL_USER_OBJ:
+                raw.append(RawEntry("user", "", perms))
+            elif tag == _ACL_USER:
+                raw.append(RawEntry("user", self.user_name(ident), perms))
+            elif tag == _ACL_GROUP_OBJ:
+                raw.append(RawEntry("group", "", perms))
+            elif tag == _ACL_GROUP:
+                raw.append(RawEntry("group", self.group_name(ident), perms))
+            elif tag == _ACL_MASK:
+                mask = perms
+                raw.append(RawEntry("mask", "", perms))
+            elif tag == _ACL_OTHER:
+                raw.append(RawEntry("other", "", perms))
+        entries: list[AclEntry] = []
+        for tag, qualifier, perms in raw:
+            effective = None
+            if mask is not None and (tag == "group" or (tag == "user" and qualifier)):
+                capped = "".join(bit if bit in perms and bit in mask else "-" for bit in "rwx")
+                if capped != perms:
+                    effective = capped
+            entries.append(
+                AclEntry(tag=tag, qualifier=qualifier, perms=perms, effective=effective, default=default)
+            )
+        return entries
 
 
 def home_read_grant(
@@ -73,10 +363,12 @@ def home_read_grant(
     spirit: `group::r--` applies to whichever group owns the directory, so passing
     the agent's own group list here would report a grant the agent does not have.
 
-    The MASK is deliberately not applied. An ACL mask caps NAMED entries only;
-    `other` is never masked (measured: `o::r--` with `umask 077` yields a 0600 file
-    while `mask::r--` leaves a 0644 — the mask is not the mechanism), so a read
-    grant through `other` is real whatever the mask says.
+    The MASK caps the group class: the OWNING group's entry and the NAMED entries
+    are what it limits, and the capped permissions are the ones the kernel grants.
+    `other` and the owner are never masked (measured: `o::r--` with `umask 077`
+    yields a 0600 file while `mask::r--` leaves a 0644 — the mask is not the
+    mechanism), so a read grant through `other` is real whatever the mask says,
+    and a read grant through a CAPPED group entry is not.
     """
     grants: list[str] = []
     for entry in entries:
@@ -96,9 +388,89 @@ def home_read_grant(
             reaches = entry.qualifier == agent
         else:
             reaches = False
-        if reaches and "r" in entry.perms:
+        if reaches and "r" in entry.effective_perms:
             grants.append(str(entry))
     return grants
+
+
+def _mode_class(mode: int, shift: int) -> str:
+    """One class of the mode bits as the permission string the ACL uses."""
+    bits = (mode >> shift) & 7
+    return ("r" if bits & 4 else "-") + ("w" if bits & 2 else "-") + ("x" if bits & 1 else "-")
+
+
+def traverses_without_ours(
+    facts: PathFacts,
+    agent_uid: int | None,
+    agent_groups: Sequence[str],
+) -> bool:
+    """Whether the agent already walks through this directory on the HOST's own.
+
+    The host's own permissions are the owner's bit, the owning group's bit, the
+    world's bit and a named entry for a group the agent is in. A NAMED USER
+    entry is NOT one of them: a named user reaches only that user, and the one
+    this tool writes (`user:<agent>`) is exactly what has to stop counting —
+    a persistent entry of ours keeps a directory open long after the host
+    closed it again, so the ancestor would still be traversable for the agent
+    when the operator tightens it, which is the very thing the operator did.
+
+    So the answer is asked about the host's permissions only, and it decides
+    whether a traverse grant of ours is written there at all.
+
+    The MODE decides when the ACL carries no base entries: a directory without
+    an extended ACL has none, and its mode IS its permissions.
+    """
+    groups = set(agent_groups)
+    owner = group = other = None
+    for entry in facts.entries:
+        if entry.default:
+            # A `default:` entry says what a NEW file would carry, not what the
+            # agent may walk through this directory now.
+            continue
+        if entry.tag == "user" and entry.qualifier == "":
+            owner = entry.effective_perms
+        elif entry.tag == "group" and entry.qualifier == "":
+            group = entry.effective_perms
+        elif entry.tag == "other":
+            other = entry.effective_perms
+        elif entry.tag == "group" and entry.qualifier in groups:
+            # A NAMED GROUP the agent is in: the host's own entry, and the only
+            # one beyond the three classes that reaches the agent.
+            if "x" in entry.effective_perms:
+                return True
+    if owner is None:
+        owner = _mode_class(facts.mode, 6)
+    if group is None:
+        group = _mode_class(facts.mode, 3)
+    if other is None:
+        other = _mode_class(facts.mode, 0)
+    # The owner: the agent walks as the owner when it owns the directory.
+    if agent_uid is not None and facts.uid == agent_uid and "x" in owner:
+        return True
+    # The OWNING group, which reaches the agent only when the agent is in it.
+    if facts.group_name in groups and "x" in group:
+        return True
+    return "x" in other
+
+
+def hard_linked_paths(facts: Sequence[PathFacts]) -> list[str]:
+    """The regular files in the tree that carry ANOTHER name somewhere else.
+
+    A hard link shares the INODE, and the grant on a shared resource is
+    written on the inode: a file that is also named in the developer's home
+    would hand the agent that file THROUGH the toolchain, and the home's own
+    name for it would carry the agent's entry too. The other name is not
+    something this tool can see — the inode does not say where it is — so a
+    hard-linked file is refused instead of granted.
+
+    A DIRECTORY always has more than one name (its own and `.` and `..`), so
+    only regular files are weighed.
+    """
+    return [
+        fact.path
+        for fact in facts
+        if fact.nlink > 1 and stat.S_ISREG(fact.mode) and fact.target is None
+    ]
 
 
 def unrelated_would_widen(
@@ -194,6 +566,103 @@ def owner_group_of(path: Path) -> str | None:
         return None
 
 
+def write_grants(entries: Sequence[AclEntry], agent: str, agent_groups: Sequence[str]) -> list[str]:
+    """The entries by which `agent` could WRITE into the directory.
+
+    A named entry hands the agent the directory whatever the mode bits say, so
+    the mode is not the whole answer: `user:agent:rw-` on a `root:root 0755`
+    directory is a directory the agent can write in.
+
+    Only the ACCESS entries count — a `default:` entry says what a NEW file
+    would carry, not what the agent may write into the directory itself. And
+    the EFFECTIVE permissions are the ones that count: a named entry capped by
+    `mask::r--` grants nothing, and `getfacl` prints the cap as `#effective:`.
+
+    The names come in as plain values, so this stays a policy question and not
+    a host question: it never looks up an account of its own.
+    """
+    grants: list[str] = []
+    for entry in entries:
+        if entry.default:
+            continue
+        if not (
+            (entry.tag == "user" and entry.qualifier == agent)
+            or (entry.tag == "group" and entry.qualifier in agent_groups)
+        ):
+            continue
+        if "w" in entry.effective_perms:
+            grants.append(str(entry))
+    return grants
+
+
+def default_write_grants(
+    entries: Sequence[AclEntry],
+    agent: str,
+    agent_groups: Sequence[str],
+    owner_group: str | None = None,
+    setgid: bool = False,
+) -> list[str]:
+    """The DEFAULT entries by which the agent could WRITE a file created here.
+
+    A `default:` entry says what a NEW file in this directory would carry, so
+    it does not say what the agent may write into the directory ITSELF — but
+    it says what the agent may write into the files the host installs in it
+    NEXT. `default:group:agent-dev:rwx` on the shared root makes every
+    toolchain file the host puts there writable by the agent, while the
+    preflight and the recursive audit read the same tree as read-only: the
+    grant is invisible until the file exists.
+
+    The EFFECTIVE permissions count here too: a default entry capped by
+    `default:mask::r-x` grants nothing.
+
+    The UNNAMED entries count as well, and they are the ones a named-only
+    predicate drops on the floor — the same way `home_read_grant()` weighs
+    them for the read question:
+
+    * `default:other::rw-` — every user is "other" for a file the host
+      creates, the agent included, so the files created in this directory
+      come out writable by everybody. The mask never caps `other`, so the
+      write is real whatever `default:mask::` says.
+    * `default:group::rwx` — the owning group of the NEW file. It reaches
+      the agent only if the agent is IN that group — but WHICH group the new
+      file carries depends on the directory's setgid bit: with it, the
+      directory's own group is pinned onto every file created in it
+      (`owner_group` is that group); WITHOUT it the new file carries the
+      CREATOR's fsgid, and the creator is the host, whose fsgid this tool
+      cannot know — the seam group the agent shares with the developer is
+      exactly such an fsgid. So an unpinned group is treated as one the
+      agent may be in.
+    * `default:user::rwx` — the owner of the new file is whoever creates it:
+      the host, never the agent, which creates nothing here. It grants
+      nothing, and saying so keeps the answer explicit.
+    """
+    groups = set(agent_groups)
+    grants: list[str] = []
+    for entry in entries:
+        if not entry.default:
+            continue
+        if entry.tag == "user" and entry.qualifier == "":
+            reaches = False
+        elif entry.tag == "other":
+            reaches = True
+        elif entry.tag == "group" and entry.qualifier == "":
+            # The group of the NEW file — and only the setgid bit says which
+            # group that is.
+            if setgid:
+                reaches = owner_group is None or owner_group in groups
+            else:
+                reaches = True
+        elif entry.tag == "group":
+            reaches = entry.qualifier in groups
+        elif entry.tag == "user":
+            reaches = entry.qualifier == agent
+        else:
+            reaches = False
+        if reaches and "w" in entry.effective_perms:
+            grants.append(str(entry))
+    return grants
+
+
 @dataclass(frozen=True)
 class AclSpec:
     """A grant the check looks for, written the way `getfacl` prints it."""
@@ -225,6 +694,384 @@ def parse_getfacl(text: str) -> list[AclEntry]:
                 )
             )
     return entries
+
+
+@dataclass(frozen=True)
+class PathFacts:
+    """What the host says about ONE path, for the write question.
+
+    The mode and the ownership come from `stat`: they are the truth about the
+    world bits and the group bits. The named ACL entries come from `getfacl`:
+    a named entry hands the agent rights the mode does not show at all.
+
+    `target` is set when the path is a SYMLINK: it names what the link points
+    at, and then the mode, the owner and the entries above are the TARGET's —
+    a link is written through its target, never through itself.
+
+    `nlink` is the number of NAMES the inode has: a file with more than one
+    is hard-linked, and the grant this tool writes lands on the inode — so it
+    would land on the other name as well.
+    """
+
+    path: str
+    uid: int
+    gid: int
+    mode: int
+    group_name: str
+    entries: tuple[AclEntry, ...]
+    target: str | None = None
+    nlink: int = 1
+
+
+def write_reason(
+    facts: PathFacts,
+    agent: str,
+    agent_uid: int | None,
+    agent_groups: Sequence[str],
+) -> str | None:
+    """Why the agent may WRITE this path — or None, when it may not.
+
+    Four ways to hold a write permission, and they are not the same thing:
+
+    * the path is WORLD-writable (`other::rw-`) — every user, the agent included;
+    * the path is GROUP-writable and the agent is in the owning group — the
+      agent keeps its supplementary groups;
+    * the path is OWNED by the agent, which writes it as its owner;
+    * a NAMED entry hands write to the agent or to one of its groups.
+
+    and one way that is about the files that come NEXT:
+
+    * a DEFAULT entry hands write to the agent or to one of its groups — the
+      files created in this directory afterwards carry it, so the tree is
+      writable for whatever the host installs in it, however read-only it
+      reads at this moment.
+
+    The MASK decides the last one: a named entry capped by `mask::r--` grants
+    nothing, and `getfacl` prints the cap as `#effective:`.
+
+    A sticky DIRECTORY the agent does NOT own is exempt: there an entry may
+    only be removed or renamed by its owner, so the agent cannot replace the
+    host's toolchain whatever the write bits say. The DEFAULT entry is still
+    weighed there — the sticky bit says nothing about the CONTENTS of a file,
+    and a file the host installs in that directory is writable by the agent
+    when the default ACL says so. The exemption is narrow on purpose, because
+    the sticky bit is narrower than it looks:
+
+      - it protects the ENTRIES of a DIRECTORY, so it says NOTHING about a
+        regular file — a sticky file is still a file the agent can rewrite;
+      - it protects an entry against everyone but the DIRECTORY's owner, so a
+        sticky directory the AGENT owns is a directory the agent may empty and
+        refill — there the owner check below is the one that must run.
+
+    A SYMLINK is weighed by its TARGET (the facts carry it in `target`): the
+    agent writes THROUGH the link, so the target's mode, owner and ACL are
+    what decide — the link's own `0777` says nothing.
+    """
+    subject = f"it is a symlink to {facts.target}, which " if facts.target else "it "
+    owned_by_agent = agent_uid is not None and facts.uid == agent_uid
+    # A DEFAULT entry that hands the agent write says what the files created in
+    # this directory will carry: the toolchain the host installs in this tree
+    # NEXT is writable by the agent, however read-only the tree reads now.
+    default_reason = next(
+        (
+            f"{subject}has a default ACL entry that lets the agent write the files created in it: {grant}"
+            for grant in default_write_grants(
+                facts.entries,
+                agent,
+                agent_groups,
+                facts.group_name,
+                setgid=bool(facts.mode & 0o2000),
+            )
+        ),
+        None,
+    )
+    if not owned_by_agent and facts.mode & 0o1000 and stat.S_ISDIR(facts.mode):
+        # A sticky DIRECTORY the agent does not own: an entry there may only be
+        # removed or renamed by its owner, so the agent cannot REPLACE what it
+        # does not own. It may still WRITE INTO the files created there — the
+        # sticky bit says nothing about the contents of a file — so the default
+        # entry is weighed even here.
+        return default_reason
+    if owned_by_agent:
+        return f"{subject}is owned by {agent}"
+    if facts.mode & 0o002:
+        return f"{subject}is world-writable"
+    if facts.mode & 0o020 and facts.group_name in agent_groups:
+        return f"{subject}is group-writable by {facts.group_name}"
+    groups = set(agent_groups)
+    for entry in facts.entries:
+        if entry.default:
+            # A `default:` entry says what a NEW file would carry, not what the
+            # agent may write into this path — it is weighed above, where the
+            # files that come next are weighed.
+            continue
+        if entry.tag == "user" and entry.qualifier == agent:
+            if "w" in entry.effective_perms:
+                return f"{subject}has an ACL entry that lets {agent} write: {entry}"
+        elif entry.tag == "group" and entry.qualifier and entry.qualifier in groups:
+            if "w" in entry.effective_perms:
+                return f"{subject}has an ACL entry that lets {entry.qualifier} write: {entry}"
+    return default_reason
+
+
+def path_facts(
+    root: Path,
+    group_name: Callable[[int], str],
+    reader: AclReader,
+) -> list[PathFacts]:
+    """Every path UNDER `root`, with the facts the write question needs.
+
+    The mode, the ownership and the named ACL entries come from ONE open
+    descriptor per path: a subprocess per file would take minutes on a real
+    toolchain tree, and a `getfacl --recursive` dump would have to be parsed to
+    say the same thing. The descriptor is also what keeps the answer honest —
+    a `stat` by one name and an ACL read by another could describe two
+    different objects, and a path replaced under the audit would then be
+    weighed with somebody else's ACL.
+
+    A SYMLINK is weighed by its TARGET, and the two have to agree on that or
+    the answer is a mixture of two different paths. The mode follows the link
+    (`stat` follows one), so the entries have to follow it too: the link's own
+    mode (`0777`) is never used — on Linux a link is written THROUGH its
+    target — and neither are the link's own entries. The target's mode, owner
+    and entries are the facts, and the target is named in `PathFacts.target`.
+
+    A link to a DIRECTORY reaches everything under that directory, so the tree
+    under it is audited too: the walk does not descend into a link, and a
+    writable file under the target would otherwise escape the audit while the
+    agent reaches it through the link. A target INSIDE the tree needs no extra
+    work — the walk already visited it under its real path. A target OUTSIDE is
+    walked on its own, within a budget: a link to `/` would otherwise turn
+    `apply` into a scan of the whole filesystem, and past the budget the
+    answer is a REFUSAL, not a guess.
+
+    What cannot be read is NOT skipped: a path that is gone is gone, but a
+    path that is there and unreadable — or a directory the walk could not
+    list — means the tree was NOT examined, and "not examined" is not "clean".
+    """
+    root_real = os.path.realpath(root)
+    facts: list[PathFacts] = []
+    scanned: set[str] = {root_real}
+
+    def scan(directory: str) -> None:
+        for entry in walk_below(directory, onerror=_refuse_unreadable):
+            path = entry.path
+            try:
+                found = reader.object(entry.dir_fd, entry.name, path)
+            except AgentAccountError:
+                # A path that is GONE is not a path the agent can write: there is
+                # nothing left to weigh. A link that points at nothing cannot be
+                # written through either. A path that is still there and cannot
+                # be read is a REFUSAL — the reader decides that, not this loop.
+                if not os.path.lexists(path) or (os.path.islink(path) and not os.path.exists(path)):
+                    continue
+                raise
+            status = found.status
+            target = found.target
+            facts.append(
+                PathFacts(
+                    path=path,
+                    uid=status.st_uid,
+                    gid=status.st_gid,
+                    mode=status.st_mode,
+                    group_name=group_name(status.st_gid),
+                    entries=found.entries,
+                    target=target,
+                    nlink=status.st_nlink,
+                )
+            )
+            if target is None or not stat.S_ISDIR(status.st_mode):
+                continue
+            if _inside(target, root_real) or target in scanned:
+                # Inside the tree the walk has already been there; a target
+                # already scanned is a link back into one — a cycle.
+                continue
+            scanned.add(target)
+            if tree_size(target) > SCAN_BUDGET:
+                raise AgentAccountError(
+                    f"{path}: the directory it points at ({target}) holds more than {SCAN_BUDGET} paths; "
+                    "refusing to audit a shared toolchain that reaches that far"
+                )
+            scan(target)
+
+    scan(str(root))
+    return facts
+
+
+def _refuse_unreadable(error: OSError) -> None:
+    """The walk could not list a directory: the tree was NOT examined.
+
+    A directory that is GONE is not a problem — there is nothing under it to
+    audit. Anything else (a directory the walk may not read) means the audit
+    is incomplete, and an incomplete audit must not pass for a clean one.
+    """
+    if error.errno == errno.ENOENT:
+        return
+    raise AgentAccountError(
+        f"cannot list a directory of the tree ({error.strerror}); refusing to audit a tree that "
+        "could not be read"
+    ) from error
+
+
+def _inside(path: str, base: str) -> bool:
+    """Whether a resolved path lies under a resolved base."""
+    return path == base or path.startswith(base.rstrip("/") + "/")
+
+
+def tree_size(root: str) -> int:
+    """How many paths live under a directory.
+
+    Counted with `scandir`, not with a walk: the point is to know whether the
+    tree is small enough to audit BEFORE the audit reads every file's ACL, so
+    the count has to stop the moment the answer is known. A walk builds a list
+    of names for every directory it visits; `scandir` hands them out one at a
+    time, and the budget ends the count right there.
+
+    A SYMLINK to a directory is not descended into, exactly as the audit's own
+    walk does not: the tree under such a link is audited on its own, against
+    the same budget.
+    """
+    count = 0
+    pending = [root]
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    count += 1
+                    if count > SCAN_BUDGET:
+                        return count
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+        except OSError as error:
+            # A tree that cannot be COUNTED is not a tree within the budget:
+            # the budget bounds the audit, and an uncountable tree has an
+            # unknown size. Counting it as small would let the audit read
+            # paths it never saw.
+            raise AgentAccountError(
+                f"{root}: cannot count the paths of this directory ({error.strerror}); refusing to "
+                "audit a tree of unknown size"
+            ) from error
+    return count
+
+
+class WritablePath(NamedTuple):
+    """A path the agent could WRITE, and why.
+
+    `path` is the path the write bit was found on. `reason` names the grant
+    that gave it — the world bit, the owning group, the mask, the default
+    entry — so a refusal can name it.
+    """
+
+    path: str
+    reason: str
+
+
+class SymlinkTarget(NamedTuple):
+    """A symlink among the audited facts, and what it points at.
+
+    `path` is the link itself. `target` is what it points at — the path the
+    kernel follows when the agent writes through it.
+    """
+
+    path: str
+    target: str
+
+
+class WalkEntry(NamedTuple):
+    """One path found by `walk_below`, and the directory it was found in.
+
+    `dir_fd` is the descriptor of the directory the walk was listing, so the
+    entry can be examined THROUGH it rather than by name.
+    """
+
+    path: str
+    dir_fd: int
+    name: str
+
+
+def writable_paths(
+    facts: Sequence[PathFacts],
+    agent: str,
+    agent_uid: int | None,
+    agent_groups: Sequence[str],
+) -> list[WritablePath]:
+    """Every path the agent could WRITE, with the reason.
+
+    The grant on a shared resource is RECURSIVE: the agent reaches everything
+    under it. A grant cannot TAKE AWAY a write bit that was already there, so
+    a world-writable file inside the toolchain stays writable — and a writable
+    toolchain file is a toolchain the agent can replace.
+    """
+    problems: list[WritablePath] = []
+    for fact in facts:
+        reason = write_reason(fact, agent, agent_uid, agent_groups)
+        if reason is not None:
+            problems.append(WritablePath(fact.path, reason))
+    return problems
+
+
+def symlink_targets(facts: Sequence[PathFacts]) -> list[SymlinkTarget]:
+    """Every symlink among the facts, with the path it points at.
+
+    Plain values, so the caller decides what a link may not point at — the
+    home is the host's business, not this module's.
+    """
+    return [SymlinkTarget(fact.path, fact.target) for fact in facts if fact.target is not None]
+
+
+class UngrantedLink(NamedTuple):
+    """A directory symlink inside a granted tree whose target is not in one.
+
+    `path` is the link itself, `target` the directory the kernel follows it to.
+    """
+
+    path: str
+    target: str
+
+
+def ungranted_directory_links(
+    facts: Sequence[PathFacts],
+    granted: Sequence[str],
+) -> list[UngrantedLink]:
+    """The directory symlinks inside a granted tree that reach outside it.
+
+    The recursive grant on a shared resource covers the tree it was applied to
+    and NOTHING else: a symlink inside that tree which points at a directory
+    OUTSIDE it hands the agent a tree it was never granted — and the agent
+    cannot even traverse it, because the target and its ancestors carry no
+    grant of ours. So `apply` reported success for a toolchain the agent
+    cannot use through the link.
+
+    The audit follows those links (it walks the target's tree, or a writable
+    file under it would escape the audit), and the grant does not: the two
+    have to agree, and this is where they are made to.
+
+    A link to a FILE is not this question: a single file is not a tree the
+    agent has to walk into, and the usability probe asks the kernel about the
+    file itself. A link whose target lies inside a granted tree is covered by
+    the recursive grant.
+
+    A link whose target HOLDS a granted tree — an ANCESTOR of it, such as
+    `/opt` above `/opt/agent-toolchains/mise` — is refused too. The link hands
+    the agent that directory ITSELF, and only the toolchain below it was
+    approved: the traverse grant we add on the way down says nothing about the
+    ancestors' own contents, so a world-readable `/opt` would let the agent
+    read unrelated entries through the link. A path to a toolchain is not a
+    grant of the tree it is spelled in.
+    """
+    links: list[UngrantedLink] = []
+    for fact in facts:
+        if fact.target is None or not stat.S_ISDIR(fact.mode):
+            continue
+        if not any(_inside(fact.path, root) for root in granted):
+            # A link inside an EXTERNAL target, not inside the granted tree.
+            continue
+        if any(_inside(fact.target, root) for root in granted):
+            # The recursive grant reaches it.
+            continue
+        links.append(UngrantedLink(fact.path, fact.target))
+    return links
 
 
 def find_entry(entries: Sequence[AclEntry], spec: AclSpec) -> AclEntry | None:
@@ -278,13 +1125,46 @@ def dump_paths(dump: str) -> set[str]:
     return {getfacl_unescape(line[len("# file: ") :]) for line in dump.split("\n") if line.startswith("# file: ")}
 
 
-def walk_below(root: str) -> Iterator[str]:
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        for name in dirnames + filenames:
-            yield os.path.join(dirpath, name)
+def walk_below(root: str, onerror: Callable[[OSError], None] | None = None) -> Iterator[WalkEntry]:
+    """Every path under `root`, with the descriptor of the directory it was found in.
+
+    `os.fwalk` rather than `os.walk`: it hands out the descriptor of the
+    directory it is listing, so an entry can be examined THROUGH that
+    descriptor. A directory swapped for another one between the listing and the
+    examination then no longer decides what the audit saw — the audit reads
+    the directory it actually listed.
+
+    The descriptor is only open while the walk is in that directory, so the
+    consumer has to use it before asking for the next entry.
+
+    `onerror` decides what a directory that cannot be listed means. Without one
+    the error is ignored, and a tree that was not examined looks like a tree
+    that was; the audit passes one that refuses.
+
+    The ROOT is the walk's own case: `os.fwalk` raises there instead of
+    calling `onerror`. A root that is GONE is not an error — there is nothing
+    under it to audit — and any other failure to open it is the audit's
+    refusal, handed to `onerror` like any other directory it could not list.
+    """
+    try:
+        for dirpath, dirnames, filenames, dirfd in os.fwalk(root, follow_symlinks=False, onerror=onerror):
+            for name in dirnames + filenames:
+                yield WalkEntry(os.path.join(dirpath, name), dirfd, name)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        if onerror is None:
+            raise
+        onerror(error)
 
 
-def mask_covers_grant(runner: Runner, cfg: Config, path: Path, needed: str, default: bool) -> bool:
+def mask_covers_grant(
+    acl_of: Callable[[str], Sequence[AclEntry]],
+    cfg: Config,
+    path: Path,
+    needed: str,
+    default: bool,
+) -> bool:
     """Can our grant be added WITHOUT growing the mask over someone else's bits?
 
     Two answers, and the second one can be a refusal rather than a boolean:
@@ -295,16 +1175,7 @@ def mask_covers_grant(runner: Runner, cfg: Config, path: Path, needed: str, defa
     provisioning detail; the snapshot would restore it, but only at rollback, and
     the expansion lasts for the whole time the agent works.
     """
-    facl = runner.capture("getfacl", "--absolute-names", str(path))
-    if facl.rc != 0:
-        detail = (facl.err or facl.out).strip() or f"exit {facl.rc}"
-        raise AgentAccountError(
-            f"{path}: cannot read ACLs with getfacl ({detail}); refusing to compute mask changes"
-        )
-    parsed = parse_getfacl(facl.out)
-    if facl.out.strip() and not parsed and "# file:" not in facl.out:
-        raise AgentAccountError(f"{path}: getfacl returned unexpected output; refusing to compute mask changes")
-    entries = [e for e in parsed if e.default == default]
+    entries = [e for e in acl_of(str(path)) if e.default == default]
     if mask_covers(entries, needed, path.is_dir(), default=default):
         return True
     # BOTH of this tool's identities are exempt in ONE call: a path grants the
@@ -322,18 +1193,99 @@ def mask_covers_grant(runner: Runner, cfg: Config, path: Path, needed: str, defa
     return False
 
 
+def grant_identity(grant: Mapping[str, object]) -> tuple[str, str, str, bool, bool]:
+    """What makes one ACL entry THE SAME entry as another.
+
+    The path, the entity, the kind, and the two shapes an entry can have: a
+    TREE entry (recursive) covers everything under the path, and a DEFAULT
+    entry is the one new files inherit. One path can carry a node entry, a tree
+    entry and two default entries at once, and each of them is removed on its
+    own — so all four words are part of the identity.
+
+    The PERMISSIONS are not: an entry whose rights changed is still the same
+    entry, and the new one overwrites it. Removing it first would be a
+    revocation of something the host still declares.
+    """
+    return (
+        str(grant["path"]),
+        str(grant["entity"]),
+        str(grant["etype"]),
+        bool(grant["recursive"]),
+        bool(grant["default"]),
+    )
+
+
+def revoked_grants(
+    previous: Sequence[Mapping[str, object]],
+    current: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]:
+    """The entries this tool wrote before and does not write now.
+
+    A toolchain the operator drops from the configuration leaves its ACL
+    behind: the entry IS what the agent reaches the resource by, so a resource
+    nobody authorizes any more is still reachable — the agent keeps capabilities
+    the configuration no longer declares. The journal remembers what was
+    written, and this is the difference between what was written and what is
+    written now.
+
+    `previous` is what the last apply WROTE; `current` is what this one
+    declares. A repair entry (`state: absent`) counts as CURRENT: it says the
+    entry must NOT be there, so it is not a stale grant to remove — the removal
+    is already declared, and removing it twice is pointless noise.
+
+    The removals come BEFORE the grants of this apply: a tree removal takes
+    the entry off the tree's root as well, and a grant written afterwards puts
+    back what the configuration still declares.
+    """
+    declared = {grant_identity(grant) for grant in current}
+    revoked: list[dict[str, object]] = []
+    for grant in previous:
+        if grant_identity(grant) in declared:
+            continue
+        revoked.append(
+            {
+                "path": str(grant["path"]),
+                "entity": str(grant["entity"]),
+                "etype": str(grant["etype"]),
+                "recursive": bool(grant["recursive"]),
+                "default": bool(grant["default"]),
+                # `--no-mask`: taking an entry away must not recalculate the
+                # mask, because that would change what the entries nobody
+                # asked about effectively allow.
+                "preserve_mask": True,
+                "state": "absent",
+            }
+        )
+    return revoked
+
+
 def calculate_grants(
     cfg: Config,
     *,
     common_dirs: Mapping[Path, Path],
     covered: Callable[[Path, str, bool], bool],
+    traversable: Callable[[Path], bool],
     state: str = "present",
 ) -> list[dict[str, object]]:
     """Every ACL this tool writes, as declared entries.
 
-    The home is ONE entry: `--x` and nothing else. A read grant there would open
-    every world-readable dotfile, so it is written down as the single bit it is
-    rather than derived from a role.
+    The developer's home carries NO grant for the agent — not even a traverse bit.
+    A traverse grant there opened every world-readable file under it (`.gitconfig`,
+    `.envrc`, the mode-0644 dotfiles) to an agent that had no business reading them,
+    and it was the ONE broad grant this design used to have. So the home is not
+    granted; it is explicitly UN-granted, so a host provisioned by an older version
+    is repaired rather than left with the old entry. The home is snapshotted before
+    that removal, so `rollback` restores the ACL the host had.
+
+    A shared toolchain is reached through the host-managed shared root, never
+    through the developer's home: the leaf gets `rX` and each intermediate
+    directory gets `--x` — the path is opened, never listed — but only where
+    the host's own permissions do not open it already (see `traverses_without_ours`).
+
+    The leaf's ACL lands on the REAL directory, not on a symlink that names it:
+    a POSIX ACL belongs to an inode, and a symlink has none of its own to hold
+    one (`setfacl --physical` on a symlink fails with ELOOP). The kernel opens
+    the target, so the target is what gets the grant — see `Config.grant_target`.
 
     The SDK, the toolchain and the worktrees are TWO entries each — the access
     entry and the default entry — because `recursive` and `default` cannot be one
@@ -346,22 +1298,62 @@ def calculate_grants(
     fully effective the moment a group entry was added. Where a mask already covers
     our grant, it is left alone.
     """
-    grants: list[dict[str, object]] = [
-        {
-            "path": str(cfg.dev_home),
-            "entity": cfg.agent_user,
-            "etype": "user",
-            "permissions": "--x",
-            "recursive": False,
-            "default": False,
-            "state": state,
-        }
-    ]
-    # Traverse the intermediate directories (`$HOME/.local`) — a leaf grant is
-    # unreachable through a 0700 ancestor. `--x` only: it opens the path without a
-    # listing, exactly like the grant on `$HOME`.
+    missing = cfg.missing_required
+    if missing:
+        raise AgentAccountError(
+            "required shared path is missing: "
+            + ", ".join(str(directory) for directory in missing)
+            + f" — a toolchain the agent needs has to live under {cfg.shared_root} "
+            "(move it there, or bind-mount it there), not in the developer's home"
+        )
+    grants: list[dict[str, object]] = []
+    # The developer's home: no grant at all, and the agent's OLD entry removed.
+    # `state: absent` is a repair, not a grant: a host provisioned by an earlier
+    # version carries `user:agent:--x` there, and leaving it would keep the broad
+    # access this change removes.
+    for default in (False, True):
+        grants.append(
+            {
+                "path": str(cfg.dev_home),
+                "entity": cfg.agent_user,
+                "etype": "user",
+                "recursive": False,
+                "default": default,
+                "state": "absent",
+            }
+        )
+    # Traverse the intermediate directories on the way to a shared resource — a
+    # leaf grant is unreachable through an ancestor that cannot be traversed.
+    # `--x` only: it opens the path without a listing.
+    #
+    # The grant is written ONLY where the host's own permissions do not open the
+    # way. A `/opt` that is already 0755 opens it for everybody, and an entry of
+    # ours there would be a second, persistent way in: it would keep the agent
+    # walking a directory the operator closed afterwards. So where the host
+    # already opens the way, the entry of ours is REMOVED rather than written —
+    # a host provisioned by an earlier version is repaired instead of being left
+    # holding the path open.
+    #
+    # `preserve_mask` here too: without it `setfacl --modify` RECALCULATES the
+    # mask, and a mask that grows to cover our `--x` hands an unrelated named
+    # entry the bits the mask used to cap — measured on a `mask::r--` directory
+    # with `user:another:rwx`, the other user became effectively `rwx`. The leaf
+    # grants ask the same question, and the answer is the same refusal.
     for parent in cfg.toolchain_parents:
         if not parent.is_dir():
+            continue
+        if traversable(parent):
+            grants.append(
+                {
+                    "path": str(parent),
+                    "entity": cfg.agent_user,
+                    "etype": "user",
+                    "recursive": False,
+                    "default": False,
+                    "preserve_mask": True,
+                    "state": "absent",
+                }
+            )
             continue
         grants.append(
             {
@@ -371,22 +1363,29 @@ def calculate_grants(
                 "permissions": "--x",
                 "recursive": False,
                 "default": False,
+                "preserve_mask": covered(parent, "--x", False),
                 "state": state,
             }
         )
-    for directory in cfg.read_dirs:
+    for directory in cfg.shared_dirs:
         if not directory.is_dir():
+            # An OPTIONAL resource that is not there. A required one was already
+            # refused above, so this is never a silent skip of something needed.
             continue
+        # The ACL lands on the REAL directory. A symlink holds no ACL of its own:
+        # `setfacl --physical` on one fails with ELOOP, and the kernel opens the
+        # target — so the target is what gets the grant.
+        target = cfg.grant_target(directory)
         for default in (False, True):
             grants.append(
                 {
-                    "path": str(directory),
+                    "path": str(target),
                     "entity": cfg.agent_user,
                     "etype": "user",
                     "permissions": "rX",
                     "recursive": True,
                     "default": default,
-                    "preserve_mask": covered(directory, "rX", default),
+                    "preserve_mask": covered(target, "rX", default),
                     "state": state,
                 }
             )

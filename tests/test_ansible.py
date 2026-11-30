@@ -242,7 +242,7 @@ class TestAnsibleResolution:
     def test_there_is_no_way_to_name_a_playbook_or_collections(self):
         """Pinned by shape: the parameters themselves must not come back."""
         source = module_source('bootstrap')
-        assert 'def resolve_ansible() -> tuple[Path, str]:' in source, source
+        assert 'def resolve_ansible() -> AnsibleInstall:' in source, source
         # The export the playbook needs lives in the module that runs it.
         assert 'env["ANSIBLE_COLLECTIONS_PATH"] = self.cfg.ansible_collections_path' in module_source('ansible'), module_source('ansible')
         assert 'os.environ.get("ANSIBLE_COLLECTIONS_PATH"' not in source, 'the environment must never supply the path'

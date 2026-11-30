@@ -6,6 +6,7 @@ this module has to ask whether a root is absolute or a name is a system name.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Annotated
 
@@ -24,6 +25,11 @@ from .errors import AgentAccountError
 SUDO_COMMAND = "/usr/bin/env"
 DEFAULT_STATE_DIR = Path("/var/lib/agent-account")
 DEFAULT_SUDOERS_PATH = Path("/etc/sudoers.d/50-agent-account")
+#: Where the shared toolchains live. The developer's home is NOT traversable by the
+#: agent any more (issue #9), so a toolchain the agent needs has to be reachable by
+#: another path: a directory the host owns, outside the home, holding the toolchain
+#: itself or a read-only view of it.
+DEFAULT_SHARED_ROOT = Path("/opt/agent-toolchains")
 #: The root-owned host policy. The trust anchor for what a name in a project
 #: manifest means, so it lives outside every checkout and is not an option.
 DEFAULT_HOST_POLICY_PATH = Path("/etc/agent-isolation/policy.yaml")
@@ -47,10 +53,43 @@ def _absolute_utf8(path: Path) -> Path:
     return path
 
 
-def _relative(rel: str) -> str:
-    if rel.startswith("/") or ".." in Path(rel).parts:
-        raise ValueError(f"must be relative to the developer's home and stay inside it: {rel}")
-    return rel
+def _resolved(path: Path) -> Path:
+    """The real location of a path, with every symlink resolved.
+
+    `os.path.realpath` does not raise for a path that is not there: it resolves as
+    far as it can and returns the rest lexically, so an OPTIONAL resource that is
+    missing still yields a usable ancestor list.
+    """
+    try:
+        return Path(os.path.realpath(path))
+    except OSError:
+        return path
+
+
+def is_absent(path: Path) -> bool:
+    """True when the path is not there AT ALL.
+
+    `Path.exists()` FOLLOWS symlinks, so a DANGLING symlink — the link is
+    there, its target is not — reads as absent even though the filesystem
+    entry exists. An optional resource may be ABSENT; it may not be a broken
+    link, and reporting a broken installation as "absent, as declared" hides
+    it behind a successful run.
+    """
+    return not path.exists() and not path.is_symlink()
+
+
+def _shared_path(spec: str) -> str:
+    """A shared resource: an absolute path, or one relative to the shared root.
+
+    `..` is refused in BOTH forms. A relative path is resolved against the shared
+    root, and an absolute one names a host directory the operator has already
+    chosen; neither may be allowed to walk out of what was named.
+    """
+    if not spec or spec.strip() != spec:
+        raise ValueError(f"not a path: {spec!r}")
+    if ".." in Path(spec).parts:
+        raise ValueError(f"must not walk out of the shared root: {spec}")
+    return spec
 
 
 def require_storable(path: str) -> None:
@@ -84,7 +123,7 @@ def systemd_size_bytes(value: str) -> int:
 
 SystemName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")]
 AbsolutePath = Annotated[Path, AfterValidator(_absolute_utf8)]
-RelativePath = Annotated[str, AfterValidator(_relative)]
+SharedPath = Annotated[str, AfterValidator(_shared_path)]
 
 
 class Config(BaseModel):
@@ -95,17 +134,26 @@ class Config(BaseModel):
     agent_user: SystemName = "agent"
     agent_group: SystemName = "agent-dev"
     # Nothing host-specific is assumed. A consumer that has a vendored SDK or
-    # toolchain names it (`--sdk-dir Android/Sdk --toolchain .local/share/mise`);
-    # an unset one is skipped, not guessed.
-    sdk_dir_rel: RelativePath | None = None
-    toolchain_rels: tuple[RelativePath, ...] = ()
+    # toolchain names it (`--sdk-dir Android/Sdk --toolchain mise`); an unset one is
+    # skipped, not guessed.
+    #
+    # The paths are NOT relative to the developer's home any more: the home carries
+    # no grant for the agent at all (issue #9), so a resource under it would be
+    # unreachable. A relative path is resolved against the SHARED ROOT — the
+    # host-managed directory the toolchain was moved into, or bind-mounted into.
+    shared_root: AbsolutePath = DEFAULT_SHARED_ROOT
+    sdk_dir_spec: SharedPath | None = None
+    toolchain_specs: tuple[SharedPath, ...] = ()
+    #: Shared resources whose absence is not an error. Everything else is REQUIRED:
+    #: a missing required toolchain used to be skipped silently, which left a host
+    #: that looked provisioned and an agent that could not run its toolchain.
+    optional_toolchain_specs: tuple[SharedPath, ...] = ()
     state_dir: AbsolutePath = DEFAULT_STATE_DIR
     sudoers_path: AbsolutePath = DEFAULT_SUDOERS_PATH
     dev_name: SystemName
     dev_home: AbsolutePath
     roots: tuple[AbsolutePath, ...] = ()
     dry_run: bool = False
-    allow_in_home: bool = False
     ansible_playbook: AbsolutePath = Path("/usr/bin/ansible-playbook")
     ansible_collections_path: str = ""
     #: The project whose manifest is read, when there is one. It is the
@@ -130,17 +178,59 @@ class Config(BaseModel):
             raise ValueError(f"the agent cannot be the developer ({self.dev_name}) — it is the same identity")
         return self
 
+    @model_validator(mode="after")
+    def _shared_resources_are_outside_the_home(self) -> Config:
+        """A shared resource under the developer's home is unreachable.
+
+        The home carries no grant for the agent, so a path inside it cannot be
+        read — the tool would be granting an ACL on a directory the agent can
+        never reach. Refused here rather than discovered by a failing check.
+
+        BOTH forms of the path are refused: the one AS WRITTEN and the one the
+        symlinks RESOLVE to. The resolved form alone was not enough — a symlink
+        inside the home that points outside it passes that test, while the ACL
+        grants are derived from the path as written and would put a traverse
+        grant on the home itself. Measured: `/home/dev/shared-tools` ->
+        `/opt/shared-tools` was accepted, and the home was then granted `--x`.
+
+        The OTHER direction is refused too: a resource that CONTAINS the home.
+        The grant on a shared resource is recursive, so `--toolchain /` handed
+        the agent `rX` over the whole filesystem, the home included — and the
+        home-removal grants, which run first, could not take it back.
+        """
+        for directory in self.shared_dirs:
+            if is_inside_home(directory, self.dev_home):
+                raise ValueError(
+                    f"{directory} is inside the developer's home; the home is not traversable by the agent, "
+                    f"so a resource there is unreachable — move it under {self.shared_root} or bind-mount it there"
+                )
+            if contains_home(directory, self.dev_home):
+                raise ValueError(
+                    f"{directory} contains the developer's home ({self.dev_home}); the grant on a shared "
+                    f"resource is RECURSIVE, so it would hand the agent every file under the home — "
+                    f"name the toolchain itself, not a directory that holds it"
+                )
+        return self
+
     @property
     def sudoers_rule(self) -> str:
         return f"{self.dev_name} ALL=({self.agent_user}) NOPASSWD: {SUDO_COMMAND}"
 
+    def _shared(self, spec: str) -> Path:
+        path = Path(spec)
+        return path if path.is_absolute() else self.shared_root / path
+
     @property
     def sdk_dir(self) -> Path | None:
-        return self.dev_home / self.sdk_dir_rel if self.sdk_dir_rel else None
+        return self._shared(self.sdk_dir_spec) if self.sdk_dir_spec else None
 
     @property
     def toolchain_dirs(self) -> tuple[Path, ...]:
-        return tuple(self.dev_home / rel for rel in self.toolchain_rels)
+        return tuple(self._shared(spec) for spec in self.toolchain_specs)
+
+    @property
+    def optional_toolchain_dirs(self) -> tuple[Path, ...]:
+        return tuple(self._shared(spec) for spec in self.optional_toolchain_specs)
 
     @property
     def read_dirs(self) -> tuple[Path, ...]:
@@ -153,29 +243,155 @@ class Config(BaseModel):
         return (*configured, *self.toolchain_dirs, *self.read_paths)
 
     @property
+    def executable_dirs(self) -> tuple[Path, ...]:
+        """The shared resources that hold WHAT THE AGENT RUNS.
+
+        The SDK and the toolchains are toolchains: their usability is what
+        "the toolchain works" means, and a toolchain with nothing to run in it
+        is broken. A read-only DATA resource — the paths a project plan names
+        for reading — is not one of them: a directory of datasets with no
+        executable in it is a perfectly good read-only resource, and asking it
+        for a binary would fail a valid configuration.
+        """
+        configured = (self.sdk_dir,) if self.sdk_dir else ()
+        return (*configured, *self.toolchain_dirs)
+
+    @property
+    def shared_dirs(self) -> tuple[Path, ...]:
+        """Every shared resource, required and optional."""
+        return (*self.read_dirs, *self.optional_toolchain_dirs)
+
+    @property
+    def missing_required(self) -> tuple[Path, ...]:
+        """The REQUIRED shared resources that are not there.
+
+        A missing one is an error, not a skipped line: the host asked for a
+        toolchain the agent needs, and a silent skip left the agent without it
+        while `apply` reported success.
+        """
+        return tuple(directory for directory in self.read_dirs if not directory.is_dir())
+
+    @property
     def toolchain_parents(self) -> tuple[Path, ...]:
-        """The intermediate directories between `$HOME` and a toolchain path.
+        """The intermediate directories between a shared resource and the root.
 
-        A grant on the leaf is not enough when an ancestor is 0700: measured on this
-        host, `.local` is 0700 with no ACL, so `agent` could not traverse into
-        `.local/bin` however richly that directory itself was granted —
-        `test -x /home/max/.local` answered 1 and the toolchain was unreachable while
-        `check`'s ACL half said PASS. The kernel half is what caught it, which is the
-        whole reason `check` asks the kernel as well.
+        A grant on the leaf is not enough when an ancestor cannot be traversed:
+        measured on this host, `.local` was 0700 with no ACL, so `agent` could not
+        reach `.local/bin` however richly that directory itself was granted. The
+        kernel half of `check` is what caught it, which is the whole reason
+        `check` asks the kernel as well.
 
-        `$HOME` itself is excluded: it is granted `--x` deliberately and is nobody's
-        parent here.
+        These are the EXPLICITLY APPROVED intermediates: each one is on the way
+        to a resource the operator named, and each gets `--x` only — the path is
+        opened, never listed. The filesystem root is excluded: it is everybody's
+        ancestor and granting on it would be the broad grant this design exists
+        to remove.
+
+        BOTH forms of the path contribute. The kernel resolves a symlink on the
+        way, so a resource reached through one is opened through BOTH chains: the
+        one as written (`/opt/agent-toolchains` -> `/mnt/tools`) and the real one
+        (`/mnt/tools`). Granting only the first leaves the real ancestors
+        untraversable; granting only the second leaves the written ones so.
+
+        A SYMLINK is not an intermediate here. It holds no ACL of its own —
+        `setfacl --physical` on one fails with ELOOP, and the kernel checks the
+        TARGET's permissions, not the link's. The target is on the real chain,
+        so it is granted there; the link itself is left alone.
         """
         parents: list[Path] = []
-        for directory in self.toolchain_dirs:
-            for parent in directory.parents:
-                if parent == self.dev_home or len(parent.parts) <= len(self.dev_home.parts):
-                    break
-                if parent not in parents:
-                    parents.append(parent)
+        optional = self.optional_toolchain_dirs
+        for directory in self.shared_dirs:
+            if directory in optional and not directory.is_dir():
+                # An OPTIONAL resource that is NOT THERE grants nothing — not the
+                # leaf and not the way to it. Its ancestors are directories the
+                # operator never named, and a `--x` on them is traversal the
+                # agent was never given: `--optional-toolchain /opt/private/absent`
+                # used to hand out `/opt` and `/opt/private` for nothing.
+                # A REQUIRED resource that is missing is refused elsewhere
+                # (`missing_required`), so nothing is skipped silently here.
+                continue
+            for candidate in (directory, _resolved(directory)):
+                for parent in candidate.parents:
+                    if parent == parent.parent:
+                        # The filesystem root itself.
+                        continue
+                    if parent.is_symlink():
+                        # The link is not a directory the agent traverses: the
+                        # kernel resolves it and checks the target, which is on
+                        # the real chain above.
+                        continue
+                    if parent not in parents:
+                        parents.append(parent)
         return tuple(parents)
+
+    def grant_target(self, directory: Path) -> Path:
+        """Where the ACL of a shared resource must land: the REAL directory.
+
+        A POSIX ACL belongs to an INODE, and a symlink has none of its own to
+        hold one: `setfacl --physical` on a symlink fails with ELOOP, and
+        without `--physical` the entry lands on the target anyway. The kernel
+        opens the TARGET, so the grant belongs there.
+
+        Resolved ONCE, here, so apply, the snapshot and `check` cannot name
+        different paths for the same resource — the drift that made `check`
+        read the target's ACL while `apply` fell over on the link.
+        """
+        return _resolved(directory)
+
+    @property
+    def shared_paths(self) -> tuple[Path, ...]:
+        """Every directory the agent is given access to: the way to a shared
+        resource, and the resource itself.
+
+        ONE list, so `apply` and `check` cannot disagree about which directories
+        the agent reaches. The intermediate directories come first: a grant on
+        the leaf is unreachable through an ancestor that cannot be traversed, so
+        an ancestor is part of what the agent is given.
+        """
+        paths: list[Path] = [parent for parent in self.toolchain_parents if parent.is_dir()]
+        for directory in self.shared_dirs:
+            if not directory.is_dir():
+                continue
+            target = self.grant_target(directory)
+            if target not in paths:
+                paths.append(target)
+        return tuple(paths)
 
 
 def is_within(path: str, base: str) -> bool:
     base = base.rstrip("/")
     return path == base or path.startswith(base + "/")
+
+
+def is_inside_home(path: str | Path, home: Path) -> bool:
+    """Whether a path lies inside a home directory — as written OR resolved.
+
+    Both forms count, and the direction matters: a path inside the home is
+    unreachable for the agent whether or not a symlink in it points outside,
+    because the agent cannot traverse the home to reach the link. So the
+    as-written form inside the home is enough to answer "yes".
+
+    Used for the shared resources (which are refused inside the home) and for
+    the symlinks that point into it.
+    """
+    homes = (Path(os.path.normpath(str(home))), _resolved(home))
+    forms = (Path(os.path.normpath(str(path))), _resolved(Path(path)))
+    return any(is_within(str(form), str(base)) for form in forms for base in homes)
+
+
+def contains_home(directory: str | Path, home: Path) -> bool:
+    """Whether a path CONTAINS the home — as written OR resolved.
+
+    The other direction of `is_inside_home`, and the more dangerous one. A
+    resource INSIDE the home is merely unreachable; a resource that HOLDS the
+    home is reachable — and the grant on a shared resource is RECURSIVE, so
+    `--toolchain /` hands the agent `rX` over the whole filesystem, the
+    developer's home and its readable dotfiles included. The home-removal
+    grants do not help: they run first, and the recursive grant puts the
+    access back.
+
+    So the containment is refused in the configuration, before the first write.
+    """
+    homes = (Path(os.path.normpath(str(home))), _resolved(home))
+    forms = (Path(os.path.normpath(str(directory))), _resolved(Path(directory)))
+    return any(is_within(str(base), str(form)) for form in forms for base in homes)

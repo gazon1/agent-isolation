@@ -19,7 +19,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -55,6 +55,31 @@ class TargetRecord(_Model):
     dump: str | None  # file name under acl/, the `getfacl` output from BEFORE apply
 
 
+class GrantRecord(_Model):
+    """One ACL entry this tool WROTE, kept so a later apply can take it back.
+
+    A toolchain the operator drops from the configuration must not leave the
+    agent's entry behind: that entry is what the agent reaches the resource by,
+    so a resource nobody authorizes any more is still reachable. The record is
+    the IDENTITY of the entry — where, who, which kind, and whether it covers
+    the tree or the default entries — and not its permissions: a grant whose
+    permissions changed is still the same entry, and the next one overwrites it.
+    """
+
+    path: str
+    entity: str
+    etype: str
+    recursive: bool = False
+    default: bool = False
+
+    @field_validator("path")
+    @classmethod
+    def _path_is_absolute_and_storable(cls, path: str) -> str:
+        _absolute_utf8(Path(path))
+        require_storable(path)
+        return path
+
+
 class State(_Model):
     version: Literal[1] = 1
     # user | group | own-group | sudoers | heavy-pool | heavy-base -> created | adopted
@@ -67,6 +92,10 @@ class State(_Model):
     passwd: str | None = None  # `passwd -S` state before the first lock: P | L | NP
     removed_groups: list[RemovedGroup] = []
     targets: dict[str, TargetRecord] = {}
+    # The ACL entries the last apply WROTE. The next apply compares them with
+    # what it writes now and removes the ones that are no longer declared: a
+    # resource the operator dropped must not keep its grant.
+    grants: list[GrantRecord] = []
 
     @field_validator("targets")
     @classmethod
@@ -303,4 +332,14 @@ class Journal:
 
     def target(self, path: str, kind: str, dump: str) -> None:
         self.state.targets[path] = TargetRecord(kind=kind, dump=dump)
+        self.store.save(self.state)
+
+    def grants(self, records: Sequence[GrantRecord]) -> None:
+        """The ACL entries this apply wrote, in full.
+
+        The set REPLACES the previous one: it is the current state of the
+        grants, and the next apply revokes whatever it finds here that it does
+        not write itself.
+        """
+        self.state.grants = list(records)
         self.store.save(self.state)

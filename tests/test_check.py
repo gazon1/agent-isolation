@@ -1,14 +1,17 @@
 """What `check` may certify, and what it must refuse to certify."""
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
-from agent_isolation.accounts import GroupEntry, PasswdEntry, agent_uid
+from agent_isolation import check as check_module
+from agent_isolation.accounts import SUDO_COMMAND, GroupEntry, PasswdEntry, agent_uid
 from agent_isolation.acl import owner_group_of
-from agent_isolation.check import Report
+from agent_isolation.check import Report, SharedSample, sample_shared_files
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.git import Git, validate_roots
 from agent_isolation.runner import Result, Runner
@@ -114,6 +117,373 @@ class TestCheck:
         checker.report = Report()
         _, out, _ = quiet(checker._acls)
         assert 'lets agent read files created in it' in out, out
+
+    def test_a_writable_file_inside_the_shared_toolchain_is_reported(self, tree, quiet):
+        """The grant on a shared toolchain is RECURSIVE, so the agent reaches
+        everything under it — and a grant cannot take a write bit away.
+
+        A world-writable file inside the toolchain therefore stays writable,
+        and the root of the toolchain cannot see it. `check` has to look
+        INSIDE, or it certifies a toolchain the agent can replace.
+        """
+        tool = tree.shared / 'mise' / 'bin' / 'tool'
+        tool.chmod(0o777)
+        ctx = tree.context()
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert 'CAN write' in out, out
+        assert str(tool) in out, out
+
+    def test_a_default_acl_entry_that_gives_the_agent_write_is_reported(self, tree, quiet):
+        """The toolchain the host installs NEXT would be writable by the agent.
+
+        `default:group:agent-dev:rwx` on a shared resource says what every
+        file created in it will carry, so the tree is not the read-only tree
+        `check` would otherwise certify. The ROOT's own entry counts, because
+        that is where the host puts the toolchain — and the tree audit walks
+        what is UNDER the root, so the root has to be asked on its own.
+        """
+        ctx = tree.context()
+        root = tree.shared / 'mise'
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                f'user::rwx\ngroup::r-x\ndefault:group:{SEAM}:rwx\ndefault:mask::rwx\n'
+                'default:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert f'CAN write {root}' in out, out
+        assert f'default:group:{SEAM}:rwx' in out, out
+
+    def test_a_default_acl_that_hands_write_to_everybody_is_reported(self, tree, quiet):
+        """`default:other::rw-` makes every file created in the shared root
+        writable by EVERY user — the agent included.
+
+        The named entries are not the only ones that reach the agent: for a
+        file the host creates there, the agent is "other". The mask never caps
+        `other`, so the write is real whatever `default:mask::` says.
+        """
+        ctx = tree.context()
+        root = tree.shared / 'mise'
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                'user::rwx\ngroup::r-x\ndefault:user::rwx\ndefault:group::r-x\n'
+                'default:mask::rwx\ndefault:other::rw-\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert f'CAN write {root}' in out, out
+        assert 'default:other::rw-' in out, out
+
+    def test_a_sticky_shared_root_with_a_default_write_grant_is_reported(self, tree, quiet):
+        """The sticky bit protects a directory's ENTRIES, not the files created in it.
+
+        A sticky shared root (`/tmp`-like, mode 1777) the agent does not own is
+        exempt from the write question about the directory itself — an entry may
+        only be renamed by its owner. But a `default:group:agent-dev:rwx` entry
+        says what the files created there NEXT will carry, and the toolchain the
+        host installs in that directory is one of them. The default entry is
+        weighed even in a sticky directory, or the check would certify the very
+        tree `apply` refuses.
+        """
+        ctx = tree.context()
+        root = tree.shared / 'mise'
+        root.chmod(0o1777)
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                f'user::rwx\ngroup::r-x\ndefault:group:{SEAM}:rwx\ndefault:mask::rwx\n'
+                'default:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert f'CAN write {root}' in out, out
+        assert f'default:group:{SEAM}:rwx' in out, out
+
+    def test_a_default_write_grant_on_the_shared_root_is_reported(self, tree, quiet):
+        """The shared root itself is where the host installs the toolchain.
+
+        The audit walks what is UNDER each shared resource, so the root's own
+        entries would never be asked about — and a default entry there says what
+        the toolchain files created in it NEXT will carry. A check that skipped
+        the root would read the very tree `apply` refuses as clean.
+        """
+        ctx = tree.context()
+        root = tree.shared
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                f'user::rwx\ngroup::r-x\ndefault:group:{SEAM}:rwx\ndefault:mask::rwx\n'
+                'default:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert f'CAN write {root}' in out, out
+        assert f'default:group:{SEAM}:rwx' in out, out
+
+    def test_a_default_group_grant_without_setgid_is_reported(self, tree, quiet):
+        """Without the setgid bit the group of a NEW file is the CREATOR's.
+
+        The creator is the host, and the host installs the toolchain with the
+        fsgid it runs under — the seam group the agent shares with the
+        developer is exactly such an fsgid. So `default:group::rwx` on a
+        directory the agent is not in still hands the agent a writable
+        toolchain the moment the host installs one, and the tree reads as
+        read-only until then. The check has to report it.
+        """
+        ctx = tree.context()
+        root = tree.shared / 'mise'
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(root)), Result(
+                0,
+                'user::rwx\ngroup::r-x\ndefault:user::rwx\ndefault:group::rwx\n'
+                'default:mask::rwx\ndefault:other::r-x\n',
+                '',
+            )),
+            (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
+        )
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert f'CAN write {root}' in out, out
+        assert 'default:group::rwx' in out, out
+
+    def test_an_acl_the_kernel_refuses_is_reported_as_a_failure(self, tree, quiet):
+        """The ACL text is not the kernel's answer.
+
+        `check` asks the kernel as the agent, because an entry that says `r-x`
+        and a kernel that says "Permission denied" are different things:
+        SELinux, the mode of a parent directory, a mount option. The production
+        Checker has to FAIL when the kernel refuses — trusting the ACL text
+        would certify a toolchain the agent cannot open.
+        """
+        ctx = tree.context()
+        prefix = (
+            'sudo', '--non-interactive', f'--user={AGENT}', '--', SUDO_COMMAND, '-i',
+            f'HOME={tree.agent_home}', 'PATH=/usr/local/bin:/usr/bin:/bin',
+        )
+        ctx.runner.responses = (
+            (prefix + ('id',), Result(0, '2001\n', '')),
+            (prefix + ('test',), Result(1, '', 'Permission denied')),
+        )
+        checker = self._checker(ctx)
+        checker.report = Report()
+        quiet(checker._transition)
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'FAIL' in out, out
+        assert 'the ACL is present but the kernel refuses' in out, out
+
+    def test_a_shared_toolchain_whose_acl_cannot_be_read_is_unverified(self, tree, quiet):
+        """A tree whose ACL could not be read is not a tree without writable
+        files — so the answer is UNVERIFIED, never a pass."""
+        ctx = tree.context()
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names'),
+             Result(1, '', 'getfacl: cannot open')),
+        )
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert 'UNVERIFIED' in out, out
+
+    def test_a_symlinked_directory_with_a_writable_file_inside_is_reported(self, tree, quiet):
+        """A link to a DIRECTORY reaches everything under it, so the tree under
+        the target is audited as well: `os.walk` does not descend into a link."""
+        outside = tree.tmp / 'outside'
+        (outside / 'bin').mkdir(parents=True)
+        compiler = outside / 'bin' / 'compiler'
+        compiler.write_text('#!/bin/sh\n', encoding='utf-8')
+        compiler.chmod(0o777)
+        link = tree.shared / 'mise' / 'bin' / 'ext'
+        link.symlink_to(outside)
+        ctx = tree.context()
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert 'CAN write' in out, out
+        assert str(compiler) in out, out
+
+    def test_a_sticky_world_writable_file_inside_the_toolchain_is_reported(self, tree, quiet):
+        """The sticky bit is a DIRECTORY's protection: a sticky FILE in the
+        toolchain is still a file the agent may rewrite, so `check` has to
+        name it rather than pass it."""
+        tool = tree.shared / 'mise' / 'bin' / 'tool'
+        tool.chmod(0o1666)
+        ctx = tree.context()
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert 'CAN write' in out, out
+        assert str(tool) in out, out
+
+    def test_a_symlink_in_the_toolchain_into_the_home_is_reported(self, tree, quiet):
+        """The grant on a shared resource is recursive and the kernel follows a
+        symlink: a link inside the toolchain that points at the home hands the
+        agent the home's files THROUGH the toolchain. `check` has to name it —
+        the home probe below cannot see a link it does not know about."""
+        link = tree.shared / 'mise' / 'bin' / 'home'
+        link.symlink_to(tree.home)
+        ctx = tree.context()
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert 'is a symlink to' in out, out
+        assert str(tree.home) in out, out
+
+    def test_a_directory_link_out_of_the_shared_tree_is_reported(self, tree, quiet):
+        """A link to a directory OUTSIDE the granted trees reaches a tree the
+        agent was never granted.
+
+        The recursive grant covers the tree it was applied to and nothing else,
+        so the target of such a link carries no grant of ours: the agent
+        cannot traverse it, and the toolchain behind the link is unusable —
+        while `apply` reported success. `check` has to name it.
+        """
+        outside = tree.tmp / 'outside'
+        (outside / 'bin').mkdir(parents=True)
+        (outside / 'bin' / 'tool').write_text('#!/bin/sh\n', encoding='utf-8')
+        link = tree.shared / 'mise' / 'bin' / 'current'
+        link.symlink_to(outside)
+        ctx = tree.context()
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert 'not inside any shared resource' in out, out
+        assert str(link) in out, out
+        assert str(outside) in out, out
+
+    def test_a_directory_link_to_an_ancestor_of_a_shared_tree_is_reported(
+        self, tree, quiet
+    ):
+        """A link to a directory that merely HOLDS a granted tree hands the
+        agent that directory itself — and only the toolchain below it was
+        approved.
+
+        The traverse grant we add on the way down says nothing about the
+        ancestor's own contents, so a world-readable `/opt` would let the
+        agent read unrelated entries through the link. `check` has to name it.
+        """
+        link = tree.shared / 'mise' / 'bin' / 'current'
+        link.symlink_to(tree.shared / 'Android')
+        ctx = tree.context()
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert 'not inside any shared resource' in out, out
+        assert str(link) in out, out
+        assert str(tree.shared / 'Android') in out, out
+
+    def test_a_hard_linked_file_in_the_shared_tree_is_reported(self, tree, quiet):
+        """A hard link shares the INODE, and the grant on a shared resource is
+        written on the inode.
+
+        So a file in the toolchain that is also named in the developer's home
+        carries the agent's entry under BOTH names, and the agent reads that
+        private file THROUGH the toolchain. The other name is not something
+        this tool can see, so `check` has to name the file.
+        """
+        secret = tree.home / '.ssh-config'
+        secret.write_text('Host *\n', encoding='utf-8')
+        linked = tree.shared / 'mise' / 'bin' / 'config'
+        os.link(secret, linked)
+        ctx = tree.context()
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert 'hard-linked file' in out, out
+        assert str(linked) in out, out
+
+    def test_our_own_traverse_entry_on_a_path_the_host_opens_is_reported(self, tree, quiet):
+        """Where the host's own permissions open the way, an entry of ours is a
+        SECOND and persistent way in.
+
+        The `execute` bit on a directory resolves any name under it, so a
+        `--x` of ours on a directory the operator has since closed keeps the
+        agent walking it — which is the very thing the operator did. `check`
+        has to name that entry.
+        """
+        ctx = tree.context()
+        ours = 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\nuser:agent:--x\n'
+        ctx.runner.responses = ((('getfacl',), Result(0, ours)),)
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert 'a path the host already opens' in out, out
+        assert str(tree.shared) in out, out
+
+    def test_a_traverse_entry_is_asked_for_where_the_host_does_not_open_the_way(
+        self, tree, quiet
+    ):
+        """Where the host's own permissions do NOT open the way, the agent needs
+        the traverse entry of ours — and `check` asks for it."""
+        closed = 'user::rwx\ngroup::r-x\nmask::r-x\nother::---\n'
+        ctx = tree.context()
+        ctx.runner.responses = ((('getfacl',), Result(0, closed)),)
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert "no 'user:agent:--x'" in out, out
+
+    def test_a_home_owned_by_the_agent_is_reported(self, tree, quiet, monkeypatch):
+        """A home the AGENT owns is a home the agent walks into.
+
+        The owner of a directory traverses it with the owner bit, whatever the
+        mode says about the world and the group — and the agent may re-chmod
+        its own directory. No ACL entry is involved, so the scan for one
+        cannot see it: the OWNER is the question.
+
+        The home's owner is the one thing faked here: every directory a test
+        may create belongs to the user running the tests, and giving that uid
+        to the agent would make the SHARED tree agent-owned too — a failure of
+        its own, which would hide this one.
+        """
+        ctx = tree.context()
+        agent = ctx.accounts.passwd(AGENT)
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            status = real_stat(path, *args, **kwargs)
+            if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(tree.home):
+                return os.stat_result(
+                    (
+                        status.st_mode,
+                        status.st_ino,
+                        status.st_dev,
+                        status.st_nlink,
+                        agent.uid,
+                        status.st_gid,
+                        status.st_size,
+                        status.st_atime,
+                        status.st_mtime,
+                        status.st_ctime,
+                    )
+                )
+            return status
+
+        monkeypatch.setattr(os, 'stat', fake_stat)
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert f'is owned by {AGENT}' in out, out
 
     def test_a_default_other_read_grant_on_the_home_is_reported(self, tree, quiet):
         """Review finding: the named-entry scan passed `default:other::r--`.
@@ -272,43 +642,76 @@ class TestCheck:
         assert '2 passed' in out, 'the PASS count is reported separately'
         assert '1 check(s) could NOT be verified' in out, out
 
-    def _provisioned_context(self,tree,  **kwargs):
+    def _provisioned_context(self, tree, **kwargs):
         """A context whose host answers `check` the way a provisioned one does.
 
         The ACL half asks REAL `getfacl` questions, so a host that was never
         `apply`-ed fails them for reasons unrelated to the verdict under test.
         `RecordingAnsible` writes no ACLs, so the answers are supplied — and they
-        depend on the PATH, because one answer cannot both be the traverse-only
-        grant on `$HOME`, the read grant on a toolchain directory, and the absence
-        of any grant on `.git/config`. Those three are what `check` asserts.
+        depend on the PATH, because one answer cannot both be the closed home,
+        the traverse grant on an intermediate, the read grant on a shared
+        directory and the absence of any grant on `.git/config`. Those four are
+        what `check` asserts.
         """
         ctx = tree.context(**kwargs)
         base = ctx.runner._exec
         home = str(tree.home)
+        home_real = os.path.realpath(home)
+        shared_root = str(tree.shared)
+        shared_root_real = os.path.realpath(shared_root)
+        leaves = {str(tree.shared / rel) for rel in ('Android/Sdk', 'mise', 'bin')}
+        leaves_real = {os.path.realpath(leaf) for leaf in leaves}
+        roots = tuple(kwargs.get('roots') or ())
+
+        def is_git_path(path: str, real: str) -> bool:
+            """Whether a path is the worktree or lives in it."""
+            for root in roots:
+                root_real = os.path.realpath(root)
+                if path == str(root) or path.startswith(str(root) + os.sep):
+                    return True
+                if real == root_real or real.startswith(root_real + os.sep):
+                    return True
+            return False
 
         def body_for(path: str) -> str:
+            # The ACL of a symlinked resource lives on its TARGET, and the tool
+            # asks about the real path — so both forms have to be recognised.
+            real = os.path.realpath(path)
             if path.endswith(('/config', '/hooks')):
                 # Denied outright: no entry for the seam at all.
                 return 'user::rw-\ngroup::r--\nmask::r--\nother::r--\n'
-            if path == home:
-                # The home is TRAVERSE only, never a read. A read here is the
-                # boundary failure the `home_read_grant` predicate exists to catch.
-                return (
-                    f'user::rwx\nuser:{AGENT}:--x\ngroup::---\nmask::--x\nother::---\n'
-                )
-            if path in (str(tree.home / 'Android/Sdk'),
-                        str(tree.home / '.local/share/mise'),
-                        str(tree.home / '.local/bin')):
+            if path in (home, home_real):
+                # The home is CLOSED: no entry for the agent at all, access or
+                # default. A grant here is the boundary failure this check exists
+                # to catch.
+                return 'user::rwx\ngroup::---\nmask::--x\nother::---\n'
+            if path in leaves or real in leaves_real:
+                # A shared toolchain: read and traverse, and a default entry so
+                # what it installs next is reachable too.
                 return (
                     f'user::rwx\nuser:{AGENT}:r-x\ndefault:user:{AGENT}:r-x\n'
                     'group::r-x\nmask::r-x\nother::---\n'
                 )
-            # Everything else in the tree: the recursive worktree/store grant.
-            return (
-                f'user::rwx\nuser:{AGENT}:--x\n'
-                f'group:{SEAM}:rwx\ndefault:group:{SEAM}:rwx\n'
-                'group::r-x\nmask::rwx\nother::---\n'
-            )
+            if (path == shared_root or path.startswith(shared_root + os.sep)
+                    or real == shared_root_real or real.startswith(shared_root_real + os.sep)):
+                # The shared tree the agent only traverses: it belongs to the
+                # host, so the seam does NOT write it. A write grant here would
+                # be the boundary failure the tree audit exists to catch.
+                return f'user::rwx\nuser:{AGENT}:--x\ngroup::r-x\nmask::r-x\nother::---\n'
+            # The worktree and its common git dir: the seam WRITES them, and the
+            # recursive grant is what makes the seam a seam.
+            if is_git_path(path, real):
+                return (
+                    f'user::rwx\nuser:{AGENT}:--x\n'
+                    f'group:{SEAM}:rwx\ndefault:group:{SEAM}:rwx\n'
+                    'group::r-x\nmask::rwx\nother::---\n'
+                )
+            # The INTERMEDIATE directories on the way to the shared root: the
+            # agent traverses them and writes nothing. `apply` refuses a host
+            # where the seam group writes one of them — the shared path would
+            # then be writable by the agent — so a provisioned host has none of
+            # them, and a check that read one as writable would be right.
+            return f'user::rwx\nuser:{AGENT}:--x\ngroup::r-x\nmask::r-x\nother::---\n'
 
         def exec_(argv, input_text, capture):
             if argv and argv[0] == 'getfacl':
@@ -319,18 +722,33 @@ class TestCheck:
         return ctx
 
     def _stub_agent_probes(self, checker):
-        """Only the TRANSITION works; every negative probe says "no access".
+        """Only the TRANSITION works; every probe answers from the POLICY.
 
-        Without this the run picks up the test host's own docker socket and
-        /dev/kvm and reports real FAILs, which would make the exit code 1 for
-        reasons that have nothing to do with the unverified sudo listing.
+        The developer's home is closed to the agent — no traversal, no file — and
+        the shared toolchains are granted. A stub that answered "yes" to
+        everything would report a boundary failure for a host that is fine, and
+        one that answered "no" to everything would certify a toolchain the agent
+        cannot use.
         """
-        def as_agent(*argv):
+        def as_agent(*argv, **kwargs):
             if tuple(argv) == ('id', '-u'):
                 return Result(0, f'{agent_uid(checker.cfg, checker.accounts)}\n', '')
             return Result(1, '', '')
+
         checker._as_agent = as_agent
-        checker.agent_can = lambda path, bits: True
+
+        shared = {str(path) for path in checker.cfg.shared_paths}
+
+        def can(path, bits):
+            home = str(checker.cfg.dev_home)
+            text = str(path)
+            if 'w' in bits and text in shared:
+                # The shared toolchain belongs to the host: the agent reads it and
+                # runs it, and never writes it.
+                return False
+            return not (text == home or text.startswith(home + os.sep))
+
+        checker.agent_can = can
 
     def _run_full(self, checker, quiet):
         """The whole `check`, so the case exercises the real summary and exit code."""
@@ -406,6 +824,44 @@ class TestCheck:
         assert 'NOTE' in out, out
         assert 'unverified' in out, out
 
+    def test_a_writable_shared_root_is_a_failure(self, tree, quiet):
+        """The shared toolchain is the HOST's: the agent reads it and runs it, and
+        never writes it.
+
+        A shared root the agent can write is a shared root it can put its own
+        files in — and a toolchain it can replace, because a rename needs write
+        on the DIRECTORY, not on the file it replaces. The read-only ACL on the
+        toolchain does not protect its parent, so the parent is asked too.
+        """
+        ctx = tree.context(roots=(tree.wt,))
+        checker = self._checker(ctx)
+        checker.transition_ok = True
+        checker.report = Report()
+        checker.agent_can = lambda path, bits: 'w' in bits
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert f'CAN write {tree.shared}' in out, out
+
+    def test_a_read_only_shared_root_passes(self, tree, quiet):
+        """The other half: a correctly provisioned host is not reported."""
+        ctx = tree.context(roots=(tree.wt,))
+        checker = self._checker(ctx)
+        checker.transition_ok = True
+        checker.report = Report()
+        checker.agent_can = lambda path, bits: False
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert f'cannot write {tree.shared}' in out, out
+        assert f'CAN write {tree.shared}' not in out, out
+
+    def test_the_write_access_is_unverified_without_a_transition(self, tree, quiet):
+        """The write access to the shared toolchain is a BOUNDARY: a run that could
+        not ask the kernel has not examined it, and must not certify it."""
+        ctx = tree.context()
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'UNVERIFIED' in out, out
+        assert 'write access to the shared toolchain' in out, out
+
     def test_the_probes_ask_for_execute_as_well_as_read(self, tree, quiet):
         """`test -r` alone passes on a directory that cannot be entered at all."""
         ctx = tree.context(roots=(tree.wt,))
@@ -418,6 +874,59 @@ class TestCheck:
         quiet(checker._behaviour_probes)
         assert 'rx' in asked, 'the toolchain is read and traversed'
         assert 'wx' in asked, 'a worktree is written and traversed'
+
+    def test_a_present_optional_toolchain_is_probed_by_the_kernel(self, tree, quiet):
+        """An OPTIONAL toolchain that is PRESENT is a toolchain like any other.
+
+        It is granted, it is audited for writes, so the kernel has to be asked
+        whether the agent can actually USE it: a present one that SELinux, a
+        mount option or a missing interpreter makes unusable is a broken
+        toolchain, and a check that never asked would report success. Only the
+        ABSENCE is optional.
+        """
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('bin',))
+        checker = self._checker(ctx)
+        asked = []
+        checker.agent_can = lambda path, bits: (asked.append((path, bits)), True)[1]
+        checker.transition_ok = True
+        checker.report = Report()
+        quiet(checker._behaviour_probes)
+        optional = tree.shared / 'bin'
+        assert (optional, 'rx') in asked, f'the optional toolchain is not traversed: {asked}'
+        assert (optional / 'bin' / 'tool', 'x') in asked, f'its binary is not executed: {asked}'
+        assert (optional / 'bin' / 'tool.ini', 'r') in asked, f'its runtime file is not read: {asked}'
+
+    def test_an_absent_optional_toolchain_is_not_probed(self, tree, quiet):
+        """The other half: an OPTIONAL resource that is not there has nothing to
+        probe, and its absence is not a failure."""
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/absent',))
+        checker = self._checker(ctx)
+        asked = []
+        checker.agent_can = lambda path, bits: (asked.append((path, bits)), True)[1]
+        checker.transition_ok = True
+        checker.report = Report()
+        quiet(checker._behaviour_probes)
+        absent = tree.shared / 'private' / 'absent'
+        assert not [pair for pair in asked if str(pair[0]).startswith(str(absent))], asked
+
+    def test_a_present_optional_toolchain_without_an_executable_is_a_failure(self, tree, quiet):
+        """Only the ABSENCE of an optional toolchain is optional.
+
+        A present one is granted, audited and expected to work: a toolchain
+        with nothing to run in it is a broken toolchain. A NOTE would not reach
+        the verdict, so `check` would certify a resource that cannot do its
+        job — the very thing the optional declaration does not say.
+        """
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('bin',))
+        optional = tree.shared / 'bin'
+        (optional / 'bin' / 'tool').unlink()  # only a data file is left in it
+        checker = self._checker(ctx)
+        checker.agent_can = lambda path, bits: True
+        checker.transition_ok = True
+        checker.report = Report()
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'FAIL' in out, out
+        assert f'no executable file was found under {optional}' in out, out
 
     def test_a_secret_directory_is_probed_for_listing_and_traversal_separately(self, tree, quiet):
         """A mode-0711 `.ssh` answers `test -r` with 0 while a 0644 key inside is
@@ -652,8 +1161,12 @@ class TestToolchainDefault:
         assert 'a file read-only tool writes lands unreachable' in out, out
 
     def test_each_toolchain_directory_is_asked_independently(self, tree, quiet):
-        """Removing the default from ONE of them must fail for that one."""
-        for missing in ('.local/share/mise', '.local/bin'):
+        """Removing the default from ONE of them must fail for that one.
+
+        The toolchains live under the SHARED ROOT now, so they are named the
+        way the operator names them: relative to that root.
+        """
+        for missing in ('mise', 'bin'):
             ctx = tree.context()
             found = {'text': ''}
 
@@ -1003,3 +1516,352 @@ class TestTheSharedPool:
         checker.report = Report()
         _, out, _ = quiet(checker._shared_pool)
         assert 'not group readable' in out, out
+
+
+class TestClosedHome:
+    """Issue #9: the developer's home is closed, and the toolchain is shared.
+
+    The acceptance criteria are about EFFECTIVE kernel access, not about ACL
+    text. Two different questions, and only the second one says a grant is
+    doing its job:
+
+    * the agent cannot open a KNOWN file in the home — a denied directory
+      listing is not evidence, because a listing can be denied for the wrong
+      reason while the file itself is still open;
+    * the agent can RUN the shared toolchain — a binary it can execute and a
+      runtime file it can read.
+
+    The kernel half of `check` is faked here (this suite runs without root and
+    without a second uid), so what is pinned is the QUESTION, not the answer.
+    The ANSWER is pinned by `tests/test_kernel_acl.py`, which applies the real
+    grants with the real `setfacl` inside a user namespace and asks the kernel
+    as a second uid.
+    """
+
+    def _policy_can(self, tree):
+        """The kernel's answer for a correctly provisioned host.
+
+        The developer's home is closed — no traversal, no file — and the shared
+        toolchains are granted.
+        """
+        home = str(tree.home)
+
+        def can(path, bits):
+            text = str(path)
+            return not (text == home or text.startswith(home + os.sep))
+
+        return can
+
+    def _checker(self, tree, ctx, *, can=None):
+        checker = build_checker(ctx)
+        checker.transition_ok = True
+        checker.sudo_rules_verified = True
+        checker.agent_can = can or self._policy_can(tree)
+        checker._as_agent = lambda *argv, **kwargs: Result(1, '', '')
+        return checker
+
+    def _execute_checker(self, tree, ctx, result):
+        """A checker whose kernel half answers `result` to every command."""
+        checker = self._checker(tree, ctx)
+        checker._as_agent = lambda *argv, **kwargs: result
+        return checker
+
+    def test_a_known_home_file_the_agent_cannot_open_passes(self, tree, quiet):
+        """The evidence is a file the agent cannot open, not a listing it cannot
+        make: the home is closed, so the file is unreachable."""
+        ctx = tree.context()
+        checker = self._checker(tree, ctx)
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert f'cannot traverse {tree.home}' in out, out
+        assert f'cannot read {tree.home / ".gitconfig"}' in out, out
+
+    def test_a_known_home_file_the_agent_CAN_open_is_a_failure(self, tree, quiet):
+        """The evidence is the file, not the listing."""
+        ctx = tree.context()
+        checker = self._checker(tree, ctx, can=lambda path, bits: True)
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert f'CAN traverse {tree.home}' in out, out
+        assert f'CAN read {tree.home / ".gitconfig"}' in out, out
+
+    def test_a_stale_grant_on_the_home_is_a_failure(self, tree, quiet):
+        """A host provisioned by an earlier version still carries `user:agent:--x`.
+
+        The ACL half has to catch it, or the boundary is only closed on a host
+        that was provisioned with this version.
+        """
+        ctx = tree.context()
+        text = f'user::rwx\nuser:{AGENT}:--x\ngroup::---\nmask::--x\nother::---\n'
+        ctx.runner.responses = ((('getfacl',), Result(0, text)),)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert 'grants agent access' in out, out
+        assert 'must stay closed' in out, out
+
+    def test_the_shared_toolchain_is_usable_not_merely_granted(self, tree, quiet):
+        """A directory the agent may list is not a toolchain it can run.
+
+        The probe asks about FILES: a binary it can execute and a runtime file
+        it can read. That is what the ACL is for.
+        """
+        binary = tree.shared / 'mise' / 'bin' / 'tool'
+        runtime = tree.shared / 'mise' / 'bin' / 'tool.ini'
+        ctx = tree.context()
+        checker = self._checker(tree, ctx)
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert f'can execute {binary}' in out, out
+        assert f'can read {runtime}' in out, out
+
+    def test_a_toolchain_the_agent_cannot_execute_is_a_failure(self, tree, quiet):
+        """Granted but not usable is still broken."""
+        binary = tree.shared / 'mise' / 'bin' / 'tool'
+        policy = self._policy_can(tree)
+
+        def can(path, bits):
+            if str(path) == str(binary):
+                return False
+            return policy(path, bits)
+
+        ctx = tree.context()
+        checker = self._checker(tree, ctx, can=can)
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert f'cannot execute {binary}' in out, out
+        assert 'granted but not usable' in out, out
+
+    def test_a_toolchain_the_kernel_refuses_to_start_is_a_failure(self, tree, quiet):
+        """`test -x` answers about the PERMISSION BITS; a file can carry them and
+        still be unstartable — a script whose interpreter is gone, a binary whose
+        loader is gone. Only starting it answers the question."""
+        ctx = tree.context()
+        checker = self._execute_checker(
+            tree,
+            ctx,
+            Result(127, '', 'sh: 1: cannot execute tool: No such file or directory'),
+        )
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'cannot START' in out, out
+        assert 'the kernel refused to execute it' in out, out
+
+    def test_a_toolchain_that_starts_but_does_not_finish_is_unverified(self, tree, quiet):
+        """It was started, so the kernel accepted it — but what it does is still
+        unknown. UNVERIFIED is the honest answer, not a pass and not a failure."""
+        ctx = tree.context()
+        checker = self._execute_checker(tree, ctx, Result(124, '', ''))
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'started as' in out, out
+        assert 'did not finish' in out, out
+
+    def test_a_toolchain_the_kernel_starts_is_reported_as_run(self, tree, quiet):
+        ctx = tree.context()
+        checker = self._execute_checker(tree, ctx, Result(0, '', ''))
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'the kernel started it, not just the ACL text' in out, out
+
+    def test_an_exit_code_alone_does_not_mean_the_kernel_refused(self, tree, quiet):
+        """A program that ran and exited with 127 is not a refused exec — the
+        wording is what tells the two apart."""
+        ctx = tree.context()
+        checker = self._execute_checker(tree, ctx, Result(127, 'out', ''))
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'cannot START' not in out, out
+        assert 'the kernel started it, not just the ACL text' in out, out
+
+    def test_without_a_deadline_the_execute_probe_cannot_claim_anything(self, tree, quiet):
+        """No `timeout` means no safe way to start a program: the verdict is
+        UNVERIFIED, never a pass."""
+        ctx = tree.context()
+        checker = self._checker(tree, ctx)
+        with mock.patch.object(check_module.shutil, 'which', return_value=None):
+            _, out, _ = quiet(checker._behaviour_probes)
+        assert 'started as' in out, out
+        assert 'the kernel started it, not just the ACL text' not in out, out
+
+    def test_the_execute_probe_gives_the_binary_an_empty_stdin(self, tree, quiet):
+        """The binary belongs to the agent, not to the developer's session: it
+        must not eat what the developer is typing."""
+        ctx = tree.context()
+        checker = self._checker(tree, ctx)
+        seen = []
+
+        def as_agent(*argv, **kwargs):
+            seen.append((argv, kwargs))
+            return Result(0, '', '')
+
+        checker._as_agent = as_agent
+        quiet(checker._behaviour_probes)
+        probes = [kwargs for argv, kwargs in seen if 'timeout' in argv[0]]
+        assert probes, 'the execute probe did not run'
+        for kwargs in probes:
+            assert kwargs.get('stdin_text') == ''
+
+    def test_a_required_toolchain_with_nothing_to_run_is_a_failure(self, tree, quiet):
+        """A shared directory with no executable in it is not a usable toolchain.
+
+        The probe used to SKIP both checks when it found no sample, and the
+        check reported nothing at all: a host that looked provisioned, with a
+        toolchain the agent had never been shown to run.
+        """
+        (tree.shared / 'bin' / 'bin' / 'tool').unlink()
+        ctx = tree.context()
+        checker = self._checker(tree, ctx)
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert f'no executable file was found under {tree.shared / "bin"}' in out, out
+        assert 'nothing to run' in out, out
+
+    def test_a_read_only_data_resource_needs_no_executable(self, tree, quiet):
+        """A resource the project plan names for READING is not a toolchain.
+
+        A directory of datasets with nothing to run in it is a perfectly good
+        read-only resource, and asking it for an executable would fail a valid
+        configuration — the agent reads the data, it does not run it.
+        """
+        data = tree.shared / 'datasets'
+        data.mkdir()
+        (data / 'records.csv').write_text('a,b\n', encoding='utf-8')
+        ctx = tree.context(read_paths=(data,))
+        checker = self._checker(tree, ctx)
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert f'no executable file was found under {data}' not in out, out
+
+    def test_a_toolchain_too_large_for_the_probe_is_unverified_not_a_pass(self, tree, quiet):
+        """The bound stopped the walk, so the tree may hold an executable further
+        down. That is UNVERIFIED — not a FAIL (it may be there) and not a PASS
+        (it was never shown)."""
+        ctx = tree.context()
+        checker = self._checker(tree, ctx)
+        with mock.patch.object(check_module, 'sample_shared_files', return_value=SharedSample(None, None, False)):
+            _, out, _ = quiet(checker._behaviour_probes)
+        assert 'no executable file was found in the first' in out, out
+        assert 'nothing to run' not in out, out
+
+    def test_the_probe_says_when_the_bound_stopped_it(self, tree):
+        """`no executable found` and `the tree was too big to look at` are two
+        different answers, and only the first one is about the toolchain."""
+        directory = tree.shared / 'bin'
+        for index in range(5):
+            (directory / f'file{index}').write_text('x\n', encoding='utf-8')
+        bounded = sample_shared_files(directory, limit=3)
+        assert bounded.binary is None, 'the bound stopped the walk before any executable'
+        assert not bounded.whole_tree, 'and the probe says so'
+        whole = sample_shared_files(directory)
+        assert whole.binary is not None, 'the whole tree holds an executable'
+        assert whole.runtime is not None
+        assert whole.whole_tree
+
+    def test_the_sampler_does_not_pass_the_executable_off_as_a_runtime_file(self, tree):
+        """A tree with only executables holds no runtime file.
+
+        The sampler used to hand the executable back under the runtime's name,
+        so the check reported "the agent can read the runtime file" about a file
+        it had never found. There is no runtime file here, and the answer says so.
+        """
+        (tree.shared / 'mise' / 'bin' / 'tool.ini').unlink()
+        sample = sample_shared_files(tree.shared / 'mise')
+        assert sample.binary == tree.shared / 'mise' / 'bin' / 'tool'
+        assert sample.runtime is None, 'there is no runtime file in this tree'
+        assert sample.whole_tree
+
+    def test_a_toolchain_of_only_executables_says_what_the_read_probe_read(self, tree, quiet):
+        """The read probe falls back to the executable — and says that is what
+        it read, instead of claiming a runtime file the tree does not hold."""
+        (tree.shared / 'mise' / 'bin' / 'tool.ini').unlink()
+        ctx = tree.context(sdk_dir_spec=None, toolchain_specs=('mise',))
+        checker = self._checker(tree, ctx)
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'no non-executable file under' in out, out
+        assert f'can read {tree.shared / "mise" / "bin" / "tool"}' in out, out
+
+    def test_check_fails_when_a_required_toolchain_is_missing(self, tree, quiet):
+        """A host that lost its toolchain must not read as provisioned."""
+        shutil.rmtree(tree.shared / 'mise')
+        ctx = tree.context()
+        checker = self._checker(tree, ctx)
+        _, out, _ = quiet(checker._acls)
+        assert 'required shared path is missing' in out, out
+        assert str(tree.shared / 'mise') in out, out
+
+    def test_an_optional_toolchain_that_is_a_file_is_a_failure(self, tree, quiet):
+        """OPTIONAL means "may be absent" — not "may be anything".
+
+        A regular file at the declared path is a misconfiguration. Reported as
+        absent, it hides behind a PASS — and the agent never gets the toolchain
+        the operator named.
+        """
+        (tree.shared / 'private').mkdir()
+        (tree.shared / 'private' / 'tool').write_text('not a toolchain\n', encoding='utf-8')
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/tool',))
+        checker = self._checker(tree, ctx)
+        _, out, _ = quiet(checker._acls)
+        assert 'optional shared path is not a directory' in out, out
+        assert str(tree.shared / 'private' / 'tool') in out, out
+
+    def test_an_absent_optional_toolchain_is_still_absent(self, tree, quiet):
+        """The absence is the whole point of the optional declaration."""
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/absent',))
+        checker = self._checker(tree, ctx)
+        _, out, _ = quiet(checker._acls)
+        assert 'optional shared path is absent, as declared' in out, out
+        assert 'not a directory' not in out, out
+
+    def test_a_dangling_optional_symlink_is_not_an_absent_one(self, tree, quiet):
+        """A broken link is present-and-broken, not absent.
+
+        `Path.exists()` FOLLOWS the link, so a dangling symlink reads as
+        absent. Reporting it as "absent, as declared" hides a broken
+        installation behind a PASS.
+        """
+        (tree.shared / 'private').mkdir()
+        (tree.shared / 'private' / 'tool').symlink_to(tree.shared / 'private' / 'nowhere')
+        ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/tool',))
+        checker = self._checker(tree, ctx)
+        _, out, _ = quiet(checker._acls)
+        assert 'optional shared path is not a directory' in out, out
+        assert 'absent, as declared' not in out, out
+
+
+class TestStaleGrants:
+    """A grant from an earlier configuration that is still in place is a FAIL.
+
+    The tool remembers what it granted: a toolchain the operator moves or drops
+    must not keep the agent's entry, because the entry IS the way the agent
+    reaches it. `apply` takes those entries back; `check` asks the same
+    question from the other side — the host still carries the grant.
+    """
+
+    def _applied(self, tree, quiet, toolchains):
+        """A host that was provisioned with these toolchains, and the journal it left."""
+        from agent_isolation.state import StateStore
+        from support.builders import build_provisioner
+
+        store = StateStore(tree.tmp / 'state')
+        ctx = tree.context(toolchain_specs=toolchains)
+        quiet(build_provisioner(ctx, store).apply)
+        return store
+
+    def test_a_grant_that_is_still_in_place_is_a_failure(self, tree, quiet):
+        self._applied(tree, quiet, ('mise',))
+        ctx = tree.context(toolchain_specs=('bin',))
+        # The host still carries the entry of the toolchain that was dropped.
+        stale = tree.shared / 'mise'
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(stale)), Result(0, 'user:agent:r-x\n', '')),
+        )
+        checker = build_checker(ctx)
+        _, out, _ = quiet(checker._stale_grants)
+        assert 'FAIL' in out, out
+        assert str(stale) in out, out
+
+    def test_a_grant_that_was_taken_back_is_not_a_failure(self, tree, quiet):
+        self._applied(tree, quiet, ('mise',))
+        ctx = tree.context(toolchain_specs=('bin',))
+        checker = build_checker(ctx)
+        _, out, _ = quiet(checker._stale_grants)
+        assert 'FAIL' not in out, out
+
+    def test_a_host_without_a_journal_is_not_asked(self, tree, quiet):
+        """Nothing was granted by this tool, so there is nothing stale to find."""
+        ctx = tree.context(toolchain_specs=('mise',))
+        checker = build_checker(ctx)
+        _, out, _ = quiet(checker._stale_grants)
+        assert 'FAIL' not in out, out
+        assert 'UNVERIFIED' not in out, out

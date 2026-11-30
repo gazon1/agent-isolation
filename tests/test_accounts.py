@@ -13,28 +13,32 @@ from support.builders import AGENT, DEV, SEAM, build_provisioner
 
 
 class TestRefusal:
-    def test_a_worktree_inside_the_home_needs_an_explicit_opt_in(self, tree, quiet):
+    def test_a_worktree_inside_the_home_is_refused(self, tree):
+        """The home is not traversable by the agent, so a worktree there cannot
+        be reached.
+
+        The opt-in (`--allow-in-home`) bought a traverse grant on the home, and
+        that grant is what issue #9 removes: it opened every world-readable file
+        under the home. So the option went with it.
+        """
         inside = tree.home / 'work' / 'wt'
         inside.mkdir(parents=True)
         (inside / '.git').mkdir()
         ctx = tree.context(roots=(inside,))
         with pytest.raises(AgentAccountError) as caught:
             validate_roots(ctx.cfg, ctx.git)
-        assert '--allow-in-home' in str(caught.value), str(caught.value)
-        assert str(inside) in str(caught.value), str(caught.value)
+        message = str(caught.value)
+        assert 'not traversable' in message, message
+        assert str(inside) in message, message
+        assert '--allow-in-home' not in message, 'the opt-in went with the grant it paid for'
 
-        ctx = tree.context(roots=(inside,), allow_in_home=True)
-        _, _, err = quiet(validate_roots, ctx.cfg, ctx.git)
-        assert 'warning' in err, err
-        assert 'world-readable' in err, err
-
-    def test_the_home_itself_is_refused_even_with_the_opt_in(self, tree):
+    def test_the_home_itself_is_refused(self, tree):
         """The home is snapshotted as a NODE; a recursive grant over the same path
-        could not be undone by that snapshot."""
-        ctx = tree.context(roots=(tree.home,), allow_in_home=True)
+        could not be undone by that snapshot — and now it is refused outright."""
+        ctx = tree.context(roots=(tree.home,))
         with pytest.raises(AgentAccountError) as caught:
             validate_roots(ctx.cfg, ctx.git)
-        assert 'traverse-only snapshot cannot undo' in str(caught.value), str(caught.value)
+        assert 'not traversable' in str(caught.value), str(caught.value)
 
     def test_a_bare_repository_is_not_a_worktree(self, tree):
         ctx = tree.context(roots=(tree.wt,), is_worktree=False)
