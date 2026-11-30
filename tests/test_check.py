@@ -364,6 +364,57 @@ class TestCheck:
         assert str(link) in out, out
         assert str(tree.shared / 'Android') in out, out
 
+    def test_a_hard_linked_file_in_the_shared_tree_is_reported(self, tree, quiet):
+        """A hard link shares the INODE, and the grant on a shared resource is
+        written on the inode.
+
+        So a file in the toolchain that is also named in the developer's home
+        carries the agent's entry under BOTH names, and the agent reads that
+        private file THROUGH the toolchain. The other name is not something
+        this tool can see, so `check` has to name the file.
+        """
+        secret = tree.home / '.ssh-config'
+        secret.write_text('Host *\n', encoding='utf-8')
+        linked = tree.shared / 'mise' / 'bin' / 'config'
+        os.link(secret, linked)
+        ctx = tree.context()
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert 'hard-linked file' in out, out
+        assert str(linked) in out, out
+
+    def test_our_own_traverse_entry_on_a_path_the_host_opens_is_reported(self, tree, quiet):
+        """Where the host's own permissions open the way, an entry of ours is a
+        SECOND and persistent way in.
+
+        The `execute` bit on a directory resolves any name under it, so a
+        `--x` of ours on a directory the operator has since closed keeps the
+        agent walking it — which is the very thing the operator did. `check`
+        has to name that entry.
+        """
+        ctx = tree.context()
+        ours = 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\nuser:agent:--x\n'
+        ctx.runner.responses = ((('getfacl',), Result(0, ours)),)
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert 'a path the host already opens' in out, out
+        assert str(tree.shared) in out, out
+
+    def test_a_traverse_entry_is_asked_for_where_the_host_does_not_open_the_way(
+        self, tree, quiet
+    ):
+        """Where the host's own permissions do NOT open the way, the agent needs
+        the traverse entry of ours — and `check` asks for it."""
+        closed = 'user::rwx\ngroup::r-x\nmask::r-x\nother::---\n'
+        ctx = tree.context()
+        ctx.runner.responses = ((('getfacl',), Result(0, closed)),)
+        checker = self._checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._acls)
+        assert "no 'user:agent:--x'" in out, out
+
     def test_a_home_owned_by_the_agent_is_reported(self, tree, quiet, monkeypatch):
         """A home the AGENT owns is a home the agent walks into.
 

@@ -22,6 +22,7 @@ the reason: the module's behaviour cannot be exercised, and a skip is not a
 pass.
 """
 
+import grp
 import json
 import os
 import pathlib
@@ -82,6 +83,34 @@ def _another_user() -> str:
         if name != _entity_name():
             return name
     return _entity_name()
+
+
+def _traversable(entity: str):
+    """Whether the entity walks through a directory on the host's own.
+
+    The production question, asked of the real filesystem: the entity is
+    neither the owner nor in the owning group of these directories, so the
+    world's bit is what decides — and the scenarios close the world out where
+    the intermediate has to carry a traverse grant of ours.
+    """
+    account = pwd.getpwnam(entity)
+    groups = sorted(
+        {grp.getgrgid(gid).gr_name for gid in os.getgrouplist(entity, account.pw_gid)}
+    )
+
+    def traversable(path):
+        status = path.stat()
+        facts = acl_module.PathFacts(
+            path=str(path),
+            uid=status.st_uid,
+            gid=status.st_gid,
+            mode=status.st_mode,
+            group_name=grp.getgrgid(status.st_gid).gr_name,
+            entries=tuple(acl_module.parse_getfacl(_getfacl(path))),
+        )
+        return acl_module.traverses_without_ours(facts, account.pw_uid, groups)
+
+    return traversable
 
 
 def _module_args(grant: dict[str, object]) -> str:
@@ -261,6 +290,7 @@ class AnsibleAclTest(unittest.TestCase):
                 cfg,
                 common_dirs={},
                 covered=lambda path, needed, default: False,
+                traversable=_traversable(entity),
             )
             home_grants = [
                 grant
@@ -330,6 +360,7 @@ class AnsibleAclTest(unittest.TestCase):
                 cfg,
                 common_dirs={},
                 covered=lambda path, needed, default: False,
+                traversable=_traversable(entity),
             )
             # Only the LEAF: the intermediate directories are the temp root's
             # ancestors, and the real module would write an ACL on them.
@@ -393,7 +424,7 @@ class AnsibleAclTest(unittest.TestCase):
             # The unrelated entry the mask caps: `user:<other>:rwx` under
             # `mask::r-x` is effectively `r-x`, and it has to STAY that way.
             subprocess.run(
-                ["setfacl", "-m", f"u:{other}:rwx", "-m", "m::r-x", str(middle)],
+                ["setfacl", "-m", f"u:{other}:rwx", "-m", "m::r-x", "-m", "o::---", str(middle)],
                 check=True,
             )
             before = _getfacl(middle)
@@ -415,7 +446,12 @@ class AnsibleAclTest(unittest.TestCase):
                 entries = acl_module.parse_getfacl(_getfacl(path))
                 return acl_module.mask_covers(entries, needed, path.is_dir(), default=default)
 
-            grants = acl_module.calculate_grants(cfg, common_dirs={}, covered=covered)
+            grants = acl_module.calculate_grants(
+                cfg,
+                common_dirs={},
+                covered=covered,
+                traversable=_traversable(entity),
+            )
             intermediate = [
                 grant
                 for grant in grants
@@ -485,7 +521,7 @@ class AnsibleAclTest(unittest.TestCase):
                 )
             # The unrelated entry the mask caps.
             subprocess.run(
-                ["setfacl", "-m", f"u:{other}:rwx", "-m", "m::r-x", str(middle)],
+                ["setfacl", "-m", f"u:{other}:rwx", "-m", "m::r-x", "-m", "o::---", str(middle)],
                 check=True,
             )
 
@@ -504,7 +540,12 @@ class AnsibleAclTest(unittest.TestCase):
                 on the intermediate ALREADY covers the traverse grant."""
                 return path == middle and needed == "--x" and not default
 
-            grants = acl_module.calculate_grants(cfg, common_dirs={}, covered=covered)
+            grants = acl_module.calculate_grants(
+                cfg,
+                common_dirs={},
+                covered=covered,
+                traversable=_traversable(entity),
+            )
             home_grants = [
                 grant
                 for grant in grants

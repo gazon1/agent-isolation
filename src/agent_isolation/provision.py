@@ -34,11 +34,13 @@ from .acl import (
     PathFacts,
     calculate_grants,
     default_write_grants,
+    hard_linked_paths,
     mask_covers_grant,
     parse_getfacl,
     path_facts,
     symlink_targets,
     system_user_name,
+    traverses_without_ours,
     ungranted_directory_links,
     writable_paths,
     write_grants,
@@ -353,6 +355,7 @@ class Provisioner:
         # replace, however careful the root of that toolchain is.
         home_problems: list[str] = []
         ungranted: list[str] = []
+        hard_links: list[str] = []
         granted = [str(cfg.grant_target(directory)) for directory in cfg.shared_dirs]
         for directory in cfg.shared_dirs:
             if not directory.is_dir():
@@ -366,6 +369,13 @@ class Provisioner:
                 agent_groups,
             ):
                 problems.append(f"{writable.path} (under {target}) {writable.reason}")
+            # A HARD-LINKED file shares its inode, and the grant on a shared
+            # resource is written on the inode: the file's other name — the one
+            # in the developer's home, say — would carry the agent's entry too,
+            # and the agent would read that file THROUGH the toolchain. The
+            # other name is not something this tool can see.
+            for path in hard_linked_paths(facts):
+                hard_links.append(f"{path} (under {target})")
             # A SYMLINK inside the toolchain that points at the home hands the
             # agent the home's files THROUGH the toolchain: the kernel follows
             # the link, and the grant on the resource is recursive.
@@ -400,6 +410,15 @@ class Provisioner:
                 + " — the grant on a shared resource is recursive and the kernel follows a symlink, "
                 f"so a link into the home would hand {cfg.agent_user} the home's files; remove the "
                 "link or move the resource out of the way of the home"
+            )
+        if hard_links:
+            raise AgentAccountError(
+                "a shared resource must not hold a hard-linked file: "
+                + "; ".join(hard_links)
+                + " — a hard link shares its inode, and the grant on a shared resource is written on "
+                f"the inode: the file's other name — the one in the developer's home, say — would "
+                f"carry {cfg.agent_user}'s entry too, and the agent would read that file through the "
+                "toolchain; copy the file instead of linking it"
             )
         if ungranted:
             raise AgentAccountError(
@@ -468,6 +487,38 @@ class Provisioner:
             covered=lambda path, needed, default: mask_covers_grant(
                 self._acl_of, self.cfg, path, needed, default
             ),
+            traversable=self._traversable,
+        )
+
+    def _traversable(self, path: Path) -> bool:
+        """Whether the agent already walks through this directory on the host's own.
+
+        The answer decides whether a traverse grant of ours is written there at
+        all: where the host opens the way by itself, an entry of ours would be a
+        second and persistent way in — and it would outlive the operator closing
+        that directory again.
+        """
+        cfg = self.cfg
+        agent = self.accounts.passwd(cfg.agent_user)
+        groups = sorted({*self.accounts.groups_of(cfg.agent_user), cfg.agent_group})
+        try:
+            status = path.stat()
+            entries = self._acl_entries(path, "whether the agent can traverse it")
+        except (OSError, AgentAccountError) as error:
+            raise AgentAccountError(
+                f"{path}: the directory on the way to the shared toolchain could not be read ({error}), "
+                "so whether the agent can traverse it is unknown"
+            ) from error
+        facts = PathFacts(
+            path=str(path),
+            uid=status.st_uid,
+            gid=status.st_gid,
+            mode=status.st_mode,
+            group_name=self._group_name(status.st_gid),
+            entries=tuple(entries),
+        )
+        return traverses_without_ours(
+            facts, agent.uid if agent is not None else None, groups
         )
 
     def _record_account(self, account: PasswdEntry | None) -> list[RemovedGroup]:

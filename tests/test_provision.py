@@ -419,6 +419,29 @@ class TestSharedRefusal:
         assert 'world-writable' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
+    def test_a_hard_linked_file_in_the_shared_tree_is_refused(self, tree, quiet):
+        """A hard link shares the INODE, and the grant on a shared resource is
+        written on the inode.
+
+        So a file in the toolchain that is also named in the developer's home —
+        `~/.ssh/config`, `~/.gitconfig` — would carry the agent's entry under
+        BOTH names, and the agent would read that private file through the
+        toolchain. The other name is not something this tool can see: the
+        inode does not say where it is. So the file is refused instead.
+        """
+        secret = tree.home / '.ssh-config'
+        secret.write_text('Host *\n', encoding='utf-8')
+        linked = tree.shared / 'mise' / 'bin' / 'config'
+        os.link(secret, linked)
+        ctx, store = self._provision(tree)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        message = str(caught.value)
+        assert 'hard-linked file' in message, message
+        assert str(linked) in message, message
+        assert 'copy the file instead of linking it' in message, message
+        assert ctx.ansible.calls == [], 'a refused host was not provisioned'
+
     def test_a_sticky_directory_the_agent_owns_is_refused(self, tree, quiet):
         """The sticky bit protects an entry against everyone but the DIRECTORY's
         owner — so a sticky directory the AGENT owns is a directory the agent
@@ -1465,6 +1488,9 @@ class TestSharedRoot:
         The tool does not create it either — the operator does, once — so this
         tool never changes host state the journal could not undo.
         """
+        # The shared root is closed to the agent: where the host's own
+        # permissions open the way, there is no traverse grant of ours.
+        tree.shared.chmod(0o700)
         ctx = tree.context()
         grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.shared)]
         assert grants, 'the shared root is on the way to the toolchain'

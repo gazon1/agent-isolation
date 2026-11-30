@@ -29,11 +29,13 @@ from .acl import (
     PathFacts,
     bits_cover,
     find_entry,
+    hard_linked_paths,
     home_read_grant,
     owner_group_of,
     path_facts,
     symlink_targets,
     system_user_name,
+    traverses_without_ours,
     ungranted_directory_links,
     writable_paths,
 )
@@ -382,6 +384,31 @@ class Checker:
         owner = self.accounts.group_by_gid(gid)
         return owner.name if owner is not None else str(gid)
 
+    def _parent_facts(self, parent: Path) -> PathFacts | None:
+        """The facts of ONE intermediate directory — or None when unreadable.
+
+        An ACL that cannot be read is not an empty ACL: the mode bits do not
+        say whether a named entry hands the agent traversal, so an unreadable
+        directory is reported UNVERIFIED rather than weighed on a guess.
+        """
+        try:
+            status = parent.stat()
+            entries = self.read_acl(parent)
+        except (OSError, AgentAccountError) as error:
+            self.report.unverified(
+                f"{parent}: the ACL of the directory on the way to the shared toolchain could not be "
+                f"read ({error}), so whether the agent can traverse it is unverified"
+            )
+            return None
+        return PathFacts(
+            path=str(parent),
+            uid=status.st_uid,
+            gid=status.st_gid,
+            mode=status.st_mode,
+            group_name=self._group_name(status.st_gid),
+            entries=tuple(entries),
+        )
+
     def check_grant(
         self,
         target: Path,
@@ -514,11 +541,32 @@ class Checker:
             report.ok(f"{cfg.dev_home} carries no read grant, access or default")
 
         read = AclSpec("user", agent, "r-x")
+        agent_account = self.accounts.passwd(agent)
+        agent_groups = sorted({*self.accounts.groups_of(agent), group})
         for parent in cfg.toolchain_parents:
-            if parent.is_dir():
-                # The traverse grant on an intermediate directory; without it the
-                # leaf is unreachable and only the kernel probe notices.
-                self.check_grant(parent, AclSpec("user", agent, "--x"))
+            if not parent.is_dir():
+                continue
+            # The traverse grant on an intermediate directory, where the host's
+            # own permissions do not open the way. Where they DO open it, an
+            # entry of ours would be a second, persistent way in — and it would
+            # keep the agent walking a directory the operator closed afterwards.
+            facts = self._parent_facts(parent)
+            if facts is None:
+                continue
+            if traverses_without_ours(
+                facts, agent_account.uid if agent_account is not None else None, agent_groups
+            ):
+                entry = find_entry(facts.entries, AclSpec("user", agent, "--x"))
+                if entry is None:
+                    report.ok(f"{parent}: the host's own permissions open the way")
+                else:
+                    report.fail(
+                        f"{parent}: '{entry}' is an entry of ours on a path the host already opens — "
+                        "it holds the way open after the operator closes that directory again"
+                    )
+                continue
+            # Without the grant the leaf is unreachable and only the kernel probe notices.
+            self.check_grant(parent, AclSpec("user", agent, "--x"))
         for directory in cfg.read_dirs:
             if not directory.is_dir():
                 # A REQUIRED shared resource that is not there. `apply` refuses it;
@@ -604,6 +652,18 @@ class Checker:
                 report.fail(
                     f"{agent} CAN write {writable.path} ({writable.reason}) — it is inside the shared "
                     "toolchain, and a writable file there is a toolchain the agent can replace"
+                )
+            # A HARD-LINKED file shares its inode, and the grant on a shared
+            # resource is written on the inode: the file's other name — the one
+            # in the developer's home, say — would carry the agent's entry too,
+            # and the agent would read that file THROUGH the toolchain. The
+            # other name is not something this tool can see, so the file is a
+            # refusal rather than a grant.
+            for linked in hard_linked_paths(facts):
+                report.fail(
+                    f"{linked} is a hard-linked file (it has another name elsewhere) — the grant on a "
+                    f"shared resource is written on the inode, so {agent} would read that file "
+                    "through the toolchain; copy the file instead of linking it"
                 )
             # A SYMLINK inside the toolchain that points at the home hands the
             # agent the home's files THROUGH the toolchain: the kernel follows

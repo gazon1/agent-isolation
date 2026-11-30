@@ -70,11 +70,23 @@ Ownership and permissions, deliberately:
 
 | Resource | Owner | Mode | Why |
 |---|---|---|---|
-| the shared root | `root:root` | `0755` | the host's own directory; the agent gets `--x` on it anyway, so it reaches the toolchain whatever the mode is, and nothing in it is writable by the agent — `apply` refuses a writable one, `check` fails it |
+| the shared root | `root:root` | `0755` | the host's own directory; a `0755` root already opens the way for everybody, so no entry of ours is written on it, and nothing in it is writable by the agent — `apply` refuses a writable one, `check` fails it |
 | a shared toolchain | the host's | as it is | the agent gets `rX` (read + execute) and a default `rX`, never write: the agent must not install into somebody else's toolchain |
-| the directories on the way to it | the host's | `--x` for the agent | a grant on the leaf is unreachable through an ancestor that cannot be traversed; the path is opened, never listed |
+| the directories on the way to it | the host's | `--x` for the agent, **only where the host's own permissions do not open the way** | a grant on the leaf is unreachable through an ancestor that cannot be traversed; the path is opened, never listed — and where the host opens the way itself, no entry of ours is written there |
 | the developer's home | the developer | unchanged | **no** entry for the agent: not a traverse bit, not a read bit |
 | the agent's own caches | `agent` | private | `run` points `GRADLE_USER_HOME` and the rest at the agent's own home |
+
+The traverse grant is **conditional**, and that is the point. It is written only where
+the host's own permissions do not open the way for the agent: the owner's bit, the
+owning group's bit, the world's bit, or a named group entry the agent is in. The
+`execute` bit on a directory resolves **any** name under it, so a `--x` of ours on a
+directory the host already opens is a second and persistent way in — it would keep the
+agent walking a directory the operator closed afterwards, which is the very thing the
+operator did. Where the host opens the way, `apply` therefore **removes** the entry of
+ours instead of writing it: a host provisioned by an earlier version is repaired
+instead of being left holding the path open, and `check` fails on an entry of ours
+that sits on such a directory. An entry of ours is not counted as the host's own
+permission — that would make the repair take away the very access it is meant to keep.
 
 A **required** toolchain that is not there is a refusal, before the first write: `apply`
 stops and names the path, and `check` fails. A toolchain declared with
@@ -138,6 +150,15 @@ link is unusable, while `apply` reported success. Such a link would hand the age
 ancestor's own contents too, and only the toolchain below it was approved: the traverse
 grant on the way down says nothing about them. Move such a target under the shared root,
 or point the configuration at it.
+
+A **hard link** is refused for the same reason a symlink into the home is: a hard
+link shares the **inode**, and the grant on a shared resource is written on the inode.
+A file in the toolchain that is also named in the developer's home (`~/.ssh/config`,
+`~/.gitconfig`) would therefore carry the agent's entry under **both** names, and the
+agent would read that private file through the toolchain. The other name is not
+something this tool can see — the inode does not say where it is — so `apply` refuses
+a hard-linked file in the shared tree and `check` fails on it. Copy the file instead
+of linking it.
 
 The ACL of a path is read from the **kernel's own xattr** (`system.posix_acl_access`,
 and `system.posix_acl_default` for a directory): one syscall per path, no subprocess,

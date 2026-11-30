@@ -27,6 +27,7 @@ If the host forbids user namespaces, or the subuid range is missing, the test
 SKIPS with the reason. It never pretends the boundary was verified.
 """
 
+import grp
 import json
 import os
 import pathlib
@@ -84,10 +85,11 @@ class Unsupported(Exception):
 def _mount_tmpfs() -> None:
     """A private `/tmp`, so the whole chain of ancestors belongs to us.
 
-    `calculate_grants` grants `--x` on EVERY intermediate directory between the
-    shared root and `/`. On a real host `apply` runs as root and can do that
-    anywhere; here the test owns only what it created, so the tree is placed on
-    a tmpfs mounted over `/tmp` — the whole chain is then ours.
+    `calculate_grants` grants `--x` on every intermediate directory between the
+    shared root and `/` that the host's own permissions do NOT open. On a real
+    host `apply` runs as root and can do that anywhere; here the test owns only
+    what it created, so the tree is placed on a tmpfs mounted over `/tmp` — the
+    whole chain is then ours.
     """
     result = subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/tmp"], capture_output=True, text=True)
     if result.returncode != 0:
@@ -212,15 +214,41 @@ def _config():
 
 def _grants(cfg) -> list[dict[str, object]]:
     """The grants `apply` writes, computed by the production code."""
-    from agent_isolation.acl import AclReader, calculate_grants, mask_covers_grant
+    from agent_isolation.acl import (
+        AclReader,
+        PathFacts,
+        calculate_grants,
+        mask_covers_grant,
+        traverses_without_ours,
+    )
 
     acls = AclReader()
+
+    def traversable(path):
+        """Whether the agent walks through the directory on the host's own.
+
+        The same question `Provisioner._traversable` asks, asked of the REAL
+        filesystem: the agent is neither the owner nor in the owning group, so
+        the world's bit is what decides here.
+        """
+        status = path.stat()
+        facts = PathFacts(
+            path=str(path),
+            uid=status.st_uid,
+            gid=status.st_gid,
+            mode=status.st_mode,
+            group_name=grp.getgrgid(status.st_gid).gr_name,
+            entries=tuple(acls.entries(str(path))),
+        )
+        return traverses_without_ours(facts, AGENT_UID, ())
+
     return calculate_grants(
         cfg,
         common_dirs={},
         covered=lambda path, needed, default: mask_covers_grant(
             acls.entries, cfg, path, needed, default
         ),
+        traversable=traversable,
     )
 
 

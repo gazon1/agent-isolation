@@ -90,6 +90,9 @@ class TestAclGrant:
         still granted: that one is on the way to something the agent needs.
         """
         shutil.rmtree(tree.shared / 'bin')
+        # The shared root is closed to the agent, so the way to the toolchain
+        # needs a traverse grant of OURS — the case this test is about.
+        tree.shared.chmod(0o700)
         ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/absent',))
         granted = {g['path'] for g in declared_grants(ctx) if g.get('permissions')}
         assert str(tree.shared / 'private') not in granted, 'the way to an absent toolchain is not granted'
@@ -171,6 +174,7 @@ class TestAclParsing:
                 covered=lambda path, needed, default: acl.mask_covers_grant(
                     reader.entries, ctx.cfg, path, needed, default
                 ),
+                traversable=lambda path: False,
             )
         assert 'unsupported ACL version' in str(caught.value), str(caught.value)
 
@@ -511,7 +515,9 @@ class TestMaskPreservation:
         grants asked the same question; the intermediates did not.
         """
         ctx = tree.context()
-        covering = 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n'
+        # The directory is closed to the world: where the host's own permissions
+        # open the way, there is no traverse grant of ours to preserve.
+        covering = 'user::rwx\ngroup::r-x\nmask::r-x\nother::---\n'
         ctx.runner.responses = ((('getfacl',), Result(0, covering)),)
         grants = [g for g in declared_grants(ctx) if g.get('permissions') == '--x']
         assert grants, 'the intermediate directories are granted'
@@ -686,15 +692,60 @@ class TestToolchainTraverse:
     """
 
     def test_every_intermediate_directory_gets_a_traverse_grant(self, tree):
+        """Where the host's own permissions do NOT open the way, the agent needs
+        our `--x` to reach the toolchain at all.
+
+        The shared root is on the way to every toolchain, and `Android` is on
+        the way to the SDK inside it. Both are closed to the agent here — a
+        shared root the operator kept private is the case this rule is about.
+        """
+        tree.shared.chmod(0o700)
+        tree.shared.joinpath('Android').chmod(0o700)
         ctx = tree.context()
         grants = declared_grants(ctx)
-        # The shared root is on the way to every toolchain, and `Android` is on
-        # the way to the SDK inside it.
         for intermediate in (tree.shared, tree.shared / 'Android'):
             entries = [g for g in grants if g['path'] == str(intermediate)]
             assert len(entries) == 1, f'{intermediate} needs its own entry'
             assert entries[0]['permissions'] == '--x', 'traverse, never a listing'
             assert not (entries[0]['recursive']), 'one entry, not a tree'
+
+    def test_no_traverse_grant_where_the_host_already_opens_the_way(self, tree):
+        """Where the host's own permissions open the way, an entry of ours would be
+        a SECOND and persistent way in.
+
+        The `execute` bit on a directory resolves any name under it, so a
+        `--x` of ours on a `/opt` that is already 0755 keeps the agent walking
+        that directory long after the operator closed it again — which is the
+        very thing the operator did. So the entry of ours is taken back there
+        instead of written.
+        """
+        tree.shared.chmod(0o755)
+        ctx = tree.context()
+        grants = declared_grants(ctx)
+        entries = [g for g in grants if g['path'] == str(tree.shared)]
+        assert entries, 'the entry of ours is taken back'
+        for grant in entries:
+            assert grant.get('state') == 'absent', f'the entry is removed, not written: {grant}'
+            assert 'permissions' not in grant, 'a removal carries no permissions'
+
+    def test_our_own_entry_does_not_count_as_the_host_opening_the_way(self, tree):
+        """The entry this tool writes is not the host's own permission.
+
+        An earlier version left a `--x` of ours on the shared root; the host
+        has since closed the directory. Counting our own entry as the host
+        opening the way would take that entry back and leave the agent unable
+        to reach the toolchain — so the entry of ours is ignored when the
+        question is asked.
+        """
+        tree.shared.chmod(0o700)
+        ctx = tree.context()
+        # The ONLY way in is the entry of ours: the world has nothing, the group
+        # has nothing, and the agent is not the owner.
+        ours = 'user::rwx\ngroup::---\nmask::r-x\nother::---\nuser:agent:--x\n'
+        ctx.runner.responses = ((('getfacl',), Result(0, ours)),)
+        grants = [g for g in declared_grants(ctx) if g['path'] == str(tree.shared)]
+        assert grants, 'the way is closed for the agent, so the grant is written'
+        assert grants[0]['permissions'] == '--x', grants[0]
 
     def test_the_home_itself_is_not_listed_as_a_parent(self, tree):
         """The home is not on the way to anything any more: the toolchains live

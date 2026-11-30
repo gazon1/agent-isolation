@@ -754,6 +754,7 @@ class TestTheGitWorkflow:
             host.cfg,
             common_dirs={repository.main: repository.common},
             covered=lambda path, needed, default: False,
+            traversable=lambda path: False,
         )
         common = [
             grant

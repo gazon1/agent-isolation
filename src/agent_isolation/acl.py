@@ -393,6 +393,86 @@ def home_read_grant(
     return grants
 
 
+def _mode_class(mode: int, shift: int) -> str:
+    """One class of the mode bits as the permission string the ACL uses."""
+    bits = (mode >> shift) & 7
+    return ("r" if bits & 4 else "-") + ("w" if bits & 2 else "-") + ("x" if bits & 1 else "-")
+
+
+def traverses_without_ours(
+    facts: PathFacts,
+    agent_uid: int | None,
+    agent_groups: Sequence[str],
+) -> bool:
+    """Whether the agent already walks through this directory on the HOST's own.
+
+    The host's own permissions are the owner's bit, the owning group's bit, the
+    world's bit and a named entry for a group the agent is in. A NAMED USER
+    entry is NOT one of them: a named user reaches only that user, and the one
+    this tool writes (`user:<agent>`) is exactly what has to stop counting —
+    a persistent entry of ours keeps a directory open long after the host
+    closed it again, so the ancestor would still be traversable for the agent
+    when the operator tightens it, which is the very thing the operator did.
+
+    So the answer is asked about the host's permissions only, and it decides
+    whether a traverse grant of ours is written there at all.
+
+    The MODE decides when the ACL carries no base entries: a directory without
+    an extended ACL has none, and its mode IS its permissions.
+    """
+    groups = set(agent_groups)
+    owner = group = other = None
+    for entry in facts.entries:
+        if entry.default:
+            # A `default:` entry says what a NEW file would carry, not what the
+            # agent may walk through this directory now.
+            continue
+        if entry.tag == "user" and entry.qualifier == "":
+            owner = entry.effective_perms
+        elif entry.tag == "group" and entry.qualifier == "":
+            group = entry.effective_perms
+        elif entry.tag == "other":
+            other = entry.effective_perms
+        elif entry.tag == "group" and entry.qualifier in groups:
+            # A NAMED GROUP the agent is in: the host's own entry, and the only
+            # one beyond the three classes that reaches the agent.
+            if "x" in entry.effective_perms:
+                return True
+    if owner is None:
+        owner = _mode_class(facts.mode, 6)
+    if group is None:
+        group = _mode_class(facts.mode, 3)
+    if other is None:
+        other = _mode_class(facts.mode, 0)
+    # The owner: the agent walks as the owner when it owns the directory.
+    if agent_uid is not None and facts.uid == agent_uid and "x" in owner:
+        return True
+    # The OWNING group, which reaches the agent only when the agent is in it.
+    if facts.group_name in groups and "x" in group:
+        return True
+    return "x" in other
+
+
+def hard_linked_paths(facts: Sequence[PathFacts]) -> list[str]:
+    """The regular files in the tree that carry ANOTHER name somewhere else.
+
+    A hard link shares the INODE, and the grant on a shared resource is
+    written on the inode: a file that is also named in the developer's home
+    would hand the agent that file THROUGH the toolchain, and the home's own
+    name for it would carry the agent's entry too. The other name is not
+    something this tool can see — the inode does not say where it is — so a
+    hard-linked file is refused instead of granted.
+
+    A DIRECTORY always has more than one name (its own and `.` and `..`), so
+    only regular files are weighed.
+    """
+    return [
+        fact.path
+        for fact in facts
+        if fact.nlink > 1 and stat.S_ISREG(fact.mode) and fact.target is None
+    ]
+
+
 def unrelated_would_widen(
     entries: Sequence[AclEntry],
     our_entities: Sequence[str],
@@ -616,6 +696,10 @@ class PathFacts:
     `target` is set when the path is a SYMLINK: it names what the link points
     at, and then the mode, the owner and the entries above are the TARGET's —
     a link is written through its target, never through itself.
+
+    `nlink` is the number of NAMES the inode has: a file with more than one
+    is hard-linked, and the grant this tool writes lands on the inode — so it
+    would land on the other name as well.
     """
 
     path: str
@@ -625,6 +709,7 @@ class PathFacts:
     group_name: str
     entries: tuple[AclEntry, ...]
     target: str | None = None
+    nlink: int = 1
 
 
 def write_reason(
@@ -777,6 +862,7 @@ def path_facts(
                     group_name=group_name(status.st_gid),
                     entries=found.entries,
                     target=target,
+                    nlink=status.st_nlink,
                 )
             )
             if target is None or not stat.S_ISDIR(status.st_mode):
@@ -1097,6 +1183,7 @@ def calculate_grants(
     *,
     common_dirs: Mapping[Path, Path],
     covered: Callable[[Path, str, bool], bool],
+    traversable: Callable[[Path], bool],
     state: str = "present",
 ) -> list[dict[str, object]]:
     """Every ACL this tool writes, as declared entries.
@@ -1110,8 +1197,9 @@ def calculate_grants(
     that removal, so `rollback` restores the ACL the host had.
 
     A shared toolchain is reached through the host-managed shared root, never
-    through the developer's home: the leaf gets `rX` and each explicitly approved
-    intermediate directory gets `--x` — the path is opened, never listed.
+    through the developer's home: the leaf gets `rX` and each intermediate
+    directory gets `--x` — the path is opened, never listed — but only where
+    the host's own permissions do not open it already (see `traverses_without_ours`).
 
     The leaf's ACL lands on the REAL directory, not on a symlink that names it:
     a POSIX ACL belongs to an inode, and a symlink has none of its own to hold
@@ -1157,11 +1245,13 @@ def calculate_grants(
     # leaf grant is unreachable through an ancestor that cannot be traversed.
     # `--x` only: it opens the path without a listing.
     #
-    # The grant is UNCONDITIONAL, even where the mode bits already let the
-    # agent through: the contract is that the agent reaches the toolchain
-    # through a named entry of OURS, not through whatever the host's mode says
-    # today — a host that tightens `/opt` later does not silently lose its
-    # toolchain, and `check` asks for the entry rather than for the mode.
+    # The grant is written ONLY where the host's own permissions do not open the
+    # way. A `/opt` that is already 0755 opens it for everybody, and an entry of
+    # ours there would be a second, persistent way in: it would keep the agent
+    # walking a directory the operator closed afterwards. So where the host
+    # already opens the way, the entry of ours is REMOVED rather than written —
+    # a host provisioned by an earlier version is repaired instead of being left
+    # holding the path open.
     #
     # `preserve_mask` here too: without it `setfacl --modify` RECALCULATES the
     # mask, and a mask that grows to cover our `--x` hands an unrelated named
@@ -1170,6 +1260,19 @@ def calculate_grants(
     # grants ask the same question, and the answer is the same refusal.
     for parent in cfg.toolchain_parents:
         if not parent.is_dir():
+            continue
+        if traversable(parent):
+            grants.append(
+                {
+                    "path": str(parent),
+                    "entity": cfg.agent_user,
+                    "etype": "user",
+                    "recursive": False,
+                    "default": False,
+                    "preserve_mask": True,
+                    "state": "absent",
+                }
+            )
             continue
         grants.append(
             {

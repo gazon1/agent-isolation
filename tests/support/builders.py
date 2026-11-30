@@ -21,7 +21,12 @@ from agent_isolation.accounts import (
     require_own_home,
     require_unprivileged_uid,
 )
-from agent_isolation.acl import calculate_grants, mask_covers_grant
+from agent_isolation.acl import (
+    PathFacts,
+    calculate_grants,
+    mask_covers_grant,
+    traverses_without_ours,
+)
 from agent_isolation.check import Checker
 from agent_isolation.config import Config
 from agent_isolation.git import Git
@@ -262,6 +267,33 @@ def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, g
     return Launcher(host.cfg, host.accounts, environ or {}, **kwargs)
 
 
+def host_traversable(host):
+    """Whether the agent already walks through a directory on the host's own.
+
+    The question `Provisioner._traversable` asks, answered the way the fake
+    host answers it: the directory's own permissions are what say it.
+    """
+    cfg = host.cfg
+    agent = host.accounts.passwd(cfg.agent_user)
+    groups = sorted({*host.accounts.groups_of(cfg.agent_user), cfg.agent_group})
+
+    def traversable(path):
+        status = path.stat()
+        entries = FakeAclReader(host.runner).entries(str(path))
+        owner = host.accounts.group_by_gid(status.st_gid)
+        facts = PathFacts(
+            path=str(path),
+            uid=status.st_uid,
+            gid=status.st_gid,
+            mode=status.st_mode,
+            group_name=owner.name if owner is not None else str(status.st_gid),
+            entries=tuple(entries),
+        )
+        return traverses_without_ours(facts, agent.uid if agent is not None else None, groups)
+
+    return traversable
+
+
 def declared_grants(host):
     """The declaration `apply` writes, with the host questions resolved as it does."""
     return calculate_grants(
@@ -270,6 +302,7 @@ def declared_grants(host):
         covered=lambda path, needed, default: mask_covers_grant(
             FakeAclReader(host.runner).entries, host.cfg, path, needed, default
         ),
+        traversable=host_traversable(host),
     )
 
 
