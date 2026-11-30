@@ -230,15 +230,17 @@ class HostLimits(BaseModel):
     chooses is a limit the project raises: `limits` in a checked-in file is a
     request, and a request from an untrusted document is not a policy.
 
-    The four are the cgroup controls systemd actually enforces, and each is a
-    HARD limit, not a weight:
+    The four are the cgroup controls systemd actually enforces, and they are
+    not all the same kind of limit — three are hard caps and one is a
+    threshold:
 
     * `cpu_quota` — a share of ONE cpu, written as systemd's `CPUQuota`
       (`50%` is half a cpu, `200%` is two). A weight (`CPUWeight`) would be a
       relative share and would be a different thing; it is not accepted here,
       because a relative share must not be mistaken for a cap.
-    * `memory_high` — the soft limit: above it the cgroup is throttled and
-      reclaimed. Not a cap.
+    * `memory_high` — the SOFT threshold: above it the cgroup is throttled and
+      reclaimed. Not a cap, and a policy that declares only this one does not
+      declare a ceiling.
     * `memory_max` — the hard cap: above it the kernel kills a process.
     * `tasks_max` — how many processes the session may have. This is what stops
       a fork bomb from being one agent.

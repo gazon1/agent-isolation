@@ -309,7 +309,7 @@ A descendant cannot climb out of that either: the agent holds no sudo rule at al
 | failure before the hand-over | `exec` failed (`sudo` missing, not executable, denied) — a refusal with exit code `2`, and **nothing** is left running |
 | failure after the hand-over | `sudo` is running, so its own message and exit code are the honest answer; the tool does not translate them |
 | termination | `SIGINT`/`SIGTERM` reach the foreground process group, so the agent's own processes die with it; `sudo` exits when the command exits |
-| the process tree as a unit | the whole session is one systemd scope (`agent-session-<pid>`) when the host can hold one, so `systemctl --user stop agent-session-<pid>` terminates the tree as a unit — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
+| the process tree as a unit | the whole session is one systemd scope (`agent-session-<pid>.scope`), so `systemctl --user stop agent-session-<pid>.scope` terminates the tree as a unit. A host that cannot hold a scope is refused, limits or not — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
 | cleanup | nothing to clean up: no state file, no lock, no daemon. `run` holds no lock and writes nothing |
 | restart | the **caller** owns the restart. The tool never respawns anything: a supervisor that wants a restart policy runs `agent-account run` again |
 
@@ -561,6 +561,17 @@ The budget is enforced by the **filesystem**, not by the promise of the two part
 * the budget file is read by **both** sides, so the two identities cannot disagree about how
   many slots the pool has.
 
+The budget file is **root-owned and the operator's**: `apply` declares the number that is
+already in it, so an operator's own edit survives a re-`apply`. A file that is **not there**
+gets the default (four slots) — that is a pool that has not been given a budget yet. A file
+that **is there and does not carry a usable number** is a **refusal**: `apply` will not
+replace it with a number of its own, because the developer and the agent would then count
+against a budget neither of them chose. Put the slot count back into it, or remove it and
+re-run `apply`.
+
+`rollback` treats the two directories as **separate ownership units**: a base directory that
+predated `apply` is the host's own and stays, while a pool this tool created inside it goes.
+
 `check` verifies all of it: the ownership, the modes, the slot numbering, the budget, and —
 with the kernel rather than with the modes — that the agent can really open a slot read/write.
 A host with **no pool at all** is a NOTE, not a failure: the
@@ -574,7 +585,7 @@ broken budget.
 |---|---|
 | **it is not a resource boundary** | `heavy` counts; it does not cap. A process that ignores it, or one whose wrapper dies while its child keeps working, is not counted at all. The enforceable cap is a cgroup — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
 | **the wrapper's death is not the work's death** | `heavy` holds the lock in the wrapper. If the wrapper is killed and its child keeps running, the slot is given back while the work still runs — a participant that frees the pool early is a participant that broke the budget for everybody else |
-| **`CI` disables it** | `heavy` takes no slot when `CI` is set in the environment, so an unattended build runs unaccounted |
+| **`CI` disables it** | `heavy` takes no slot when `CI` is set to a **non-empty** value in the environment, so an unattended build runs unaccounted. An empty `CI=` still takes a slot |
 | **`--on-timeout run` runs without a slot** | and a command already inside one (`HEAVY_HELD`) takes no second slot |
 
 ### The developer's side, and what it refuses
@@ -587,7 +598,8 @@ silently does not count is worse than a command that never started:
 |---|---|
 | no pool on this host | there is nothing to share, and the developer's own private pool would be a pool the agent cannot see |
 | the session does not carry `agent-dev` | the slot files belong to that group. A group added after the last login is in NSS and **not** in the running session: log out and in again, or run under `sg agent-dev` |
-| `CI` is set | `heavy` would not take a slot |
+| `CI` is set to a non-empty value | `heavy` would not take a slot. An empty `CI=` still takes one, so it is not refused |
+| `HEAVY_HELD` names the shared pool, but no ancestor really holds a slot of it | `heavy` would run the command without taking a second slot. The marker is a claim in the environment; it is believed only when the kernel shows one of our ancestors holding the `flock` on a slot of that pool |
 | no `heavy` on the `PATH` | there is nothing to hand the command to |
 
 The membership is worth stating because it is easy to get wrong: measured on this host, the
@@ -618,7 +630,7 @@ systemd scope** in the developer's own user manager:
 ```console
 $ agent-account run --project ~/work/wt1 -- ./gradlew build
 agent-account: filesystem isolation: bubblewrap (mount namespace: the developer's home is hidden, the approved trees are bound)
-agent-account: systemd scope: agent-session-12345 (the agent's process tree is one unit; stop it with `systemctl --user stop agent-session-12345`) — limits: CPUQuota=50%, MemoryHigh=512M, MemoryMax=1G, TasksMax=64
+agent-account: systemd scope: agent-session-12345.scope (the agent's process tree is one unit; stop it with `systemctl --user stop agent-session-12345.scope`) — limits: CPUQuota=50%, MemoryHigh=512M, MemoryMax=1G, TasksMax=64
 ```
 
 **Why the user manager and not the system manager.** The agent has no login session, so there
@@ -632,7 +644,8 @@ what it may **consume**. The two do not overlap.
 | Question | Answer |
 |---|---|
 | A limit that was declared but cannot be applied — a note? | **No, a refusal.** A host with no user manager cannot hold a scope, and a cap that was promised and cannot be applied is not a cap |
-| No limits in the policy? | The session runs uncapped, in no scope, and `check` says so in a NOTE. Nothing is promised that cannot be delivered |
+| No limits in the policy? | The session still runs **in a scope** — the scope is what tracks the process tree as a unit — and it is simply uncapped. `check` says in a NOTE that no ceiling is declared. Nothing is promised that cannot be delivered |
+| No user manager at all? | **A refusal, limits or not.** The scope is not only the cap; it is the unit that owns the agent's process tree. A tree that nothing owns outlives the session, and that is the lifecycle management the launch promises. There is no flag that turns the scope off |
 | How does `check` know the limits are **enforced**? | It creates a scope with the SAME properties and reads `memory.max`, `memory.high`, `pids.max` and `cpu.max` back from **inside** it. The declaration is a request; the cgroup file is the answer. A scope cannot be told to stay after its command exits (`--remain-after-exit` is refused in scope mode), so it is gone before `systemctl show` could ask it anything |
 | Whose manager does the check ask? | The developer's. A user manager only answers the user it belongs to, so a check run as root asks the developer's manager *as the developer* |
 

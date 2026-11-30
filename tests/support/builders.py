@@ -224,10 +224,10 @@ def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, g
     # about something else need a host that HAS bubblewrap, so the refusal is
     # answered here; the tests that are about the refusal pass the real check.
     kwargs['isolation'] = isolation if isolation is not None else (lambda: '')
-    # The systemd scope: a host with no user manager is the default here, so
-    # the launch is the command itself. The tests that are about the scope
-    # pass `scope=lambda: True` and the ones about the limits pass `limits`.
-    kwargs['scope'] = scope if scope is not None else (lambda: False)
+    # The systemd scope: the launcher refuses a launch it cannot track as a
+    # unit, so the default here is a host that CAN hold one. The tests that
+    # are about the refusal pass `scope=lambda: False`.
+    kwargs['scope'] = scope if scope is not None else (lambda: True)
     if limits is not None:
         kwargs['limits'] = limits
     return Launcher(host.cfg, host.accounts, environ or {}, **kwargs)

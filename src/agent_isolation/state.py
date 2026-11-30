@@ -57,8 +57,11 @@ class TargetRecord(_Model):
 
 class State(_Model):
     version: Literal[1] = 1
-    # user | group | own-group | sudoers | heavy-pool -> created | adopted
-    owned: dict[Literal["user", "group", "own-group", "sudoers", "heavy-pool"], Literal["created", "adopted"]] = {}
+    # user | group | own-group | sudoers | heavy-pool | heavy-base -> created | adopted
+    owned: dict[
+        Literal["user", "group", "own-group", "sudoers", "heavy-pool", "heavy-base"],
+        Literal["created", "adopted"],
+    ] = {}
     # "subject:group" -> was the subject a member BEFORE the first apply
     observed_members: dict[str, bool] = {}
     passwd: str | None = None  # `passwd -S` state before the first lock: P | L | NP

@@ -542,7 +542,15 @@ class Checker:
 
     # -- the shared `heavy` pool --------------------------------------------
 
-    def _pool_file(self, path: Path, gid: int | None, *, group_writable: bool, directory: bool = False) -> None:
+    def _pool_file(
+        self,
+        path: Path,
+        gid: int | None,
+        *,
+        group_writable: bool,
+        group_readable: bool = False,
+        directory: bool = False,
+    ) -> None:
         """One entry of the shared pool: who owns it, and who may write it.
 
         ROOT owns every entry, because an entry either identity can REPLACE is
@@ -555,6 +563,10 @@ class Checker:
         file: a group-writable directory is a directory a participant can put a
         slot file of its own into, and a group-writable budget is a ceiling one
         identity can raise for the other.
+
+        A slot file has to be group READABLE as well: MEASURED on `heavy`
+        v0.1.2, it opens a slot file read/write, so a slot the group may write
+        but not read is a slot `heavy` cannot open at all.
 
         The world may write nothing at all. A world-writable shared lock
         directory is the one thing this pool may never become.
@@ -585,6 +597,11 @@ class Checker:
                 report.fail(f"{path} is not group writable — neither identity could open it")
         elif info.st_mode & stat.S_IWGRP:
             report.fail(f"{path} is group writable — a participant could change the pool itself")
+        if group_readable and not info.st_mode & stat.S_IRGRP:
+            report.fail(
+                f"{path} is not group readable — `heavy` opens a slot file read/write, so the group "
+                "has to be able to read it as well as write it"
+            )
 
     def _shared_pool(self) -> None:
         """The pool the developer and the agent both count against.
@@ -634,11 +651,11 @@ class Checker:
         for number in slots:
             # The slot file is the lock AND the holder record: `heavy` opens it
             # read/write, flocks it, and writes the pid, the timestamp and the
-            # command into it. So it has to be writable by the participant —
-            # and it has to be there already, because creating it needs write
-            # permission on the DIRECTORY, which the group does not have, and
-            # must not have.
-            self._pool_file(pool / f"slot-{number}", gid, group_writable=True)
+            # command into it. So it has to be readable and writable by the
+            # participant — and it has to be there already, because creating it
+            # needs write permission on the DIRECTORY, which the group does not
+            # have, and must not have.
+            self._pool_file(pool / f"slot-{number}", gid, group_writable=True, group_readable=True)
         self._pool_file(budget_path(cfg), gid, group_writable=False)
         report.ok(f"the shared heavy pool holds {budget} slot(s) at {pool}")
         if not self.transition_ok:
@@ -650,16 +667,36 @@ class Checker:
         # read/write — the flock is taken on it, and the holder record is
         # written INTO it. Both identities have to be able to do that, and only
         # the kernel can answer it.
-        slot = pool / "slot-0"
-        if self.agent_can(slot, "rw"):
-            report.ok(f"{self.cfg.agent_user} can open {slot} read/write (kernel, not modes)")
-        else:
+        #
+        # EVERY slot is probed, not just the first one: the modes are a
+        # declaration and the kernel is the fact, and a slot the modes call
+        # group read/write can still be unreachable — a different mount, a
+        # different parent directory, SELinux — while its neighbours are not.
+        unreachable = [
+            pool / f"slot-{number}" for number in slots if not self.agent_can(pool / f"slot-{number}", "rw")
+        ]
+        if unreachable:
             report.fail(
-                f"{self.cfg.agent_user} cannot open {slot} read/write — the modes say so, the kernel "
-                "does not (SELinux, a parent directory's mode, or a mount option)"
+                f"{self.cfg.agent_user} cannot open {', '.join(str(slot) for slot in unreachable)} "
+                "read/write — the modes say so, the kernel does not (SELinux, a parent directory's mode, "
+                "or a mount option)"
+            )
+        else:
+            report.ok(
+                f"{self.cfg.agent_user} can open every one of the {len(slots)} slot(s) read/write "
+                "(kernel, not modes)"
             )
 
     # -- the resource limits ------------------------------------------------
+
+    def _manager_available(self) -> bool:
+        """Whether the developer has a user manager to hold the agent's scope.
+
+        The scope is what makes the agent's process tree a unit, so the manager
+        is needed for every launch — with or without limits.
+        """
+        dev = self.accounts.passwd(self.cfg.dev_name)
+        return dev is not None and manager_socket(dev.uid).exists()
 
     def _resource_limits(self) -> None:
         """Whether the limits the host policy declares are ENFORCED.
@@ -682,9 +719,14 @@ class Checker:
             return
         if limits is None:
             report.note(
-                "the host policy declares no resource limits — an agent session runs uncapped "
-                "(`heavy` coordinates, it does not cap)"
+                "the host policy declares no resource limits — an agent session runs in a scope "
+                "without a cap (`heavy` coordinates, it does not cap)"
             )
+            if not self._manager_available():
+                report.fail(
+                    "the developer has no systemd user manager, so an agent session cannot be tracked "
+                    "and terminated as a unit — `run` will refuse"
+                )
             return
         dev = self.accounts.passwd(cfg.dev_name)
         if dev is None or not manager_socket(dev.uid).exists():

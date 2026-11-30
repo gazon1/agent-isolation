@@ -73,12 +73,18 @@
     #: budget is enforced by the FILESYSTEM (a participant cannot add a slot,
     #: and cannot replace one), not by the promise of the two participants.
     agent_heavy_base: ""
+    #: The pool directory itself: `<base>/default`. It has its own lifetime, so
+    #: it has its own ownership record.
+    agent_heavy_pool: ""
     agent_heavy_dirs: []
     agent_heavy_slot_files: []
     agent_heavy_budget: {}
-    #: Whether rollback may remove the pool. It is the JOURNAL's answer: a pool
-    #: that predated this tool is not ours to delete.
-    agent_heavy_remove: false
+    #: Whether rollback may remove the pool, and whether it may remove the base
+    #: that holds it. They are SEPARATE answers, because they are separate
+    #: ownership units: a base that predated this tool may hold a pool this tool
+    #: created, and then the pool goes and the base stays as it was found.
+    agent_heavy_remove_pool: false
+    agent_heavy_remove_base: false
 
   tasks:
     # -- the group ---------------------------------------------------------
@@ -289,16 +295,25 @@
         - agent_account_state == 'present'
         - agent_heavy_budget | length > 0
 
-    # The whole tree, because the pool lives INSIDE the base directory and the
-    # slot files live inside the pool. Only when the journal says this tool
-    # created it: a pool that predated `apply` is somebody else's.
+    # The pool and the base that holds it are SEPARATE ownership units, and
+    # they are removed separately: a base directory that predated `apply` is
+    # the host's own, and only the pool this tool created inside it goes.
     - name: Remove the shared heavy pool this tool created
+      ansible.builtin.file:
+        path: "{{ agent_heavy_pool }}"
+        state: absent
+      when:
+        - agent_account_state == 'absent'
+        - agent_heavy_remove_pool | bool
+        - agent_heavy_pool | length > 0
+
+    - name: Remove the shared heavy base directory this tool created
       ansible.builtin.file:
         path: "{{ agent_heavy_base }}"
         state: absent
       when:
         - agent_account_state == 'absent'
-        - agent_heavy_remove | bool
+        - agent_heavy_remove_base | bool
         - agent_heavy_base | length > 0
 
     # -- ACLs --------------------------------------------------------------

@@ -11,6 +11,7 @@ root-owned files — so the ownership verdicts are asserted where root exists
 (the container suite) and the rest is asserted here.
 """
 
+import fcntl
 import os
 import stat
 
@@ -196,6 +197,74 @@ class TestTheDevelopersSide:
         pool = Pool(ctx.cfg, ctx.accounts, {'PATH': str(binary.parent), 'CI': '1'})
         with pytest.raises(AgentAccountError, match='CI is set'):
             pool.command(('make',))
+
+    def test_a_ci_of_zero_is_refused_too(self, tree, monkeypatch, tmp_path):
+        """MEASURED on `heavy` v0.1.2: it skips the slot for ANY non-empty CI —
+        `CI=0` and `CI=false` are not exceptions, so they are not here either."""
+        ctx = tree.context()
+        make_pool(ctx.cfg)
+        binary = fake_heavy(tmp_path)
+        monkeypatch.setattr(os, 'getgroups', lambda: [2002])
+        for value in ('0', 'false', ' '):
+            pool = Pool(ctx.cfg, ctx.accounts, {'PATH': str(binary.parent), 'CI': value})
+            with pytest.raises(AgentAccountError, match='CI is set'):
+                pool.command(('make',))
+
+    def test_an_empty_ci_is_not_refused_because_heavy_would_count(self, tree, monkeypatch, tmp_path):
+        """MEASURED on `heavy` v0.1.2: an EMPTY `CI=` still takes a slot, so the
+        command WOULD count. Refusing it would be a false refusal — as wrong as
+        running a command that would not count."""
+        ctx = tree.context()
+        make_pool(ctx.cfg)
+        binary = fake_heavy(tmp_path)
+        monkeypatch.setattr(os, 'getgroups', lambda: [2002])
+        pool = Pool(ctx.cfg, ctx.accounts, {'PATH': str(binary.parent), 'CI': ''})
+        command = pool.command(('make',))
+        assert command[-1] == 'make', command
+
+    def test_a_heavy_held_marker_without_a_real_reservation_is_refused(self, tree, monkeypatch, tmp_path):
+        """MEASURED on `heavy` v0.1.2: it takes no second slot when `HEAVY_HELD`
+        names the pool it is about to use. The marker is a claim in the
+        environment, so it is only believed when the kernel says one of our
+        ancestors really holds the slot."""
+        ctx = tree.context()
+        make_pool(ctx.cfg)
+        binary = fake_heavy(tmp_path)
+        monkeypatch.setattr(os, 'getgroups', lambda: [2002])
+        pool = Pool(ctx.cfg, ctx.accounts, {'PATH': str(binary.parent), 'HEAVY_HELD': 'default'})
+        with pytest.raises(AgentAccountError, match='HEAVY_HELD names the shared pool'):
+            pool.command(('make',))
+
+    def test_a_nested_command_under_a_held_slot_is_allowed(self, tree, monkeypatch, tmp_path):
+        """The nesting `heavy` designs for: the outer run holds the slot, so the
+        inner command is covered by it and takes no second one. The proof is the
+        kernel's — an ancestor really holds the `flock` on the slot file."""
+        ctx = tree.context()
+        make_pool(ctx.cfg)
+        binary = fake_heavy(tmp_path)
+        monkeypatch.setattr(os, 'getgroups', lambda: [2002])
+        slot = heavy.pool_dir(ctx.cfg) / 'slot-0'
+        handle = os.open(slot, os.O_RDWR)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            pool = Pool(ctx.cfg, ctx.accounts, {'PATH': str(binary.parent), 'HEAVY_HELD': 'default'})
+            command = pool.command(('make',))
+            assert command[-1] == 'make', command
+        finally:
+            os.close(handle)
+
+    def test_a_heavy_held_marker_for_another_pool_does_not_stop_the_command(
+        self, tree, monkeypatch, tmp_path
+    ):
+        """`heavy` skips the slot only when the marker names the pool it is about
+        to use; a marker for a different pool leaves the slot to be taken."""
+        ctx = tree.context()
+        make_pool(ctx.cfg)
+        binary = fake_heavy(tmp_path)
+        monkeypatch.setattr(os, 'getgroups', lambda: [2002])
+        pool = Pool(ctx.cfg, ctx.accounts, {'PATH': str(binary.parent), 'HEAVY_HELD': 'other'})
+        command = pool.command(('make',))
+        assert command[-1] == 'make', command
 
     def test_no_heavy_on_the_path_is_refused(self, tree, monkeypatch):
         ctx = tree.context()

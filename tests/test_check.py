@@ -957,3 +957,49 @@ class TestTheSharedPool:
         _, out, _ = quiet(checker._shared_pool)
         assert ('slot-0', 'rw') in [(Path(p).name, b) for p, b in asked], asked
         assert 'kernel, not modes' in out, out
+
+    def test_every_slot_is_probed_against_the_kernel(self, tree, quiet):
+        """Not just the first one: a slot the modes call group read/write can
+        still be unreachable while its neighbours are not."""
+        ctx = tree.context()
+        self._pool(ctx, slots=3)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        checker.transition_ok = True
+        asked = []
+
+        def agent_can(path, bits):
+            asked.append(Path(path).name)
+            return True
+
+        checker.agent_can = agent_can
+        _, out, _ = quiet(checker._shared_pool)
+        assert asked == ['slot-0', 'slot-1', 'slot-2'], asked
+        assert 'every one of the 3 slot(s)' in out, out
+
+    def test_a_slot_the_kernel_refuses_is_a_failure_named_by_its_path(self, tree, quiet):
+        """The kernel is the fact; a slot it will not open is a closed slot."""
+        ctx = tree.context()
+        pool = self._pool(ctx, slots=2)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        checker.transition_ok = True
+
+        def agent_can(path, bits):
+            return Path(path).name != 'slot-1'
+
+        checker.agent_can = agent_can
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'FAIL' in out, out
+        assert str(pool / 'slot-1') in out, out
+
+    def test_a_slot_the_group_may_write_but_not_read_is_a_failure(self, tree, quiet):
+        """MEASURED: `heavy` opens a slot file read/write, so a slot the group
+        may write but not read is a slot `heavy` cannot open at all."""
+        ctx = tree.context()
+        pool = self._pool(ctx)
+        (pool / 'slot-0').chmod(0o620)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'not group readable' in out, out

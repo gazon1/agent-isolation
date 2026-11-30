@@ -15,9 +15,9 @@ manager:
         -p CPUQuota=50% -p MemoryMax=1G -- sudo ... bwrap ... -- <cmd>
 
 The scope is the UNIT: the agent's process tree is tracked by it, and
-`systemctl --user stop agent-session-<pid>` terminates the tree as a unit. The
-limits are read back from the kernel by `check`, not from the declaration that
-asked for them.
+`systemctl --user stop agent-session-<pid>.scope` terminates the tree as a unit.
+The limits are read back from the kernel by `check`, not from the declaration
+that asked for them.
 
 WHY THE USER MANAGER, AND NOT THE SYSTEM MANAGER
 
@@ -57,6 +57,12 @@ SYSTEMD_RUN = "/usr/bin/systemd-run"
 #: the second launch collide with the first.
 UNIT_PREFIX = "agent-session"
 
+#: The suffix systemd gives a scope. MEASURED on this host:
+#: `systemctl --user stop agent-session-999999` answers "Failed to stop
+#: agent-session-999999.service" — a bare name is resolved as a SERVICE, and
+#: the scope is called `agent-session-999999.scope`.
+SCOPE_SUFFIX = ".scope"
+
 #: The cgroup control files the kernel writes, and the systemd properties that
 #: set them. The names are the kernel's, and the mapping is systemd's.
 CONTROL_FILES = {
@@ -94,6 +100,16 @@ def expected_value(property_name: str, value: str) -> str:
 def unit_name(pid: int) -> str:
     """The name of the scope this process's session runs in."""
     return f"{UNIT_PREFIX}-{pid}"
+
+
+def scope_name(unit: str) -> str:
+    """The FULL name of a scope, with the suffix systemd gave it.
+
+    `systemd-run --scope --unit=agent-session-<pid>` creates a unit called
+    `agent-session-<pid>.scope`, and `systemctl` resolves a bare name as a
+    SERVICE — so the name an operator is told to stop has to carry the suffix.
+    """
+    return f"{unit}{SCOPE_SUFFIX}"
 
 
 def manager_socket(uid: int) -> Path:

@@ -837,20 +837,33 @@ class TestTheSharedPool:
     def test_apply_never_asks_the_playbook_to_remove_the_pool(self, tree, quiet):
         ctx, _ = self._apply(tree, quiet)
         for call in ctx.ansible.calls:
-            assert call['variables']['agent_heavy_remove'] is False, 'apply creates the pool; only rollback removes it'
+            assert call['variables']['agent_heavy_remove_pool'] is False, 'apply creates the pool; only rollback removes it'
+            assert call['variables']['agent_heavy_remove_base'] is False, call['variables']
 
     def test_a_pool_this_tool_created_is_recorded_as_created(self, tree, quiet):
         _, store = self._apply(tree, quiet)
         saved = State.from_json(store.path.read_text())
         assert saved.owned['heavy-pool'] == 'created'
+        assert saved.owned['heavy-base'] == 'created'
 
     def test_a_pool_that_predates_apply_is_recorded_as_adopted(self, tree, quiet):
         """A pool an administrator set up belongs to the host: rollback must leave
         it exactly as it found it."""
-        self._pool(tree).parent.mkdir(parents=True)
+        self._pool(tree).mkdir(parents=True)
         _, store = self._apply(tree, quiet)
         saved = State.from_json(store.path.read_text())
         assert saved.owned['heavy-pool'] == 'adopted'
+        assert saved.owned['heavy-base'] == 'adopted'
+
+    def test_a_base_that_predates_apply_is_recorded_as_adopted(self, tree, quiet):
+        """The base and the pool have separate lifetimes, so they have separate
+        ownership records: a base the host already had is not ours to delete,
+        even when the pool inside it is."""
+        self._pool(tree).parent.mkdir(parents=True)
+        _, store = self._apply(tree, quiet)
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned['heavy-base'] == 'adopted', 'the base predated apply'
+        assert saved.owned['heavy-pool'] == 'created', 'the pool inside it did not'
 
     def test_an_operators_own_budget_survives_a_re_apply(self, tree, quiet):
         """`apply` declares what the host HAS, not what it would have chosen."""
@@ -862,11 +875,20 @@ class TestTheSharedPool:
         names = sorted(entry['path'].rsplit('/', 1)[-1] for entry in ctx.ansible.variables['agent_heavy_slot_files'])
         assert names == ['slot-0', 'slot-1'], names
 
-    def test_a_broken_budget_is_repaired_with_the_default(self, tree, quiet):
+    def test_a_broken_budget_is_refused_and_not_replaced(self, tree, quiet):
         """A budget nobody can read is a budget the two identities would disagree
-        about, so `apply` replaces it with the number both of them will read."""
+        about — so `apply` refuses rather than replacing it with a number of its
+        own. The two would then count against a budget neither of them chose."""
         pool = self._pool(tree)
         pool.mkdir(parents=True)
         (pool / 'slots').write_text('not a number\n', encoding='utf-8')
+        with pytest.raises(AgentAccountError) as caught:
+            self._apply(tree, quiet)
+        assert 'does not carry a usable slot budget' in str(caught.value), str(caught.value)
+
+    def test_a_budget_that_is_not_there_yet_gets_the_default(self, tree, quiet):
+        """A pool with no budget file has simply not been given one: that is the
+        default, not a broken pool."""
+        self._pool(tree).mkdir(parents=True)
         ctx, _ = self._apply(tree, quiet)
         assert ctx.ansible.variables['agent_heavy_budget']['content'] == '4'

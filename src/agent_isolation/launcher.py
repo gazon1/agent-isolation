@@ -238,7 +238,7 @@ class Launcher:
         return self._in_scope(command)
 
     def _in_scope(self, command: list[str]) -> list[str]:
-        """The launch, in a systemd scope, when the host can hold one.
+        """The launch, in a systemd scope. Always.
 
         The scope is the UNIT: the agent's whole process tree is tracked by it
         and `systemctl --user stop <unit>` terminates it as a unit. The limits
@@ -246,21 +246,23 @@ class Launcher:
         properties, and the kernel enforces them — `heavy` coordinates, cgroups
         cap.
 
-        A host with NO user manager cannot hold a scope. Then the limits, if
-        any were declared, are a REFUSAL: a cap that was promised and cannot
-        be applied is not a cap. With no limits declared the launch continues
-        without a scope, and says so — the filesystem sandbox is still there.
+        A host with NO user manager cannot hold a scope, and then the launch is
+        a REFUSAL — with or without limits. The acceptance criterion of the
+        issue is that the agent's process tree is tracked and terminated as a
+        unit: a tree that nothing owns is a tree whose processes outlive the
+        session, and that is the lifecycle management the launch promises. A
+        cap that cannot be applied is not a cap, and a unit that cannot be
+        created is not a unit.
         """
         properties = self.limits.systemd_properties() if self.limits else ()
-        if self.scope():
-            self.unit = systemd.unit_name(os.getpid())
-            return systemd.scope_argv(self.unit, properties, command)
-        if properties:
+        if not self.scope():
             raise AgentAccountError(
-                "the host policy declares resource limits, but this session has no systemd user manager "
-                "to enforce them in — log in on a desktop session, or remove the limits from the policy"
+                "this session has no systemd user manager, so the agent's process tree cannot be "
+                "tracked and terminated as a unit — log in on a desktop session, or start the user "
+                "manager for this session"
             )
-        return command
+        self.unit = systemd.unit_name(os.getpid())
+        return systemd.scope_argv(self.unit, properties, command)
 
     def _cwd(self) -> Path | None:
         """Where the developer was, when that is still knowable.
@@ -290,9 +292,9 @@ class Launcher:
         if self.unit:
             limits = ", ".join(f"{name}={value}" for name, value in self.limits.systemd_properties()) if self.limits else ""
             eprint(
-                f"{SELF_NAME}: systemd scope: {self.unit} "
+                f"{SELF_NAME}: systemd scope: {systemd.scope_name(self.unit)} "
                 f"(the agent's process tree is one unit; stop it with "
-                f"`systemctl --user stop {self.unit}`)"
+                f"`systemctl --user stop {systemd.scope_name(self.unit)}`)"
                 + (f" — limits: {limits}" if limits else "")
             )
         if self.pool is None:

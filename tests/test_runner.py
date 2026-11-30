@@ -14,7 +14,18 @@ from agent_isolation.accounts import PRIVILEGED_GROUPS, GroupEntry, PasswdEntry
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.launcher import bin_dirs
 from agent_isolation.runner import TRUSTED_PATH, Result, Runner
+from agent_isolation.systemd import SYSTEMD_RUN
 from support.builders import AGENT, DEV, build_launcher
+
+
+def handover(command):
+    """The command INSIDE the scope: everything after `systemd-run`'s `--`.
+
+    The launch is now two layers: `systemd-run --scope` owns the unit, and the
+    `sudo` transition runs inside it. The tests below are about the second
+    layer, so they name it instead of the whole chain.
+    """
+    return command[command.index('--') + 1:]
 
 
 class TestRun:
@@ -23,11 +34,13 @@ class TestRun:
         launcher = build_launcher(ctx, {'TERM': 'xterm', 'AGENT_TEST_SECRET': 'do-not-leak'})
         command = launcher.command(('id', '-un'))
 
-        assert command[0] == 'sudo'
-        assert f'--user={AGENT}' in command, command
-        assert '--' in command, command
-        assert '/usr/bin/env' in command, command
-        assert 'id' in command, command
+        assert command[0] == SYSTEMD_RUN, command
+        inner = handover(command)
+        assert inner[0] == 'sudo', inner
+        assert f'--user={AGENT}' in inner, inner
+        assert '--' in inner, inner
+        assert '/usr/bin/env' in inner, inner
+        assert 'id' in inner, inner
         joined = ' '.join(command)
         assert 'do-not-leak' not in joined, "the caller's environment must not reach the agent"
 
@@ -46,7 +59,10 @@ class TestRun:
         calls = []
         launcher = build_launcher(ctx, execvp=lambda name, argv: calls.append((name, argv)))
         launcher.run(('id',))
-        assert calls[0][0] == 'sudo'
+        # The exec is the scope, not a shell: the tree is one unit from the
+        # first process on.
+        assert calls[0][0] == SYSTEMD_RUN
+        assert handover(calls[0][1])[0] == 'sudo'
 
     def test_an_empty_command_is_refused(self, tree):
         ctx = tree.context()
@@ -119,10 +135,12 @@ class TestRun:
             launcher.run(('id', '-un'))
         assert len(calls) == 1
         name, argv = calls[0]
-        assert name == 'sudo'
+        assert name == SYSTEMD_RUN
         assert argv == launcher.command(('id', '-un'))
         # SystemExit is NOT translated: only OSError is the failed-hand-over surface.
-        assert f'--user={AGENT}' in argv, argv
+        inner = handover(argv)
+        assert inner[0] == 'sudo', inner
+        assert f'--user={AGENT}' in inner, inner
 
 
 class TestRunPath:
@@ -638,8 +656,11 @@ class TestTheIdentityOfDescendants:
     def test_the_hand_over_is_one_exec_with_no_shell_in_the_middle(self, tree):
         ctx = tree.context()
         argv = build_launcher(ctx).command(('gradle', 'build'))
-        assert argv[:5] == ['sudo', '--non-interactive', f'--user={AGENT}', '--', '/usr/bin/env'], argv
-        assert argv[5] == '-i', argv
+        # The scope wraps the hand-over; INSIDE it the shape is unchanged: one
+        # exec, no shell, the environment built explicitly.
+        inner = handover(argv)
+        assert inner[:5] == ['sudo', '--non-interactive', f'--user={AGENT}', '--', '/usr/bin/env'], inner
+        assert inner[5] == '-i', inner
         assert '/bin/sh' not in argv and '/bin/bash' not in argv, argv
         assert argv[-2:] == ['gradle', 'build'], argv
 

@@ -31,7 +31,7 @@ from .ansible import Ansible
 from .config import SUDO_COMMAND, Config, require_storable
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
-from .heavy import base_dir, declared_budget, declared_dirs, declared_slot_files, effective_slots
+from .heavy import base_dir, declared_budget, declared_dirs, declared_slot_files, effective_slots, pool_dir
 from .runner import Runner
 from .state import Journal, RemovedGroup, StateStore
 
@@ -194,12 +194,18 @@ class Provisioner:
         return removed
 
     def _record_heavy_pool(self) -> None:
-        """Whether the shared `heavy` pool is this tool's to remove.
+        """Whether the shared `heavy` pool, and the base that holds it, are ours.
 
-        Recorded BEFORE the playbook creates it: a pool that predated `apply`
-        belongs to the host, and rollback must leave it exactly as it found it.
+        Recorded BEFORE the playbook creates them, and recorded SEPARATELY: the
+        two directories have independent lifetimes. A base directory that
+        predated `apply` may hold a pool this tool created — and then rollback
+        has to remove that pool and LEAVE the base exactly as it found it. One
+        ownership unit for the whole tree cannot say that, and would either
+        leave a pool of ours behind or delete a base that was not ours.
         """
-        self.journal.owned("heavy-pool", "created" if not base_dir(self.cfg).exists() else "adopted")
+        cfg = self.cfg
+        self.journal.owned("heavy-base", "created" if not base_dir(cfg).exists() else "adopted")
+        self.journal.owned("heavy-pool", "created" if not pool_dir(cfg).exists() else "adopted")
 
     def _record_memberships(self, account: PasswdEntry | None, removed: list[RemovedGroup]) -> list[dict[str, object]]:
         """The `user` facets the playbook applies, computed here because the DECISION
@@ -417,10 +423,12 @@ class Provisioner:
             # The shared `heavy` pool. The slot budget is the one this host
             # already has, so an operator's own number survives a re-apply.
             "agent_heavy_base": str(base_dir(cfg)),
+            "agent_heavy_pool": str(pool_dir(cfg)),
             "agent_heavy_dirs": declared_dirs(cfg),
             "agent_heavy_slot_files": declared_slot_files(cfg, effective_slots(cfg)),
             "agent_heavy_budget": declared_budget(cfg, effective_slots(cfg)),
-            "agent_heavy_remove": False,
+            "agent_heavy_remove_pool": False,
+            "agent_heavy_remove_base": False,
         }
 
     def audit_sudo(self, *, preflight: bool = False, account_expected: bool = False) -> None:

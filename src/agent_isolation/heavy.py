@@ -8,9 +8,12 @@ holder dies. It is not a resource boundary, and nothing here pretends it is:
 * a participant that is killed while its child keeps running gives the slot
   back while the work still runs — the wrapper's death is not the work's
   death;
-* `heavy` takes NO slot when `CI` is set in the environment, or when the
-  command already runs inside one (`HEAVY_HELD`), so a build that exports
-  `CI=1` runs unaccounted;
+* `heavy` takes NO slot when `CI` is present in the environment and NOT EMPTY
+  (MEASURED on v0.1.2: `CI=1`, `CI=true`, `CI=0` and `CI=false` all skip the
+  slot; an empty `CI=` still takes one), and it takes no second slot when
+  `HEAVY_HELD` NAMES the pool it is about to use — that is how a nested
+  command never deadlocks. `HEAVY_HELD` is therefore a claim, not a proof,
+  and the pool's own tooling checks the kernel before believing it;
 * `--on-timeout run` runs the command without a slot.
 
 So the pool is a way for the developer and the agent to take turns on a busy
@@ -165,11 +168,30 @@ def effective_slots(cfg: Config) -> int:
     """The budget this host HAS, or the default when it has none.
 
     An operator who edits the root-owned budget file keeps their number: `apply`
-    declares what is there, not what it would have chosen. A file that cannot
-    be read is repaired with the default, because a pool whose size nobody can
-    name is a pool two identities would disagree about.
+    declares what is there, not what it would have chosen.
+
+    A file that is NOT THERE is the default: the pool simply has not been given
+    a budget yet, and `apply` is what gives it one.
+
+    A file that IS there and does not carry a usable number is a REFUSAL, not
+    a default. The two identities would disagree about the size of the pool —
+    the run-time side already refuses such a pool rather than counting against
+    an unknown budget — and silently REPLACING an operator's file with a number
+    nobody agreed on is worse than a command that never started. The way out is
+    the one `check` names: put the slot count back into the file, or remove it
+    and re-run `apply`.
     """
-    return read_budget(cfg) or DEFAULT_SLOTS
+    if not budget_path(cfg).exists():
+        return DEFAULT_SLOTS
+    slots = read_budget(cfg)
+    if slots is None:
+        raise AgentAccountError(
+            f"{budget_path(cfg)} does not carry a usable slot budget — `apply` will not replace it "
+            "with a number of its own, because the developer and the agent would then count against "
+            "a budget neither of them chose. Put the slot count back into the file, or remove it and "
+            "re-run apply."
+        )
+    return slots
 
 
 def declared_dirs(cfg: Config) -> list[dict[str, str]]:

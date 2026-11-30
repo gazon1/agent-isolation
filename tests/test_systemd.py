@@ -117,13 +117,25 @@ class TestTheLaunch:
         with pytest.raises(AgentAccountError, match='no systemd user manager'):
             launcher.command(('true',))
 
-    def test_a_host_without_limits_runs_without_a_scope(self, tree):
-        """The filesystem sandbox is still there; nothing is promised that
-        cannot be delivered."""
+    def test_a_host_without_a_user_manager_refuses_the_launch(self, tree):
+        """The unit is not optional. The acceptance criterion of the issue is
+        that the agent's process tree is tracked and terminated as a unit: a
+        tree that nothing owns is a tree whose processes outlive the session,
+        and a launch that quietly dropped the scope would report a success it
+        did not deliver. So this refuses with or without limits."""
         launcher = build_launcher(tree.context(), scope=lambda: False)
-        command = launcher.command(('true',))
-        assert command[0] == 'sudo', command
-        assert launcher.unit == '', launcher.unit
+        with pytest.raises(AgentAccountError, match='no systemd user manager'):
+            launcher.command(('true',))
+
+    def test_the_stopping_instruction_names_the_scope(self, tree, capsys):
+        """MEASURED on this host: `systemctl --user stop agent-session-999999`
+        answers "Failed to stop agent-session-999999.service" — a bare name is
+        resolved as a SERVICE, and the unit is a scope."""
+        launcher = build_launcher(tree.context(), scope=lambda: True, execvp=lambda name, argv: None)
+        launcher.run(('true',))
+        err = capsys.readouterr().err
+        assert f'{launcher.unit}.scope' in err, err
+        assert 'systemctl --user stop ' in err, err
 
     def test_the_scope_is_reported_before_the_handover(self, tree, capsys):
         launcher = build_launcher(
@@ -163,12 +175,27 @@ class TestTheVerdict:
         return build_checker(ctx)
 
     def test_a_host_without_limits_is_a_note_and_not_a_failure(self, tree, quiet, monkeypatch):
-        """Nothing was promised, so nothing is missing."""
+        """Nothing was promised, so nothing is missing — as long as the session
+        can hold the scope every launch needs."""
         checker = self._checker(tree)
         monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
+        monkeypatch.setattr(check_module, 'manager_socket', lambda uid: tree.tmp / 'systemd' / 'private')
+        (tree.tmp / 'systemd').mkdir(parents=True, exist_ok=True)
+        (tree.tmp / 'systemd' / 'private').touch()
         _, out, _ = quiet(checker._resource_limits)
         assert 'NOTE' in out, out
         assert 'FAIL' not in out, out
+
+    def test_a_session_without_a_user_manager_cannot_launch_an_agent(self, tree, quiet, monkeypatch):
+        """The scope is what makes the agent's process tree a unit, so the
+        manager is needed even when the policy declares no limits — the launch
+        refuses without it."""
+        checker = self._checker(tree)
+        monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
+        monkeypatch.setattr(check_module, 'manager_socket', lambda uid: tree.tmp / 'nothing')
+        _, out, _ = quiet(checker._resource_limits)
+        assert 'FAIL' in out, out
+        assert 'no systemd user manager' in out, out
 
     def test_limits_without_a_user_manager_are_a_failure(self, tree, quiet, monkeypatch):
         """A cap that cannot be applied is a broken promise, not a note."""

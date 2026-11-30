@@ -2,7 +2,7 @@
 
 
 from agent_isolation.accounts import GroupEntry
-from agent_isolation.heavy import base_dir
+from agent_isolation.heavy import base_dir, pool_dir
 from agent_isolation.runner import Result
 from agent_isolation.state import State, StateStore, TargetRecord
 from support.builders import AGENT, SEAM, build_rollback
@@ -261,20 +261,35 @@ class TestTheSharedPool:
     def test_a_pool_this_tool_created_is_removed(self, tree, quiet):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'heavy-pool': 'created'}))
+        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
         rollback = build_rollback(ctx, store)
         quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
-        assert ctx.ansible.variables['agent_heavy_remove'] is True
+        assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
+        assert ctx.ansible.variables['agent_heavy_remove_base'] is True
+        assert ctx.ansible.variables['agent_heavy_pool'] == str(pool_dir(ctx.cfg))
         assert ctx.ansible.variables['agent_heavy_base'] == str(base_dir(ctx.cfg))
 
     def test_a_pool_that_predates_apply_is_kept(self, tree, quiet):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'heavy-pool': 'adopted'}))
+        store.save(State(owned={'heavy-pool': 'adopted', 'heavy-base': 'adopted'}))
         rollback = build_rollback(ctx, store)
         quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
-        assert ctx.ansible.variables['agent_heavy_remove'] is False
+        assert ctx.ansible.variables['agent_heavy_remove_pool'] is False
+        assert ctx.ansible.variables['agent_heavy_remove_base'] is False
         assert ctx.ansible.variables['agent_heavy_base'] == str(base_dir(ctx.cfg)), 'the path is still named: the removal is what is refused'
+
+    def test_a_pool_of_ours_under_a_base_that_is_not_ours_is_removed_alone(self, tree, quiet):
+        """The two directories have separate lifetimes, so they have separate
+        ownership records: the base predated `apply`, the pool did not. The pool
+        goes; the base stays exactly as it was found."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'adopted'}))
+        rollback = build_rollback(ctx, store)
+        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
+        assert ctx.ansible.variables['agent_heavy_remove_base'] is False, 'the base is the host\'s own'
 
     def test_the_pool_alone_is_enough_to_roll_back(self, tree, quiet):
         """The account is gone and nothing else was recorded — but the pool is
@@ -286,7 +301,7 @@ class TestTheSharedPool:
         rollback = build_rollback(ctx, store)
         _, out, _ = quiet(rollback.run)
         assert 'nothing to roll back' not in out, out
-        assert ctx.ansible.variables['agent_heavy_remove'] is True
+        assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
 
     def test_the_pool_is_removed_before_the_record_is_destroyed(self, tree, quiet):
         """The record is the last thing to go: a failed removal must leave the

@@ -27,8 +27,16 @@ a shared pool is that the two identities can trust the number.
     NSS records: a group added after the last login is not in the running
     session until the next one (measured on this host: the developer was in
     `agent-dev` in NSS and not in the session).
-  - `CI` is set. `heavy` takes NO slot when `CI` is set, which is right for an
-    unattended build that must not block and wrong here.
+  - `CI` is set to a non-empty value. MEASURED on `heavy` v0.1.2: it takes NO
+    slot then, which is right for an unattended build that must not block and
+    wrong here. An EMPTY `CI=` still takes a slot, so an empty value is not
+    refused — refusing a command that WOULD have counted would be as wrong as
+    running one that would not.
+  - `HEAVY_HELD` names the shared pool and nothing of ours really holds a slot
+    of it. MEASURED on `heavy` v0.1.2: it takes no second slot then, which is
+    how a nested command never deadlocks. The marker is a claim in the
+    environment, so it is only believed when the kernel says one of our
+    ancestors holds the `flock` on a slot of that pool.
   - No `heavy` on the PATH. There is nothing to hand the command to.
 
 WHAT IT DOES NOT DO
@@ -44,11 +52,97 @@ from __future__ import annotations
 import os
 import shutil
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 from .accounts import SystemAccounts
 from .config import Config
 from .errors import SELF_NAME, AgentAccountError
-from .heavy import pool_dir, shared_environment
+from .heavy import existing_slots, pool_dir, shared_environment
+
+
+def _parent_pid(pid: int) -> int:
+    """The parent of `pid`, read from the kernel.
+
+    `/proc/<pid>/stat` puts the command name in brackets, and that name may
+    contain spaces and parentheses of its own, so the fields that count start
+    after the LAST bracket.
+    """
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return 1
+    fields = stat.rsplit(")", 1)[-1].split()
+    if len(fields) < 2:
+        return 1
+    try:
+        return int(fields[1])
+    except ValueError:
+        return 1
+
+
+def _ancestor_pids() -> set[int]:
+    """The pids this process descends from, itself included."""
+    pids: set[int] = set()
+    pid = os.getpid()
+    for _ in range(64):
+        if pid <= 1 or pid in pids:
+            break
+        pids.add(pid)
+        pid = _parent_pid(pid)
+    return pids
+
+
+def _flock_holders() -> list[tuple[int, int]]:
+    """Every exclusive `flock` the kernel knows about: (pid, inode).
+
+    `/proc/locks` is the kernel's own answer to "who holds this file", so it is
+    the proof a claim in the environment cannot give.
+
+    The inode is the one the kernel has for the file itself (`st_ino`), which
+    is what makes it comparable with `stat`. The device in that line is the
+    SUPERBLOCK's, not the file's — `st_dev` of a file on tmpfs or overlayfs
+    is a different number entirely — so it is not compared here.
+    """
+    holders: list[tuple[int, int]] = []
+    try:
+        lines = Path("/proc/locks").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return holders
+    for line in lines:
+        # "137: FLOCK  ADVISORY  WRITE 2286544 00:24:148986341 0 EOF"
+        fields = line.split()
+        if len(fields) < 6 or fields[1] != "FLOCK":
+            continue
+        try:
+            pid = int(fields[4])
+            inode = int(fields[5].split(":")[-1])
+        except ValueError:
+            continue
+        holders.append((pid, inode))
+    return holders
+
+
+def _holds_open(pid: int, path: Path) -> bool:
+    """Does `pid` hold an open descriptor on `path`?
+
+    The inode alone is not enough to identify a file — inode numbers repeat
+    across filesystems — so the holder of a lock is only believed when it
+    also holds the file open, and the kernel's own path for that descriptor
+    is the path of the slot.
+    """
+    try:
+        entries = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return False
+    for entry in entries:
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{entry}")
+        except OSError:
+            continue
+        if target == str(path):
+            return True
+    return False
+
 
 
 class Pool:
@@ -114,17 +208,76 @@ class Pool:
     def _counted(self) -> None:
         """The command must actually take a slot.
 
-        `heavy` skips the pool when `CI` is set in the environment: that is the
-        right default for an unattended build that must not block, and the
-        wrong one for a command that was asked to count. A command that runs
-        unaccounted is the one failure this verb exists to prevent.
+        MEASURED on `heavy` v0.1.2: it takes NO slot when `CI` is present in
+        the environment and NOT EMPTY. `CI=1`, `CI=true`, `CI=0` and `CI=false`
+        all make it run the command unaccounted; an EMPTY `CI=` still takes a
+        slot. So the rule here is "present and non-empty" — refusing a command
+        that WOULD have counted would be as wrong as running one that would
+        not, and the measurement is what decides which of the two it is.
         """
-        if self.environ.get("CI"):
+        if self.environ.get("CI", ""):
             raise AgentAccountError(
                 "CI is set in this environment, and `heavy` runs a command WITHOUT taking a slot "
-                "when CI is set — so this would not count against the shared pool. Unset CI for "
-                "this command, or run `heavy` yourself with --no-skip-ci."
+                "when CI is set to a non-empty value — so this would not count against the shared "
+                "pool. Unset CI for this command, or run `heavy` yourself with --no-skip-ci."
             )
+
+    def _reserved(self) -> bool:
+        """Does one of our ancestors really hold a slot of this pool?
+
+        `heavy` names the pool it holds in `HEAVY_HELD`, and a command that
+        sees its OWN pool named there runs at once WITHOUT taking a second
+        slot: that is how a nested command never deadlocks.
+
+        So `HEAVY_HELD` is a CLAIM, not a proof — it is an environment
+        variable, and a developer can set it by hand. The proof is in the
+        kernel: the holder of a slot holds an exclusive `flock` on the slot
+        file, and `/proc/locks` names that holder. When the holder is one of
+        OUR ancestors, the reservation is real and the command is covered by
+        it; when it is not, the marker is a bare claim and the command would
+        run unaccounted.
+        """
+        ancestors = _ancestor_pids()
+        if not ancestors:
+            return False
+        locks = set(_flock_holders())
+        if not locks:
+            return False
+        for number in existing_slots(self.cfg):
+            slot = pool_dir(self.cfg) / f"slot-{number}"
+            try:
+                inode = os.lstat(slot).st_ino
+            except OSError:
+                continue
+            for pid in ancestors:
+                if (pid, inode) not in locks:
+                    continue
+                if _holds_open(pid, slot):
+                    return True
+        return False
+
+    def _not_skipped(self, shared: Mapping[str, str]) -> None:
+        """The command must not be one `heavy` will run WITHOUT a slot.
+
+        MEASURED on `heavy` v0.1.2: it takes no slot when `HEAVY_HELD` names
+        the pool it is about to use. That is how nesting never deadlocks — and
+        it is also how a developer who exports `HEAVY_HELD` by hand gets a
+        command that runs unaccounted, silently, against a pool the agent also
+        counts against.
+
+        So the marker is checked, and it is only believed when the kernel says
+        one of our ancestors really holds a slot of that pool.
+        """
+        if self.environ.get("HEAVY_HELD") != shared["HEAVY_POOL"]:
+            return
+        if self._reserved():
+            return
+        raise AgentAccountError(
+            f"HEAVY_HELD names the shared pool ({shared['HEAVY_POOL']}) but no ancestor of this "
+            "process holds a slot of it — `heavy` would run the command WITHOUT taking one, so it "
+            "would not count against the shared pool. Unset HEAVY_HELD, or run the command inside "
+            "the `heavy` run that holds the slot."
+        )
 
     def command(self, argv: Sequence[str]) -> list[str]:
         """The command that runs the developer's command under `heavy`.
@@ -144,6 +297,7 @@ class Pool:
         binary = self._binary()
         self._seat()
         self._counted()
+        self._not_skipped(shared)
         return [
             binary,
             "--dir", shared["HEAVY_DIR"],
