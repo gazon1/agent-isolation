@@ -34,9 +34,17 @@ namespace, private to the launched process — see [Filesystem visibility](#file
 
 An **adopted** account whose `passwd --status` reads `P` (usable password) or `NP` (no
 password at all) is locked by `apply`; `NP` matters because a PAM stack with `nullok`
-accepts it as a login. `L` is left alone. A status that cannot be read is a refusal, not
-a silent skip, and `rollback` restores the recorded original — `P` and `NP` are unlocked
-back, `L` is never unlocked.
+accepts it as a login, so locking it is the conservative policy that takes the account
+out of the usable-credential set whatever the host's PAM configuration permits. `L` is
+left alone. A status that cannot be read is a refusal, not a silent skip, and `rollback`
+restores the recorded original — `P` and `NP` are unlocked back, `L` is never unlocked.
+
+**The supported guarantee is about password authentication.** The account carries no
+usable password and therefore no password login; it is reached through
+`agent-account run`, which hands the agent its own unprivileged uid. SSH keys and other
+token or provider-based authentication are outside what this tool manages and outside its
+guarantee — an agent-owned `~/.ssh/authorized_keys` is not managed here, and its persistence
+is the operator's and the agent's own business.
 
 ### The shared toolchain root
 

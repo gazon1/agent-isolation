@@ -37,8 +37,8 @@ of the guard needs.
 
 WHAT IT CREATES, AND NOTHING ELSE
 
-  user `agent`      no password, so no login; a real /bin/bash, because a coding
-                    agent has to run commands
+  user `agent`      a locked password, so no usable password and no password login; a
+                    real /bin/bash, because a coding agent has to run commands
   group `agent-dev`  narrow: the developer and `agent`. It is the collaboration
                     seam for the authorized worktrees
   ACLs              NOTHING on the developer's home: no traverse bit, no read
@@ -346,7 +346,11 @@ def rollback(deps: bootstrap.Deps, dry_run: bool, roots: tuple[Path, ...],
     bootstrap.elevate(deps, cfg, "rollback")
     store = bootstrap.store(cfg)
     with store.lock():
-        bootstrap.rollback(deps, cfg, runner, store).run()
+        complete = bootstrap.rollback(deps, cfg, runner, store).run()
+    if not complete:
+        # An incomplete rollback kept the journal and did not finish: the account may
+        # still be locked, so this is not a success, and the exit code must not lie.
+        click.get_current_context().exit(1)
 
 
 def main() -> None:

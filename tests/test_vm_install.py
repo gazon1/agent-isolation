@@ -289,6 +289,58 @@ class TestVMInstall:
         assert checked.returncode == 0, f'{checked.stdout}\n{checked.stderr}'
         assert 'every invariant holds' in checked.stdout
 
+    def test_an_adopted_account_is_locked_by_apply_and_restored_by_rollback(self, ready):
+        """The password-lock contract, end to end on a real host: P → apply → L → rollback → P.
+
+        `apply` locks an adopted account whose password is usable, and `rollback`
+        puts the state it found back. The account SURVIVES the rollback — it was
+        adopted, not created by this tool — so the difference between "the
+        account is gone" and "the account is back as it was" is exactly what is
+        measured here.
+
+        The states are the ones `passwd --status` prints: `P` (usable password),
+        `L` (locked), `NP` (no password at all). They are read from the HOST, not
+        from the tool's own journal, so the assertion cannot be satisfied by the
+        tool merely recording what it did.
+        """
+        wt = worktree(ready)
+
+        # A clean slate: an account left behind by an earlier case would be
+        # CREATED by this tool, not adopted, and a journal left behind would
+        # carry a password baseline that is not the one this case sets up.
+        ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        ready.ssh('sudo', 'userdel', '-r', 'agent', check=False)
+        ready.ssh('sudo', 'rm', '-rf', '/var/lib/agent-account', check=False)
+        assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
+            'the agent account survived the cleanup, so it would be adopted '
+            'for the wrong reason'
+        )
+
+        # The adopted account: it exists BEFORE apply, with a USABLE password.
+        ready.ssh('sudo', 'useradd', '-m', '-s', '/bin/bash', 'agent')
+        ready.ssh('sh', '-c', "echo 'agent:Agent-Password-1' | sudo chpasswd")
+        before = guest_text(ready, 'sudo', 'passwd', '--status', 'agent').split()
+        assert before[1] == 'P', f'the account does not start with a usable password: {before}'
+
+        applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        assert 'adopted, not created by this script' in applied.stdout, applied.stdout
+        during = guest_text(ready, 'sudo', 'passwd', '--status', 'agent').split()
+        assert during[1] == 'L', f'apply did not lock the usable password: {during}'
+
+        rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+        assert 'rolled back' in rolled.stdout, rolled.stdout
+        after = guest_text(ready, 'sudo', 'passwd', '--status', 'agent').split()
+        assert after[1] == 'P', f'rollback did not restore the usable password: {after}'
+        # Adopted, not created: the account is still there.
+        assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode == 0, (
+            'rollback removed an account it only adopted'
+        )
+        # The three readings, printed: the evidence of the cycle on the host.
+        for label, state in (('before apply', before), ('after apply', during), ('after rollback', after)):
+            print(f'password state {label}: agent {" ".join(state)}')
+
     def test_run_works_for_the_documented_narrow_rule_developer(self, ready, request):
         """`run` must work for the caller the CLI documents — not for a sudoer.
 
