@@ -26,6 +26,13 @@ dependencies = [
   # versions still come from `uv.lock`; nothing floats at install time.
   "ansible-core>=2.21,<3",
   "pyyaml>=6,<7",
+  # Version precedence for the agent's PATH: `launcher.bin_dirs` orders a
+  # toolchain's installed versions newest-first, and `alpha < beta < rc <
+  # release` is a solved problem this tool does not need to answer again.
+  # DECLARED although `ansible-core` happens to pull it in: an import of a
+  # transitive dependency breaks the day ansible-core drops it, and the
+  # elevated half imports this module.
+  "packaging>=23",
 ]
 
 [project.scripts]

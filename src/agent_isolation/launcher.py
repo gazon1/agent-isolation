@@ -8,6 +8,8 @@ from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
 
+from packaging.version import InvalidVersion, Version
+
 from . import heavy, session, systemd
 from .accounts import SystemAccounts, agent_home
 from .acl import EXEC, device_problem, may_use
@@ -34,94 +36,55 @@ from .state import lock_path
 RESERVED_SETTINGS = frozenset({"HEAVY_DIR", "HEAVY_POOL", "HEAVY_SLOTS", "HEAVY_HELD"})
 
 
-#: How many dot-separated numbers a version may carry. A shorter one is padded
-#: with zeros so every numeric key has the SAME shape: without that a short
-#: tuple is a PREFIX of a longer one and sorts first, which put `1.0` ahead of
-#: `1.0.1` and `3` ahead of `3.1`.
-#:
-#: THE DEPTH IS A CEILING, and past it two versions compare by their RAW NAME
-#: instead of by number — `1.2.3.4.5.6.7.8.9` and `...8.10` both truncate to the
-#: same eight numbers. Sixteen components is beyond any real toolchain, and a
-#: version that exceeds it still gets a DETERMINISTIC order (the raw name),
-#: just not a numeric one. The last slot of every key is that raw name, which
-#: is what keeps the key total at any depth.
-NUMERIC_DEPTH = 16
-
-
-#: Pre-release identifiers, oldest first. A version scheme's own table, because
-#: alphabetical order is not version precedence: `alpha` sorts before `beta`
-#: by letter and before it by RELEASE too, but a newest-first PATH needs `rc`
-#: ahead of `beta`, which no string comparison gives.
-_PRERELEASE_ORDER = {'alpha': 0, 'beta': 1, 'pre': 2, 'rc': 3}
-
-
-def _component_rank(component: str) -> tuple:
-    """One path component, ranked for a NEWEST-FIRST sort.
-
-    EVERY SLOT IS AN INT OR A STRING IN THE SAME POSITION, and the last slot is
-    always the raw name. Both rules exist because their absence produced a
-    measured bug: a key of mixed types cannot be compared at all, and two
-    directories with the same normalised version (`3.9` and `3.09`) made the
-    order depend on whichever the glob returned first.
-
-    Three shapes:
-
-    * a NUMERIC version — `3`, `3.10`, `1.0.0`: pieces as numbers, padded to
-      `NUMERIC_DEPTH` with zeros, NEGATED so ascending yields newest-first.
-      Padding is what stops a shorter tuple from winning by length, which put
-      `1.0` ahead of `1.0.1` and `3` ahead of `3.1`.
-    * a PRE-RELEASE of one — `1.0.0-rc2`: the SAME numbers, then a marker that
-      puts a release (`0`) ahead of its previews (`1`), then the suffix number
-      NEGATED as a number, so `rc10` beats `rc2` beats `rc1`. Only a DOTTED
-      numeric head counts, so `2025-01-01` is not read as a pre-release.
-    * a DATE or an opaque id — `2025-01-01`, a commit hash, `latest`: text,
-      REVERSED, because a date's natural order is oldest-first. A hash carries
-      no chronology to recover; reversal only makes the order deterministic.
-    """
-    pieces = component.split('.')
-    if all(piece.isdigit() for piece in pieces):
-        return (0, _padded(pieces), 0, 0, component)
-
-    release, dash, suffix = component.partition('-')
-    base = release.split('.')
-    if dash and len(base) > 1 and all(piece.isdigit() for piece in base) and not suffix.isdigit():
-        word = suffix.rstrip('0123456789')
-        digits = ''.join(char for char in suffix if char.isdigit())
-        # PRECEDENCE, not spelling: `alpha < beta < rc` is the order every
-        # version scheme uses, and the newest-first sort wants it REVERSED —
-        # so `rc` beats `beta` beats `alpha`. The whole raw name cannot decide
-        # this (measured: it put `alpha` before `beta`) because it sorts
-        # alphabetically, which is the opposite of version precedence. A suffix
-        # the table does not know ranks with the text ones, deterministically.
-        rank = _PRERELEASE_ORDER.get(word, len(_PRERELEASE_ORDER))
-        return (0, _padded(base), 1, -rank, -int(digits) if digits else 0, component)
-
-    return (1, (), 0, 0, tuple(-ord(char) for char in component), component)
-
-
-def _padded(pieces: list[str]) -> tuple[int, ...]:
-    """PIECES as negated numbers, padded with zeros to one fixed width.
-
-    The negation is what makes an ascending sort newest-first, and the padding
-    is what makes `3` and `3.1` compare as versions instead of as tuples of
-    different length — where the SHORTER one wins.
-    """
-    numbers = [int(piece) for piece in pieces] + [0] * NUMERIC_DEPTH
-    return tuple(-number for number in numbers[:NUMERIC_DEPTH])
-
-
 def _version_order(path: Path, installs: Path) -> tuple:
-    """A tool version path, newest first — the order a `PATH` needs.
+    """A tool version path, ordered NEWEST FIRST — the order a `PATH` needs.
 
     The FIRST entry on the agent's PATH wins, so "newest first" is not a
     preference: the other direction resolves every tool to its oldest install.
 
-    Each component below `installs` is ranked by `_component_rank`, and the
-    tuple compares element-wise: the tool name first, then the version. Only
-    the part BELOW `installs` is ordered, because the shared root's own path is
-    the same for every entry and carries no version.
+    THE VERSION IS PARSED BY `packaging`, not compared by hand. Version
+    precedence is a solved problem — `alpha < beta < rc < release`,
+    `3.9 < 3.10`, `1.0.0-rc1 < 1.0.0-rc10` — and every hand-written key that
+    tried to reproduce it got a different shape wrong. `packaging.version` is
+    the reference implementation PEP 440 ships with, and it is already in the
+    dependency tree through ansible-core.
+
+    A name packaging cannot parse — an ISO date, a commit hash, `latest` — is
+    not a version, and it sorts AFTER every real version, by reversed text:
+    a date's natural order is oldest-first and a hash has no chronology to
+    recover, so reversal only makes the order deterministic. The raw name is
+    the LAST slot of every key, which keeps the order total: two directories
+    that parse to the same version (`3.9` and `3.09`) still compare, instead of
+    leaving the result to whichever the glob returned first.
+
+    Only the part BELOW `installs` is ordered: the shared root's own path is
+    identical for every entry and carries no version.
     """
-    return tuple(_component_rank(component) for component in path.relative_to(installs).parts)
+    # DESCENDING, and the trick has to match the type: `packaging.Version`
+    # cannot be negated, so the sort is reversed at the call site and the two
+    # shape ranks are flipped here instead. Text stays LAST under either
+    # direction, which is why its marker is negated and the version's is not.
+    key: list[tuple] = []
+    for component in path.relative_to(installs).parts:
+        try:
+            parsed = Version(component)
+        except InvalidVersion:
+            key.append((-1, (), tuple(ord(char) for char in component), component))
+        else:
+            key.append((0, parsed, '', component))
+    return tuple(key)
+
+
+def _newest_first(paths, installs: Path) -> list:
+    """PATHS by `_version_order`, NEWEST FIRST.
+
+    `reverse=True` would also reverse the TEXT components, and a date's
+    reversed-text order is its oldest-first order — so the key marks text with
+    `-1` and versions with `0`, and reversing the whole comparison puts a real
+    version after text only if the marker says so. Marking versions `0` and
+    text `-1` keeps text last under `reverse=True`.
+    """
+    return sorted(paths, key=partial(_version_order, installs=installs), reverse=True)
 
 
 def bin_dirs(cfg: Config) -> str:
@@ -147,13 +110,13 @@ def bin_dirs(cfg: Config) -> str:
             # why the plain string sort is wrong.
             dirs += [
                 str(path)
-                for path in sorted(installs.glob("*/*/bin"), key=partial(_version_order, installs=installs))
+                for path in _newest_first(installs.glob("*/*/bin"), installs)
                 if path.is_dir()
             ]
             # The single-binary layout is recognised BY a file being there.
             dirs += [
                 str(path)
-                for path in sorted(installs.glob("*/*"), key=partial(_version_order, installs=installs))
+                for path in _newest_first(installs.glob("*/*"), installs)
                 if path.is_dir() and any(entry.is_file() for entry in path.iterdir())
             ]
         dirs += [str(directory / "shims"), str(directory / "bin")]
