@@ -79,6 +79,61 @@ def _account():
         return None
 
 
+def _collaboration_gid(account):
+    """The group a file can be made readable by through the agent's own rights.
+
+    The agent's supplementary group when it has one, else its primary group: a
+    host with no collaboration group still has to be able to answer "can the
+    agent open what its group owns".
+    """
+    supplementary = _agent_gids(account) - {account.pw_gid}
+    return sorted(supplementary)[0] if supplementary else account.pw_gid
+
+
+def _agent_gids(account):
+    """The agent's own gids: its primary group and every supplementary one."""
+    groups = SystemAccounts().groups_of(AGENT_USER)
+    gids = {account.pw_gid}
+    for name in groups:
+        entry = SystemAccounts().group(name)
+        if entry is not None:
+            gids.add(entry.gid)
+    return gids
+
+
+def _developer_file(path, content, gid, mode):
+    """A file the DEVELOPER owns, in GID, with MODE.
+
+    It has to be the developer's: a file the agent creates is its own, and
+    reading it back exercises owner permissions rather than the group.
+
+    The group is set by creating the file THROUGH `sg`, because the caller is
+    only a DECLARED member of the collaboration group — `/etc/group` lists it,
+    the current session was not started with it, so a plain `chgrp` is refused
+    with EPERM. `sg` starts a shell that has the group, which is the same
+    mechanism an operator would use.
+    """
+    path.unlink(missing_ok=True)
+    created = subprocess.run(
+        ['sg', _group_name(gid), '-c', f'umask 077; printf "%s\\n" "{content}" > {path}'],
+        capture_output=True, text=True, check=False,
+    )
+    if created.returncode != 0:
+        pytest.skip(
+            f'a developer-owned file in group {_group_name(gid)} could not be created '
+            f'(`sg` failed: {created.stderr.strip()}) — the caller is not a member of it'
+        )
+    path.chmod(mode)
+    status = path.stat()
+    assert status.st_gid == gid, f'{path} is group {status.st_gid}, not the collaboration group {gid}'
+    assert status.st_mode & 0o777 == mode, f'{path} is {oct(status.st_mode & 0o777)}, not {oct(mode)}'
+
+
+def _group_name(gid):
+    entry = SystemAccounts().group_by_gid(gid)
+    return entry.name if entry is not None else str(gid)
+
+
 def _sudo_reaches_the_agent(account):
     """Whether the non-interactive transition the launcher uses is authorized.
 
@@ -341,48 +396,62 @@ class TestTheProductionHandOff:
         # gid where the host prints `agent-dev` — bubblewrap's user namespace
         # carries no gid map for the agent's supplementary group, so the number
         # is reported through the overflow uid. The ACCESS is unchanged: a
-        # 0640 agent-dev file in a bound tree is readable inside the sandbox
-        # exactly as it is outside it (`test_the_agents_group_access_survives_
-        # the_sandbox`). So the identity that matters — the uid — is pinned
-        # here, and the group question is asked where it has an answer.
+        # developer-owned 0640 `agent-dev` file in a bound tree is readable
+        # inside the sandbox (`test_the_agents_supplementary_group_reaches_its_
+        # files_in_the_sandbox`), and a 0600 one in the same group is not. So
+        # the uid is pinned here with the primary group, and the group question
+        # is answered where it has an answer — by opening a file.
         assert str(account.pw_gid) in seen['groups'].split(), seen
 
-    def test_the_agents_group_owns_what_it_owns_inside_the_sandbox(self, launched):
-        """The agent's supplementary group really does reach its files.
+    def test_the_agents_supplementary_group_reaches_its_files_in_the_sandbox(self, launched):
+        """The agent's SUPPLEMENTARY group is what decides a group-owned file.
 
         This is the half `id -G` cannot answer inside the namespace: the kernel
         compares the file's group against the process's real credentials, and
         an unmapped gid displayed through the overflow uid says nothing about
         that comparison. So the question is asked by OPENING a file.
 
-        The file is written BY THE AGENT, in the tree it may write — as `run`
-        does, so the launch's tree is the one the developer is standing in.
+        The file is the DEVELOPER's, not the agent's: a file the agent creates
+        is its own, and reading it back only exercises owner permissions. This
+        one is owned by the developer with the collaboration group and `0640`,
+        which leaves the GROUP as the only way in for anybody else.
+
+        A negative control rides along: the same developer, the same group,
+        but `0600` — where the group must NOT help. Together the two say the
+        access is the group's and not something wider.
         """
         tree = launched['tree']
-        shareable = tree / 'group-owned'
         os.chdir(tree)
         launcher = launched['launcher']
-        # The agent writes into its own tree, and reads it back out of the
-        # SANDBOX: the same uid and the same groups, in the same launch shape.
-        write = ['/bin/sh', '-c', f'printf "group-visible\\n" > {shareable} && echo WROTE']
-        made = subprocess.run(
-            launcher.command(write), capture_output=True, text=True, check=False,
-            timeout=300, env=dict(os.environ),
-        )
-        assert made.returncode == 0, made.stderr
-        assert 'WROTE' in made.stdout, (made.stdout, made.stderr)
-        assert shareable.is_file(), 'the agent did not create the file in its own tree'
+        gid = _collaboration_gid(launched['account'])
 
-        read = ['/bin/sh', '-c', f'/usr/bin/cat {shareable} 2>&1 || /bin/echo DENIED']
+        by_group = tree / 'group-owned'
+        owner_only = tree / 'owner-only'
+        _developer_file(by_group, 'group-visible', gid, 0o640)
+        _developer_file(owner_only, 'owner-only', gid, 0o600)
+
+        probe = [
+            '/bin/sh',
+            '-c',
+            f'/usr/bin/cat {by_group} 2>&1; echo "---"; /usr/bin/cat {owner_only} 2>&1',
+        ]
         result = subprocess.run(
-            launcher.command(read), capture_output=True, text=True, check=False,
+            launcher.command(probe), capture_output=True, text=True, check=False,
             timeout=300, env=dict(os.environ),
         )
-        assert result.returncode == 0, result.stderr
-        assert 'group-visible' in result.stdout, (
-            'the agent could not open the file it wrote: '
-            f'{result.stdout!r} {result.stderr!r}'
+        readable, _, denied = result.stdout.partition('---')
+
+        assert 'group-visible' in readable, (
+            'the agent could not read a 0640 file owned by the collaboration group, '
+            f'so its supplementary group did not survive the sandbox: {result.stdout!r} {result.stderr!r}'
         )
+        # The CONTENT, not the path: the denial message names the file, so a
+        # substring test on the name would pass for the wrong reason.
+        assert 'owner-only\n' not in denied, (
+            'the agent read a 0600 file it has no business reading, so the sandbox '
+            f'widened access rather than preserving it: {result.stdout!r}'
+        )
+        assert 'Permission denied' in denied, denied
 
     def test_the_caller_secret_does_not_reach_the_agent(self, launched):
         seen, result = _observe(launched)

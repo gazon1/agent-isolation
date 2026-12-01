@@ -205,6 +205,20 @@ class TestRunPath:
         assert str(binary_tool) in entries, 'a tool that drops its binary in the version dir'
         assert entries.index(str(toolchain)) < 1_000
 
+    def test_versions_are_ordered_the_way_a_human_reads_them(self, tree):
+        """`1.10` after `1.9`, not before it.
+
+        The first entry on the agent's PATH wins, and a plain string sort puts
+        `3.10` BEFORE `3.9` — so after an upgrade the agent would resolve the
+        older binary. Measured with the plain sort: 3.10, 3.11, 3.9.
+        """
+        installs = tree.shared / 'mise' / 'installs'
+        for version in ('3.9', '3.10', '3.11'):
+            (installs / 'python' / version / 'bin').mkdir(parents=True)
+        entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/python' in entry]
+        versions = [pathlib.Path(entry).parent.name for entry in entries]
+        assert versions == ['3.9', '3.10', '3.11'], versions
+
     def test_the_shims_are_still_present_but_later(self, tree):
         installs = tree.shared / 'mise' / 'installs'
         version = installs / 'heavy' / '0'

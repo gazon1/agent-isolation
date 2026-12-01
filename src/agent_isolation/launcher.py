@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 
 from . import heavy, session, systemd
@@ -33,6 +34,26 @@ from .state import lock_path
 RESERVED_SETTINGS = frozenset({"HEAVY_DIR", "HEAVY_POOL", "HEAVY_SLOTS", "HEAVY_HELD"})
 
 
+def _version_order(path: Path, installs: Path) -> tuple:
+    """A tool version path, ordered the way a HUMAN reads it.
+
+    `sorted()` on the path is a string sort, so `1.10` lands BEFORE `1.9` — and
+    the first entry on the agent's PATH wins, so an upgraded tool would resolve
+    to the older binary. Measured: the plain sort puts `python/3.9`,
+    `python/3.10`, `python/3.11` in the order 3.10, 3.11, 3.9.
+
+    So every path component is split on dots and each piece is compared as a
+    NUMBER when it is one, as text when it is not (`latest`, a hash, a date).
+    Only the part BELOW `installs` is ordered: the shared root's own path is
+    the same for every entry and carries no version.
+    """
+    key: list[tuple[int, int, str]] = []
+    for component in path.relative_to(installs).parts:
+        for piece in component.split('.'):
+            key.append((0, int(piece), '') if piece.isdigit() else (1, 0, piece))
+    return tuple(key)
+
+
 def bin_dirs(cfg: Config) -> str:
     """The agent-visible REAL binaries of every configured toolchain directory.
 
@@ -52,12 +73,17 @@ def bin_dirs(cfg: Config) -> str:
             # Two layouts in one install tree: a language toolchain keeps its
             # binaries in `<tool>/<version>/bin` (ansible-core, rust), while a
             # single-binary tool drops the executable in `<tool>/<version>/`
-            # (heavy). Both are searched.
-            dirs += [str(path) for path in sorted(installs.glob("*/*/bin")) if path.is_dir()]
+            # Both are searched, in VERSION order — see `_version_order` for
+            # why the plain string sort is wrong.
+            dirs += [
+                str(path)
+                for path in sorted(installs.glob("*/*/bin"), key=partial(_version_order, installs=installs))
+                if path.is_dir()
+            ]
             # The single-binary layout is recognised BY a file being there.
             dirs += [
                 str(path)
-                for path in sorted(installs.glob("*/*"))
+                for path in sorted(installs.glob("*/*"), key=partial(_version_order, installs=installs))
                 if path.is_dir() and any(entry.is_file() for entry in path.iterdir())
             ]
         dirs += [str(directory / "shims"), str(directory / "bin")]
@@ -1086,10 +1112,13 @@ class Launcher:
                 raise AgentAccountError(reason)
         if not self.scope():
             raise AgentAccountError(
-                f"{self.cfg.agent_user} has no systemd user manager, so the agent's process tree "
-                "cannot be tracked and terminated as a unit — the scope that owns the session is "
-                "created by the agent's own manager, and it has none. Start the user manager for "
-                "that account, or log in on a desktop session for it"
+                f"{self.cfg.agent_user} has no systemd user manager that can be started, so the "
+                "agent's process tree cannot be tracked and terminated as a unit — the scope that "
+                "owns the session is created by the agent's own manager, and this host has no "
+                f"template to start one with. Enable lingering for that account "
+                f"(`loginctl enable-linger {self.cfg.agent_user}`), which starts its manager and "
+                "keeps it across sessions; a desktop login is NOT the answer, because the agent is "
+                "a system account and must not have an interactive session"
             )
         self.unit = systemd.unit_name(os.getpid())
         return systemd.scope_argv(self.unit, properties, command)
