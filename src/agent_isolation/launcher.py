@@ -60,8 +60,12 @@ def _version_order(path: Path, installs: Path) -> tuple:
     arbitrary answer for a purely numeric hash. Nothing in a directory name
     tells the three apart, so this does not pretend to: the number orders them,
     deterministically, and a hash that happens to be numeric is the one case
-    where the order is not the chronology. Naming a hash with a non-digit in it
-    puts it in the text bucket.
+    where the order is not the chronology.
+
+    THE BUCKET IS DECIDED BY `Version`, NOT BY THE ALPHABET: a name lands in
+    the text bucket exactly when `packaging` refuses it. A letter is neither
+    necessary nor sufficient for that — `abc123` is refused while `1.0.0rc1`
+    parses — so "contains a non-digit" would be the wrong rule to state.
 
     The raw name is the LAST slot of every key, which keeps the order total:
     two directories that parse to the same version (`3.9` and `3.09`) still
