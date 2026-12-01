@@ -287,12 +287,18 @@ class TestRunPath:
         pretending the tool can tell them apart.
         """
         installs = tree.shared / 'mise' / 'installs'
-        for version in ('20240101', '20250101'):
+        # DIFFERENT LENGTHS on purpose, and a pair that DISAGREES: as text
+        # `99` > `100`; as a number 100 > 99. A fixed-width date orders the
+        # same either way, so it cannot show which comparison is used.
+        for version in ('20240101', '20250101', '99', '100'):
             directory = installs / 'basic' / version
             directory.mkdir(parents=True)
             (directory / 'basic').write_text('#!/bin/sh\n', encoding='utf-8')
         entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/basic/' in entry]
-        assert [pathlib.Path(entry).name for entry in entries] == ['20250101', '20240101'], entries
+        names = [pathlib.Path(entry).name for entry in entries]
+        assert names[:2] == ['20250101', '20240101'], names
+        # A NUMERIC comparison puts 100 first; a lexical one puts 99.
+        assert names.index('100') < names.index('99'), names
 
     def test_an_unparseable_name_sorts_after_every_version(self, tree):
         """`latest` and a hex hash are not versions, and they lose to one."""
