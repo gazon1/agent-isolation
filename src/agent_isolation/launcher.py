@@ -34,36 +34,54 @@ from .state import lock_path
 RESERVED_SETTINGS = frozenset({"HEAVY_DIR", "HEAVY_POOL", "HEAVY_SLOTS", "HEAVY_HELD"})
 
 
+def _component_rank(component: str) -> tuple:
+    """One path component, ranked for a NEWEST-FIRST sort.
+
+    THREE shapes, and each needs its own rule. The numeric one was handled
+    first and the other two were wrong until they were measured:
+
+    * a NUMERIC version — `3`, `3.10`, `1.0.0`: pieces split on dots and
+      compared as numbers, NEGATED so an ascending sort yields newest-first.
+      This is what makes `3.11` beat `3.10` beat `3.9`; a string sort gets that
+      wrong, and so does a numeric ASCENDING sort, which resolves every tool to
+      its oldest install.
+    * a PRE-RELEASE of one — `1.0.0-rc2`: the suffix number is compared by
+      NUMBER, not as text (`rc1 < rc2 < rc10`), and the whole thing ranks
+      BELOW its own release, because a release is newer than its previews.
+      A plain text compare put `rc1` after `rc10`.
+    * a DATE or an opaque id — `2025-01-01`, a commit hash, `latest`: text,
+      REVERSED so the newest ISO date comes first (its natural order is the
+      oldest first). A hash carries no chronology to recover; reversal only
+      keeps the order deterministic.
+    """
+    pieces = component.split('.')
+    if all(piece.isdigit() for piece in pieces):
+        return (0, tuple(-int(piece) for piece in pieces))
+
+    release, dash, suffix = component.partition('-')
+    base = release.split('.')
+    if dash and all(piece.isdigit() for piece in base):
+        digits = ''.join(char for char in suffix if char.isdigit())
+        # A release (`1.0.0`, no suffix) sorts ahead of every `1.0.0-*`.
+        return (0, tuple(-int(piece) for piece in base), 0 if not digits else 1,
+                -int(digits), suffix.rstrip('0123456789'))
+
+    reversed_text = tuple(-ord(char) for char in component)
+    return (1, reversed_text)
+
+
 def _version_order(path: Path, installs: Path) -> tuple:
-    """A tool version path, ordered NEWEST FIRST — the order `PATH` needs.
+    """A tool version path, newest first — the order a `PATH` needs.
 
-    Two corrections in one key, and the second is why the direction matters:
+    The FIRST entry on the agent's PATH wins, so "newest first" is not a
+    preference: the other direction resolves every tool to its oldest install.
 
-    * `sorted()` on the path is a string sort, so `1.10` lands BEFORE `1.9`;
-    * and the FIRST entry on the agent's PATH wins, so an ASCENDING order would
-      resolve every tool to its OLDEST installed version. Measured: ascending
-      put `3.9`, `3.10`, `3.11` on the PATH, and `3.9` won.
-
-    So each path component is split on dots, and each piece is compared as a
-    NUMBER when it is one, as text when it is not (`latest`, a hash, a date).
-    The number is NEGATED rather than the whole sort reversed: a reversal would
-    also push every text component (1, 0, 'latest') in front of every numeric
-    one, and `latest` would then beat every real version.
-
-    Newest-first puts `latest` AFTER the numbered versions, which is right: a
-    `latest` directory is an alias an operator makes by hand, and the versions
-    beside it are what the toolchain actually installed.
-
-    Only the part BELOW `installs` is ordered: the shared root's own path is
+    Each component below `installs` is ranked by `_component_rank`, and the
+    tuple compares element-wise: the tool name first, then the version. Only
+    the part BELOW `installs` is ordered, because the shared root's own path is
     the same for every entry and carries no version.
     """
-    key: list[tuple[int, int, str]] = []
-    for component in path.relative_to(installs).parts:
-        for piece in component.split('.'):
-            # Numeric pieces are negated so that ascending order yields
-            # DESCENDING versions; text keeps its ascending order, after them.
-            key.append((0, -int(piece), '') if piece.isdigit() else (1, 0, piece))
-    return tuple(key)
+    return tuple(_component_rank(component) for component in path.relative_to(installs).parts)
 
 
 def bin_dirs(cfg: Config) -> str:

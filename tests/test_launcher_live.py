@@ -90,19 +90,25 @@ def _collaboration_gid(account):
     There is NO fallback to the agent's primary group: a file owned by the
     developer with the agent's own primary group would be readable through a
     group the collaboration story never mentions, and the test would pass while
-    proving nothing. A host without the configured group SKIPS instead.
+    proving nothing.
+
+    A host without the configured group SKIPS on an ordinary machine — and
+    FAILS on a runner that declared itself, because the group is a prerequisite
+    of the boundary this suite exists to prove: `_skipped_or_failed` is asked,
+    not `pytest.skip` directly, so `AGENT_ISOLATION_LAUNCHER_REQUIRED=1` cannot
+    report a green run for an unexercised collaboration group.
     """
     entry = SystemAccounts().group(AGENT_GROUP)
     if entry is None:
-        pytest.skip(
-            f'this host has no {AGENT_GROUP} group, so the collaboration-group boundary '
-            'cannot be exercised (set AGENT_ISOLATION_LAUNCHER_GROUP to the group `apply` used)'
-        )
-    if entry.gid not in _agent_gids(account):
-        pytest.skip(
-            f'the {AGENT_USER} account is not in {AGENT_GROUP}, so a 0640 file in that group '
-            'would be denied for a reason the test is not about'
-        )
+        _skipped_or_failed([
+            f'this host has no {AGENT_GROUP} group, so the collaboration-group boundary cannot be '
+            'exercised (set AGENT_ISOLATION_LAUNCHER_GROUP to the group `apply` used)'
+        ])
+    elif entry.gid not in _agent_gids(account):
+        _skipped_or_failed([
+            f'the {AGENT_USER} account is not in {AGENT_GROUP}, so a 0640 file in that group would '
+            'be denied for a reason this test is not about'
+        ])
     return entry.gid
 
 

@@ -220,6 +220,34 @@ class TestRunPath:
         versions = [pathlib.Path(entry).parent.name for entry in entries]
         assert versions == ['3.11', '3.10', '3.9'], versions
 
+    def test_a_pre_release_sorts_below_its_release_and_by_number(self, tree):
+        """`1.0.0` beats `1.0.0-rc*`, and `rc10` beats `rc2`.
+
+        A text compare puts `rc1` after `rc10`, and treats a pre-release as
+        newer than the release it previews. Both were measured wrong before the
+        suffix number was compared as a number.
+        """
+        installs = tree.shared / 'mise' / 'installs'
+        for version in ('1.0.0', '1.0.0-rc1', '1.0.0-rc2', '1.0.0-rc10'):
+            directory = installs / 'go' / version
+            directory.mkdir(parents=True)
+            (directory / 'go').write_text('#!/bin/sh\n', encoding='utf-8')
+        entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/go/' in entry]
+        assert [pathlib.Path(entry).name for entry in entries] == [
+            '1.0.0', '1.0.0-rc10', '1.0.0-rc2', '1.0.0-rc1'
+        ], entries
+
+    def test_a_date_is_ordered_newest_first(self, tree):
+        """An ISO date's natural order is OLDEST first — the PATH needs the
+        opposite. Measured: the piecewise numeric key put 2024 ahead of 2025."""
+        installs = tree.shared / 'mise' / 'installs'
+        for version in ('2024-12-01', '2025-01-01'):
+            directory = installs / 'terra' / version
+            directory.mkdir(parents=True)
+            (directory / 'terra').write_text('#!/bin/sh\n', encoding='utf-8')
+        entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/terra/' in entry]
+        assert [pathlib.Path(entry).name for entry in entries] == ['2025-01-01', '2024-12-01'], entries
+
     def test_a_text_version_directory_does_not_beat_a_numbered_one(self, tree):
         """`heavy/latest` is an alias an operator made; a numbered install wins.
 
