@@ -253,13 +253,19 @@ class Launcher:
         here, because PATH is the only thing that can say it. The operator's
         own toolchain stays in front of it — that is the operator's grant, made
         on the command line, not the project's.
+
+        EACH DIRECTORY APPEARS ONCE, in the order it was granted: an approved
+        executable that already sits in a toolchain directory — the ordinary
+        case, `mise/shims/heavy` — would otherwise name that directory a second
+        time, and the toolchain's grant would read twice in a list an operator
+        audits by reading it.
         """
         parts = [directory for directory in bin_dirs(self.cfg).split(":") if directory]
         if self.plan and self.plan.executables:
             parts += sorted({str(Path(executable).parent) for executable in self.plan.executables})
         else:
             parts += ["/usr/local/bin", "/usr/bin", "/bin"]
-        return ":".join(parts)
+        return ":".join(dict.fromkeys(parts))
 
     def _heavy_environment(self) -> list[str]:
         """The `heavy` environment the agent counts against, and the pool it is.
@@ -944,7 +950,16 @@ class Launcher:
             # decision against the host, from inside the transition, and it is
             # a process of the agent's uid for the whole session — which is
             # what the provisioning side's precondition looks for.
+            #
+            # `--` SEPARATES the step's own options from the command it hands
+            # over: the step parses its arguments by hand and refuses an
+            # unknown one, so without the separator it read `bwrap` as its
+            # own — and REFUSED EVERY LAUNCH, since the sandbox always
+            # follows. MEASURED on this host: `run -- id -u` died with
+            # "the admission step was called wrong: unexpected argument
+            # '/usr/bin/bwrap'".
             *self._admission_step(),
+            "--",
             BWRAP,
             *sandbox,
             # The runtime directory is the agent's own, and the sandbox has no

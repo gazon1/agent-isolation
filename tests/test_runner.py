@@ -13,6 +13,7 @@ import pytest
 from agent_isolation.accounts import PRIVILEGED_GROUPS, GroupEntry, PasswdEntry
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.launcher import bin_dirs
+from agent_isolation.policy import ExecutionPlan
 from agent_isolation.runner import TRUSTED_PATH, Result, Runner
 from agent_isolation.systemd import SYSTEMD_RUN
 from support.builders import AGENT, DEV, build_launcher
@@ -215,6 +216,78 @@ class TestRunPath:
         path = next(a for a in argv if a.startswith('PATH='))
         assert 'mise/shims' in path, 'a shim that DOES work in the agent env still resolves'
         assert path.index('mise/installs') < path.index('mise/shims'), 'real tree first'
+
+
+class TestThePathContract:
+    """`PATH` is command DISCOVERY, not an execution boundary.
+
+    The plan's executables become DIRECTORIES on the agent's `PATH`, because
+    that is the only thing a `PATH` can express — and a directory admitted for
+    one approved executable makes its SIBLINGS discoverable too. The list is
+    therefore not an allowlist, and these tests pin what it really is: a
+    deterministic order, one entry per directory, and a fallback nobody has to
+    guess at.
+    """
+
+    def _path(self, tree, plan):
+        argv = build_launcher(tree.context(), plan=plan).command(('true',))
+        return next(a for a in argv if a.startswith('PATH='))[len('PATH='):].split(':')
+
+    def test_the_path_is_deterministic_and_ordered(self, tree):
+        """Two launches over the same plan build the same list, in one order.
+
+        The operator's toolchain first (the grant made on the command line),
+        then the plan's directories sorted — so a plan that lists its
+        executables in another order does not reorder the agent's `PATH`.
+        """
+        plan = ExecutionPlan(executables=('/opt/b/bin/x', '/opt/a/bin/tool'))
+        first = self._path(tree, plan)
+        again = self._path(tree, plan)
+        assert first == again, 'the same plan must build the same PATH'
+        assert first[-2:] == ['/opt/a/bin', '/opt/b/bin'], first
+        assert [entry for entry in first if entry.startswith('/opt/')] == ['/opt/a/bin', '/opt/b/bin'], first
+
+    def test_one_entry_per_directory(self, tree):
+        """Two executables in one directory name it ONCE, and a directory the
+        toolchain already grants is not repeated by the plan."""
+        plan = ExecutionPlan(executables=('/opt/a/bin/tool', '/opt/a/bin/other'))
+        entries = self._path(tree, plan)
+        assert entries.count('/opt/a/bin') == 1, entries
+        assert len(entries) == len(set(entries)), entries
+
+    def test_an_approved_executable_does_not_duplicate_a_toolchain_directory(self, tree):
+        """The ordinary case: an approved executable that already lives in the
+        toolchain's own directory. Naming it again would show the same grant
+        twice in a list an operator audits by reading."""
+        shims = str(pathlib.Path(tree.context().cfg.shared_root) / 'mise' / 'shims')
+        entries = self._path(tree, ExecutionPlan(executables=(f'{shims}/heavy',)))
+        assert entries.count(shims) == 1, entries
+
+    def test_a_directory_makes_its_siblings_discoverable(self, tree):
+        """The contract the README states: a directory admitted for ONE
+        approved executable is a directory, and a sibling is found through it.
+
+        This is why the list is not an execution allowlist — the filesystem ACL
+        is what decides what the agent may run.
+        """
+        (tree.tmp / 'cap' / 'bin').mkdir(parents=True)
+        entries = self._path(tree, ExecutionPlan(executables=(str(tree.tmp / 'cap' / 'bin' / 'tool'),)))
+        assert str(tree.tmp / 'cap' / 'bin') in entries, entries
+        assert 'tool' not in entries, 'PATH names directories, never binaries'
+
+    def test_no_approved_executable_keeps_the_system_path(self, tree):
+        """An empty executable list is not deny-all: the plan named no
+        capability that has any, and the system directories stay."""
+        for plan in (None, ExecutionPlan(executables=())):
+            entries = self._path(tree, plan)
+            assert entries[-3:] == ['/usr/local/bin', '/usr/bin', '/bin'], entries
+
+    def test_a_plan_with_executables_drops_the_system_directories(self, tree):
+        """The other half: once the policy names executables, the system
+        directories are gone — that is the narrowing the plan really makes."""
+        entries = self._path(tree, ExecutionPlan(executables=('/opt/a/bin/tool',)))
+        assert '/usr/bin' not in entries and '/bin' not in entries, entries
+        assert '/opt/a/bin' in entries, entries
 
 
 class TestHeavySlots:

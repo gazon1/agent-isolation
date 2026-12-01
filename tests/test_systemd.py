@@ -183,12 +183,40 @@ class TestTheCgroupSpelling:
             'CPUQuota': 'cpu.max',
             'MemoryHigh': 'memory.high',
             'MemoryMax': 'memory.max',
+            # The swap cap is part of the memory cap, not a limit of its own:
+            # without it `MemoryMax` is enforced and bypassed by swapping.
+            'MemorySwapMax': 'memory.swap.max',
             'TasksMax': 'pids.max',
         }
 
 
 class TestTheScope:
     """The arguments the launch is wrapped in."""
+
+    def test_a_memory_cap_brings_its_swap_cap(self):
+        """`MemoryMax` alone is enforced and then bypassed by swapping.
+
+        MEASURED on this host (systemd 259): a scope given `MemoryMax=100M`
+        alone reports `memory.swap.max` = `max`, so a session over its cap
+        swaps instead of being stopped. The two travel together, and the swap
+        cap comes AFTER the memory cap so a reader sees them as one decision.
+        """
+        properties = HostLimits(memory_max='100M').systemd_properties()
+        assert ('MemorySwapMax', '0') in properties, properties
+        names = [name for name, _ in properties]
+        assert names.index('MemorySwapMax') == names.index('MemoryMax') + 1, names
+
+    def test_a_swap_cap_without_a_memory_cap_is_not_declared(self):
+        """On its own it would cap swap for a session whose memory is
+        unlimited — a limit nobody asked for."""
+        for limits in (HostLimits(), HostLimits(cpu_quota='50%', tasks_max=8)):
+            assert 'MemorySwapMax' not in [name for name, _ in limits.systemd_properties()]
+
+    def test_the_scope_carries_the_swap_cap_as_a_property(self):
+        limits = HostLimits(memory_max='100M')
+        argv = systemd.scope_argv('agent-session-1', limits.systemd_properties(), ['true'])
+        assert '--property=MemorySwapMax=0' in argv, argv
+        assert argv.index('--property=MemorySwapMax=0') < argv.index('--'), argv
 
     def test_the_scope_is_a_scope_and_not_a_service(self):
         """A service would be started by the manager and would outlive the
@@ -203,6 +231,21 @@ class TestTheScope:
         argv = systemd.scope_argv('agent-session-1', LIMITS.systemd_properties(), ['true'])
         for name, value in LIMITS.systemd_properties():
             assert f'--property={name}={value}' in argv, argv
+
+    def test_the_agent_command_is_not_variable_expanded(self):
+        """systemd-run expands `${VARIABLE}` in the command it is given.
+
+        The command is the AGENT's, not the launcher's: MEASURED on this host
+        (systemd 259), `run -- sh -c 'printf "<%s>" "${TMPDIR}"'` answered the
+        launcher's `/tmp` where the shell should have been handed the literal
+        text, so a script whose own quoting was meant to be interpreted ran
+        against words systemd rewritten. `--expand-environment=no` keeps the
+        agent's argv the agent's.
+        """
+        argv = systemd.scope_argv('agent-session-1', (), ['/bin/sh', '-c', 'printf "<%s>" "${TMPDIR}"'])
+        assert '--expand-environment=no' in argv, argv
+        # ...and it comes BEFORE the `--`, or it would be handed to the command.
+        assert argv.index('--expand-environment=no') < argv.index('--'), argv
 
     def test_neither_wait_nor_remain_after_exit_is_asked_for(self):
         """systemd refuses both in scope mode (measured), and neither is
@@ -461,6 +504,7 @@ class TestTheVerdict:
             'cpu.max': '50000 100000',
             'memory.high': '536870912',
             'memory.max': '1073741824',
+            'memory.swap.max': '0',
             'pids.max': '64',
             'hierarchy': 'unified',
         })
@@ -469,6 +513,7 @@ class TestTheVerdict:
         assert 'FAIL' not in out, out
         assert 'cpu.max = 50000 100000' in out, out
         assert 'memory.max = 1073741824' in out, out
+        assert 'memory.swap.max = 0' in out, out
 
     def test_a_cgroup_that_holds_something_else_is_a_failure(self, tree, quiet, monkeypatch):
         """The whole point of reading the kernel back: a limit that was asked

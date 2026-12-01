@@ -177,6 +177,17 @@ def systemd_size_bytes(value: str) -> int:
 #: (systemd 259): a scope with `CPUQuota=50%` reads `cpu.max` = "50000 100000".
 QUOTA_PERIOD_US = 100_000
 
+#: The swap cap that makes a `MemoryMax` a real ceiling.
+#:
+#: Declared beside every `memory_max`, never as a limit of its own. MEASURED on
+#: this host (systemd 259): a scope given `MemoryMax=100M` alone reports
+#: `memory.swap.max` = `max`, so a session over its memory limit swaps instead
+#: of being stopped — the cap is declared and not enforced. It lives here, and
+#: not in `systemd.py` or `policy.py`, because those two are siblings: the
+#: policy builds the properties and `systemd.py` reads the kernel's answer, and
+#: neither may import the other.
+NO_SWAP_PROPERTY = ("MemorySwapMax", "0")
+
 #: The smallest CPU quota that survives systemd's own arithmetic, in percent.
 #:
 #: MEASURED on this host: the kernel's smallest quota is 1ms, and systemd

@@ -92,10 +92,23 @@ SCOPE_SUFFIX = ".scope"
 
 #: The cgroup control files the kernel writes, and the systemd properties that
 #: set them. The names are the kernel's, and the mapping is systemd's.
+#:
+#: THIS IS THE ONE PLACE THE PAIRING LIVES. `check` reads the kernel's answer
+#: through it, and the launcher's properties are matched against it — two
+#: separate tables drifted apart, and a limit whose property had no file (or a
+#: file with no property) is a limit that is declared and never measured.
+#:
+#: `MemorySwapMax` IS PART OF THE CAP, not a second one: MEASURED on this host
+#: (systemd 259), `MemoryMax=100M` alone leaves `memory.swap.max` = `max`, and
+#: a session that swaps is a session that is not capped by its memory limit —
+#: the cap it declares is the cap it does not enforce. So the launcher declares
+#: `MemorySwapMax=0` beside every `MemoryMax`, and `check` reads the kernel's
+#: `memory.swap.max` back to prove it.
 CONTROL_FILES = {
     "CPUQuota": "cpu.max",
     "MemoryHigh": "memory.high",
     "MemoryMax": "memory.max",
+    "MemorySwapMax": "memory.swap.max",
     "TasksMax": "pids.max",
 }
 
@@ -315,8 +328,24 @@ def scope_argv(unit: str, properties: Sequence[tuple[str, str]], command: Sequen
     (measured: systemd refuses it), and it is not needed: `systemd-run` waits
     for the scope's command and exits with ITS exit code (measured: 7 in, 7
     out), so the agent's failure is still the launch's failure.
+
+    `--expand-environment=no` because the COMMAND IS THE AGENT'S, NOT OURS.
+    systemd-run expands `${VARIABLE}` in command arguments by default —
+    `systemd-run(1)`: "With --scope, this expansion is performed by
+    systemd-run itself" — so it rewrote the agent's argv before the agent ran
+    it. MEASURED on this host (systemd 259): `run -- sh -c 'echo "${TMPDIR}"'`
+    answered `/tmp`, the LAUNCHER's value, where the shell should have been
+    handed the literal text; a script whose own quoting the shell was meant to
+    interpret ran against the wrong words. `$$` escaping is the alternative,
+    and it would mean rewriting the agent's command — which is the thing this
+    flag exists to avoid.
+
+    The flag is systemd 254+ (`systemd-run(1)`: "Added in version 254"). On an
+    older host `systemd-run` refuses the unknown option and the launch fails
+    LOUDLY with its own message, which is the right answer — the alternative is
+    a launch that silently rewrites the agent's arguments.
     """
-    argv = [SYSTEMD_RUN, "--user", "--scope", "--quiet", f"--unit={unit}"]
+    argv = [SYSTEMD_RUN, "--user", "--scope", "--quiet", "--expand-environment=no", f"--unit={unit}"]
     for name, value in properties:
         argv += [f"--property={name}={value}"]
     return argv + ["--", *command]
@@ -398,11 +427,14 @@ def systemd_run_available() -> bool:
 #: controllers — or a hybrid of the two — has no `cpu.max` and no `memory.max`
 #: to read, and a probe that answered "these files are not there" would say
 #: "the limits are not enforced" about a host where the SYSTEM manager
-#: enforces them through the v1 controllers. But the manager that holds this
-#: scope is the developer's USER manager, and systemd does not grant the
-#: controllers to an unprivileged service on the legacy hierarchy at all
-#: (see `user_manager_may_limit`). So the answer says which hierarchy it is,
-#: and the reader decides what that means.
+#: enforces them through the v1 controllers.
+#:
+#: The manager that holds this scope is the AGENT's own user manager (see the
+#: module docstring — it used to be the developer's, and that scope did not
+#: hold the tree at all), and systemd does not grant the controllers to an
+#: unprivileged service on the legacy hierarchy (see `user_manager_may_limit`).
+#: So the answer says which hierarchy it is, and the reader decides what that
+#: means.
 PROBE = (
     "import json\n"
     "lines = open('/proc/self/cgroup').read().strip().splitlines()\n"
@@ -416,7 +448,7 @@ PROBE = (
     "limits = {}\n"
     "if hierarchy == 'unified':\n"
     "    root = '/sys/fs/cgroup' + unified[0].split(':', 2)[2]\n"
-    "    for name in ('memory.high', 'memory.max', 'pids.max', 'cpu.max'):\n"
+    "    for name in ('memory.high', 'memory.max', 'memory.swap.max', 'pids.max', 'cpu.max'):\n"
     "        try:\n"
     "            limits[name] = open(root + '/' + name).read().strip()\n"
     "        except OSError:\n"

@@ -50,6 +50,7 @@ from pathlib import Path
 import pytest
 
 from agent_isolation import systemd
+from agent_isolation.policy import HostLimits
 from agent_isolation.systemd import CONTROL_FILES, expected_value, probe_command, scope_argv
 
 OPT_IN = 'AGENT_ISOLATION_SYSTEMD_TEST'
@@ -66,6 +67,10 @@ PROPERTIES = (
     ('CPUQuota', '50%'),
     ('MemoryHigh', '512M'),
     ('MemoryMax', '1G'),
+    # The swap cap the POLICY derives, and it is here because the whole point
+    # of a memory cap is that a session cannot swap past it: MEASURED on this
+    # host (systemd 259), `MemoryMax` on its own leaves `memory.swap.max` = `max`.
+    ('MemorySwapMax', '0'),
     ('TasksMax', '64'),
 )
 
@@ -170,6 +175,29 @@ class TestARealScope:
         assert result.returncode == 0, f'{result.stdout}{result.stderr}'
         observed = json.loads(result.stdout.strip().splitlines()[-1])
         for name, value in PROPERTIES:
+            control = CONTROL_FILES[name]
+            assert observed.get(control) == expected_value(name, value), (
+                f'{control} is {observed.get(control)!r}, not {expected_value(name, value)!r}'
+            )
+
+    def test_the_policys_own_properties_are_the_ones_the_kernel_applies(self):
+        """The properties come from `HostLimits`, not from this suite's list.
+
+        `PROPERTIES` above is a hand-written declaration; the limits an agent
+        session really runs under are built by the POLICY. This asks the kernel
+        about THAT list, so a property the policy gains (or loses) is measured
+        on a real scope instead of only in a unit test — which is how the swap
+        cap was found missing.
+        """
+        reason = _not_unified_reason()
+        if reason:
+            pytest.skip(reason)
+        declared = HostLimits(cpu_quota='50%', memory_high='512M', memory_max='1G', tasks_max=64)
+        unit = f'agent-live-{os.getpid()}-policy'
+        result = _run(scope_argv(unit, declared.systemd_properties(), probe_command()))
+        assert result.returncode == 0, f'{result.stdout}{result.stderr}'
+        observed = json.loads(result.stdout.strip().splitlines()[-1])
+        for name, value in declared.systemd_properties():
             control = CONTROL_FILES[name]
             assert observed.get(control) == expected_value(name, value), (
                 f'{control} is {observed.get(control)!r}, not {expected_value(name, value)!r}'
