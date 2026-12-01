@@ -250,6 +250,23 @@ class TestRunPath:
         entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/zig/' in entry]
         assert [pathlib.Path(entry).parent.name for entry in entries] == ['1.0.1', '1.0'], entries
 
+    def test_a_pre_release_identifier_follows_version_precedence(self, tree):
+        """`release > rc > beta > alpha`, which no string sort gives.
+
+        Alphabetical order puts `alpha` before `beta`, and both after `rc` — the
+        opposite of version precedence. Measured wrong before the identifier
+        table existed.
+        """
+        installs = tree.shared / 'mise' / 'installs'
+        for version in ('1.0.0-alpha', '1.0.0-beta', '1.0.0-rc', '1.0.0'):
+            directory = installs / 'java' / version
+            directory.mkdir(parents=True)
+            (directory / 'java').write_text('#!/bin/sh\n', encoding='utf-8')
+        entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/java/' in entry]
+        assert [pathlib.Path(entry).name for entry in entries] == [
+            '1.0.0', '1.0.0-rc', '1.0.0-beta', '1.0.0-alpha'
+        ], [pathlib.Path(entry).name for entry in entries]
+
     def test_a_date_is_ordered_newest_first(self, tree):
         """An ISO date's natural order is OLDEST first — the PATH needs the
         opposite. Measured: the piecewise numeric key put 2024 ahead of 2025."""

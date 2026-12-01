@@ -35,10 +35,24 @@ RESERVED_SETTINGS = frozenset({"HEAVY_DIR", "HEAVY_POOL", "HEAVY_SLOTS", "HEAVY_
 
 
 #: How many dot-separated numbers a version may carry. A shorter one is padded
-#: with zeros and a longer one is cut, so every numeric key has the SAME shape:
-#: without it a short tuple is a PREFIX of a longer one and sorts first, which
-#: put `1.0` ahead of `1.0.1` and `3` ahead of `3.1`.
-NUMERIC_DEPTH = 8
+#: with zeros so every numeric key has the SAME shape: without that a short
+#: tuple is a PREFIX of a longer one and sorts first, which put `1.0` ahead of
+#: `1.0.1` and `3` ahead of `3.1`.
+#:
+#: THE DEPTH IS A CEILING, and past it two versions compare by their RAW NAME
+#: instead of by number — `1.2.3.4.5.6.7.8.9` and `...8.10` both truncate to the
+#: same eight numbers. Sixteen components is beyond any real toolchain, and a
+#: version that exceeds it still gets a DETERMINISTIC order (the raw name),
+#: just not a numeric one. The last slot of every key is that raw name, which
+#: is what keeps the key total at any depth.
+NUMERIC_DEPTH = 16
+
+
+#: Pre-release identifiers, oldest first. A version scheme's own table, because
+#: alphabetical order is not version precedence: `alpha` sorts before `beta`
+#: by letter and before it by RELEASE too, but a newest-first PATH needs `rc`
+#: ahead of `beta`, which no string comparison gives.
+_PRERELEASE_ORDER = {'alpha': 0, 'beta': 1, 'pre': 2, 'rc': 3}
 
 
 def _component_rank(component: str) -> tuple:
@@ -71,8 +85,16 @@ def _component_rank(component: str) -> tuple:
     release, dash, suffix = component.partition('-')
     base = release.split('.')
     if dash and len(base) > 1 and all(piece.isdigit() for piece in base) and not suffix.isdigit():
+        word = suffix.rstrip('0123456789')
         digits = ''.join(char for char in suffix if char.isdigit())
-        return (0, _padded(base), 1, -int(digits) if digits else 0, component)
+        # PRECEDENCE, not spelling: `alpha < beta < rc` is the order every
+        # version scheme uses, and the newest-first sort wants it REVERSED —
+        # so `rc` beats `beta` beats `alpha`. The whole raw name cannot decide
+        # this (measured: it put `alpha` before `beta`) because it sorts
+        # alphabetically, which is the opposite of version precedence. A suffix
+        # the table does not know ranks with the text ones, deterministically.
+        rank = _PRERELEASE_ORDER.get(word, len(_PRERELEASE_ORDER))
+        return (0, _padded(base), 1, -rank, -int(digits) if digits else 0, component)
 
     return (1, (), 0, 0, tuple(-ord(char) for char in component), component)
 
