@@ -2000,3 +2000,123 @@ class TestInstallScriptIntegration:
                     return
             time.sleep(0.2)
         pytest.fail('the build never started')
+
+
+class TestHostileInheritedPath:
+    """A caller-controlled `PATH` must not reach the privileged installer's tools.
+
+    `TestTrustedPath` pins the RESET as source shape: the assignment comes
+    before the first lookup. That is necessary and not sufficient — it says the
+    line is in the right place, not that a marker sitting in the caller's
+    directory stays unexecuted when the real script runs. So this drives the
+    real `install.sh` through the existing lifecycle harness with a hostile
+    `PATH`, and looks for the markers afterwards.
+
+    The markers are named for the tools whose resolution matters while root is
+    working: `stat`, `readlink`, `dirname` (what `assert_trusted` walks a path
+    with), `command`/`uv` (what the privileged half resolves and executes),
+    `install`, `mktemp`, `chmod`, `chown` and `sha256sum` (the staging and the
+    artifact hand-off). A marker that RUNS leaves its trace file behind; a
+    marker that does not is simply never executed.
+    """
+
+    #: The tools a hostile directory pretends to own.
+    MARKERED_TOOLS = (
+        # `command` is deliberately absent: it is a shell BUILTIN, so a marker
+        # file of that name could never run and would prove nothing either way.
+        'stat', 'readlink', 'dirname', 'basename', 'id',
+        'uv', 'install', 'mktemp', 'chmod', 'chown', 'cp', 'mv', 'rm',
+        'sha256sum', 'sed', 'grep', 'find', 'runuser', 'su', 'python3',
+    )
+
+    def _hostile_path(self, tmp_path):
+        """A caller directory full of markers, and the PATH that points at it."""
+        hostile = tmp_path / 'hostile'
+        hostile.mkdir()
+        trace = tmp_path / 'trace'
+        trace.mkdir()
+        for name in self.MARKERED_TOOLS:
+            marker = hostile / name
+            marker.write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$0" >> "{trace}/executed.log"\n'
+                f'printf "HOSTILE {name} RAN\\n" >&2\nexit 99\n',
+                encoding='utf-8',
+            )
+            marker.chmod(0o755)
+        return hostile, trace
+
+    def test_no_caller_controlled_tool_runs_during_the_install(self, tmp_path, harness):
+        """The marker that would run for a caller-resolved tool never does.
+
+        The install is expected to SUCCEED on the prepared harness: its shims
+        are bind-mounted over the real tools under `/usr/bin` and `/usr/sbin`,
+        so a correct reset finds those and a broken one would find the hostile
+        directory instead.
+        """
+        if _user_namespace_args() is None:
+            pytest.skip('unprivileged user namespaces unavailable')
+        hostile, trace = self._hostile_path(tmp_path)
+        env = harness.install_env()
+        # IN FRONT, which is what a hostile caller does: `sudo env
+        # PATH=/tmp/hijack:$PATH ./install.sh`.
+        env['PATH'] = f'{hostile}:{env["PATH"]}'
+
+        cmd, env = harness._install_command()
+        env['PATH'] = f'{hostile}:{env["PATH"]}'
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env,
+                                cwd=str(REPO_ROOT), timeout=600)
+
+        executed = trace / 'executed.log'
+        assert not executed.exists(), (
+            'the privileged installer resolved a tool from the caller\'s PATH: '
+            f'{executed.read_text(encoding="utf-8")}'
+        )
+        assert result.returncode == 0, result.stdout + '\n' + result.stderr
+        # It installed with the TRUSTED tools, not by refusing everything.
+        assert harness.lib.is_dir(), 'the install did not happen at all'
+        assert 'HOSTILE' not in result.stdout + result.stderr, result.stdout + result.stderr
+
+    def test_the_reset_is_what_keeps_the_markers_unexecuted(self, tmp_path, harness):
+        """Removing the reset makes a marker run — so the passing case means something.
+
+        The case above proves the markers do not run WITH the shipped script.
+        That is only evidence if the same harness would run them WITHOUT the
+        reset, so this runs a COPY of the script whose safe `PATH` assignment is
+        replaced by the hostile directory. The marker `stat` is the one
+        `assert_trusted` reaches for first, and it must leave its trace.
+        """
+        if _user_namespace_args() is None:
+            pytest.skip('unprivileged user namespaces unavailable')
+        hostile, trace = self._hostile_path(tmp_path)
+
+        # The shipped script, with the ONE line that protects it removed. The
+        # copy keeps every other guard, so what changes is only whose tools run.
+        sabotaged = tmp_path / 'install-sabotaged.sh'
+        sabotaged.write_text(
+            INSTALL_TEXT.replace(
+                'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
+                f'PATH={hostile}:/usr/sbin:/usr/bin:/sbin:/bin',
+            ),
+            encoding='utf-8',
+        )
+        sabotaged.chmod(0o755)
+        assert f'PATH={hostile}:' in sabotaged.read_text(encoding='utf-8'), 'the reset was not replaced'
+
+        cmd, env = harness._install_command()
+        # Point the run at the SABOTAGED copy instead of the shipped one.
+        cmd = [str(sabotaged) if item == str(INSTALL_SH) else item for item in cmd]
+        env['INSTALL_SH'] = str(sabotaged)
+
+        subprocess.run(cmd, capture_output=True, text=True, check=False, env=env,
+                       cwd=str(REPO_ROOT), timeout=600)
+
+        executed = trace / 'executed.log'
+        assert executed.exists(), (
+            'the sabotaged script did not run a single caller tool, so the '
+            'passing case above proves nothing about the reset'
+        )
+        # WHICH tool runs first is an implementation detail of the script's own
+        # order; THAT a caller tool runs is the point. `stat` and `dirname` are
+        # both in `assert_trusted`'s path walk, so either is the same finding.
+        ran = executed.read_text(encoding='utf-8')
+        assert any(tool in ran for tool in ('stat', 'dirname', 'readlink')), ran

@@ -53,9 +53,16 @@ def hold_the_state_lock(state_dir):
 
 
 def the_step_argv(command):
-    """The argv the step itself is run with, as the launcher built it."""
+    """The argv the step itself is run with, as the launcher built it.
+
+    Up to and including the `--` that separates the step's own options from the
+    command it hands over. That separator is the point: the step parses its
+    arguments by hand and refuses an unknown one, so a step invocation without
+    it reads the sandbox as its own argument and refuses EVERY launch.
+    """
     index = command.index(session.MODULE)
     end = command.index(BWRAP)
+    assert command[end - 1] == '--', command[end - 3:end + 1]
     return command[index - 3:end]
 
 
@@ -163,8 +170,9 @@ class TestTheConcurrentLifecycle:
         return ctx, the_step_argv(command)
 
     def _run(self, step):
+        # `step` ends with the launcher's own `--`: the command goes after it.
         return subprocess.run(
-            [*step, '--', '/bin/true'],
+            [*step, '/bin/true'],
             capture_output=True,
             text=True,
             timeout=120,
@@ -225,6 +233,24 @@ class TestTheTransition:
         assert command[index - 3] == sys.executable, command
         assert command.index(BWRAP) > index, 'the sandbox comes after the step'
         assert command.index('sudo') < index, 'the step runs as the agent'
+
+    def test_the_step_accepts_the_argv_the_launcher_builds(self, tree):
+        """The step parses the launcher's OWN argv, with its own parser.
+
+        This is the check the shape assertions could not make: they searched
+        the argv for `--decision` and found it, so an argv the step REFUSES
+        still looked right. MEASURED on this host: without the `--` separator
+        the step answered "unexpected argument '/usr/bin/bwrap'" and every
+        launch died — `run -- id -u` never reached the agent.
+        """
+        command = build_launcher(tree.context()).command(('make',))
+        module = command.index(session.MODULE)
+        # The WHOLE tail after the module name, exactly as the step receives it:
+        # `--lock ... --decision private -- bwrap <sandbox> ...`.
+        lock, pool, decision, handed = session._parse(command[module + 1:])
+        assert decision == 'private', handed
+        assert str(lock) and str(pool)
+        assert handed == [BWRAP, *command[command.index(BWRAP) + 1:]], handed
 
     def test_the_step_names_the_launchers_decision(self, tree):
         """A host with a shared pool counts against it; a host without one

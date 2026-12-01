@@ -47,7 +47,7 @@ from pydantic import (
     model_validator,
 )
 
-from .config import DEFAULT_HOST_POLICY_PATH, MINIMUM_CPU_QUOTA_PERCENT, systemd_size_bytes
+from .config import DEFAULT_HOST_POLICY_PATH, MINIMUM_CPU_QUOTA_PERCENT, NO_SWAP_PROPERTY, systemd_size_bytes
 from .errors import AgentAccountError, describe_validation_error
 
 #: The manifest's name inside a project. It is the project's own file, so it is
@@ -390,12 +390,24 @@ class HostLimits(BaseModel):
 
         The names are systemd's, and the mapping is one-to-one: a cgroup
         control the kernel enforces has a systemd property that sets it. A
-        property that is not here would be a limit nobody can check.
+        property that is not here would be a limit nobody can check —
+        `systemd.CONTROL_FILES` is that mapping, and it is the ONE place the
+        pairing lives.
+
+        `MemorySwapMax=0` comes WITH `MemoryMax`, not as a limit of its own:
+        MEASURED on this host (systemd 259), a scope given `MemoryMax=100M`
+        alone still reports `memory.swap.max` = `max`, so the session that
+        exceeds its memory limit swaps instead of being stopped — the cap it
+        declares is a cap it does not enforce. A `memory_max` with no ceiling
+        on swap is the whole finding, so the two travel together.
         """
         pairs = [
             ("CPUQuota", self.cpu_quota),
             ("MemoryHigh", self.memory_high),
             ("MemoryMax", self.memory_max),
+            # The swap cap travels WITH the memory cap, right after it, and is
+            # never a limit of its own — see the docstring.
+            *((NO_SWAP_PROPERTY,) if self.memory_max is not None else ()),
             ("TasksMax", None if self.tasks_max is None else str(self.tasks_max)),
         ]
         return tuple((name, value) for name, value in pairs if value is not None)

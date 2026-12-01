@@ -5,7 +5,10 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
+
+from packaging.version import InvalidVersion, Version
 
 from . import heavy, session, systemd
 from .accounts import SystemAccounts, agent_home
@@ -33,6 +36,71 @@ from .state import lock_path
 RESERVED_SETTINGS = frozenset({"HEAVY_DIR", "HEAVY_POOL", "HEAVY_SLOTS", "HEAVY_HELD"})
 
 
+def _version_order(path: Path, installs: Path) -> tuple:
+    """A tool version path, ordered NEWEST FIRST — the order a `PATH` needs.
+
+    The FIRST entry on the agent's PATH wins, so "newest first" is not a
+    preference: the other direction resolves every tool to its oldest install.
+
+    THE VERSION IS PARSED BY `packaging`, not compared by hand. Version
+    precedence is a solved problem — `alpha < beta < rc < release`,
+    `3.9 < 3.10`, `1.0.0-rc1 < 1.0.0-rc10` — and every hand-written key that
+    tried to reproduce it got a different shape wrong. `packaging.version` is
+    the reference implementation PEP 440 ships with, and it is already in the
+    dependency tree through ansible-core.
+
+    A name packaging cannot parse — `latest`, `2025-01-01`, a hex hash — sorts
+    AFTER every real version, by reversed text: such a name has no chronology
+    this tool can recover, and reversal keeps the order deterministic (it also
+    happens to give an ISO EXTENDED date newest-first).
+
+    AN ALL-NUMERIC NAME IS A VERSION, and PEP 440 accepts it: `20250101` and
+    `1234567` both parse. They are therefore ordered by NUMBER, which is the
+    right answer for a `YYYYMMDD` date and for a numeric version, and an
+    arbitrary answer for a purely numeric hash. Nothing in a directory name
+    tells the three apart, so this does not pretend to: the number orders them,
+    deterministically, and a hash that happens to be numeric is the one case
+    where the order is not the chronology.
+
+    THE BUCKET IS DECIDED BY `Version`, NOT BY THE ALPHABET: a name lands in
+    the text bucket exactly when `packaging` refuses it. A letter is neither
+    necessary nor sufficient for that — `abc123` is refused while `1.0.0rc1`
+    parses — so "contains a non-digit" would be the wrong rule to state.
+
+    The raw name is the LAST slot of every key, which keeps the order total:
+    two directories that parse to the same version (`3.9` and `3.09`) still
+    compare, instead of leaving the result to whichever the glob returned first.
+
+    Only the part BELOW `installs` is ordered: the shared root's own path is
+    identical for every entry and carries no version.
+    """
+    # The sort runs DESCENDING (see `_newest_first`), because a `Version`
+    # cannot be negated. The shape markers therefore read backwards from what
+    # they would in an ascending sort: a version is 0 and unparseable text is
+    # -1, so a version precedes text once the comparison is reversed.
+    key: list[tuple] = []
+    for component in path.relative_to(installs).parts:
+        try:
+            parsed = Version(component)
+        except InvalidVersion:
+            key.append((-1, (), tuple(ord(char) for char in component), component))
+        else:
+            key.append((0, parsed, '', component))
+    return tuple(key)
+
+
+def _newest_first(paths, installs: Path) -> list:
+    """PATHS by `_version_order`, NEWEST FIRST.
+
+    `reverse=True` would also reverse the TEXT components, and a date's
+    reversed-text order is its oldest-first order — so the key marks text with
+    `-1` and versions with `0`, and reversing the whole comparison puts a real
+    version after text only if the marker says so. Marking versions `0` and
+    text `-1` keeps text last under `reverse=True`.
+    """
+    return sorted(paths, key=partial(_version_order, installs=installs), reverse=True)
+
+
 def bin_dirs(cfg: Config) -> str:
     """The agent-visible REAL binaries of every configured toolchain directory.
 
@@ -52,12 +120,17 @@ def bin_dirs(cfg: Config) -> str:
             # Two layouts in one install tree: a language toolchain keeps its
             # binaries in `<tool>/<version>/bin` (ansible-core, rust), while a
             # single-binary tool drops the executable in `<tool>/<version>/`
-            # (heavy). Both are searched.
-            dirs += [str(path) for path in sorted(installs.glob("*/*/bin")) if path.is_dir()]
+            # Both are searched, in VERSION order — see `_version_order` for
+            # why the plain string sort is wrong.
+            dirs += [
+                str(path)
+                for path in _newest_first(installs.glob("*/*/bin"), installs)
+                if path.is_dir()
+            ]
             # The single-binary layout is recognised BY a file being there.
             dirs += [
                 str(path)
-                for path in sorted(installs.glob("*/*"))
+                for path in _newest_first(installs.glob("*/*"), installs)
                 if path.is_dir() and any(entry.is_file() for entry in path.iterdir())
             ]
         dirs += [str(directory / "shims"), str(directory / "bin")]
@@ -253,13 +326,19 @@ class Launcher:
         here, because PATH is the only thing that can say it. The operator's
         own toolchain stays in front of it — that is the operator's grant, made
         on the command line, not the project's.
+
+        EACH DIRECTORY APPEARS ONCE, in the order it was granted: an approved
+        executable that already sits in a toolchain directory — the ordinary
+        case, `mise/shims/heavy` — would otherwise name that directory a second
+        time, and the toolchain's grant would read twice in a list an operator
+        audits by reading it.
         """
         parts = [directory for directory in bin_dirs(self.cfg).split(":") if directory]
         if self.plan and self.plan.executables:
             parts += sorted({str(Path(executable).parent) for executable in self.plan.executables})
         else:
             parts += ["/usr/local/bin", "/usr/bin", "/bin"]
-        return ":".join(parts)
+        return ":".join(dict.fromkeys(parts))
 
     def _heavy_environment(self) -> list[str]:
         """The `heavy` environment the agent counts against, and the pool it is.
@@ -944,7 +1023,16 @@ class Launcher:
             # decision against the host, from inside the transition, and it is
             # a process of the agent's uid for the whole session — which is
             # what the provisioning side's precondition looks for.
+            #
+            # `--` SEPARATES the step's own options from the command it hands
+            # over: the step parses its arguments by hand and refuses an
+            # unknown one, so without the separator it read `bwrap` as its
+            # own — and REFUSED EVERY LAUNCH, since the sandbox always
+            # follows. MEASURED on this host: `run -- id -u` died with
+            # "the admission step was called wrong: unexpected argument
+            # '/usr/bin/bwrap'".
             *self._admission_step(),
+            "--",
             BWRAP,
             *sandbox,
             # The runtime directory is the agent's own, and the sandbox has no
@@ -1071,10 +1159,13 @@ class Launcher:
                 raise AgentAccountError(reason)
         if not self.scope():
             raise AgentAccountError(
-                f"{self.cfg.agent_user} has no systemd user manager, so the agent's process tree "
-                "cannot be tracked and terminated as a unit — the scope that owns the session is "
-                "created by the agent's own manager, and it has none. Start the user manager for "
-                "that account, or log in on a desktop session for it"
+                f"{self.cfg.agent_user} has no systemd user manager that can be started, so the "
+                "agent's process tree cannot be tracked and terminated as a unit — the scope that "
+                "owns the session is created by the agent's own manager, and this host has no "
+                f"template to start one with. Enable lingering for that account "
+                f"(`loginctl enable-linger {self.cfg.agent_user}`), which starts its manager and "
+                "keeps it across sessions; a desktop login is NOT the answer, because the agent is "
+                "a system account and must not have an interactive session"
             )
         self.unit = systemd.unit_name(os.getpid())
         return systemd.scope_argv(self.unit, properties, command)

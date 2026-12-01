@@ -1395,6 +1395,14 @@ and below that systemd lengthens the *period* instead of the quota —
 `CPUQuota=0.1%` reads `cpu.max` = `1000 1000000`, not `100 100000` — so the
 limit that would be enforced is not the one that was declared.
 
+`memory_max` brings its **swap cap** with it: `run` declares `MemorySwapMax=0` beside
+every `MemoryMax`, and `check` reads the kernel's `memory.swap.max` back to prove it.
+MEASURED on this host (systemd 259): a scope given `MemoryMax=100M` on its own reports
+`memory.swap.max` = `max`, so a session that exceeds its memory limit swaps instead of
+being stopped — a cap that is declared and not enforced. You do not set it in the
+policy, and it is not a separate limit: without a `memory_max` there is nothing for it
+to bound.
+
 A memory limit is a size in **systemd's** syntax, and systemd's suffixes are
 **UPPERCASE**: `512M`, `1G`, `192.192T`. MEASURED on this host (systemd 259):
 `MemoryMax=192.192T` parses, and `MemoryMax=192.192t` is "Failed to parse
@@ -1409,7 +1417,7 @@ systemd scope** in the **agent's own** user manager:
 ```console
 $ agent-account run --project ~/work/wt1 -- ./gradlew build
 agent-account: filesystem isolation: bubblewrap (mount namespace: the developer's home is hidden, the approved trees are bound)
-agent-account: systemd scope: agent-session-12345.scope (the agent's process tree is one unit, in agent's own user manager; stop it with `sudo --user=agent -- /usr/bin/env -i XDG_RUNTIME_DIR=/run/user/1001 systemctl --user stop agent-session-12345.scope`) — limits: CPUQuota=50%, MemoryHigh=512M, MemoryMax=1G, TasksMax=64
+agent-account: systemd scope: agent-session-12345.scope (the agent's process tree is one unit, in agent's own user manager; stop it with `sudo --user=agent -- /usr/bin/env -i XDG_RUNTIME_DIR=/run/user/1001 systemctl --user stop agent-session-12345.scope`) — limits: CPUQuota=50%, MemoryHigh=512M, MemoryMax=1G, MemorySwapMax=0, TasksMax=64
 ```
 
 **Why the AGENT's manager and not the developer's.** A manager belongs to ONE user and answers
@@ -1451,7 +1459,7 @@ there.
 | A limit that was declared but cannot be applied — a note? | **No, a refusal.** An account with no user manager cannot hold a scope, and a cap that was promised and cannot be applied is not a cap |
 | No limits in the policy? | The session still runs **in a scope** — the scope is what tracks the process tree as a unit — and it is simply uncapped. `check` says in a NOTE that no ceiling is declared, and it still **creates a real scope** to prove the unit can be held: a host whose `run` refuses must not pass `check`. Nothing is promised that cannot be delivered |
 | No user manager at all? | **A refusal, limits or not.** The scope is not only the cap; it is the unit that owns the agent's process tree. A tree that nothing owns outlives the session, and that is the lifecycle management the launch promises. There is no flag that turns the scope off. The manager that is asked for is the **agent's**: the developer's manager cannot hold the agent's tree, and a scope it did hold would apply no limit to it |
-| How does `check` know the limits are **enforced**? | It creates a scope with the SAME properties and reads `memory.max`, `memory.high`, `pids.max` and `cpu.max` back from **inside** it. The declaration is a request; the cgroup file is the answer. A scope cannot be told to stay after its command exits (`--remain-after-exit` is refused in scope mode), so it is gone before `systemctl show` could ask it anything. The scope is created **as the agent**, through the same `sudo` transition the launch uses — so the answer is about the manager the launch will really reach |
+| How does `check` know the limits are **enforced**? | It creates a scope with the SAME properties and reads `memory.max`, `memory.high`, `memory.swap.max`, `pids.max` and `cpu.max` back from **inside** it. The declaration is a request; the cgroup file is the answer. A scope cannot be told to stay after its command exits (`--remain-after-exit` is refused in scope mode), so it is gone before `systemctl show` could ask it anything. The scope is created **as the agent**, through the same `sudo` transition the launch uses — so the answer is about the manager the launch will really reach |
 | What if the host does not run the **unified** hierarchy? | **UNVERIFIED in `check`, and a REFUSAL in `run`.** The probe reads `/proc/self/cgroup` first and reports the hierarchy it ran in: `unified` (cgroup v2 only), `hybrid` (both), or `legacy` (cgroup v1 only). `memory.max` and `cpu.max` are **v2** files — a v1 host has no such files, and reporting "the file is not there" as "the limit is not enforced" would be a claim about a limit this tool cannot see. So on a non-unified host `check` says **UNVERIFIED** and exits `3`: the limits are **DECLARED** to systemd, and this tool does not read the v1 path back. And `run` **refuses** a launch that declares limits there, because the manager that would hold the scope is an *unprivileged* service and systemd does not grant the controllers to one on the legacy hierarchy — `systemd.resource-control(5)`: "controller delegation to less privileged code is only safe on the unified control group hierarchy. Accordingly, access to the specified controllers will not be granted to unprivileged services on the legacy hierarchy, even when requested." The limits would be declared and **never applied**, and a cap that is not applied is not a cap. A host that declares **no** limits still launches: the scope tracks and terminates the agent's process tree as a unit, and that needs no controller at all. The two ways out are named in the refusal: drop the limits (a lifecycle-only scope), or run on a unified (cgroup v2) host |
 | Is the number in the cgroup file the number that was declared? | **Not exactly, and both differences are measured on this host.** systemd parses a size in **exact decimal** — `192.192T` is 211317338765524, where a binary float says ...525 — and the kernel then holds the limit **floored to whole pages**, so `1.234G` (1324997410) is held as 1324994560. The floor is always DOWN, so the kernel never enforces more than was declared. `check` compares the declaration with what the kernel can hold: a float, or an unfloored number, would report a mismatch that does not exist — and would miss a real one |
 | Whose manager does the check ask? | The **agent's**, and **exactly one** of them. A user manager only answers the user it belongs to, so the check creates the scope *as the agent* — the same transition the launch performs — and the answer is about the manager the launch will really reach. The agent's manager listens at the conventional `/run/user/<uid>`: the agent is a system account without a login session, so that is where systemd starts its manager, and the developer may not read the agent's process environments, so the directory cannot be asked for — it is where that manager listens |
@@ -1786,6 +1794,63 @@ built-in `tmp_path` fixture.
 `apply` needs root and is not covered by that suite; `check` is the verdict you run on a
 real host.
 
+### The launcher, on a real host
+
+`tests/test_launcher_live.py` answers the one question the fast suite cannot: does the argv
+`Launcher.command()` really builds reach the agent, or does something between the launcher
+and the agent refuse it? The fast tests pin the SHAPE of that argv and run a hand-written
+`sudo --user=agent env -i sh -c ...`, which is close enough to look right and far enough to
+miss two real bugs this suite was written for.
+
+```console
+$ AGENT_ISOLATION_LAUNCHER_TEST=1 pytest tests/test_launcher_live.py -v
+```
+
+It builds the command with the production builder and executes **that** argv, then reads the
+answer back from inside the sandbox: the real and effective uid, the groups, and the
+environment. The caller sets a sentinel secret; the suite proves it is absent from the
+descendant, while the launcher-built `HOME`, `USER`, `LOGNAME`, `PATH`, `TMPDIR` and the
+root-owned policy's settings are present and win where they overlap.
+
+**Prerequisites, and what a missing one does.** The host needs `sudo` with the
+non-interactive rule the tool writes (`(<agent>) NOPASSWD: /usr/bin/env`), the provisioned
+agent account, bubblewrap, `/usr/bin/systemd-run`, and the agent's own systemd user manager
+(`/run/user/<uid>`). The tree under test must be a real git worktree outside `/tmp` with
+the ACL grant `apply` writes — the sandbox mounts a fresh `/tmp` and only binds what it was
+told about, and the write itself is still the host's POSIX decision.
+
+On an ordinary developer host a missing prerequisite **skips**, with every missing item
+named at once instead of one per run. On a runner that declared itself with
+`AGENT_ISOLATION_LAUNCHER_REQUIRED=1` it **fails** with the same list and an actionable
+diagnostic: a skip on the host that was configured for the suite is a green run for a claim
+nobody checked.
+
+| Variable | Meaning |
+|---|---|
+| `AGENT_ISOLATION_LAUNCHER_TEST` | opt in to the live launcher suite |
+| `AGENT_ISOLATION_LAUNCHER_REQUIRED` | this host MUST be able to run it: missing prerequisites fail, not skip |
+| `AGENT_ISOLATION_LAUNCHER_AGENT` | the agent account, when it is not `agent` |
+| `AGENT_ISOLATION_LAUNCHER_GROUP` | the collaboration group, when it is not `agent-dev` |
+
+**On a disposable host**, the whole setup is: install the tool, run `apply` on one worktree,
+and make sure the agent's manager is startable. Nothing else is created and nothing is left
+behind — the suite builds its tree under `/var/tmp`, grants it with `setfacl`, and removes
+it on the way out.
+
+### The installer's `PATH`, proved by running it
+
+`tests/test_install_sh.py` drives the real `install.sh` in a user namespace with a hostile
+`PATH` in front of everything, holding marker executables named for the tools whose
+resolution matters (`stat`, `readlink`, `dirname`, `uv`, `install`, `mktemp`, `chmod`,
+`chown`, `sha256sum`, `runuser`, `su`, `python3`, ...). A marker that runs leaves a trace
+file; the test asserts no trace exists and the install still succeeds with the trusted
+tools.
+
+A passing case is only evidence if the harness would CATCH the failure, so a companion test
+runs a **sabotaged copy** of the script with the safe `PATH` assignment replaced by the
+hostile directory, and asserts a marker `stat`/`dirname`/`readlink` really runs. That is what
+makes "no marker ran" mean the reset did its job instead of meaning the markers were inert.
+
 ### The installer, on a real VM
 
 `tests/test_install_sh.py` covers `install.sh`'s logic with root operations shimmed, which
@@ -1880,6 +1945,7 @@ tests/test_artifact.py        the wheel preparation: selection, validation, refu
 tests/test_install_sh.py      install.sh, with root operations shimmed
 tests/test_container_install.py  install.sh end to end in a container (opt-in, fast)
 tests/test_vm_install.py      install.sh end to end on a booted VM (opt-in, authoritative)
+tests/test_launcher_live.py   the production launcher's hand-off on a real host (opt-in)
 tests/vm_harness.py           the cloud-init/KVM harness that suite uses
 install.sh                    the root-owned install
 ```

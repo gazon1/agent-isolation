@@ -13,6 +13,7 @@ import pytest
 from agent_isolation.accounts import PRIVILEGED_GROUPS, GroupEntry, PasswdEntry
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.launcher import bin_dirs
+from agent_isolation.policy import ExecutionPlan
 from agent_isolation.runner import TRUSTED_PATH, Result, Runner
 from agent_isolation.systemd import SYSTEMD_RUN
 from support.builders import AGENT, DEV, build_launcher
@@ -204,6 +205,130 @@ class TestRunPath:
         assert str(binary_tool) in entries, 'a tool that drops its binary in the version dir'
         assert entries.index(str(toolchain)) < 1_000
 
+    def test_the_newest_version_comes_first(self, tree):
+        """The NEWEST installed version wins, and `1.10` beats `1.9`.
+
+        The first entry on the agent's PATH wins, so the order has to be
+        newest-first AND numeric: a plain string sort puts `3.10` before `3.9`
+        (wrong either way), and a numeric ASCENDING sort puts `3.9` first and
+        resolves every tool to its oldest version. Measured both ways.
+        """
+        installs = tree.shared / 'mise' / 'installs'
+        for version in ('3.9', '3.10', '3.11'):
+            (installs / 'python' / version / 'bin').mkdir(parents=True)
+        entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/python' in entry]
+        versions = [pathlib.Path(entry).parent.name for entry in entries]
+        assert versions == ['3.11', '3.10', '3.9'], versions
+
+    def test_a_pre_release_sorts_below_its_release_and_by_number(self, tree):
+        """`1.0.0` beats `1.0.0-rc*`, and `rc10` beats `rc2`.
+
+        A text compare puts `rc1` after `rc10`, and treats a pre-release as
+        newer than the release it previews. Both were measured wrong before the
+        suffix number was compared as a number.
+        """
+        installs = tree.shared / 'mise' / 'installs'
+        for version in ('1.0.0', '1.0.0-rc1', '1.0.0-rc2', '1.0.0-rc10'):
+            directory = installs / 'go' / version
+            directory.mkdir(parents=True)
+            (directory / 'go').write_text('#!/bin/sh\n', encoding='utf-8')
+        entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/go/' in entry]
+        assert [pathlib.Path(entry).name for entry in entries] == [
+            '1.0.0', '1.0.0-rc10', '1.0.0-rc2', '1.0.0-rc1'
+        ], entries
+
+    def test_a_shorter_numeric_version_does_not_win_on_length(self, tree):
+        """`1.0.1` beats `1.0`, and `3.1` beats `3`.
+
+        A key built from tuples of different length compares by LENGTH first,
+        so the shorter version wins — the older one again, through a different
+        door. Measured: `1.0` came before `1.0.1`.
+        """
+        installs = tree.shared / 'mise' / 'installs'
+        for version in ('1.0', '1.0.1'):
+            (installs / 'zig' / version / 'bin').mkdir(parents=True)
+        entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/zig/' in entry]
+        assert [pathlib.Path(entry).parent.name for entry in entries] == ['1.0.1', '1.0'], entries
+
+    def test_a_pre_release_identifier_follows_version_precedence(self, tree):
+        """`release > rc > beta > alpha`, which no string sort gives.
+
+        Alphabetical order puts `alpha` before `beta`, and both after `rc` — the
+        opposite of version precedence. Measured wrong before the identifier
+        table existed.
+        """
+        installs = tree.shared / 'mise' / 'installs'
+        for version in ('1.0.0-alpha', '1.0.0-beta', '1.0.0-rc', '1.0.0'):
+            directory = installs / 'java' / version
+            directory.mkdir(parents=True)
+            (directory / 'java').write_text('#!/bin/sh\n', encoding='utf-8')
+        entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/java/' in entry]
+        assert [pathlib.Path(entry).name for entry in entries] == [
+            '1.0.0', '1.0.0-rc', '1.0.0-beta', '1.0.0-alpha'
+        ], [pathlib.Path(entry).name for entry in entries]
+
+    def test_a_date_is_ordered_newest_first(self, tree):
+        """An ISO date's natural order is OLDEST first — the PATH needs the
+        opposite. Measured: the piecewise numeric key put 2024 ahead of 2025."""
+        installs = tree.shared / 'mise' / 'installs'
+        for version in ('2024-12-01', '2025-01-01'):
+            directory = installs / 'terra' / version
+            directory.mkdir(parents=True)
+            (directory / 'terra').write_text('#!/bin/sh\n', encoding='utf-8')
+        entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/terra/' in entry]
+        assert [pathlib.Path(entry).name for entry in entries] == ['2025-01-01', '2024-12-01'], entries
+
+    def test_an_all_numeric_date_is_ordered_by_number(self, tree):
+        """`YYYYMMDD` is a valid PEP 440 version, and its NUMBER is its
+
+        chronology — so a basic-format date still orders newest-first. The
+        reverse is NOT true for a purely numeric hash: nothing in the name says
+        which of the two it is, and this pins the behaviour rather than
+        pretending the tool can tell them apart.
+        """
+        installs = tree.shared / 'mise' / 'installs'
+        # DIFFERENT LENGTHS on purpose, and a pair that DISAGREES: as text
+        # `99` > `100`; as a number 100 > 99. A fixed-width date orders the
+        # same either way, so it cannot show which comparison is used.
+        for version in ('20240101', '20250101', '99', '100'):
+            directory = installs / 'basic' / version
+            directory.mkdir(parents=True)
+            (directory / 'basic').write_text('#!/bin/sh\n', encoding='utf-8')
+        entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/basic/' in entry]
+        names = [pathlib.Path(entry).name for entry in entries]
+        assert names[:2] == ['20250101', '20240101'], names
+        # A NUMERIC comparison puts 100 first; a lexical one puts 99.
+        assert names.index('100') < names.index('99'), names
+
+    def test_an_unparseable_name_sorts_after_every_version(self, tree):
+        """`latest` and a hex hash are not versions, and they lose to one."""
+        installs = tree.shared / 'mise' / 'installs'
+        for version in ('3.10', 'latest', 'abc123'):
+            directory = installs / 'mix' / version
+            directory.mkdir(parents=True)
+            (directory / 'mix').write_text('#!/bin/sh\n', encoding='utf-8')
+        names = [
+            pathlib.Path(entry).name
+            for entry in bin_dirs(tree.context().cfg).split(':')
+            if 'installs/mix/' in entry
+        ]
+        assert names[0] == '3.10', names
+        assert sorted(names[1:]) == ['abc123', 'latest'], names
+
+    def test_a_text_version_directory_does_not_beat_a_numbered_one(self, tree):
+        """`heavy/latest` is an alias an operator made; a numbered install wins.
+
+        A whole-tuple reverse would push the text component in front of every
+        numeric one, so `latest` would shadow the real versions beside it.
+        """
+        installs = tree.shared / 'mise' / 'installs'
+        for version in ('0', 'latest'):
+            directory = installs / 'heavy' / version
+            directory.mkdir(parents=True)
+            (directory / 'heavy').write_text('#!/bin/sh\n', encoding='utf-8')
+        entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/heavy' in entry]
+        assert [pathlib.Path(entry).name for entry in entries] == ['0', 'latest'], entries
+
     def test_the_shims_are_still_present_but_later(self, tree):
         installs = tree.shared / 'mise' / 'installs'
         version = installs / 'heavy' / '0'
@@ -215,6 +340,78 @@ class TestRunPath:
         path = next(a for a in argv if a.startswith('PATH='))
         assert 'mise/shims' in path, 'a shim that DOES work in the agent env still resolves'
         assert path.index('mise/installs') < path.index('mise/shims'), 'real tree first'
+
+
+class TestThePathContract:
+    """`PATH` is command DISCOVERY, not an execution boundary.
+
+    The plan's executables become DIRECTORIES on the agent's `PATH`, because
+    that is the only thing a `PATH` can express — and a directory admitted for
+    one approved executable makes its SIBLINGS discoverable too. The list is
+    therefore not an allowlist, and these tests pin what it really is: a
+    deterministic order, one entry per directory, and a fallback nobody has to
+    guess at.
+    """
+
+    def _path(self, tree, plan):
+        argv = build_launcher(tree.context(), plan=plan).command(('true',))
+        return next(a for a in argv if a.startswith('PATH='))[len('PATH='):].split(':')
+
+    def test_the_path_is_deterministic_and_ordered(self, tree):
+        """Two launches over the same plan build the same list, in one order.
+
+        The operator's toolchain first (the grant made on the command line),
+        then the plan's directories sorted — so a plan that lists its
+        executables in another order does not reorder the agent's `PATH`.
+        """
+        plan = ExecutionPlan(executables=('/opt/b/bin/x', '/opt/a/bin/tool'))
+        first = self._path(tree, plan)
+        again = self._path(tree, plan)
+        assert first == again, 'the same plan must build the same PATH'
+        assert first[-2:] == ['/opt/a/bin', '/opt/b/bin'], first
+        assert [entry for entry in first if entry.startswith('/opt/')] == ['/opt/a/bin', '/opt/b/bin'], first
+
+    def test_one_entry_per_directory(self, tree):
+        """Two executables in one directory name it ONCE, and a directory the
+        toolchain already grants is not repeated by the plan."""
+        plan = ExecutionPlan(executables=('/opt/a/bin/tool', '/opt/a/bin/other'))
+        entries = self._path(tree, plan)
+        assert entries.count('/opt/a/bin') == 1, entries
+        assert len(entries) == len(set(entries)), entries
+
+    def test_an_approved_executable_does_not_duplicate_a_toolchain_directory(self, tree):
+        """The ordinary case: an approved executable that already lives in the
+        toolchain's own directory. Naming it again would show the same grant
+        twice in a list an operator audits by reading."""
+        shims = str(pathlib.Path(tree.context().cfg.shared_root) / 'mise' / 'shims')
+        entries = self._path(tree, ExecutionPlan(executables=(f'{shims}/heavy',)))
+        assert entries.count(shims) == 1, entries
+
+    def test_a_directory_makes_its_siblings_discoverable(self, tree):
+        """The contract the README states: a directory admitted for ONE
+        approved executable is a directory, and a sibling is found through it.
+
+        This is why the list is not an execution allowlist — the filesystem ACL
+        is what decides what the agent may run.
+        """
+        (tree.tmp / 'cap' / 'bin').mkdir(parents=True)
+        entries = self._path(tree, ExecutionPlan(executables=(str(tree.tmp / 'cap' / 'bin' / 'tool'),)))
+        assert str(tree.tmp / 'cap' / 'bin') in entries, entries
+        assert 'tool' not in entries, 'PATH names directories, never binaries'
+
+    def test_no_approved_executable_keeps_the_system_path(self, tree):
+        """An empty executable list is not deny-all: the plan named no
+        capability that has any, and the system directories stay."""
+        for plan in (None, ExecutionPlan(executables=())):
+            entries = self._path(tree, plan)
+            assert entries[-3:] == ['/usr/local/bin', '/usr/bin', '/bin'], entries
+
+    def test_a_plan_with_executables_drops_the_system_directories(self, tree):
+        """The other half: once the policy names executables, the system
+        directories are gone — that is the narrowing the plan really makes."""
+        entries = self._path(tree, ExecutionPlan(executables=('/opt/a/bin/tool',)))
+        assert '/usr/bin' not in entries and '/bin' not in entries, entries
+        assert '/opt/a/bin' in entries, entries
 
 
 class TestHeavySlots:
