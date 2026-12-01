@@ -620,7 +620,7 @@ is an empty tmpfs, and nothing of it comes back — the approved resources live 
 | `objects`, `refs`, `logs`, `worktrees` | `--bind` — the four directories git genuinely writes |
 | `config` and `hooks` | `--ro-bind` — writing `config` picks `core.hooksPath` |
 | the agent's own home, **read-write** | `--bind` |
-| `/dev`, and the devices the plan names | `--dev /dev`, `--dev-bind` — a device is only *visible* there; the host's own mode bits decide whether the agent may open it, and a plan that names one the agent cannot open is refused |
+| `/dev`, and the devices the plan names | `--dev /dev`, `--dev-bind` — a device is only *visible* there; the host's own rule (the mode's bits **and** the POSIX ACL entries) decides whether the agent may open it read/write, and a plan that names one the agent cannot open is refused |
 
 Outside the developer's home the host filesystem is **not** visible: the namespace is the
 **system** the agent runs on, and nothing more. The runtime baseline is a list of named
@@ -1044,13 +1044,22 @@ units are exclusive:
 
 | Unit | What the shared budget counts | What it is for |
 |---|---|---|
-| `command` (the default) | the agent's **command** is one heavy workload: it holds a slot of the shared pool for as long as it runs, and a `heavy` inside it is the same workload, so it takes no second slot | `run -- ./gradlew build`: one build, one slot |
-| `build` | every heavy **build** the agent runs is a workload of its own: the session takes **no** slot, so two builds the agent runs at the same time count as two — unless an ancestor already holds a slot of the pool, and then the builds are **covered** by it | a long-running coding agent, whose session is not one build |
+| `build` (the default) | every heavy **build** the agent runs is a workload of its own: the session takes **no** slot, so two builds the agent runs at the same time count as two — unless an ancestor already holds a slot of the pool, and then the builds are **covered** by it | the budget is about builds: a long-running coding agent, whose session is not one build |
+| `command` | the agent's **command** is one heavy workload: it holds a slot of the shared pool for as long as it runs, and a `heavy` inside it is the same workload, so it takes no second slot | `run -- ./gradlew build`: one build, one slot — and every build that session runs counts as that ONE workload |
 
-The default is `command`, and the default is the safe one: it is the unit that counts
-something even when the agent runs no `heavy` at all. With the unit `build` the launcher
-**refuses** when no `heavy` the agent can run is on its `PATH` — otherwise none of the
-agent's builds could ever take a slot, and the budget would count nothing at all.
+The default is `build`, and the default is the right one: it is the unit that counts what the
+budget is **about**. Issue #14 asks that "concurrent developer and agent builds cannot exceed
+the configured cooperative slot budget", and under the unit `command` a session that runs four
+builds at once holds **one** slot — so those four builds run on top of the developer's while
+every participant believes it is counted. That is the budget exceeded from the inside, by the
+tool that was supposed to keep it.
+
+The cost of `build` is that **participation is the agent's**, exactly as it is the developer's:
+the pool is a cooperative semaphore, so a build counts only when it is run *through* `heavy`.
+The launcher hands the agent the pool's name (`HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`), so
+participation is one command away, and it **refuses** when no `heavy` the agent can run is on
+its `PATH` — otherwise none of the agent's builds could ever take a slot, and the budget would
+count nothing at all.
 
 **The unit decides whether the SESSION takes a slot; the KERNEL decides whether the
 marker is passed on.** In the unit `build` the session is not a workload, so it takes no
@@ -1066,8 +1075,10 @@ nothing held, the agent's builds each take a slot of their own, as the unit says
 What no unit can count: a build the agent runs **without** `heavy`. The pool is a
 cooperative semaphore, and issue #14 forbids writing a scheduler of its own — so a build
 that never says `heavy` is invisible to the budget, whichever unit the host declares. That
-is a property of the tool, not a gap in it, and it is why the unit `command` is the default:
-it counts the session whatever the session does.
+is a property of the tool, not a gap in it, and it is the same hole the developer's side has:
+a developer's build counts only when it says `heavy` too (`agent-account heavy -- CMD`). A
+host that would rather have the launcher hold one slot for the whole agent session — every
+build the session runs counted as that one workload — declares the unit `command`.
 
 ### The commitment is made INSIDE the transition
 
@@ -1152,8 +1163,8 @@ limits:
   cpu_quota: "50%"       # a share of ONE cpu (200% is two); 1% is the floor
   memory_high: "512M"    # soft: above it the cgroup is throttled and reclaimed
   memory_max: "1G"       # hard: above it the kernel kills a process
-  tasks_max: 64          # how many processes the session may have
-  heavy_accounting: command   # what the shared pool counts: the command, or the builds
+  tasks_max: 64          # how many tasks (processes AND threads) the session may have
+  heavy_accounting: build   # what the shared pool counts: every heavy build, or the command
 ```
 
 A `cpu_quota` below **1%** is refused at the policy. MEASURED on this host

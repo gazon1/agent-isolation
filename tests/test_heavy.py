@@ -513,12 +513,14 @@ class TestTheAgentsSide:
 
 
 class TestTheAgentsSlot:
-    """The agent's command takes a slot of the shared pool.
+    """The agent's command takes a slot of the shared pool — in the unit
+    `command`.
 
-    The environment alone does not do it: `HEAVY_DIR` configures `heavy` for
-    the commands that RUN it, and the agent's command is `./gradlew build`.
-    So the launcher hands the command to `heavy` inside the sandbox, and the
-    agent holds a slot of the same budget the developer counts against.
+    The unit `command` is the one that makes the agent's COMMAND the workload:
+    it holds a slot of the shared pool for as long as it runs, and a `heavy`
+    inside it is the same workload and takes no second slot. It is NOT the
+    default any more (see `TestTheAccountingUnit`), so these tests declare it
+    — a test that meant the default would stop testing what it says.
     """
 
     def test_the_agents_command_runs_under_heavy(self, tree):
@@ -526,7 +528,8 @@ class TestTheAgentsSlot:
         ctx = tree.context()
         make_pool(ctx.cfg, slots=3)
         binary = heavy_for_the_agent(tree)
-        command = build_launcher(ctx).command(('make', 'all'))
+        limits = HostLimits(heavy_accounting='command')
+        command = build_launcher(ctx, limits=limits).command(('make', 'all'))
         assert the_heavy_command(command, binary) == [
             str(binary),
             '--dir', str(heavy.base_dir(ctx.cfg)),
@@ -544,7 +547,8 @@ class TestTheAgentsSlot:
         ctx = tree.context()
         make_pool(ctx.cfg, slots=2)
         binary = heavy_for_the_agent(tree)
-        command = build_launcher(ctx, environ={'CI': '1'}).command(('make',))
+        limits = HostLimits(heavy_accounting='command')
+        command = build_launcher(ctx, limits=limits, environ={'CI': '1'}).command(('make',))
         assert '--no-skip-ci' in the_heavy_command(command, binary), command
 
     def test_a_host_without_a_shared_pool_leaves_the_command_alone(self, tree):
@@ -603,11 +607,12 @@ class TestTheAgentsSlot:
         ctx = tree.context()
         make_pool(ctx.cfg, slots=1)
         binary = heavy_for_the_agent(tree)
+        limits = HostLimits(heavy_accounting='command')
         slot = heavy.pool_dir(ctx.cfg) / 'slot-0'
         handle = os.open(slot, os.O_RDWR)
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            command = build_launcher(ctx, environ={'HEAVY_HELD': 'default'}).command(('make',))
+            command = build_launcher(ctx, limits=limits, environ={'HEAVY_HELD': 'default'}).command(('make',))
         finally:
             os.close(handle)
         assert str(binary) not in command, command
@@ -620,8 +625,9 @@ class TestTheAgentsSlot:
         ctx = tree.context()
         make_pool(ctx.cfg, slots=1)
         heavy_for_the_agent(tree)
+        limits = HostLimits(heavy_accounting='command')
         with pytest.raises(AgentAccountError, match='HEAVY_HELD names the shared pool'):
-            build_launcher(ctx, environ={'HEAVY_HELD': 'default'}).command(('make',))
+            build_launcher(ctx, limits=limits, environ={'HEAVY_HELD': 'default'}).command(('make',))
 
     def test_a_build_session_under_a_held_slot_is_covered_by_it(self, tree):
         """The same nesting in the unit `build`: the outer run holds the only
@@ -721,7 +727,12 @@ class TestTheAgentsSlot:
 
 
 class TestTheAgentsSlotAndTheDevelopers:
-    """The two identities against ONE budget, with the kernel as the judge."""
+    """The two identities against ONE budget, with the kernel as the judge.
+
+    The unit `command` is declared here because it is the one that makes the
+    agent's COMMAND the workload — the developer's slot and the agent's slot
+    are then the same kind of slot, and the agent's command waits for it.
+    """
 
     def test_a_slot_the_developer_holds_is_a_slot_the_agent_cannot_take(self, tree):
         """The acceptance criterion of the issue, with the real `flock` on a
@@ -730,7 +741,8 @@ class TestTheAgentsSlotAndTheDevelopers:
         ctx = tree.context()
         make_pool(ctx.cfg, slots=1)
         binary = heavy_for_the_agent(tree)
-        command = build_launcher(ctx).command(('true',))
+        limits = HostLimits(heavy_accounting='command')
+        command = build_launcher(ctx, limits=limits).command(('true',))
         admission = the_heavy_command(command, binary)
         slot = heavy.pool_dir(ctx.cfg) / 'slot-0'
         handle = os.open(slot, os.O_RDWR)
@@ -747,7 +759,8 @@ class TestTheAgentsSlotAndTheDevelopers:
         ctx = tree.context()
         make_pool(ctx.cfg, slots=1)
         binary = heavy_for_the_agent(tree)
-        command = build_launcher(ctx).command(('true',))
+        limits = HostLimits(heavy_accounting='command')
+        command = build_launcher(ctx, limits=limits).command(('true',))
         admission = the_heavy_command(command, binary)
         taken = subprocess.run(admission, capture_output=True, text=True)
         assert taken.returncode == 0, taken
@@ -762,25 +775,33 @@ class TestTheAccountingUnit:
     host runs at once — so it is declared by the root-owned host policy, and
     the two units are exclusive:
 
-    * `command` (the default) — the agent's COMMAND is one heavy workload: it
-      holds a slot of the shared pool for as long as it runs, and a `heavy`
-      inside it is the same workload and takes no second slot. This is the
-      right unit for `run -- ./gradlew build`: one build, one slot.
-    * `build` — every heavy BUILD the agent runs is a workload of its own. The
-      session takes no slot and passes no marker on, so two builds the agent
-      runs at the same time count as two.
+    * `build` (the default) — every heavy BUILD the agent runs is a workload
+      of its own. The session takes no slot, so two builds the agent runs at
+      the same time count as two.
+    * `command` — the agent's COMMAND is one heavy workload: it holds a slot
+      of the shared pool for as long as it runs, and a `heavy` inside it is
+      the same workload and takes no second slot. This is the right unit for
+      `run -- ./gradlew build`: one build, one slot.
 
-    The default is `command`, and the default is the SAFE one: it is the unit
-    that counts something even when the agent runs no `heavy` at all.
+    The default is `build`, and the default is the RIGHT one: issue #14 asks
+    that "concurrent developer and agent builds cannot exceed the configured
+    cooperative slot budget", and under the unit `command` a session that runs
+    four builds at once holds ONE slot — so those four builds run on top of
+    the developer's while every participant believes it is counted.
     """
 
-    def test_a_host_with_no_policy_counts_the_command(self, tree):
-        """A host with no policy is a host that counts the command."""
+    def test_a_host_with_no_policy_counts_the_build(self, tree):
+        """A host with no policy is a host that counts the BUILD.
+
+        The session takes no slot of its own: the budget is about builds, and
+        the builds the agent runs are the workloads.
+        """
         ctx = tree.context()
         make_pool(ctx.cfg, slots=3)
         binary = heavy_for_the_agent(tree)
         command = build_launcher(ctx).command(('make',))
-        assert the_heavy_command(command, binary)[-1] == 'make', command
+        assert str(binary) not in command, command
+        assert command[-1] == 'make', command
 
     def test_the_command_unit_holds_one_slot_for_the_whole_session(self, tree):
         """The agent's command IS the workload, so the launcher hands it to
@@ -870,14 +891,61 @@ class TestTheAccountingUnit:
         with pytest.raises(AgentAccountError, match='no `heavy` the agent can run'):
             build_launcher(ctx, limits=limits).command(('make',))
 
-    def test_a_host_with_no_policy_refuses_a_build_unit_it_cannot_honour(self, tree):
-        """No policy means no unit, and the unit that is used is the one that
-        counts something on its own."""
+    def test_a_build_the_agent_runs_takes_a_slot_under_the_default_unit(self, tree):
+        """The default unit in action: the session itself takes no slot, so
+        the build the agent runs takes one of the pool's — and with the pool's
+        only slot taken, that build is told the pool is busy.
+
+        That is the acceptance criterion of issue #14: the agent's builds are
+        counted against the SAME budget the developer counts against, one
+        build at a time.
+        """
         ctx = tree.context()
-        make_pool(ctx.cfg, slots=2)
+        make_pool(ctx.cfg, slots=1)
         binary = heavy_for_the_agent(tree)
         command = build_launcher(ctx).command(('make',))
-        assert the_heavy_command(command, binary)[-1] == 'make', command
+        env = {entry.split('=', 1)[0]: entry.split('=', 1)[1] for entry in command if entry.startswith('HEAVY_')}
+        assert env['HEAVY_POOL'] == 'default', env
+        slot = heavy.pool_dir(ctx.cfg) / 'slot-0'
+        handle = os.open(slot, os.O_RDWR)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            busy = subprocess.run(
+                [
+                    str(binary),
+                    '--dir', env['HEAVY_DIR'],
+                    '--pool', env['HEAVY_POOL'],
+                    '--slots', env['HEAVY_SLOTS'],
+                    '--no-skip-ci',
+                    '--', 'true',
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        finally:
+            os.close(handle)
+        assert busy.returncode == 75, busy
+        assert 'busy' in busy.stderr, busy
+
+    def test_the_default_unit_is_the_one_the_budget_is_about(self):
+        """The default is `build`, in the policy and in the launcher.
+
+        The launcher falls back to the same unit when a host has NO policy at
+        all, so the code default is what an unprovisioned host gets — and the
+        code default has to be the one that keeps concurrent builds inside the
+        budget.
+        """
+        assert HostLimits().heavy_accounting == 'build'
+
+    def test_a_host_with_no_policy_refuses_a_unit_it_cannot_honour(self, tree):
+        """The default unit is `build`, so a host with no `heavy` the agent can
+        run has a budget that could count nothing at all — and a budget that
+        counts nothing is not a budget."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        with pytest.raises(AgentAccountError, match='no `heavy` the agent can run'):
+            build_launcher(ctx).command(('make',))
 
 
 class TestTheProvisioningAdmission:

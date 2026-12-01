@@ -242,18 +242,19 @@ class HostLimits(BaseModel):
       reclaimed. Not a cap, and a policy that declares only this one does not
       declare a ceiling.
     * `memory_max` — the hard cap: above it the kernel kills a process.
-    * `tasks_max` — how many processes the session may have. This is what stops
-      a fork bomb from being one agent.
+    * `tasks_max` — how many TASKS the session may have: processes AND threads,
+      because that is what the kernel's pids controller counts. This is what
+      stops a fork bomb from being one agent.
 
     The values are systemd's own syntax, because they are handed to systemd
     unchanged; each one is checked here so that a typo is a refusal at the
     policy rather than a limit that silently does not apply.
 
     ONE MORE FIELD, and it is not a cgroup control: `heavy_accounting` says
-    WHAT the shared budget counts — the agent's command, or every heavy build
-    the agent runs. It belongs here because it is a decision about the MACHINE
-    (how many heavy builds this host runs at once), and the machine's policy
-    is the root-owned one.
+    WHAT the shared budget counts — every heavy build the agent runs, or the
+    agent's command. It belongs here because it is a decision about the
+    MACHINE (how many heavy builds this host runs at once), and the machine's
+    policy is the root-owned one.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -266,17 +267,31 @@ class HostLimits(BaseModel):
     #: the whole question of whether one agent session may run several heavy
     #: builds at once:
     #:
-    #: * `command` — the agent's COMMAND is one heavy workload: it holds a
-    #:   slot of the shared pool for as long as it runs, and a `heavy` inside it
-    #:   is the same workload, so it takes no second slot. This is the right
-    #:   unit for `run -- ./gradlew build`: one build, one slot.
-    #: * `build` — every heavy BUILD the agent runs is a workload of its own,
-    #:   and each takes a slot of the shared pool. The session itself takes
-    #:   none, so two builds the agent runs at the same time count as two.
+    #: * `build` (the default) — every heavy BUILD the agent runs is a workload
+    #:   of its own, and each takes a slot of the shared pool. The session
+    #:   itself takes none, so two builds the agent runs at the same time count
+    #:   as two.
+    #: * `command` — the agent's COMMAND is one heavy workload: it holds a slot
+    #:   of the shared pool for as long as it runs, and a `heavy` inside it is
+    #:   the same workload, so it takes no second slot. This is the right unit
+    #:   for `run -- ./gradlew build`: one build, one slot.
     #:
-    #: The default is `command`, and the default is the SAFE one: it is the
-    #: unit that counts something even when the agent runs no `heavy` at all.
-    heavy_accounting: Literal["command", "build"] = "command"
+    #: THE DEFAULT IS `build`, AND THE DEFAULT IS THE RIGHT ONE: it is the unit
+    #: that counts what the budget is ABOUT. Issue #14 asks that "concurrent
+    #: developer and agent builds cannot exceed the configured cooperative slot
+    #: budget", and under the unit `command` a session that runs four builds at
+    #: once holds ONE slot — so those four builds run on top of the developer's
+    #: while every participant believes it is counted. That is the budget
+    #: exceeded from the inside, by the tool that was supposed to keep it.
+    #:
+    #: THE COST OF `build` IS THAT PARTICIPATION IS THE AGENT'S. The pool is a
+    #: cooperative semaphore, so a build counts only when it is run THROUGH
+    #: `heavy` — for the agent exactly as for the developer, who also has to say
+    #: `heavy` (through `agent-account heavy -- CMD`) for a build to count. A
+    #: host that would rather have the launcher hold one slot for the whole
+    #: session — counting every build the session runs as ONE workload — declares
+    #: `command`, and accepts that four builds in one session count as one.
+    heavy_accounting: Literal["command", "build"] = "build"
 
     @field_validator("cpu_quota")
     @classmethod

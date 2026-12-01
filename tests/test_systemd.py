@@ -110,8 +110,13 @@ class TestTheCgroupSpelling:
     def test_the_accounting_unit_is_declared_by_the_policy(self):
         """WHAT the shared budget counts is a decision about the MACHINE, so it
         belongs to the root-owned host policy — and only these two units are
-        accepted."""
-        assert HostLimits().heavy_accounting == 'command'
+        accepted.
+
+        The default is `build`: the budget is about BUILDS, and a session that
+        runs four builds at once must not hold one slot for all of them.
+        """
+        assert HostLimits().heavy_accounting == 'build'
+        assert HostLimits(heavy_accounting='command').heavy_accounting == 'command'
         assert HostLimits(heavy_accounting='build').heavy_accounting == 'build'
         with pytest.raises(ValueError) as caught:
             HostLimits(heavy_accounting='nonsense')

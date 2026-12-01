@@ -276,11 +276,11 @@ class Launcher:
         The unit is declared by the ROOT-OWNED host policy, because it is a
         decision about the machine: how many heavy builds may run at once, and
         whether one agent session may run several of them. A host with no
-        policy counts the command — the unit that counts something even when
-        the agent runs no `heavy` at all.
+        policy counts the BUILD — the unit the budget is about, and the one
+        that keeps concurrent builds inside the budget (see `_counted`).
         """
         if self.limits is None:
-            return "command"
+            return "build"
         return self.limits.heavy_accounting
 
     def _reservation(self) -> bool:
@@ -310,10 +310,10 @@ class Launcher:
         `heavy` takes no second slot either.
 
         THE UNIT DECIDES WHETHER THE SESSION IS A WORKLOAD. With the unit
-        `build`, the agent's session is NOT one: it takes no slot of its own,
-        so two builds the agent runs at the same time count as two, which is
-        the whole point of that unit — every `heavy` the agent runs inside it
-        takes a slot of its own. With the unit `command` (the default) the
+        `build` (the default) the agent's session is NOT one: it takes no slot
+        of its own, so two builds the agent runs at the same time count as
+        two, which is the whole point of that unit — every `heavy` the agent
+        runs inside it takes a slot of its own. With the unit `command` the
         session IS the workload, the marker goes in, and a nested command is
         the same workload and takes no second slot.
 
@@ -374,12 +374,18 @@ class Launcher:
         A host with NO shared pool is left as it was: there is no budget to
         keep, and the agent's own commands count against its private pool.
 
-        WITH THE UNIT `build` THE SESSION IS NOT A WORKLOAD AT ALL: it takes
-        no slot, and the `heavy` runs the agent makes inside it each take one
-        of their own — unless an ancestor already holds a slot of the shared
-        pool, in which case they are covered by it and take none. That is the
-        unit for a long-running coding agent, whose session is not one build
-        — see `_unit`.
+        WITH THE UNIT `build` — THE DEFAULT — THE SESSION IS NOT A WORKLOAD
+        AT ALL: it takes no slot, and the `heavy` runs the agent makes inside
+        it each take one of their own — unless an ancestor already holds a slot
+        of the shared pool, in which case they are covered by it and take none.
+        That is the unit for a long-running coding agent, whose session is not
+        one build — see `_unit`.
+
+        AND PARTICIPATION IS THE AGENT'S, AS IT IS THE DEVELOPER'S: the pool
+        is a cooperative semaphore, so a build counts only when it is run
+        THROUGH `heavy`. The environment names the shared pool (`HEAVY_DIR`,
+        `HEAVY_POOL`, `HEAVY_SLOTS`) so that participation is one command away,
+        and the launcher refuses when the agent could not participate at all.
         """
         if self.pool is None:
             return list(argv)
@@ -693,6 +699,8 @@ class Launcher:
                     if self.reserved
                     else ""
                 )
+                + " — and a build it runs WITHOUT `heavy` is not counted, the same way the "
+                "developer's is not"
             )
         elif self.covered:
             eprint(
@@ -702,7 +710,8 @@ class Launcher:
         else:
             eprint(
                 f"{SELF_NAME}: heavy: shared pool {self.pool} — the agent's command holds a slot of "
-                "it, and the developer counts against the same budget"
+                "it, and the developer counts against the same budget — and every build the session "
+                "runs counts as that ONE workload"
             )
         dropped = self._unauthorized()
         if dropped:
