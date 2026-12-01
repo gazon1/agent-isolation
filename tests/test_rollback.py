@@ -787,6 +787,32 @@ class TestPasswordRollback:
         assert sudoers.exists(), 'drifted sudoers content must not be removed'
         assert 'not what this script wrote' in (out + err), out + err
 
+    def test_sudoers_unreadable_at_execution_time_is_not_removed(self, tree, quiet, monkeypatch):
+        """A real rollback must not trust stale collected content if the execution-time
+        sudoers read fails with PermissionError."""
+        ctx = tree.context()
+        sudoers = pathlib.Path(ctx.cfg.sudoers_path)
+        sudoers.parent.mkdir(parents=True, exist_ok=True)
+        sudoers.write_text('agent ALL=(devel) NOPASSWD: /usr/bin/true\n', encoding='utf-8')
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'user': 'adopted', 'group': 'adopted', 'sudoers': 'created'}))
+        rollback = build_rollback(ctx, store)
+
+        facts = rollback.collect_facts()
+        plan = rollback.build_plan(facts)
+
+        original_read_text = pathlib.Path.read_text
+
+        def fail_read(self, *args, **kwargs):
+            if self == sudoers:
+                raise PermissionError('denied')
+            return original_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(pathlib.Path, 'read_text', fail_read)
+        _, out, err = quiet(rollback._execute_sudoers, plan.sudoers)
+        assert sudoers.exists(), 'unverifiable sudoers content must not be removed'
+        assert 'cannot verify its current content' in (out + err), out + err
+
     def test_a_journal_without_a_password_baseline_is_incomplete_not_guessed(self, tree, quiet):
         """No recorded original means the step cannot be planned or performed
         honestly; the rollback must not guess a baseline and unlock or lock."""

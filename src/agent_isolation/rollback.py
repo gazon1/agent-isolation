@@ -622,9 +622,8 @@ class Rollback:
                     f"[dry-run] kept {path}: cannot read the sudoers rule without root, so it could not be verified"
                 )
                 return
-            current = action.content
-            if current is None:
-                raise
+            eprint(f"kept {path}: cannot verify its current content, so it was not removed")
+            return
         except FileNotFoundError:
             return
         if current == action.rule:
