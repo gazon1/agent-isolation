@@ -3321,6 +3321,115 @@ class TestTheSudoersIsRecoverable:
         assert len(others) == 1, others
         assert others[0].read_text(encoding='utf-8') == 'somebody else\n'
 
+    def test_the_private_place_that_was_renamed_away_is_removed_by_its_own_name(
+        self, tree, quiet, monkeypatch
+    ):
+        """Somebody else renames the private place away and takes its name.
+
+        The NAME is not what is removed: the place is looked up by its own
+        identity, so the directory that was renamed away is the one that is
+        removed, and the empty directory that took the name is left alone.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
+        real_listdir = os.listdir
+        listings = {'count': 0}
+        seen = {}
+
+        def substituting_listdir(path=None):
+            result = real_listdir(path)
+            if isinstance(path, int):
+                listings['count'] += 1
+                if listings['count'] == 2:
+                    # The listing right before the removal: somebody else
+                    # renames the private place away and takes its name with
+                    # an empty directory of their own.
+                    place = pathlib.Path(os.readlink(f'/proc/self/fd/{path}'))
+                    moved = place.with_name(place.name + '.moved-away')
+                    os.rename(place, moved)
+                    place.mkdir(mode=0o700)
+                    seen['place'] = place
+                    seen['moved'] = moved
+            return result
+
+        monkeypatch.setattr(os, 'listdir', substituting_listdir)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'was taken over' in str(caught.value), str(caught.value)
+        assert seen.get('place') is not None, 'the private place was never listed'
+        assert seen['place'].is_dir(), 'the directory of somebody else was removed'
+        assert list(seen['place'].iterdir()) == [], 'the directory of somebody else was not empty'
+        assert not seen['moved'].exists(), 'the private place of this apply was left behind'
+        assert not ctx.cfg.sudoers_path.exists(), 'the file of this apply was not taken back'
+
+    def test_the_file_that_took_the_name_of_ours_while_it_was_moved_is_not_removed(
+        self, tree, quiet, monkeypatch
+    ):
+        """Somebody else takes the name of the file while it is being moved.
+
+        The move cannot destroy anything: it moves. A file that took the name
+        in the meantime goes back where it was, and the move is refused — the
+        state is UNRESOLVED, and nothing of somebody else's is lost.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        real_replace = os.replace
+        real_rename = os.rename
+        real_unlink = os.unlink
+        substituted = {'done': False}
+
+        def failing_mkdtemp(*args, **kwargs):
+            raise OSError(28, 'No space left on device')
+
+        def take_the_name(name):
+            """Somebody else takes the name of the file, at the last moment."""
+            if substituted['done']:
+                return
+            substituted['done'] = True
+            target = pathlib.Path(os.fspath(name))
+            target.unlink()
+            target.write_text('somebody else again\n', encoding='utf-8')
+
+        def taking_replace(source, destination, *args, **kwargs):
+            if os.fspath(destination) == str(ctx.cfg.sudoers_path):
+                # Somebody else takes the name of the temporary file, so the
+                # file that lands is not this apply's.
+                name = pathlib.Path(os.fspath(source))
+                name.unlink()
+                name.write_text('somebody else\n', encoding='utf-8')
+            return real_replace(source, destination, *args, **kwargs)
+
+        def taking_rename(source, destination, *args, **kwargs):
+            if os.fspath(source) == str(ctx.cfg.sudoers_path) \
+                    and kwargs.get('dst_dir_fd') is None:
+                take_the_name(source)
+            return real_rename(source, destination, *args, **kwargs)
+
+        def taking_unlink(name, *args, **kwargs):
+            if os.fspath(name) == str(ctx.cfg.sudoers_path):
+                take_the_name(name)
+            return real_unlink(name, *args, **kwargs)
+
+        monkeypatch.setattr(tempfile, 'mkdtemp', failing_mkdtemp)
+        monkeypatch.setattr(os, 'replace', taking_replace)
+        monkeypatch.setattr(os, 'rename', taking_rename)
+        monkeypatch.setattr(os, 'unlink', taking_unlink)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'UNRESOLVED' in str(caught.value), str(caught.value)
+        assert 'remove it by hand' in str(caught.value), str(caught.value)
+        assert substituted['done'], 'the name of the file was never taken over'
+        assert ctx.cfg.sudoers_path.exists(), 'the file of somebody else was removed'
+        assert ctx.cfg.sudoers_path.read_text(encoding='utf-8') == 'somebody else again\n', \
+            'the file that took the name was destroyed'
+        others = list(ctx.cfg.sudoers_path.parent.glob(f'.{ctx.cfg.sudoers_path.name}.not-ours-*'))
+        assert others == [], others
+        saved = State.from_json(store.path.read_text())
+        assert 'sudoers' not in saved.owned, saved.owned
+
 
 class TestTheVanishedScopeIsSkipped:
     """An entry that vanishes is not a failure to read.

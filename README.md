@@ -58,9 +58,12 @@ somebody else's rule where sudo reads it. A file that is not this apply's is mov
 the include directory into a private place of its own, the rule is not installed, and no claim
 is written for it. When no private place can be made, the file is given a **name of its own**
 in the same directory — a name with a dot in it, which sudo ignores in an include directory —
-so the place where sudo reads the rule holds no file that nobody validated. The file itself is
-never removed: it is not this script's to remove. If it cannot even be moved aside, the error
-says **UNRESOLVED** and tells the operator to remove it by hand.
+so the place where sudo reads the rule holds no file that nobody validated. That file is
+**moved**, never removed: a move cannot destroy a file, and the name it is given is made by
+this script first, so nothing of somebody else's is ever overwritten by it. If a file takes
+that name in the meantime, it is put back where it was and the move is refused — the error
+then says **UNRESOLVED** and tells the operator to remove it by hand. The file itself is
+never removed either way: it is not this script's to remove.
 
 The claim is checked on both sides as well. The claim says "the file at this path is this
 script's", so it is written only while that is still true — the file is compared with the
@@ -68,12 +71,15 @@ descriptor once more, immediately before the claim — and it is compared once m
 claim is written: a claim that has become untrue is **taken back**, because a claim `rollback`
 believes is worse than no claim.
 
-The private place is opened and identified before anything is moved into it, and it is removed
-only while its name still points at the directory this apply opened — checked by the name and,
-last of all, through the descriptor itself: a directory that still has its name has two links
-of its own, and one whose name was taken away has none. A place that was taken over is
-somebody else's and is left alone, even when the replacement is empty and the removal would
-have succeeded.
+The private place is opened and identified before anything is moved into it, and it is
+removed by **the name that still holds it**, not by the name it was created with: the
+directory is looked up by its own identity, so a place that was renamed away is removed
+under the name it now has, and the name that was taken over — with an empty directory or
+with any other — is somebody else's and is left alone. The last look at that name and the
+removal are two steps, and the kernel has no "remove this directory only if it is this one":
+the gap is left open on purpose, and only an actor who can put entries into the directory
+the rule lives in can use it — root, for a rule in `/etc/sudoers.d` — and such an actor can
+write any rule there anyway.
 
 The agent cannot write Git config or hooks: `.git/config` and `.git/hooks` are explicitly
 denied, and the grant is on the common Git directory (which a linked worktree does not
@@ -1023,6 +1029,10 @@ If such a file cannot be moved out of the include directory at all — no privat
 be made and no name of its own could be given — the error says **UNRESOLVED**: a file nobody
 validated is still where sudo reads it, and only the operator can end that. Remove it by hand
 before running the tool again.
+
+The same is true when a file takes the name of the foreign file **while it is being moved**:
+the move cannot destroy anything, so that file is put back where it was, the move is refused,
+and the error says **UNRESOLVED**. Nothing of somebody else's is lost either way.
 
 The same applies when the file is taken over *after* the rule was installed: the ownership
 claim is taken back, so the journal never claims a file this script does not own.

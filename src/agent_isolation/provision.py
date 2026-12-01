@@ -1750,22 +1750,28 @@ class Provisioner:
     def _remove_the_private_place(
         self, place: Path, directory: int, identity: tuple[int, int]
     ) -> str:
-        """The private place is removed BY NAME — only while the name is ours.
+        """The private place is removed by the name that STILL HOLDS IT.
 
-        The name is looked at before the removal: a place that was taken over
-        is somebody else's directory and is not removed. A place that still
-        holds a file is left for the operator — that file is theirs. The
-        removal is then PROVEN by the descriptor: a directory that was removed
-        has no name left, so the link count of the descriptor drops to zero.
+        A name on its own is not enough: the name can be taken over while the
+        directory itself is renamed away, and then the name holds somebody
+        else's directory. So the place is looked up by its OWN identity — the
+        parent is scanned for the entry that still holds the directory this
+        apply opened — and that entry, and only that entry, is removed. A name
+        that holds somebody else's directory is left alone, and so is a name
+        our directory was moved away from.
+
+        A place that still holds a file is left for the operator — that file
+        is theirs. The removal is then PROVEN by the descriptor: a directory
+        that was removed has no name left, so the link count of the descriptor
+        drops to zero.
+
+        The LAST look at the name and the removal itself are two steps, and
+        that gap cannot be closed: there is no "remove this directory only if
+        it is this one" in the kernel. Only an actor who can put entries into
+        the directory the rule lives in can use that gap — root, for a rule
+        in /etc/sudoers.d — and such an actor can write any rule there
+        anyway.
         """
-        try:
-            current = os.stat(place, follow_symlinks=False)
-        except FileNotFoundError:
-            return ""
-        except OSError as error:
-            return f"the private place {place} cannot be checked ({error})"
-        if (current.st_dev, current.st_ino) != identity:
-            return f"the private place {place} was taken over — it was not removed"
         try:
             entries = os.listdir(directory)
         except OSError as error:
@@ -1775,35 +1781,76 @@ class Provisioner:
                 f"the private place {place} still holds {', '.join(sorted(entries))} — "
                 "it was not removed"
             )
-        # The LAST look, and it is made through the DESCRIPTOR: a directory
-        # that still has its name has two links of its own, and a directory
-        # whose name was taken away has none. Ours has lost its name, so the
-        # name at this path belongs to somebody else — and it is not removed.
-        try:
-            links = os.fstat(directory).st_nlink
-        except OSError as error:
-            return f"the private place {place} cannot be checked ({error})"
-        if links != 2:
-            return f"the private place {place} was taken over — it was not removed"
-        try:
-            os.rmdir(place)
-        except OSError as error:
-            return f"the private place {place} cannot be removed ({error})"
+        target, problem = self._where_the_private_place_is(place, identity)
+        if problem:
+            return problem
+        if target is not None:
+            # The name that still holds our directory, looked at once more,
+            # right before it is removed.
+            try:
+                current = os.stat(target, follow_symlinks=False)
+            except OSError as error:
+                return f"the private place {target} cannot be checked ({error})"
+            if (current.st_dev, current.st_ino) != identity:
+                return f"the private place {target} was taken over — it was not removed"
+            try:
+                os.rmdir(target)
+            except OSError as error:
+                return f"the private place {target} cannot be removed ({error})"
+            try:
+                left = os.fstat(directory).st_nlink
+            except OSError as error:
+                return (
+                    f"the private place {target} was removed but cannot be checked ({error})"
+                )
+            if left != 0:
+                return (
+                    f"the private place {target} that was removed was not the one this apply "
+                    "made — look at it before running this again"
+                )
+        else:
+            # Our directory is not in the parent under any name. If it is
+            # gone altogether, there is nothing of ours left to remove; if it
+            # is alive, it was moved away and only the operator can find it.
+            try:
+                left = os.fstat(directory).st_nlink
+            except OSError as error:
+                return f"the private place {place} cannot be checked ({error})"
+            if left != 0:
+                return (
+                    f"the private place {place} was moved away — it was not removed; "
+                    "look for it by hand"
+                )
         if os.path.lexists(place):
             return (
-                f"the private place {place} was taken over while it was being removed — "
-                "look at it before running this again"
-            )
-        try:
-            left = os.fstat(directory).st_nlink
-        except OSError as error:
-            return f"the private place {place} was removed but cannot be checked ({error})"
-        if left != 0:
-            return (
-                f"the private place {place} that was removed was not the one this apply "
-                "made — look at it before running this again"
+                f"the private place {place} was taken over — it was not removed; "
+                "look at it by hand"
             )
         return ""
+
+    def _where_the_private_place_is(
+        self, place: Path, identity: tuple[int, int]
+    ) -> tuple[Path | None, str]:
+        """The entry in the parent that STILL HOLDS the private place.
+
+        The parent is scanned and every entry is looked at by its own
+        identity, so a name that was taken over — the name our directory was
+        renamed away from — is never mistaken for the directory itself.
+        """
+        parent = place.parent
+        try:
+            names = os.listdir(parent)
+        except OSError as error:
+            return None, f"the private place {place} cannot be looked for ({error})"
+        for name in names:
+            entry = parent / name
+            try:
+                status = os.stat(entry, follow_symlinks=False)
+            except OSError:
+                continue
+            if (status.st_dev, status.st_ino) == identity:
+                return entry, ""
+        return None, ""
 
     def _refuse_a_file_that_is_not_ours(self, path: Path, why: str) -> AgentAccountError:
         """The refusal for a file at the rule's path that is NOT this apply's.
@@ -1870,10 +1917,9 @@ class Provisioner:
 
         A private place may not be available; a NAME will do. The name
         carries a dot, so sudo ignores it in an include directory. The file
-        is never removed: the new name is made FIRST — a link fails when the
-        name is taken, so nothing is overwritten — and only then is the name
-        at the rule's path removed, and only after that name is checked to
-        still hold the very file that was linked.
+        is MOVED, not removed: a move cannot destroy a file, and the name it
+        is given is made by this script first, so nothing of somebody else's
+        is overwritten.
 
         Returns whether the file is out of the place where sudo reads the
         rule, and what was done about it.
@@ -1893,37 +1939,71 @@ class Provisioner:
         """Give a file that is not this apply's a name of its own, in place.
 
         A private place may not be available; a NAME will do. The name
-        carries a dot, so sudo ignores it in an include directory. The file
-        is never removed: the new name is made FIRST — a link fails when the
-        name is taken, so nothing is overwritten — and only then is the name
-        at the rule's path removed, and only after that name is checked to
-        still hold the very file that was linked.
+        carries a dot, so sudo ignores it in an include directory.
+
+        The file is MOVED, never removed: a move cannot destroy a file. The
+        name is made FIRST, by this script, with a link — a link fails when
+        the name is taken, so nothing of somebody else's is ever overwritten
+        by the move; only this script's own empty placeholder is.
+
+        What is moved is looked at before and after the move. A file that
+        took the name in the meantime is not destroyed either: it goes back
+        where it was, and the move is refused.
+
+        Returns whether the file is out of the place where sudo reads the
+        rule, and what was done about it.
         """
         for attempt in range(8):
             candidate = path.parent / f".{path.name}.not-ours-{os.getpid()}-{attempt}"
             try:
-                os.link(path, candidate, follow_symlinks=False)
-            except FileExistsError:
-                continue
+                handle, staging = tempfile.mkstemp(
+                    dir=str(path.parent), prefix='.agent-isolation-name-of-its-own-'
+                )
             except OSError as error:
                 return False, f"it cannot be given a name of its own ({error})"
+            os.close(handle)
             try:
-                linked = os.stat(candidate, follow_symlinks=False)
+                os.link(staging, candidate)
+            except FileExistsError:
+                with contextlib.suppress(OSError):
+                    os.unlink(staging)
+                continue
             except OSError as error:
-                return False, (
-                    f"it was given the name {candidate}, but that name cannot be checked ({error})"
-                )
-            if self._identity_of_entry(path) != (linked.st_dev, linked.st_ino):
-                return False, (
-                    f"it was given the name {candidate}, but {path} was taken over in "
-                    "the meantime — look at both by hand"
-                )
+                with contextlib.suppress(OSError):
+                    os.unlink(staging)
+                return False, f"it cannot be given a name of its own ({error})"
+            # The name is this script's own now: it holds an empty file of
+            # this script's, and the move below can only overwrite that.
+            with contextlib.suppress(OSError):
+                os.unlink(staging)
+            expected = self._identity_of_entry(path)
             try:
-                os.unlink(path)
+                os.rename(path, candidate)
             except OSError as error:
+                with contextlib.suppress(OSError):
+                    os.unlink(candidate)
+                return False, f"it cannot be given a name of its own ({error})"
+            landed = self._identity_of_entry(candidate)
+            if expected is not None and landed is not None and landed != expected:
+                # A file took the name while the move was made. It is not
+                # destroyed: it goes back where it was, and the move is
+                # refused.
+                if os.path.lexists(path):
+                    return False, (
+                        f"a file that is not this script's took the name {path} while it "
+                        f"was being moved; it is now at {candidate} — look at both by hand"
+                    )
+                try:
+                    os.rename(candidate, path)
+                except OSError as error:
+                    return False, (
+                        f"a file that is not this script's took the name {path} while it "
+                        f"was being moved; it is now at {candidate} and cannot be put "
+                        f"back ({error}) — look at both by hand"
+                    )
                 return False, (
-                    f"it was given the name {candidate}, but the name {path} could not "
-                    f"be removed ({error}) — remove it by hand"
+                    f"a file that is not this script's took the name {path} while it was "
+                    "being moved — nothing was moved; look at it by hand"
                 )
             return True, f"it is now called {candidate}"
         return False, f"it cannot be given a name of its own ({why})"
