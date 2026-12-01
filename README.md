@@ -59,11 +59,20 @@ the include directory into a private place of its own, the rule is not installed
 is written for it. When no private place can be made, the file is given a **name of its own**
 in the same directory — a name with a dot in it, which sudo ignores in an include directory —
 so the place where sudo reads the rule holds no file that nobody validated. That file is
-**moved**, never removed: a move cannot destroy a file, and the name it is given is made by
-this script first, so nothing of somebody else's is ever overwritten by it. If a file takes
-that name in the meantime, it is put back where it was and the move is refused — the error
-then says **UNRESOLVED** and tells the operator to remove it by hand. The file itself is
-never removed either way: it is not this script's to remove.
+**moved**, never removed: a move cannot destroy a file, and the move is the kernel's
+`renameat2` with `RENAME_NOREPLACE` (Python has no wrapper for it, so it is called through
+`ctypes`), so it lands on a name that is **free**. A name somebody else took in the meantime
+is never replaced, and no placeholder of this tool's is there to be swapped for somebody
+else's file. Where the kernel has no such move, the file is not moved at all: refusing is
+safe, replacing somebody else's file is not.
+
+The move is only accepted when the identity of the file can be read **before** and **after**
+it and the two are the same. A file whose identity cannot be read is **not moved** — moving
+it would be moving somebody else's file without knowing which file that is — and a file
+whose identity cannot be read after the move is left where it landed, with the refusal
+saying **UNRESOLVED**. If a file took the name in the meantime, it is put back where it was
+and the move is refused — the error then says **UNRESOLVED** and tells the operator to remove
+it by hand. The file itself is never removed either way: it is not this script's to remove.
 
 The claim is checked on both sides as well. The claim says "the file at this path is this
 script's", so it is written only while that is still true — the file is compared with the
@@ -1030,12 +1039,28 @@ be made and no name of its own could be given — the error says **UNRESOLVED**:
 validated is still where sudo reads it, and only the operator can end that. Remove it by hand
 before running the tool again.
 
+The same is true when the file is taken over *after* the rule was installed: the ownership
+claim is taken back, so the journal never claims a file this script does not own.
+
+### The name of its own: a move that lands on a free name
+
+When no private place can be used, the foreign file is moved to a name of its own —
+`.<name>.not-ours-<pid>-<n>` in the same directory, with a dot in it, so sudo ignores it
+there. That move is `renameat2(RENAME_NOREPLACE)`: it lands on a name that is **free**, and
+it is ONE kernel call, so the file is never under two names at once and a name taken in the
+meantime is never replaced — the tool's own placeholder is not needed at all, and a
+substituted destination is preserved rather than overwritten. If the kernel offers no such
+move, the file is **not** moved: the tool refuses instead of replacing something.
+
+The move counts only when the identity of the file can be read before it and after it and
+the two are the same. A file whose identity cannot be read before the move is not moved at
+all — the error says it cannot be identified and tells the operator to look at it — and a
+file whose identity cannot be read after the move is left where it landed, with the refusal
+saying **UNRESOLVED**. Nothing is removed in either case.
+
 The same is true when a file takes the name of the foreign file **while it is being moved**:
 the move cannot destroy anything, so that file is put back where it was, the move is refused,
 and the error says **UNRESOLVED**. Nothing of somebody else's is lost either way.
-
-The same applies when the file is taken over *after* the rule was installed: the ownership
-claim is taken back, so the journal never claims a file this script does not own.
 
 ### Rollback of the install (not the account)
 

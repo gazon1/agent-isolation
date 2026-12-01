@@ -9,11 +9,14 @@ which resources may be removed, what the ACLs were, and who wrote the sudoers fi
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import errno
+import functools
 import os
 import shlex
 import stat
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import NamedTuple
 
@@ -70,6 +73,58 @@ FIRST_FREE_GID = 1000
 #: is what makes the reservation trustworthy, so a scope it cannot finish
 #: reading is a REFUSAL, not a guess.
 OWNERSHIP_SCAN_LIMIT = 200_000
+
+#: `AT_FDCWD`: "the directory the path itself is in". The move below names both
+#: sides of it, so neither side is resolved through a directory descriptor
+#: somebody else could hold.
+_AT_FDCWD = -100
+
+#: `RENAME_NOREPLACE`: the move fails with `EEXIST` instead of replacing what
+#: is already there. This is the flag that makes a move unable to destroy a
+#: file of somebody else's.
+_RENAME_NOREPLACE = 1
+
+
+@functools.lru_cache(maxsize=1)
+def _the_move_that_never_replaces() -> Callable[..., int] | None:
+    """The kernel call that moves a file onto a name that is FREE.
+
+    `renameat2(..., RENAME_NOREPLACE)` is the only move that cannot destroy
+    what is already there: `os.rename` replaces, so a name somebody else took
+    in the meantime would be destroyed by it — and so would a file of
+    somebody else's that a placeholder of this script's was replaced with.
+
+    `None` when the kernel has no such call. The caller then does NOT move:
+    refusing is safe, overwriting somebody else's file is not.
+    """
+    try:
+        library = ctypes.CDLL(None, use_errno=True)
+        call = library.renameat2
+    except (AttributeError, OSError):
+        return None
+    call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    call.restype = ctypes.c_int
+    return call
+
+
+def _rename_without_replacing(source: Path, target: Path) -> None:
+    """Move `source` onto `target` — and only onto a name that is free.
+
+    The move is ONE kernel call: the file is never under two names at once,
+    and a name that is taken is never replaced. `FileExistsError` says the
+    name is taken and the caller may try another one; any other `OSError`
+    says the move did not happen at all.
+    """
+    call = _the_move_that_never_replaces()
+    if call is None:
+        raise OSError(errno.ENOSYS, "the kernel cannot move a file without replacing one")
+    result = call(
+        _AT_FDCWD, os.fsencode(source), _AT_FDCWD, os.fsencode(target), _RENAME_NOREPLACE
+    )
+    if result == 0:
+        return
+    code = ctypes.get_errno()
+    raise OSError(code, os.strerror(code), str(target))
 
 
 class AccountPlan(NamedTuple):
@@ -1917,9 +1972,9 @@ class Provisioner:
 
         A private place may not be available; a NAME will do. The name
         carries a dot, so sudo ignores it in an include directory. The file
-        is MOVED, not removed: a move cannot destroy a file, and the name it
-        is given is made by this script first, so nothing of somebody else's
-        is overwritten.
+        is MOVED, not removed: a move cannot destroy a file, and the move
+        lands on a name that is free, so nothing of somebody else's is ever
+        overwritten by it.
 
         Returns whether the file is out of the place where sudo reads the
         rule, and what was done about it.
@@ -1931,8 +1986,9 @@ class Provisioner:
                 f"directory — {where}"
             )
         return False, (
-            "a file that is not this script's is STILL where sudo reads it "
-            f"({path}) — {where}; remove it by hand before running this again"
+            "a file that is not this script's is not confirmed to be out of the place "
+            f"where sudo reads it ({path}) — {where}; remove it by hand before running "
+            "this again"
         )
 
     def _give_the_file_a_name_of_its_own(self, path: Path, why: str) -> tuple[bool, str]:
@@ -1942,59 +1998,63 @@ class Provisioner:
         carries a dot, so sudo ignores it in an include directory.
 
         The file is MOVED, never removed: a move cannot destroy a file. The
-        name is made FIRST, by this script, with a link — a link fails when
-        the name is taken, so nothing of somebody else's is ever overwritten
-        by the move; only this script's own empty placeholder is.
+        move is the kernel's `renameat2` with `RENAME_NOREPLACE`, so it lands
+        on a name that is FREE: a name somebody else took in the meantime is
+        never replaced, and this script's own placeholder is not needed at
+        all — there is nothing of somebody else's that the move could
+        overwrite.
 
-        What is moved is looked at before and after the move. A file that
-        took the name in the meantime is not destroyed either: it goes back
-        where it was, and the move is refused.
+        What is moved is looked at before and after the move, and BOTH
+        identities have to be readable and equal for the move to count:
+
+        * a file whose identity cannot be read is NOT moved — a file that
+          cannot be identified is not this script's to move;
+        * a file whose identity cannot be read AFTER the move is left where
+          it landed, and the refusal says the state is unresolved;
+        * a file that took the name in the meantime is not destroyed either:
+          it goes back where it was, and the move is refused.
 
         Returns whether the file is out of the place where sudo reads the
         rule, and what was done about it.
         """
         for attempt in range(8):
             candidate = path.parent / f".{path.name}.not-ours-{os.getpid()}-{attempt}"
-            try:
-                handle, staging = tempfile.mkstemp(
-                    dir=str(path.parent), prefix='.agent-isolation-name-of-its-own-'
+            expected = self._identity_of_entry(path)
+            if expected is None:
+                # A file that cannot be identified is not this script's to
+                # move: moving it would be moving somebody else's file
+                # without knowing which file that is.
+                return False, (
+                    f"it cannot be identified, so it was not moved — look at {path} by hand"
                 )
-            except OSError as error:
-                return False, f"it cannot be given a name of its own ({error})"
-            os.close(handle)
             try:
-                os.link(staging, candidate)
+                _rename_without_replacing(path, candidate)
             except FileExistsError:
-                with contextlib.suppress(OSError):
-                    os.unlink(staging)
+                # Somebody else has that name: it is left alone, untouched,
+                # and the next name is tried.
                 continue
             except OSError as error:
-                with contextlib.suppress(OSError):
-                    os.unlink(staging)
-                return False, f"it cannot be given a name of its own ({error})"
-            # The name is this script's own now: it holds an empty file of
-            # this script's, and the move below can only overwrite that.
-            with contextlib.suppress(OSError):
-                os.unlink(staging)
-            expected = self._identity_of_entry(path)
-            try:
-                os.rename(path, candidate)
-            except OSError as error:
-                with contextlib.suppress(OSError):
-                    os.unlink(candidate)
                 return False, f"it cannot be given a name of its own ({error})"
             landed = self._identity_of_entry(candidate)
-            if expected is not None and landed is not None and landed != expected:
+            if landed is None:
+                # The file IS moved, but what landed cannot be identified.
+                # The destination is kept as it is — nothing is removed —
+                # and the refusal says the state is unresolved.
+                return False, (
+                    f"it was moved to {candidate}, but the file there cannot be identified "
+                    f"— look at {candidate} by hand"
+                )
+            if landed != expected:
                 # A file took the name while the move was made. It is not
                 # destroyed: it goes back where it was, and the move is
                 # refused.
-                if os.path.lexists(path):
+                try:
+                    _rename_without_replacing(candidate, path)
+                except FileExistsError:
                     return False, (
                         f"a file that is not this script's took the name {path} while it "
                         f"was being moved; it is now at {candidate} — look at both by hand"
                     )
-                try:
-                    os.rename(candidate, path)
                 except OSError as error:
                     return False, (
                         f"a file that is not this script's took the name {path} while it "

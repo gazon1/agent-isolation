@@ -7,6 +7,7 @@ import tempfile
 
 import pytest
 
+from agent_isolation import provision
 from agent_isolation.accounts import GroupEntry, PasswdEntry, parse_sudo_rules
 from agent_isolation.check import Report
 from agent_isolation.errors import AgentAccountError
@@ -3253,6 +3254,10 @@ class TestTheSudoersIsRecoverable:
         where sudo reads it. That is an UNRESOLVED state, and it is reported
         as one — the operator is told to remove the file by hand — not as an
         installation that merely did not happen.
+
+        The name of its own is a move that lands on a FREE name. When the
+        kernel has no such move, the file is not moved at all: refusing is
+        safe, replacing somebody else's file is not.
         """
         ctx = self._host(tree)
         store = StateStore(tree.tmp / 'state')
@@ -3262,8 +3267,8 @@ class TestTheSudoersIsRecoverable:
         def failing_mkdtemp(*args, **kwargs):
             raise OSError(28, 'No space left on device')
 
-        def failing_link(*args, **kwargs):
-            raise OSError(30, 'Read-only file system')
+        def no_move_that_refuses_to_replace():
+            return None
 
         def taking_replace(source, destination, *args, **kwargs):
             if os.fspath(destination) == str(ctx.cfg.sudoers_path):
@@ -3273,7 +3278,7 @@ class TestTheSudoersIsRecoverable:
             return real_replace(source, destination, *args, **kwargs)
 
         monkeypatch.setattr(tempfile, 'mkdtemp', failing_mkdtemp)
-        monkeypatch.setattr(os, 'link', failing_link)
+        monkeypatch.setattr(provision, '_the_move_that_never_replaces', no_move_that_refuses_to_replace)
         monkeypatch.setattr(os, 'replace', taking_replace)
         with pytest.raises(AgentAccountError) as caught:
             quiet(provisioner.apply)
@@ -3378,20 +3383,12 @@ class TestTheSudoersIsRecoverable:
         provisioner = build_provisioner(ctx, store)
         real_replace = os.replace
         real_rename = os.rename
-        real_unlink = os.unlink
+        factory = getattr(provision, '_the_move_that_never_replaces', None)
+        real_move = factory() if factory is not None else None
         substituted = {'done': False}
 
         def failing_mkdtemp(*args, **kwargs):
             raise OSError(28, 'No space left on device')
-
-        def take_the_name(name):
-            """Somebody else takes the name of the file, at the last moment."""
-            if substituted['done']:
-                return
-            substituted['done'] = True
-            target = pathlib.Path(os.fspath(name))
-            target.unlink()
-            target.write_text('somebody else again\n', encoding='utf-8')
 
         def taking_replace(source, destination, *args, **kwargs):
             if os.fspath(destination) == str(ctx.cfg.sudoers_path):
@@ -3402,21 +3399,37 @@ class TestTheSudoersIsRecoverable:
                 name.write_text('somebody else\n', encoding='utf-8')
             return real_replace(source, destination, *args, **kwargs)
 
-        def taking_rename(source, destination, *args, **kwargs):
-            if os.fspath(source) == str(ctx.cfg.sudoers_path) \
-                    and kwargs.get('dst_dir_fd') is None:
-                take_the_name(source)
+        def take_the_source(name):
+            """Somebody else replaces the file at the last moment."""
+            if substituted['done']:
+                return
+            substituted['done'] = True
+            name.unlink()
+            name.write_text('somebody else again\n', encoding='utf-8')
+
+        def taking_the_source(directory, source, other, target, flags):
+            # The move that refuses to replace: the file is replaced just
+            # before it is moved.
+            take_the_source(pathlib.Path(os.fsdecode(source)))
+            return real_move(directory, source, other, target, flags)
+
+        def taking_the_source_by_rename(source, destination, *args, **kwargs):
+            # The same moment, for a move made with os.rename.
+            if kwargs.get('dst_dir_fd') is None and str(source) == str(ctx.cfg.sudoers_path):
+                take_the_source(pathlib.Path(os.fspath(source)))
             return real_rename(source, destination, *args, **kwargs)
 
-        def taking_unlink(name, *args, **kwargs):
-            if os.fspath(name) == str(ctx.cfg.sudoers_path):
-                take_the_name(name)
-            return real_unlink(name, *args, **kwargs)
+        def the_move_that_never_replaces():
+            if real_move is None:
+                return None
+            return taking_the_source
 
         monkeypatch.setattr(tempfile, 'mkdtemp', failing_mkdtemp)
         monkeypatch.setattr(os, 'replace', taking_replace)
-        monkeypatch.setattr(os, 'rename', taking_rename)
-        monkeypatch.setattr(os, 'unlink', taking_unlink)
+        monkeypatch.setattr(os, 'rename', taking_the_source_by_rename)
+        monkeypatch.setattr(
+            provision, '_the_move_that_never_replaces', the_move_that_never_replaces, raising=False
+        )
         with pytest.raises(AgentAccountError) as caught:
             quiet(provisioner.apply)
         assert 'UNRESOLVED' in str(caught.value), str(caught.value)
@@ -3429,6 +3442,131 @@ class TestTheSudoersIsRecoverable:
         assert others == [], others
         saved = State.from_json(store.path.read_text())
         assert 'sudoers' not in saved.owned, saved.owned
+
+    def test_the_file_whose_identity_cannot_be_read_is_not_moved(
+        self, tree, quiet, monkeypatch
+    ):
+        """The identity of the file cannot be read — so the file is not moved.
+
+        A file that cannot be identified is not this script's to move: moving
+        it would be moving somebody else's file without knowing which file
+        that is. The refusal says so, and the file stays where sudo reads
+        it.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        real_replace = os.replace
+        real_stat = os.stat
+
+        def failing_mkdtemp(*args, **kwargs):
+            raise OSError(28, 'No space left on device')
+
+        def taking_replace(source, destination, *args, **kwargs):
+            if os.fspath(destination) == str(ctx.cfg.sudoers_path):
+                name = pathlib.Path(os.fspath(source))
+                name.unlink()
+                name.write_text('somebody else\n', encoding='utf-8')
+            return real_replace(source, destination, *args, **kwargs)
+
+        def unreadable_identity(path, *args, **kwargs):
+            # The identity of a NAME is read WITHOUT following a symlink;
+            # only that reading fails here.
+            if kwargs.get('follow_symlinks') is False \
+                    and str(path) == str(ctx.cfg.sudoers_path):
+                raise PermissionError(13, 'Permission denied')
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(tempfile, 'mkdtemp', failing_mkdtemp)
+        monkeypatch.setattr(os, 'replace', taking_replace)
+        monkeypatch.setattr(os, 'stat', unreadable_identity)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'UNRESOLVED' in str(caught.value), str(caught.value)
+        assert 'cannot be identified' in str(caught.value), str(caught.value)
+        assert ctx.cfg.sudoers_path.exists(), 'the file of somebody else was removed'
+        assert ctx.cfg.sudoers_path.read_text(encoding='utf-8') == 'somebody else\n', \
+            'the file of somebody else was moved'
+        others = list(ctx.cfg.sudoers_path.parent.glob(f'.{ctx.cfg.sudoers_path.name}.not-ours-*'))
+        assert others == [], others
+        saved = State.from_json(store.path.read_text())
+        assert 'sudoers' not in saved.owned, saved.owned
+
+    def test_the_name_that_was_taken_before_the_move_is_not_replaced(
+        self, tree, quiet, monkeypatch
+    ):
+        """Somebody else takes the name the file is to be moved to.
+
+        The move lands on a name that is FREE: a name that is taken is left
+        alone, untouched, and the next name is tried. Nothing of somebody
+        else's is replaced by the move — there is no placeholder of this
+        script's that could be swapped for a file of somebody else's.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        real_replace = os.replace
+        real_rename = os.rename
+        factory = getattr(provision, '_the_move_that_never_replaces', None)
+        real_move = factory() if factory is not None else None
+        taken = {'done': False}
+
+        def failing_mkdtemp(*args, **kwargs):
+            raise OSError(28, 'No space left on device')
+
+        def taking_replace(source, destination, *args, **kwargs):
+            if os.fspath(destination) == str(ctx.cfg.sudoers_path):
+                name = pathlib.Path(os.fspath(source))
+                name.unlink()
+                name.write_text('somebody else\n', encoding='utf-8')
+            return real_replace(source, destination, *args, **kwargs)
+
+        def take_the_name(name):
+            """Somebody else takes the name, at the last moment."""
+            if taken['done']:
+                return
+            taken['done'] = True
+            name.write_text('a name that was taken\n', encoding='utf-8')
+
+        def taking_the_name(directory, source, other, target, flags):
+            # The move that refuses to replace: the name is taken just
+            # before the file is moved onto it.
+            take_the_name(pathlib.Path(os.fsdecode(target)))
+            return real_move(directory, source, other, target, flags)
+
+        def taking_the_name_by_rename(source, destination, *args, **kwargs):
+            # The same moment, for a move that REPLACES what is there.
+            if kwargs.get('dst_dir_fd') is None \
+                    and pathlib.Path(os.fspath(destination)).name.startswith(
+                        f'.{ctx.cfg.sudoers_path.name}.not-ours-'
+                    ):
+                take_the_name(pathlib.Path(os.fspath(destination)))
+            return real_rename(source, destination, *args, **kwargs)
+
+        def the_move_that_never_replaces():
+            if real_move is None:
+                return None
+            return taking_the_name
+
+        monkeypatch.setattr(tempfile, 'mkdtemp', failing_mkdtemp)
+        monkeypatch.setattr(os, 'replace', taking_replace)
+        monkeypatch.setattr(os, 'rename', taking_the_name_by_rename)
+        monkeypatch.setattr(
+            provision, '_the_move_that_never_replaces', the_move_that_never_replaces, raising=False
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'was moved out of the include directory' in str(caught.value), str(caught.value)
+        assert taken['done'], 'the name of the destination was never taken'
+        assert not ctx.cfg.sudoers_path.exists(), 'the file of somebody else was left where sudo reads it'
+        the_taken = ctx.cfg.sudoers_path.parent / f'.{ctx.cfg.sudoers_path.name}.not-ours-{os.getpid()}-0'
+        assert the_taken.read_text(encoding='utf-8') == 'a name that was taken\n', \
+            'the file of somebody else was replaced by the move'
+        others = list(ctx.cfg.sudoers_path.parent.glob(f'.{ctx.cfg.sudoers_path.name}.not-ours-*'))
+        assert len(others) == 2, others
+        parked = [other for other in others if other != the_taken]
+        assert parked[0].read_text(encoding='utf-8') == 'somebody else\n', \
+            'the file of somebody else was not moved out of the way'
 
 
 class TestTheVanishedScopeIsSkipped:
