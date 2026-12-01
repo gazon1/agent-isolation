@@ -13,7 +13,7 @@ lifecycle coordination beyond what systemd already provides.
 
 Evidence in the current tree:
 
-- No MCP server, emulator, adb, or resource-lease code exists (`rg -in "mcp|model context protocol|emulator|adb|lease"` finds only `/dev/kvm` boundary checks and heavy slot retirement prose).
+- No MCP server, emulator, adb, or resource-lease code exists (`rg -in --glob '!docs/design-spikes/**' "mcp|model context protocol|emulator|adb|lease" src/ README.md docs/` finds only `/dev/kvm` boundary checks and heavy slot-retirement prose; the design spike itself is excluded by the glob).
 - `heavy` already provides cooperative build-slot coordination (#14); issue 27 explicitly excludes replacing it.
 - `run` already places every agent session in one systemd user scope owned by the agent's user manager, with cgroup limits declared by host policy (#15). The scope tracks and terminates the process tree as a unit.
 - Host policy (#13) already resolves named capabilities/resources/devices into a deterministic execution plan; it has no lease/resource-lifecycle concept because no concrete resource has required one.
@@ -58,6 +58,31 @@ Do not implement this shape until Phase 0 names one real resource and caller/ses
 
 
 Additional probe (recorded): stopping a holder scope (`systemd-run --user --scope ... sleep`) caused a transient service with `BindsTo=<holder>.scope` + `After=<holder>.scope` to become inactive (observed locally with systemd 259). This demonstrates a native dependency-driven stop path, not a project lease protocol.
+
+## Appendix — reproducing the measured probes
+
+Host probe, Fedora 44, systemd 259 (`systemd 259.9-1.fc44`), user manager active for uid 1000.
+
+```bash
+# Transient scope: the scope ran, the command executed, the scope was active while it ran.
+systemd-run --user --scope --unit=<holder> -p CollectMode=inactive-or-failed -- <command>
+
+# Transient one-shot service: it ran and exited successfully.
+systemd-run --user --unit=<svc> --collect --wait -p Type=oneshot -- <command>
+
+# Transient timer: it became active.
+systemd-run --user --unit=<timer> --on-active=1h --timer-property=AccuracySec=1s -- <command>
+
+# Holder scope plus the transient service bound to it: stopping the holder stops the service.
+systemd-run --user --scope --unit=<holder> -- /bin/sleep 300
+systemd-run --user --unit=<svc> -p BindsTo=<holder>.scope -p After=<holder>.scope -- /bin/sleep 300
+systemctl --user stop <holder>.scope
+```
+
+Observed: the transient scope held the command, the bound transient service followed its holder into
+the inactive state, and the timer became active. All four probes were expressible with native systemd
+facilities — no custom supervisor, cgroup manager, scheduler or D-Bus client.
+
 ## Gaps / open questions
 
 - **No concrete resource selected.** Until one is named, acceptance criteria requiring idempotent acquire/release, shared-reference tests, readiness cleanup, and restart semantics cannot be honestly satisfied.
