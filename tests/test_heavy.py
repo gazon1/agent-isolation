@@ -115,6 +115,22 @@ def the_heavy_command(command, binary):
     return command[command.index(str(binary)):]
 
 
+def held_slots(cfg):
+    """How many of the pool's slot files the KERNEL says are locked right now.
+
+    The kernel's own answer: the holder of a slot holds an exclusive `flock`
+    on the slot file, and `/proc/locks` names it. The number of held slots IS
+    the budget in use, so it is what a test measures the budget with.
+    """
+    locks = heavy.flock_holders()
+    assert locks is not None, 'the kernel would not say who holds the locks'
+    inodes = {
+        os.lstat(heavy.pool_dir(cfg) / f'slot-{number}').st_ino
+        for number in heavy.existing_slots(cfg)
+    }
+    return sum(1 for _, inode in locks if inode in inodes)
+
+
 class TestTheLayout:
     """What the pool is made of."""
 
@@ -683,68 +699,138 @@ class TestTheAgentsSlot:
             build_launcher(ctx, limits=limits, environ={'HEAVY_HELD': 'default'}).command(('make',))
 
     def test_a_build_session_under_a_held_slot_is_covered_by_it(self, tree):
-        """The same nesting in the unit `build`: the outer run holds the only
-        slot of the pool, and the agent's own `heavy` builds would wait for a
-        slot the ancestor holds — while the ancestor waits for the agent. A
-        deadlock.
+        """The same nesting in the unit `build` — and it is a REFUSAL.
 
-        MEASURED on `heavy` v0.1.2: a command that sees its own pool named in
-        `HEAVY_HELD` runs at once, WITHOUT taking a slot. So the marker goes
-        in when the KERNEL proves the reservation, and the builds inside are
-        covered by the ancestor's slot.
+        The unit `build` counts every heavy BUILD the agent runs, and the
+        marker that would cover those builds exempts EVERY one of them: MEASURED
+        on `heavy` v0.1.2, a command that sees its own pool named in
+        `HEAVY_HELD` runs at once, WITHOUT taking a slot, and that is true of
+        every `heavy` the session runs.
+
+        So a session launched under a held slot would have all of its builds
+        exempt from the shared budget: one ancestor's slot would cover an
+        unlimited number of concurrent agent builds, and the developer's own
+        build would be counted against a budget of one. The pool would keep
+        the number while the number stopped meaning anything.
+
+        And the other way round is not an option either: without the marker
+        the agent's builds would wait for a slot the ancestor holds, and the
+        ancestor waits for the agent — a deadlock, on a pool with one slot.
+
+        So the launch is refused, and the two ways out are named.
         """
         ctx = tree.context()
         make_pool(ctx.cfg, slots=1)
-        binary = heavy_for_the_agent(tree)
+        heavy_for_the_agent(tree)
         limits = HostLimits(heavy_accounting='build')
         slot = heavy.pool_dir(ctx.cfg) / 'slot-0'
         handle = os.open(slot, os.O_RDWR)
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            command = build_launcher(ctx, limits=limits, environ={'HEAVY_HELD': 'default'}).command(('make',))
+            with pytest.raises(AgentAccountError, match='an ancestor of this launch holds a slot'):
+                build_launcher(ctx, limits=limits, environ={'HEAVY_HELD': 'default'}).command(('make',))
         finally:
             os.close(handle)
-        # The SESSION takes no slot in this unit ...
-        assert str(binary) not in command, command
-        # ... but it is covered by the ancestor's slot, and the marker says so.
-        assert 'HEAVY_HELD=default' in command, command
 
-    def test_a_build_under_a_held_slot_does_not_wait_for_a_slot_that_is_taken(self, tree):
-        """The deadlock itself, run for real: ONE slot, held by the outer run,
-        and the agent's `heavy` build inside it.
+    def test_the_refusal_names_the_two_ways_out(self, tree):
+        """A refusal that does not say what to do is half a refusal.
 
-        Without the marker the build waits for the slot the outer run holds,
-        and the outer run waits for the build. With it, MEASURED on `heavy`
-        v0.1.2, the build runs at once.
+        The agent outside the `heavy` run that holds the slot — then every
+        build the agent runs takes a slot of its own — or the unit `command`,
+        where the session IS the workload and the ancestor's slot covers it.
         """
         ctx = tree.context()
         make_pool(ctx.cfg, slots=1)
-        binary = heavy_for_the_agent(tree)
+        heavy_for_the_agent(tree)
         limits = HostLimits(heavy_accounting='build')
         slot = heavy.pool_dir(ctx.cfg) / 'slot-0'
         handle = os.open(slot, os.O_RDWR)
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            command = build_launcher(ctx, limits=limits, environ={'HEAVY_HELD': 'default'}).command(('make',))
-            env = {entry.split('=', 1)[0]: entry.split('=', 1)[1] for entry in command if entry.startswith('HEAVY_')}
-            covered = subprocess.run(
+            with pytest.raises(AgentAccountError) as error:
+                build_launcher(ctx, limits=limits).command(('make',))
+        finally:
+            os.close(handle)
+        assert 'OUTSIDE' in str(error.value), error.value
+        assert '`command`' in str(error.value), error.value
+
+    def test_a_refused_session_admits_no_build_at_all(self, tree):
+        """The budget is kept by the refusal: ONE slot, held by the ancestor,
+        and the session never starts — so nothing is admitted on top of the
+        ancestor's build, and the total never exceeds the budget of one."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=1)
+        heavy_for_the_agent(tree)
+        limits = HostLimits(heavy_accounting='build')
+        slot = heavy.pool_dir(ctx.cfg) / 'slot-0'
+        handle = os.open(slot, os.O_RDWR)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with pytest.raises(AgentAccountError):
+                build_launcher(ctx, limits=limits).command(('make',))
+            # The ancestor's build is the ONLY holder: no agent build was
+            # admitted, counted or uncounted.
+            assert held_slots(ctx.cfg) == 1
+        finally:
+            os.close(handle)
+
+    def test_concurrent_agent_builds_never_exceed_the_budget(self, tree):
+        """The property the ancestor's marker used to break, measured by the
+        KERNEL: three builds the agent runs at the same time against a pool of
+        two slots.
+
+        Two of them are admitted and hold their slots, and the third is told
+        the pool is busy, because the pool has no third slot. The total
+        admitted at any one moment never exceeds the budget — and nothing is
+        admitted UNCUNTED either, because no marker goes into the session.
+
+        The builds wait at a gate, so all three are certainly in flight at the
+        same time: the count is a measurement, not a race.
+        """
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        binary = heavy_for_the_agent(tree)
+        limits = HostLimits(heavy_accounting='build')
+        command = build_launcher(ctx, limits=limits).command(('make',))
+        env = {entry.split('=', 1)[0]: entry.split('=', 1)[1] for entry in command if entry.startswith('HEAVY_')}
+        assert 'HEAVY_HELD' not in env, env
+        gate = tree.tmp / 'gate'
+        builds = [
+            subprocess.Popen(
                 [
                     str(binary),
                     '--dir', env['HEAVY_DIR'],
                     '--pool', env['HEAVY_POOL'],
                     '--slots', env['HEAVY_SLOTS'],
                     '--no-skip-ci',
-                    '--', 'true',
+                    '--', 'sh', '-c', f'while [ ! -e "{gate}" ]; do sleep 0.05; done',
                 ],
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                env={**os.environ, 'HEAVY_HELD': env.get('HEAVY_HELD', '')},
-                timeout=30,
             )
+            for _ in range(3)
+        ]
+        results: list[int] = []
+        try:
+            peak = 0
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                peak = max(peak, held_slots(ctx.cfg))
+                if peak == 2:
+                    break
+                time.sleep(0.05)
+            # The budget is two slots, and the kernel says two are held.
+            assert peak == 2, peak
+            gate.write_text('go\n', encoding='utf-8')
+            results = [build.wait(timeout=30) for build in builds]
         finally:
-            os.close(handle)
-        assert covered.returncode == 0, covered
-        assert 'busy' not in covered.stderr, covered
+            gate.write_text('go\n', encoding='utf-8')
+            for build in builds:
+                build.kill()
+        # Two builds ran, and the third was refused the pool: 75 is the status
+        # `heavy` exits with when it gives up waiting for a slot.
+        assert sorted(results) == [0, 0, 75], results
 
     def test_a_build_with_no_slot_held_takes_one_of_its_own(self, tree):
         """The other half of the rule: with nothing held, the agent's builds

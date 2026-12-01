@@ -100,7 +100,8 @@ class Launcher:
         self.covered: bool = False
         #: Whether one of OUR ancestors really holds a slot of the shared pool —
         #: the KERNEL's answer, kept for the reporting below. In the unit
-        #: `build` this is what covers the agent's own `heavy` runs.
+        #: `build` it is a REFUSAL, not a cover: the marker exempts every
+        #: build the agent runs (see `_nesting_refusal`).
         self.reserved: bool = False
         #: The unit the session runs in, or "" when it runs in none.
         self.unit: str = ""
@@ -440,6 +441,43 @@ class Launcher:
             return False
         return heavy.reserved_by_our_ancestors(self.cfg)
 
+    def _nesting_refusal(self) -> str:
+        """Why a session may not be launched under a slot an ancestor holds.
+
+        MEASURED on `heavy` v0.1.2: a command that sees its own pool named in
+        `HEAVY_HELD` runs at once WITHOUT taking a slot. The exemption is for
+        EVERY `heavy` the command runs, not for one of them — so under the
+        unit `build`, where the agent's builds are the workloads, a session
+        launched under a held slot would have every build it runs exempt from
+        the shared budget. One ancestor's slot would then cover an unlimited
+        number of concurrent agent builds, and the developer's ancestor build
+        would be counted against a budget of one: the pool would keep the
+        number while the number stopped meaning anything.
+
+        There is no honest third way: without the marker the agent's builds
+        would WAIT for a slot the ancestor holds, and the ancestor waits for
+        the agent — a deadlock, on a pool with one slot and a developer who
+        launched the agent inside their own `heavy` run.
+
+        So the two ways out are named. Launch the agent OUTSIDE the `heavy`
+        run that holds the slot: every build the agent runs then takes a slot
+        of its own, and the ancestor's build counts as the one build it is.
+        Or declare the unit `command` in the host policy, where the session IS
+        the workload and the ancestor's slot covers it — which is exactly what
+        that unit says, and what it costs.
+        """
+        return (
+            f"this host counts every heavy BUILD the agent runs against the shared pool at {self.pool}, "
+            "and an ancestor of this launch holds a slot of that pool. A command that sees its own pool "
+            "named in HEAVY_HELD runs at once WITHOUT taking a slot (measured on heavy v0.1.2), and the "
+            "exemption is for EVERY heavy the session runs — not for one of them. So a session launched "
+            "under a held slot would have every build the agent runs exempt from the budget: one "
+            "ancestor's slot would cover an unlimited number of concurrent agent builds, and the "
+            "developer's own build would be counted against a budget of one. Launch the agent OUTSIDE "
+            "the `heavy` run that holds the slot, or declare the unit `command` in the host policy, "
+            "where the session is the workload and the ancestor's slot covers it."
+        )
+
     def _counted(self) -> list[str]:
         """The environment entries that keep the agent's command COUNTED.
 
@@ -462,26 +500,33 @@ class Launcher:
         session IS the workload, the marker goes in, and a nested command is
         the same workload and takes no second slot.
 
-        BUT A SESSION NESTED UNDER A HELD SLOT IS COVERED BY IT, IN BOTH
-        UNITS. MEASURED on `heavy` v0.1.2: a command that sees its own pool
-        named in `HEAVY_HELD` runs at once WITHOUT taking a slot. So without
-        the marker the agent's own `heavy` runs would WAIT for a slot that the
-        ancestor holds — and the ancestor waits for the agent: a deadlock, on a
-        pool with one slot and a developer who launched the agent inside their
-        own `heavy` run. The marker is therefore passed on whenever the KERNEL
-        proves that an ancestor holds a slot of the shared pool, and the unit
-        still decides whether the SESSION takes a slot of its own.
+        AND UNDER THE UNIT `build` THE MARKER MAY NOT BE PASSED ON AT ALL.
+        MEASURED on `heavy` v0.1.2: a command that sees its own pool named in
+        `HEAVY_HELD` runs at once WITHOUT taking a slot — and that exemption
+        is for EVERY `heavy` the session runs, not for one of them. So a
+        session launched under a slot an ancestor holds would have EVERY build
+        it runs exempt from the budget: one ancestor's slot would cover an
+        unlimited number of concurrent agent builds, and the developer's
+        ancestor build would be counted against a budget of one.
+
+        The two ways round it are both refusals or both honest, and neither
+        may be silent: under the unit `build` a session may not be launched
+        under a held slot at all (see `_nesting_refusal`), and under the unit
+        `command` the session IS the workload the ancestor's slot covers,
+        which is that unit's declared meaning.
         """
         if self.shared is None:
             return []
         reserved = self._reservation()
         self.reserved = reserved
         if self._unit() == "build":
-            # The session takes no slot in this unit, but it is still COVERED
-            # by an ancestor's slot when there is one: the marker goes in, so
-            # the `heavy` runs inside the sandbox do not wait for a slot the
-            # ancestor is holding.
-            return [f"HEAVY_HELD={self.shared['HEAVY_POOL']}"] if reserved else []
+            # The session takes no slot in this unit, and NOTHING may exempt
+            # the builds it runs: the marker would exempt every one of them,
+            # so one ancestor's slot would cover an unlimited number of
+            # concurrent agent builds (see `_nesting_refusal`).
+            if reserved:
+                raise AgentAccountError(self._nesting_refusal())
+            return []
         claimed = self.environ.get("HEAVY_HELD") == self.shared["HEAVY_POOL"]
         if claimed and not reserved:
             raise AgentAccountError(
@@ -521,10 +566,12 @@ class Launcher:
 
         WITH THE UNIT `build` — THE DEFAULT — THE SESSION IS NOT A WORKLOAD
         AT ALL: it takes no slot, and the `heavy` runs the agent makes inside
-        it each take one of their own — unless an ancestor already holds a slot
-        of the shared pool, in which case they are covered by it and take none.
-        That is the unit for a long-running coding agent, whose session is not
-        one build — see `_unit`.
+        it each take one of their own. That is the unit for a long-running
+        coding agent, whose session is not one build — see `_unit`. And a
+        session may not be launched under a slot an ancestor holds: the
+        marker that would cover its builds exempts EVERY build the agent
+        runs, so one ancestor's slot would cover an unlimited number of them
+        — see `_nesting_refusal`.
 
         AND PARTICIPATION IS THE AGENT'S, AS IT IS THE DEVELOPER'S: the pool
         is a cooperative semaphore, so a build counts only when it is run
@@ -537,8 +584,8 @@ class Launcher:
         if self._unit() == "build":
             # The builds are the workloads, so the session must not be one of
             # them: it takes no slot, and every `heavy` inside it counts on its
-            # own — unless an ancestor holds a slot of the shared pool, which
-            # covers them all (see `_counted`).
+            # own — and nothing may exempt them (see `_counted` and
+            # `_nesting_refusal`).
             #
             # And the mode is only honest when the agent CAN run `heavy`: with
             # no `heavy` the agent can run — none on its PATH at all, or one it
@@ -847,12 +894,7 @@ class Launcher:
             eprint(
                 f"{SELF_NAME}: heavy: shared pool {self.pool} — the unit is the BUILD: the agent's "
                 "command takes no slot, and every heavy build it runs takes one of its own"
-                + (
-                    " — except the ones an ancestor's slot already covers"
-                    if self.reserved
-                    else ""
-                )
-                + " — and a build it runs WITHOUT `heavy` is not counted, the same way the "
+                " — and a build it runs WITHOUT `heavy` is not counted, the same way the "
                 "developer's is not"
             )
         elif self.covered:

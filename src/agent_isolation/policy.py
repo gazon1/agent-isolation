@@ -270,7 +270,8 @@ class HostLimits(BaseModel):
     #: * `build` (the default) — every heavy BUILD the agent runs is a workload
     #:   of its own, and each takes a slot of the shared pool. The session
     #:   itself takes none, so two builds the agent runs at the same time count
-    #:   as two.
+    #:   as two — and nothing may exempt them, so a session may not be launched
+    #:   under a slot an ancestor holds.
     #: * `command` — the agent's COMMAND is one heavy workload: it holds a slot
     #:   of the shared pool for as long as it runs, and a `heavy` inside it is
     #:   the same workload, so it takes no second slot. This is the right unit

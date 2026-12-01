@@ -880,6 +880,9 @@ directories on the way to it are asked of the kernel about the **agent's** uid a
 not the developer's) — because without one none of the agent's builds could ever take a slot,
 and the budget would count nothing at all. It refuses a host whose policy sets a **non-empty
 `CI`** for the agent as well: `heavy` would then skip the slot of every build the agent runs.
+And it refuses a session launched **under a slot an ancestor holds** — the marker that would
+cover the agent's builds exempts every one of them, so one ancestor's slot would cover an
+unlimited number of concurrent agent builds.
 
 The pool's **BASE** directory is bound read-write into the namespace — `heavy` looks for the
 pool at `$HEAVY_DIR/$HEAVY_POOL`, so the directory that HOLDS the pool has to be the one
@@ -1040,6 +1043,7 @@ started:
 |---|---|
 | the host has a shared pool, but no `heavy` the AGENT can run | the agent's command would run uncounted. The **agent's** `PATH` is the question, not the developer's: the developer's home is closed to the agent, and a *shim* is not a binary — measured on this host, the mise shim answered "heavy is not a valid shim" for the agent, so a shim on the `PATH` is skipped and the real install tree is used instead |
 | `HEAVY_HELD` names the shared pool, but no ancestor really holds a slot of it | the marker is a claim in the environment, and a developer can set it by hand. It is believed only when the kernel shows one of our ancestors holding the `flock` on a slot of that pool — the same proof the developer's verb demands |
+| an ancestor really holds a slot of the shared pool, and the unit is `build` | the marker exempts **every** heavy build the agent runs, so one ancestor's slot would cover an unlimited number of concurrent agent builds. The session may not be launched under a held slot in this unit: launch the agent **outside** the `heavy` run that holds the slot, or declare the unit `command`, where the session is the workload the ancestor's slot covers |
 | the shared pool's path is a file, a link or a device | it is a **broken** pool, not an absent one. `Path.is_dir()` follows links and answers False for every error it meets, so a broken pool used to look exactly like a host with no shared pool — and the agent then counted against a private pool while the developer counted against the shared one, which is the budget neither of them was counting |
 | the shared pool cannot be inspected | "I could not look" is not "it is not there". The question is asked about the pool's **entry** with `lstat`, and an entry this reader may not inspect is a refusal — the developer's own verb asks the same question the same way |
 | the agent cannot run the **admission step** | the step is what commits the launch, and it runs as the agent — so a tool the agent cannot reach cannot admit anything. The launcher refuses with the reason, instead of handing the agent a step that would die inside `sudo` with a permission error |
@@ -1054,6 +1058,10 @@ for a pool that is already ours is how a nested command deadlocks. The proof is 
 and `HEAVY_HELD` is carried into the sandbox so that a command inside it that knows about
 `heavy` does not take a second slot either.
 
+**That is the unit `command`, and only there.** Under the unit `build` — the default — the
+same nesting is a **refusal**, because the marker exempts *every* build the agent runs, not
+one of them: see [What the pool counts](#what-the-pool-counts-the-command-or-the-builds).
+
 ### What the pool counts: the command, or the builds
 
 The unit is a decision about the **machine** — how many heavy builds this host runs at once —
@@ -1062,7 +1070,7 @@ units are exclusive:
 
 | Unit | What the shared budget counts | What it is for |
 |---|---|---|
-| `build` (the default) | every heavy **build** the agent runs is a workload of its own: the session takes **no** slot, so two builds the agent runs at the same time count as two — unless an ancestor already holds a slot of the pool, and then the builds are **covered** by it | the budget is about builds: a long-running coding agent, whose session is not one build |
+| `build` (the default) | every heavy **build** the agent runs is a workload of its own: the session takes **no** slot, so two builds the agent runs at the same time count as two — and nothing exempts them, so a session may not be launched under a slot an ancestor holds | the budget is about builds: a long-running coding agent, whose session is not one build |
 | `command` | the agent's **command** is one heavy workload: it holds a slot of the shared pool for as long as it runs, and a `heavy` inside it is the same workload, so it takes no second slot | `run -- ./gradlew build`: one build, one slot — and every build that session runs counts as that ONE workload |
 
 The default is `build`, and the default is the right one: it is the unit that counts what the
@@ -1094,15 +1102,24 @@ is the agent. A policy that sets `CI` would silently un-count every heavy build 
 runs — the oversubscription the pool exists to prevent, arranged by the policy itself.
 
 **The unit decides whether the SESSION takes a slot; the KERNEL decides whether the
-marker is passed on.** In the unit `build` the session is not a workload, so it takes no
-slot of its own — but it may still run **under** a slot that an ancestor holds, and then
-`HEAVY_HELD` is carried into the sandbox after all. Measured on `heavy` v0.1.2: a command
-that sees its own pool named in `HEAVY_HELD` runs at once, **without** taking a slot. So
-without the marker the agent's own `heavy` builds would **wait** for a slot the ancestor is
-holding — while the ancestor waits for the agent. That is a deadlock, on a pool with one
-slot and a developer who launched the agent inside their own `heavy` run. The marker goes
-in exactly when the kernel proves that an ancestor holds a slot of the shared pool; with
-nothing held, the agent's builds each take a slot of their own, as the unit says.
+marker is passed on — and in the unit `build` it never is.** Measured on `heavy` v0.1.2: a
+command that sees its own pool named in `HEAVY_HELD` runs at once, **without** taking a slot —
+and the exemption is for **every** `heavy` that command runs, not for one of them.
+
+So in the unit `build` a session may not be launched under a slot an ancestor holds: with the
+marker, one ancestor's slot would cover an unlimited number of concurrent agent builds, and
+the developer's own build would be counted against a budget of one — the pool would keep the
+number while the number stopped meaning anything. Without the marker, the agent's own
+`heavy` builds would **wait** for a slot the ancestor is holding, while the ancestor waits for
+the agent: a deadlock, on a pool with one slot and a developer who launched the agent inside
+their own `heavy` run. `run` therefore **refuses** that launch and names the two ways out:
+launch the agent **outside** the `heavy` run that holds the slot — every build the agent runs
+then takes a slot of its own — or declare the unit `command`, where the session **is** the
+workload and the ancestor's slot covers it, which is what that unit says and what it costs.
+
+In the unit `command` the marker goes in exactly when the kernel proves that an ancestor holds
+a slot of the shared pool: the session is that one workload, and a `heavy` inside it is the
+same workload, so it takes no second slot.
 
 What no unit can count: a build the agent runs **without** `heavy`. The pool is a
 cooperative semaphore, and issue #14 forbids writing a scheduler of its own — so a build
