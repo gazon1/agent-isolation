@@ -278,6 +278,33 @@ class TestRunPath:
         entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/terra/' in entry]
         assert [pathlib.Path(entry).name for entry in entries] == ['2025-01-01', '2024-12-01'], entries
 
+    def test_an_all_numeric_date_is_ordered_by_number(self, tree):
+        """`YYYYMMDD` is a valid PEP 440 version, and its NUMBER is its
+
+        chronology — so a basic-format date still orders newest-first. The
+        reverse is NOT true for a purely numeric hash: nothing in the name says
+        which of the two it is, and this pins the behaviour rather than
+        pretending the tool can tell them apart.
+        """
+        installs = tree.shared / 'mise' / 'installs'
+        for version in ('20240101', '20250101'):
+            directory = installs / 'basic' / version
+            directory.mkdir(parents=True)
+            (directory / 'basic').write_text('#!/bin/sh\n', encoding='utf-8')
+        entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/basic/' in entry]
+        assert [pathlib.Path(entry).name for entry in entries] == ['20250101', '20240101'], entries
+
+    def test_an_unparseable_name_sorts_after_every_version(self, tree):
+        """`latest` and a hex hash are not versions, and they lose to one."""
+        installs = tree.shared / 'mise' / 'installs'
+        for version in ('3.10', 'latest', 'abc123'):
+            directory = installs / 'mix' / version
+            directory.mkdir(parents=True)
+            (directory / 'mix').write_text('#!/bin/sh\n', encoding='utf-8')
+        entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/mix/' in entry]
+        assert [pathlib.Path(entry).name for entry in entries][0] == '3.10', entries
+        assert set(pathlib.Path(entry).name for entry in entries[1:]) == {'latest', 'abc123'}, entries
+
     def test_a_text_version_directory_does_not_beat_a_numbered_one(self, tree):
         """`heavy/latest` is an alias an operator made; a numbered install wins.
 

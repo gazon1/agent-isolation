@@ -49,21 +49,31 @@ def _version_order(path: Path, installs: Path) -> tuple:
     the reference implementation PEP 440 ships with, and it is already in the
     dependency tree through ansible-core.
 
-    A name packaging cannot parse — an ISO date, a commit hash, `latest` — is
-    not a version, and it sorts AFTER every real version, by reversed text:
-    a date's natural order is oldest-first and a hash has no chronology to
-    recover, so reversal only makes the order deterministic. The raw name is
-    the LAST slot of every key, which keeps the order total: two directories
-    that parse to the same version (`3.9` and `3.09`) still compare, instead of
-    leaving the result to whichever the glob returned first.
+    A name packaging cannot parse — `latest`, `2025-01-01`, a hex hash — sorts
+    AFTER every real version, by reversed text: such a name has no chronology
+    this tool can recover, and reversal keeps the order deterministic (it also
+    happens to give an ISO EXTENDED date newest-first).
+
+    AN ALL-NUMERIC NAME IS A VERSION, and PEP 440 accepts it: `20250101` and
+    `1234567` both parse. They are therefore ordered by NUMBER, which is the
+    right answer for a `YYYYMMDD` date and for a numeric version, and an
+    arbitrary answer for a purely numeric hash. Nothing in a directory name
+    tells the three apart, so this does not pretend to: the number orders them,
+    deterministically, and a hash that happens to be numeric is the one case
+    where the order is not the chronology. Naming a hash with a non-digit in it
+    puts it in the text bucket.
+
+    The raw name is the LAST slot of every key, which keeps the order total:
+    two directories that parse to the same version (`3.9` and `3.09`) still
+    compare, instead of leaving the result to whichever the glob returned first.
 
     Only the part BELOW `installs` is ordered: the shared root's own path is
     identical for every entry and carries no version.
     """
-    # DESCENDING, and the trick has to match the type: `packaging.Version`
-    # cannot be negated, so the sort is reversed at the call site and the two
-    # shape ranks are flipped here instead. Text stays LAST under either
-    # direction, which is why its marker is negated and the version's is not.
+    # The sort runs DESCENDING (see `_newest_first`), because a `Version`
+    # cannot be negated. The shape markers therefore read backwards from what
+    # they would in an ascending sort: a version is 0 and unparseable text is
+    # -1, so a version precedes text once the comparison is reversed.
     key: list[tuple] = []
     for component in path.relative_to(installs).parts:
         try:
