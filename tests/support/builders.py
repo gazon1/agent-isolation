@@ -7,6 +7,7 @@ still name those pieces once; it is TEST-ONLY and holds no lookup method.
 """
 
 import importlib
+import os
 import pathlib
 
 from agent_isolation.accounts import (
@@ -26,7 +27,7 @@ from agent_isolation.check import Checker
 from agent_isolation.config import Config
 from agent_isolation.git import Git
 from agent_isolation.launcher import Launcher
-from agent_isolation.provision import Provisioner
+from agent_isolation.provision import FIRST_FREE_GID, FIRST_FREE_UID, Provisioner
 from agent_isolation.rollback import Rollback
 from agent_isolation.runner import Result
 from support.fakes import AGENT, DEV, SEAM, FakeAccounts, FakeAclReader, FakeRunner, RecordingAnsible
@@ -262,6 +263,98 @@ def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, g
     # answered here; the tests that are about the refusal pass the real check.
     kwargs['isolation'] = isolation if isolation is not None else (lambda: '')
     return Launcher(host.cfg, host.accounts, environ or {}, **kwargs)
+
+
+def the_numbers_the_scope_owns(cfg):
+    """The uids and gids that own something in the scope the reservation reads.
+
+    The scope is the directory that holds the homes — read ONE level deep —
+    and the shared toolchain — read through. It is the scope the reservation
+    asks about, and this asks it the same question: which numbers own
+    something there, whoever owns them.
+
+    The files of the machine the test runs on are in that scope too, and
+    they are owned by the user who runs the test. On a host where that user
+    is in no passwd database of the fake, those numbers are numbers nobody
+    owns — so the reservation skips them, and the number it hands out is
+    not a constant.
+    """
+    uids: set[int] = set()
+    gids: set[int] = set()
+
+    def remember(status):
+        uids.add(status.st_uid)
+        gids.add(status.st_gid)
+
+    roots = (
+        (pathlib.Path(cfg.dev_home).parent, 1),
+        (pathlib.Path(cfg.shared_root), None),
+    )
+    for root, depth in roots:
+        try:
+            root = root.resolve()
+        except OSError:
+            continue
+        if not root.is_dir():
+            continue
+        try:
+            remember(root.lstat())
+        except OSError:
+            continue
+        for level, (directory, subdirectories, files) in enumerate(os.walk(root, followlinks=False)):
+            if depth is not None and level >= depth:
+                subdirectories[:] = []
+                files[:] = []
+                continue
+            for name in list(subdirectories) + list(files):
+                try:
+                    remember((pathlib.Path(directory) / name).lstat())
+                except OSError:
+                    continue
+    return uids, gids
+
+
+def the_taken_numbers(cfg, accounts):
+    """The numbers that are TAKEN on this host, whoever owns them.
+
+    An account owns its uid, a group owns its gid, the primary gid of an
+    account is in use even when no group record carries it, and the FILES in
+    the scope own their numbers even when no database names them. A test
+    that hard-codes a number asks about the machine the test runs on; this
+    asks about the host the test built.
+    """
+    scope_uids, scope_gids = the_numbers_the_scope_owns(cfg)
+    uids = {entry.uid for entry in accounts.all_passwd()} | {0} | scope_uids
+    gids = {group.gid for group in accounts.all_groups()} | {0} | scope_gids
+    gids |= {entry.gid for entry in accounts.all_passwd()}
+    return uids, gids
+
+
+def the_first_free_number(taken, start):
+    """The first number that is not taken."""
+    candidate = start
+    while candidate in taken:
+        candidate += 1
+    return candidate
+
+
+def the_reserved_uid(cfg, accounts):
+    """The uid the reservation hands out on THIS host.
+
+    The reservation is a property of the host, not a constant: the number
+    depends on who owns what in the scope the reservation reads, and the
+    machine the test runs on is part of that scope. So the expected number is
+    ASKED for, the same way the provisioner asks for it — and a test that
+    hard-codes 1001 asks about the machine the test was written on.
+    """
+    taken_uids, _ = the_taken_numbers(cfg, accounts)
+    return the_first_free_number(taken_uids, FIRST_FREE_UID)
+
+
+def the_reserved_gid(cfg, accounts):
+    """The gid the reservation hands out on THIS host. See `the_reserved_uid`."""
+    _, taken_gids = the_taken_numbers(cfg, accounts)
+    return the_first_free_number(taken_gids, FIRST_FREE_GID)
 
 
 def declared_grants(host):

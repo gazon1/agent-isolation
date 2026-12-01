@@ -1595,6 +1595,53 @@ class Provisioner:
             return None
         return (status.st_dev, status.st_ino)
 
+    def _pin_the_entry(self, path: Path) -> tuple[int, tuple[int, int]] | None:
+        """Hold the file a NAME points at, and say WHICH file it is.
+
+        A NAME is a promise about a file, and the promise can be broken at any
+        moment: the name can be pointed at another file, and the number of the
+        file it pointed at before can be handed to that other file. A
+        comparison of two names can therefore compare two files that are not
+        the same file at all.
+
+        A DESCRIPTOR cannot be pointed at another file. And while it is open,
+        the inode it refers to is ALIVE — the kernel cannot hand its number to
+        another file — so the pair read from it is about ONE file for as long
+        as it is held. Two identities compared while the first is pinned are
+        two files, not two numbers that may happen to coincide.
+
+        The entry is opened WITHOUT following a symlink: a link is taken as
+        itself, never as whatever it points at. `O_PATH` opens it without
+        reading it, so the file itself is not touched — only its identity is
+        read. The caller closes the descriptor.
+        """
+        try:
+            descriptor = os.open(path, getattr(os, "O_PATH", 0) | os.O_NOFOLLOW)
+        except OSError:
+            return None
+        identity = self._identity_of_fd(descriptor)
+        if identity is None:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+            return None
+        return descriptor, identity
+
+    def _identity_of_the_file_that_landed(self, path: Path) -> tuple[int, int] | None:
+        """The identity of the file that LANDED — read from a descriptor.
+
+        The name is looked up, the file is opened, and the answer comes from
+        the descriptor. A name that was taken over in the meantime points at
+        another file, and this reads the OTHER one: the answer is about the
+        file that is really there, not about the number a name is worth.
+        """
+        pinned = self._pin_the_entry(path)
+        if pinned is None:
+            return None
+        descriptor, identity = pinned
+        with contextlib.suppress(OSError):
+            os.close(descriptor)
+        return identity
+
     def _claim_the_installed_file(
         self,
         path: Path,
@@ -1717,7 +1764,7 @@ class Provisioner:
             # A private place of our own: nobody but the owner of this
             # directory can put anything in it. Its name carries a dot, so
             # sudo ignores it in an include directory.
-            place, directory, identity = self._make_a_private_place(path.parent)
+            place, directory, identity, held = self._make_a_private_place(path.parent)
         except AgentAccountError as error:
             return False, f"{error} — remove {path} by hand"
         removed = False
@@ -1731,6 +1778,11 @@ class Provisioner:
             cleanup = self._remove_the_private_place(place, directory, identity)
             with contextlib.suppress(OSError):
                 os.close(directory)
+            # The place is held until it is gone: while it is held, the number
+            # of the directory this apply made cannot be handed to another
+            # directory.
+            with contextlib.suppress(OSError):
+                os.close(held)
         if cleanup:
             problem = f"{problem}; {cleanup}" if problem else cleanup
         # The move, the removal and the removal of the private place all change
@@ -1740,7 +1792,7 @@ class Provisioner:
             problem = f"{problem}; {sync}" if problem else sync
         return removed, problem
 
-    def _make_a_private_place(self, parent: Path) -> tuple[Path, int, tuple[int, int]]:
+    def _make_a_private_place(self, parent: Path) -> tuple[Path, int, tuple[int, int], int]:
         """A private directory of this apply's own — opened and identified, or refused.
 
         The place is where a file that is not this apply's is moved to, so it
@@ -1749,11 +1801,22 @@ class Provisioner:
         0700 owned by this script's own user: a directory that is not that is
         refused outright, and nothing is moved into it.
 
-        The directory is opened right away and everything that happens in it
-        afterwards happens THROUGH that descriptor. The name is checked
-        against the descriptor before the directory is used, so a name that
-        was taken over between the creation and the opening is caught — and
-        the private place is then not used at all.
+        The directory is HELD right away, by a descriptor, and it stays held
+        until the place is removed. A held inode is alive: the kernel cannot
+        hand its number to another directory, so a directory that takes the
+        name has a number of its own, and every comparison of identities from
+        here on is a comparison of TWO FILES and not of two numbers that may
+        happen to coincide.
+
+        The name is read again after the place is held, and once more after
+        the place is opened: a name that was taken over in between is caught,
+        and the private place is then not used at all. A place that was taken
+        over BEFORE it could be held is caught by the checks that follow: the
+        place has to be a private directory of this script's own — mode 0700,
+        its own owner, empty — and a directory of somebody else is not.
+
+        Everything that happens in the place afterwards happens THROUGH the
+        descriptor that opened it.
         """
         try:
             place = Path(
@@ -1763,14 +1826,19 @@ class Provisioner:
             raise AgentAccountError(
                 f"no private place to move a file aside could be made ({error})"
             ) from error
-        identity = self._identity_of_entry(place)
-        if identity is None:
+        # The place is HELD: the descriptor keeps the inode alive, so the
+        # number of this directory cannot be handed to another directory.
+        pinned = self._pin_the_entry(place)
+        if pinned is None:
             with contextlib.suppress(OSError):
                 place.rmdir()
             raise AgentAccountError(f"the private place {place} cannot be identified")
+        held, identity = pinned
         try:
             directory = os.open(place, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except OSError as error:
+            with contextlib.suppress(OSError):
+                os.close(held)
             with contextlib.suppress(OSError):
                 place.rmdir()
             raise AgentAccountError(
@@ -1780,14 +1848,31 @@ class Provisioner:
         if opened != identity:
             with contextlib.suppress(OSError):
                 os.close(directory)
+            with contextlib.suppress(OSError):
+                os.close(held)
             raise AgentAccountError(
-                f"the private place {place} was taken over before it could be opened — "
-                "nothing was moved into it"
+                f"the private place {place} was taken over while it was being opened — "
+                "nothing was moved into it; look for it by hand"
+            )
+        # The name is looked at once more. The place is HELD, so the number of
+        # the directory this apply made cannot be handed to another directory:
+        # a directory that took the name in the meantime has a number of its
+        # own, and the comparison decides.
+        if self._identity_of_entry(place) != identity:
+            with contextlib.suppress(OSError):
+                os.close(directory)
+            with contextlib.suppress(OSError):
+                os.close(held)
+            raise AgentAccountError(
+                f"the private place {place} was taken over after it was opened — "
+                "nothing was moved into it; look for it by hand"
             )
         status = os.fstat(directory)
         if status.st_mode & 0o777 != 0o700 or status.st_uid != os.geteuid():
             with contextlib.suppress(OSError):
                 os.close(directory)
+            with contextlib.suppress(OSError):
+                os.close(held)
             raise AgentAccountError(
                 f"the private place {place} is not a private directory of this script's "
                 f"own (mode {oct(status.st_mode & 0o777)}, owner {status.st_uid}) — "
@@ -1796,11 +1881,16 @@ class Provisioner:
         if os.listdir(directory):
             with contextlib.suppress(OSError):
                 os.close(directory)
+            with contextlib.suppress(OSError):
+                os.close(held)
             raise AgentAccountError(
                 f"the private place {place} was not empty when it was opened — "
                 "nothing was moved into it"
             )
-        return place, directory, identity
+        # The place stays HELD until it is removed: the number of this
+        # directory cannot be handed to another directory while it lives, so
+        # every later comparison of identities decides.
+        return place, directory, identity, held
 
     def _remove_the_private_place(
         self, place: Path, directory: int, identity: tuple[int, int]
@@ -1941,7 +2031,7 @@ class Provisioner:
         rule, and what was done about it.
         """
         try:
-            place, directory, identity = self._make_a_private_place(path.parent)
+            place, directory, identity, held = self._make_a_private_place(path.parent)
         except AgentAccountError as error:
             return self._move_the_file_out_of_the_way(path, str(error))
         problem = ""
@@ -1953,6 +2043,8 @@ class Provisioner:
             cleanup = self._remove_the_private_place(place, directory, identity)
             with contextlib.suppress(OSError):
                 os.close(directory)
+            with contextlib.suppress(OSError):
+                os.close(held)
         if problem:
             moved, where = self._move_the_file_out_of_the_way(path, problem)
             if cleanup:
@@ -2014,58 +2106,77 @@ class Provisioner:
         * a file that took the name in the meantime is not destroyed either:
           it goes back where it was, and the move is refused.
 
+        The identity BEFORE the move is read from a DESCRIPTOR, not from a
+        name: the file is pinned while the move is made, so its inode is
+        alive and its number cannot be handed to the file that took its
+        place. The identity AFTER the move is read from a descriptor too, so
+        the two answers are about two files and not about two numbers that
+        may happen to coincide.
+
         Returns whether the file is out of the place where sudo reads the
         rule, and what was done about it.
         """
         for attempt in range(8):
             candidate = path.parent / f".{path.name}.not-ours-{os.getpid()}-{attempt}"
-            expected = self._identity_of_entry(path)
-            if expected is None:
+            if self._identity_of_entry(path) is None:
                 # A file that cannot be identified is not this script's to
                 # move: moving it would be moving somebody else's file
                 # without knowing which file that is.
                 return False, (
                     f"it cannot be identified, so it was not moved — look at {path} by hand"
                 )
+            pinned = self._pin_the_entry(path)
+            if pinned is None:
+                # The file cannot be HELD, so it cannot be pinned: the
+                # identity of the file that is moved could not be held
+                # against the file that took its place.
+                return False, (
+                    f"it cannot be held, so it was not moved — look at {path} by hand"
+                )
+            descriptor, expected = pinned
             try:
-                _rename_without_replacing(path, candidate)
-            except FileExistsError:
-                # Somebody else has that name: it is left alone, untouched,
-                # and the next name is tried.
-                continue
-            except OSError as error:
-                return False, f"it cannot be given a name of its own ({error})"
-            landed = self._identity_of_entry(candidate)
-            if landed is None:
-                # The file IS moved, but what landed cannot be identified.
-                # The destination is kept as it is — nothing is removed —
-                # and the refusal says the state is unresolved.
-                return False, (
-                    f"it was moved to {candidate}, but the file there cannot be identified "
-                    f"— look at {candidate} by hand"
-                )
-            if landed != expected:
-                # A file took the name while the move was made. It is not
-                # destroyed: it goes back where it was, and the move is
-                # refused.
                 try:
-                    _rename_without_replacing(candidate, path)
+                    _rename_without_replacing(path, candidate)
                 except FileExistsError:
-                    return False, (
-                        f"a file that is not this script's took the name {path} while it "
-                        f"was being moved; it is now at {candidate} — look at both by hand"
-                    )
+                    # Somebody else has that name: it is left alone, untouched,
+                    # and the next name is tried.
+                    continue
                 except OSError as error:
+                    return False, f"it cannot be given a name of its own ({error})"
+                landed = self._identity_of_the_file_that_landed(candidate)
+                if landed is None:
+                    # The file IS moved, but what landed cannot be identified.
+                    # The destination is kept as it is — nothing is removed —
+                    # and the refusal says the state is unresolved.
                     return False, (
-                        f"a file that is not this script's took the name {path} while it "
-                        f"was being moved; it is now at {candidate} and cannot be put "
-                        f"back ({error}) — look at both by hand"
+                        f"it was moved to {candidate}, but the file there cannot be identified "
+                        f"— look at {candidate} by hand"
                     )
-                return False, (
-                    f"a file that is not this script's took the name {path} while it was "
-                    "being moved — nothing was moved; look at it by hand"
-                )
-            return True, f"it is now called {candidate}"
+                if landed != expected:
+                    # A file took the name while the move was made. It is not
+                    # destroyed: it goes back where it was, and the move is
+                    # refused.
+                    try:
+                        _rename_without_replacing(candidate, path)
+                    except FileExistsError:
+                        return False, (
+                            f"a file that is not this script's took the name {path} while it "
+                            f"was being moved; it is now at {candidate} — look at both by hand"
+                        )
+                    except OSError as error:
+                        return False, (
+                            f"a file that is not this script's took the name {path} while it "
+                            f"was being moved; it is now at {candidate} and cannot be put "
+                            f"back ({error}) — look at both by hand"
+                        )
+                    return False, (
+                        f"a file that is not this script's took the name {path} while it was "
+                        "being moved — nothing was moved; look at it by hand"
+                    )
+                return True, f"it is now called {candidate}"
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(descriptor)
         return False, f"it cannot be given a name of its own ({why})"
 
 

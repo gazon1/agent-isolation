@@ -67,7 +67,12 @@ else's file. Where the kernel has no such move, the file is not moved at all: re
 safe, replacing somebody else's file is not.
 
 The move is only accepted when the identity of the file can be read **before** and **after**
-it and the two are the same. A file whose identity cannot be read is **not moved** — moving
+it and the two are the same. Both answers come from a **descriptor**: the file is **held**
+open while it is moved, and the identity after the move is read through a descriptor too. A
+held inode is alive — the kernel does not hand the number of a living inode to another file
+— so the file that takes the name in the meantime cannot be given the number of the file
+that is moved, and the two answers are about **two files** and not about two numbers that
+may happen to coincide. A file whose identity cannot be read is **not moved** — moving
 it would be moving somebody else's file without knowing which file that is — and a file
 whose identity cannot be read after the move is left where it landed, with the refusal
 saying **UNRESOLVED**. If a file took the name in the meantime, it is put back where it was
@@ -80,8 +85,15 @@ descriptor once more, immediately before the claim — and it is compared once m
 claim is written: a claim that has become untrue is **taken back**, because a claim `rollback`
 believes is worse than no claim.
 
-The private place is opened and identified before anything is moved into it, and it is
-removed by **the name that still holds it**, not by the name it was created with: the
+The private place is **held** by a descriptor from the moment it is created, and it stays
+held until it is removed: a held inode is alive, so the number of the directory this apply
+made cannot be handed to another directory, and every later comparison of identities
+decides. The name is looked at again after the place is opened, and a place that was taken
+over in the meantime is refused — nothing is moved into it, and the operator is told to
+look for it by hand. A place that was taken over before it could be held is refused as
+well: the place has to be a private directory of this script's own — mode `0700`, its own
+owner, empty — and a directory of somebody else is not. The place is removed by **the name
+that still holds it**, not by the name it was created with: the
 directory is looked up by its own identity, so a place that was renamed away is removed
 under the name it now has, and the name that was taken over — with an empty directory or
 with any other — is somebody else's and is left alone. The last look at that name and the

@@ -752,13 +752,18 @@ class TestTheGitWorkflow:
         from agent_isolation.acl import PathFacts, calculate_grants
 
         status = repository.main.stat()
+        # A gid that no group record carries is the gid itself, the way the
+        # production reader answers it: the directory of the test is owned by
+        # the user who runs the test, and that number is not in the fake
+        # database on every host.
+        owner = host.accounts.group_by_gid(status.st_gid)
         facts = {
             str(repository.main): PathFacts(
                 path=str(repository.main),
                 uid=status.st_uid,
                 gid=status.st_gid,
                 mode=status.st_mode,
-                group_name=host.accounts.group_by_gid(status.st_gid).name,
+                group_name=owner.name if owner is not None else str(status.st_gid),
                 entries=(),
             ),
         }
