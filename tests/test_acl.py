@@ -1,21 +1,31 @@
 """What `apply` declares as an ACL, and how the mask is computed."""
 
+import errno
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
 from agent_isolation import acl
 from agent_isolation.accounts import parse_sudo_rules
 from agent_isolation.acl import (
+    EXEC,
+    READ,
+    WRITE,
+    AclEntry,
     AclReader,
+    ObjectFacts,
     bits_cover,
+    device_problem,
     dump_paths,
     getfacl_unescape,
     mask_covers,
+    may_use,
     parse_getfacl,
     revoked_grants,
+    system_user_name,
     unrelated_would_widen,
 )
 from agent_isolation.check import Report
@@ -23,7 +33,7 @@ from agent_isolation.errors import AgentAccountError
 from agent_isolation.runner import Result
 from agent_isolation.state import State, StateStore
 from support.builders import SEAM, build_checker, build_provisioner, declared_grants
-from support.fakes import AGENT
+from support.fakes import AGENT, FakeDeviceReader, device_facts
 
 
 class TestAclGrant:
@@ -977,3 +987,184 @@ class TestRevokedGrants:
         """`state: absent` says the entry must NOT be there: the removal is
         already declared, so it is not a stale grant to remove."""
         assert revoked_grants([self._grant()], [self._grant(state="absent")]) == []
+
+
+class TestTheKernelRule:
+    """The kernel's own decision about a path, in ONE place.
+
+    The admission step asks it about the tool the agent has to run, and the
+    device check asks it about the node the plan promises the agent. ONE
+    implementation, because two copies of the kernel's rule would drift, and a
+    drift here is a boundary that holds on one side of the tool and not on the
+    other.
+
+    AND THE RULE INCLUDES THE ACL. The mode's owner/group/other bits are only
+    the WHOLE of it: a path that carries a POSIX ACL is decided by the ACL's
+    entries — a NAMED entry for the user, a named entry for one of the groups,
+    and the MASK that caps the group class. A rule that looked at the mode bits
+    alone would refuse a path the operator granted the agent with
+    `setfacl -m u:agent:rw ...` — and that is one of the two ways an operator
+    makes a device usable.
+    """
+
+    def test_the_owner_bits_are_the_owner_ones(self, tmp_path):
+        path = tmp_path / 'tool'
+        path.write_text('#!/bin/sh\n')
+        path.chmod(0o500)
+        assert may_use(path, os.getuid(), frozenset(), READ)
+        assert may_use(path, os.getuid(), frozenset(), EXEC)
+        assert not may_use(path, os.getuid(), frozenset(), WRITE), 'write is not granted by 0500'
+
+    def test_the_group_bits_are_the_groups_ones(self, tmp_path):
+        path = tmp_path / 'tool'
+        path.write_text('#!/bin/sh\n')
+        path.chmod(0o010)
+        gid = os.getgid()
+        assert may_use(path, os.getuid() + 1, frozenset({gid}), EXEC)
+        assert not may_use(path, os.getuid() + 1, frozenset({gid}), READ)
+        assert not may_use(path, os.getuid() + 1, frozenset(), EXEC), 'the other bits are 0'
+
+    def test_the_other_bits_are_for_everybody_else(self, tmp_path):
+        path = tmp_path / 'tool'
+        path.write_text('#!/bin/sh\n')
+        path.chmod(0o001)
+        assert may_use(path, os.getuid() + 1, frozenset(), EXEC)
+        assert not may_use(path, os.getuid() + 1, frozenset(), READ)
+
+    def test_a_symlink_is_followed(self, tmp_path):
+        """The kernel follows links when it opens a path, so the rule reads the
+        target — a symlinked interpreter is the interpreter it points at."""
+        target = tmp_path / 'tool'
+        target.write_text('#!/bin/sh\n')
+        target.chmod(0o700)
+        link = tmp_path / 'link'
+        link.symlink_to(target)
+        assert not may_use(link, os.getuid() + 1, frozenset(), EXEC)
+
+    def test_a_path_that_cannot_be_looked_at_is_not_usable(self, tmp_path):
+        assert not may_use(tmp_path / 'nope', os.getuid(), frozenset(), READ)
+
+    def test_a_named_acl_entry_hands_the_agent_what_the_mode_does_not(self, tmp_path):
+        """THE ACL IS PART OF THE RULE. A named entry for the agent is what
+        makes a device usable for an account that is deliberately kept out of
+        the device groups — and a rule that read only the mode bits would
+        refuse exactly the grant the operator made."""
+        path = tmp_path / 'node'
+        path.write_text('x')
+        path.chmod(0o600)
+        other = os.getuid() + 1
+        assert not may_use(path, other, frozenset(), READ), 'the mode alone gives the other bits nothing'
+        subprocess.run(['setfacl', '-m', f'u:{other}:rw', str(path)], check=True)
+        assert may_use(path, other, frozenset(), READ)
+        assert may_use(path, other, frozenset(), WRITE)
+
+    def test_the_mask_caps_a_named_entry(self, tmp_path):
+        """The mask caps the group class, and the kernel applies the CAPPED
+        permissions: an entry that says rwx under a mask that says r-x grants
+        r-x."""
+        path = tmp_path / 'node'
+        path.write_text('x')
+        path.chmod(0o600)
+        other = os.getuid() + 1
+        subprocess.run(['setfacl', '-m', f'u:{other}:rwx', '-m', 'm::r-x', str(path)], check=True)
+        assert may_use(path, other, frozenset(), READ)
+        assert may_use(path, other, frozenset(), EXEC)
+        assert not may_use(path, other, frozenset(), WRITE), 'the mask takes the write away'
+
+    def test_the_owners_entry_is_not_capped_by_the_mask(self, tmp_path):
+        """The mask caps the GROUP class — the owner's own entry is not part of
+        it, so the owner keeps what the ACL says."""
+        path = tmp_path / 'node'
+        path.write_text('x')
+        path.chmod(0o600)
+        subprocess.run(['setfacl', '-m', 'm::r-x', str(path)], check=True)
+        assert may_use(path, os.getuid(), frozenset(), READ)
+        assert may_use(path, os.getuid(), frozenset(), WRITE), 'the mask does not cap the owner'
+        assert not may_use(path, os.getuid(), frozenset(), EXEC), "the owner's own entry says rw-"
+
+    def test_a_named_group_entry_hands_the_group_what_the_mode_does_not(self, tmp_path):
+        path = tmp_path / 'node'
+        path.write_text('x')
+        path.chmod(0o600)
+        gid = os.getgid()
+        subprocess.run(['setfacl', '-m', f'g:{gid}:rw', str(path)], check=True)
+        other = os.getuid() + 1
+        assert may_use(path, other, frozenset({gid}), READ)
+        assert may_use(path, other, frozenset({gid}), WRITE)
+        assert not may_use(path, other, frozenset(), READ), 'without the group the other bits are 0'
+
+
+class TestTheDeviceRule:
+    """A device the plan names is a capability the agent has to HAVE.
+
+    `--dev-bind` makes a node visible inside the namespace and grants nothing:
+    measured on this host, the same process got the same answers inside and
+    outside, so the access decision is the HOST's, applied to the agent's real
+    uid and groups — the mode's bits AND the POSIX ACL entries. A device the
+    agent may not open stays unopenable, and a plan that names one promises a
+    capability the agent does not have.
+
+    AND THE CAPABILITY MEANS READ/WRITE: a node the agent may only read is a
+    node it cannot use the way a device is used — `/dev/kvm` opened read-only
+    is not a hypervisor.
+    """
+
+    def _reader(self, monkeypatch, facts):
+        monkeypatch.setattr(acl, 'AclReader', lambda *args, **kwargs: FakeDeviceReader(facts))
+
+    def test_a_device_the_agent_may_open_is_no_problem(self, monkeypatch):
+        self._reader(monkeypatch, device_facts(0o666))
+        assert device_problem(Path('/dev/null'), 2001, frozenset({2001})) == ''
+
+    def test_a_device_the_agent_may_only_read_is_a_problem(self, monkeypatch):
+        """A device capability means the node can be OPENED read/write."""
+        self._reader(monkeypatch, device_facts(0o444))
+        problem = device_problem(Path('/dev/kvm'), 2001, frozenset({2001}))
+        assert 'may not open' in problem, problem
+        assert 'read/write' in problem, problem
+
+    def test_a_device_the_agent_may_not_open_is_a_problem(self, monkeypatch):
+        self._reader(monkeypatch, device_facts(0o660))
+        problem = device_problem(Path('/dev/kvm'), 2001, frozenset({2001}))
+        assert 'may not open' in problem, problem
+        assert '0660' in problem, problem
+
+    def test_the_group_may_open_it_when_the_identity_is_in_the_group(self, monkeypatch):
+        """The group bits are the group's — and the agent is deliberately kept
+        out of the privileged device groups, so this is the case that does not
+        happen for the agent, and the reason the check asks the kernel."""
+        self._reader(monkeypatch, device_facts(0o660, gid=36))
+        assert device_problem(Path('/dev/kvm'), 2001, frozenset({2001, 36})) == ''
+
+    def test_an_acl_entry_hands_the_agent_the_device(self, monkeypatch):
+        """THE OPERATOR'S WAY OUT: an ACL entry for the agent user on that one
+        node. The rule has to see it, or the launch refuses a device the
+        kernel would let the agent open."""
+        entries = (
+            AclEntry('user', '', 'rw-'),
+            AclEntry('user', system_user_name(2001), 'rw-'),
+            AclEntry('group', '', '---'),
+            AclEntry('mask', '', 'rw-'),
+            AclEntry('other', '', '---'),
+        )
+        self._reader(monkeypatch, device_facts(0o660, entries=entries))
+        assert device_problem(Path('/dev/kvm'), 2001, frozenset({2001})) == ''
+
+    def test_a_device_this_host_does_not_have_is_a_problem(self, monkeypatch):
+        self._reader(monkeypatch, FileNotFoundError())
+        problem = device_problem(Path('/dev/nope'), 2001, frozenset({2001}))
+        assert 'no such device' in problem, problem
+
+    def test_a_path_that_is_not_a_device_is_a_problem(self, monkeypatch):
+        """`--dev-bind` binds what the path RESOLVES to, so a path under /dev
+        that points at an ordinary file would put that file in the namespace."""
+        status = os.stat_result((0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        self._reader(monkeypatch, ObjectFacts(status, ()))
+        problem = device_problem(Path('/dev/evil'), 2001, frozenset({2001}))
+        assert 'not a device node' in problem, problem
+
+    def test_a_device_that_cannot_be_looked_at_is_a_problem(self, monkeypatch):
+        """\"I could not look\" is not \"there is none\"."""
+        self._reader(monkeypatch, PermissionError(errno.EACCES, 'Permission denied'))
+        problem = device_problem(Path('/dev/kvm'), 2001, frozenset({2001}))
+        assert 'cannot be looked at' in problem, problem

@@ -168,8 +168,13 @@ def scope_name(unit: str) -> str:
     return f"{unit}{SCOPE_SUFFIX}"
 
 
-def runtime_dir_for(uid: int) -> Path:
-    """The runtime directory of the session that belongs to UID.
+def runtime_dir_for(uid: int) -> Path | None:
+    """The runtime directory of the session that belongs to UID, or None.
+
+    None when it CANNOT BE ESTABLISHED: the scan of that user's processes
+    could not be completed, so the directory the manager listens in is not
+    known here. The conventional path is a CANDIDATE, not the answer by
+    default — and a directory that is not known is not one of them.
 
     systemd's user manager listens on `$XDG_RUNTIME_DIR/systemd/private`, and
     for a login session that directory is `/run/user/<uid>`. A manager belongs
@@ -202,21 +207,34 @@ def runtime_dir_for(uid: int) -> Path:
     """
     if uid == os.getuid():
         return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}")
-    for candidate in _runtime_dir_candidates(uid):
+    candidates = _runtime_dir_candidates(uid)
+    if candidates is None:
+        # The scan could not be completed: the manager's directory is not known
+        # here, and the conventional path is not the answer by default.
+        return None
+    for candidate in candidates:
         if _carries_a_manager_socket(candidate, uid):
             return candidate
     return Path(f"/run/user/{uid}")
 
 
-def _runtime_dir_candidates(uid: int) -> list[Path]:
+def _runtime_dir_candidates(uid: int) -> list[Path] | None:
     """Every directory that could hold UID's manager, most likely first.
 
     The conventional path comes first, because a login session's manager is
     there and the process environments are only hints; the hints follow, and
     a hint that holds no manager is dropped by the caller.
+
+    None when the scan of the user's processes could not be COMPLETED: the
+    hints are then unknown, and a list that holds only the conventional path
+    would say "the manager is there" for a manager that may live somewhere
+    else. "I could not look" is not "there is nothing else".
     """
+    found = _runtime_dirs_of_the_processes(uid)
+    if found is None:
+        return None
     candidates = [Path(f"/run/user/{uid}")]
-    for value in _runtime_dirs_of_the_processes(uid) or []:
+    for value in found:
         candidate = Path(value)
         if candidate not in candidates:
             candidates.append(candidate)
@@ -332,15 +350,22 @@ def session_runtime_dir(uid: int) -> Path | None:
     return Path(f"/run/user/{uid}")
 
 
-def manager_socket(uid: int) -> Path:
-    """The private socket of the user manager that belongs to UID.
+def manager_socket(uid: int) -> Path | None:
+    """The private socket of the user manager that belongs to UID, or None.
+
+    None when the manager's directory cannot be established at all.
 
     systemd's user manager listens on `$XDG_RUNTIME_DIR/systemd/private`, and
     for a login session that directory is `/run/user/<uid>`. A manager belongs
     to ONE user: it answers that user and nobody else, which is why the
     developer is asked about the developer's own manager.
     """
-    return runtime_dir_for(uid) / "systemd" / "private"
+    directory = runtime_dir_for(uid)
+    if directory is None:
+        # The directory the manager listens in is not known here, so the socket
+        # is not known either. "I could not look" is not "there is none".
+        return None
+    return directory / "systemd" / "private"
 
 
 def scope_argv(unit: str, properties: Sequence[tuple[str, str]], command: Sequence[str]) -> list[str]:
@@ -367,7 +392,12 @@ def runtime_socket() -> Path:
     a manager has set the variable. Both are asked, because a container may
     have one without the other.
     """
-    return manager_socket(os.getuid())
+    socket = manager_socket(os.getuid())
+    if socket is None:
+        # The session THIS process runs in is answered by its own environment,
+        # so the answer is never unknown here.
+        return Path(f"/run/user/{os.getuid()}") / "systemd" / "private"
+    return socket
 
 
 def user_manager_available() -> bool:
@@ -382,8 +412,13 @@ def user_manager_available() -> bool:
     return runtime_socket().exists()
 
 
-def scope_creatable(uid: int) -> bool:
-    """Whether a scope can be created for the user `uid`.
+def scope_creatable(uid: int) -> bool | None:
+    """Whether a scope can be created for the user `uid`, or None.
+
+    None when it CANNOT BE ESTABLISHED: the manager's directory is not known
+    (the scan of that user's processes could not be completed). "I cannot be
+    told" is neither a yes nor a no, and a check that turns it into a no
+    reports a host as broken that may be perfectly fine.
 
     The SAME two things the launcher needs, asked the same way: the tool that
     creates the scope — at the ABSOLUTE path the launcher puts in its argv, so
@@ -402,7 +437,10 @@ def scope_creatable(uid: int) -> bool:
     """
     if not Path(SYSTEMD_RUN).is_file():
         return False
-    return manager_socket(uid).exists()
+    socket = manager_socket(uid)
+    if socket is None:
+        return None
+    return socket.exists()
 
 
 def systemd_run_available() -> bool:

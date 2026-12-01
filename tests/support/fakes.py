@@ -8,7 +8,7 @@ production modules, not here.
 import os
 import stat
 
-from agent_isolation.acl import ObjectFacts, parse_getfacl
+from agent_isolation.acl import AclEntry, ObjectFacts, parse_getfacl
 from agent_isolation.ansible import Ansible
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.runner import Result, Runner
@@ -160,6 +160,44 @@ class FakeStat:
 def device_entry(mode=0o660, uid=0, gid=0):
     """A `stat` answer for a character device, with the mode the test needs."""
     return os.stat_result((stat.S_IFCHR | mode, 0, 0, 1, uid, gid, 0, 0, 0, 0))
+
+
+def _perms(bits):
+    """The three permission bits, the way `getfacl` prints them."""
+    return ''.join(bit if bits & mask else '-' for bit, mask in (('r', 0o4), ('w', 0o2), ('x', 0o1)))
+
+
+def device_facts(mode=0o660, uid=0, gid=0, entries=None):
+    """The facts of a device node, as the ACL reader would report them.
+
+    A device node needs root to make, and the host's own /dev is not the host
+    under test — so the facts are crafted: the mode, the owner and the ACL
+    entries the kernel would have reported for it.
+    """
+    if entries is None:
+        entries = (
+            AclEntry('user', '', _perms((mode >> 6) & 0o7)),
+            AclEntry('group', '', _perms((mode >> 3) & 0o7)),
+            AclEntry('other', '', _perms(mode & 0o7)),
+        )
+    return ObjectFacts(device_entry(mode, uid, gid), tuple(entries))
+
+
+class FakeDeviceReader:
+    """An ACL reader that answers with the facts it was given.
+
+    The device rule asks the reader for the facts of ONE path; a test that
+    wants a device node this host does not have hands the reader the facts it
+    wants instead.
+    """
+
+    def __init__(self, facts):
+        self._facts = facts
+
+    def facts(self, path):
+        if isinstance(self._facts, Exception):
+            raise self._facts
+        return self._facts
 
 
 class FakeDeps:

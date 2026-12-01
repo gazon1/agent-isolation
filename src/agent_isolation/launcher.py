@@ -8,7 +8,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from . import heavy, session, systemd
-from .accounts import SystemAccounts, agent_home, device_problem
+from .accounts import SystemAccounts, agent_home
+from .acl import device_problem
 from .config import SUDO_COMMAND, Config
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
@@ -135,8 +136,9 @@ class Launcher:
         (`kvm`, `disk`, ... — see `accounts.PRIVILEGED_GROUPS`), so a device
         only a member of one of those may open is one the agent cannot have.
         The refusal names the two ways out: drop the device from the
-        root-owned host policy, or make the node readable by the agent on
-        this host.
+        root-owned host policy, or make the node openable read/write by the
+        agent on this host — with the mode bits, or with a POSIX ACL entry for
+        the agent.
 
         No account, no identity, and no opinion: the transition itself
         refuses a host without one.
@@ -165,7 +167,8 @@ class Launcher:
             "to the agent's own uid and groups — and the agent is deliberately kept out of the "
             "privileged device groups (kvm, disk, ...), so a device only one of those may open is "
             "one the agent cannot have. Drop the device from the host policy, or make the node "
-            "readable by the agent on this host."
+            "openable read/write by the agent on this host — with the mode bits, or with a POSIX "
+            "ACL entry for the agent (`setfacl -m u:agent:rw <node>`)."
         )
 
     def _common_dirs(self) -> dict[Path, Path]:

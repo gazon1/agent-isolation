@@ -932,6 +932,20 @@ class Checker:
         """
         return all(self._as_agent("test", f"-{bit}", str(path)).rc == 0 for bit in bits)
 
+    def _is_device_node(self, path: Path) -> bool:
+        """Is this path a DEVICE node at all?
+
+        `--dev-bind` binds what the path resolves to, so a path under /dev that
+        resolves to an ordinary file would put that file into the namespace.
+        The question is about the OBJECT, so it is asked of the object: the
+        mode, not the name.
+        """
+        try:
+            mode = path.stat().st_mode
+        except OSError:
+            return False
+        return stat.S_ISCHR(mode) or stat.S_ISBLK(mode)
+
     def _execute_as_agent(self, binary: Path) -> str:
         """Did the kernel EXECUTE this binary as the agent? `executed`/`cannot`/`unknown`.
 
@@ -997,7 +1011,7 @@ class Checker:
                 report.unverified(
                     f"{agent}'s access to the devices the plan names "
                     f"({', '.join(self.plan.devices)}) is UNVERIFIED (needs root to run a command as "
-                    f"the agent): sudo -n -u {agent} test -r <device>"
+                    f"the agent): sudo -n -u {agent} test -r <device> -a -w <device>"
                 )
             return
 
@@ -1209,16 +1223,26 @@ class Checker:
         # The kernel is asked here, as the agent, because a plan that promises
         # a device the agent cannot open is a promise the host does not keep —
         # and `run` refuses such a launch.
+        #
+        # THE SAME REQUIREMENT AS `run`: the node has to BE a device node, and
+        # the agent has to be able to OPEN it read/write. A device capability
+        # means the node can be used as a device — `/dev/kvm` opened read-only
+        # is not a hypervisor — so read/write is what the capability is.
         for device in self.plan.devices if self.plan else ():
             path = Path(device)
             if not path.exists():
                 report.fail(f"the plan names {device}, which this host does not have")
-            elif self.agent_can(path, "r"):
-                report.ok(f"{agent} can open {device} (kernel, not the plan's word for it)")
+            elif not self._is_device_node(path):
+                report.fail(
+                    f"the plan names {device}, which is not a device node — `run` refuses it, "
+                    "because `--dev-bind` binds what the path resolves to"
+                )
+            elif self.agent_can(path, "rw"):
+                report.ok(f"{agent} can open {device} read/write (kernel, not the plan's word for it)")
             else:
                 report.fail(
-                    f"{agent} CANNOT open {device} — the plan declares it, and the namespace grants "
-                    "no access the host does not"
+                    f"{agent} CANNOT open {device} read/write — the plan declares it, and the "
+                    "namespace grants no access the host does not"
                 )
 
     # -- the shared `heavy` pool --------------------------------------------
@@ -1433,8 +1457,8 @@ class Checker:
 
     # -- the resource limits ------------------------------------------------
 
-    def _manager_available(self) -> bool:
-        """Whether the developer can hold the agent's scope.
+    def _manager_available(self) -> bool | None:
+        """Whether the developer can hold the agent's scope, or None.
 
         The scope is what makes the agent's process tree a unit, so the manager
         is needed for every launch — with or without limits.
@@ -1444,9 +1468,17 @@ class Checker:
         argv, AND the manager has to be there. A socket on its own is not
         enough, and a check that certifies a host whose `run` refuses is a
         check that lies.
+
+        None when it CANNOT BE ESTABLISHED: the developer's processes could
+        not be read, so the directory their manager listens in is not known
+        here. "I cannot be told" is neither a yes nor a no, and a check that
+        turns it into a no reports a host as broken that may be perfectly
+        fine.
         """
         dev = self.accounts.passwd(self.cfg.dev_name)
-        return dev is not None and scope_creatable(dev.uid)
+        if dev is None:
+            return False
+        return scope_creatable(dev.uid)
 
     def _scope_probe(self, properties: Sequence[tuple[str, str]]) -> Result:
         """Create a scope as the DEVELOPER and run the probe inside it.
@@ -1484,6 +1516,15 @@ class Checker:
             # probe may ask. A fallback would certify a manager the launch
             # will never use.
             directory = runtime_dir_for(dev.uid)
+            if directory is None:
+                # The developer's own session answers itself, so this cannot
+                # happen here; and if it ever did, the probe would be about a
+                # manager the launch will never reach.
+                return Result(
+                    rc=3,
+                    out="",
+                    err="the runtime directory of the developer's own session cannot be established",
+                )
             argv = ("/usr/bin/env", f"XDG_RUNTIME_DIR={directory}", *scope)
         else:
             # As root: the developer's manager, reached as the developer —
@@ -1526,7 +1567,16 @@ class Checker:
         except AgentAccountError as error:
             report.fail(f"the host policy's resource limits cannot be trusted: {error}")
             return
-        if not self._manager_available():
+        available = self._manager_available()
+        if available is None:
+            report.unverified(
+                "the developer's systemd user manager could not be established here — their "
+                "processes could not be read, so the directory the manager listens in is not known "
+                "to this check (`run` asks the manager of its own session, which is a different "
+                "question)"
+            )
+            return
+        if not available:
             report.fail(
                 "the developer has no systemd user manager (or no systemd-run to reach it with), so an "
                 "agent session cannot be tracked and terminated as a unit — `run` will refuse"

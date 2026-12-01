@@ -434,17 +434,31 @@ names one promises a capability the agent does not have. The agent is deliberate
 out of the privileged device groups (`kvm`, `disk`, … — see `PRIVILEGED_GROUPS`), so a
 device only a member of one of those may open is one the agent cannot have.
 
+**The rule is the kernel's own, and the ACL is part of it.** The mode's owner/group/other
+bits are only the *whole* of it: a path that carries a POSIX ACL is decided by the ACL's
+entries — a **named** entry for the user, a named entry for one of the groups, and the
+**mask** that caps the group class (the owner's own entry is not capped by it). So the
+answer is read from the mode **and** from `system.posix_acl_access`, through one
+descriptor, so the two cannot describe two different objects.
+
+**A device capability means the node can be opened read/write.** A node the agent may
+only read is a node it cannot use the way a device is used — `/dev/kvm` opened read-only
+is not a hypervisor — so a plan that promises it promises half a capability. `run` and
+`check` ask the same question, and ask it the same way.
+
 Two refusals, and both are refusals rather than notes:
 
-- `run` refuses the launch when the plan names a device the agent cannot open — the
-  kernel's own owner/group/other rule, applied to the agent's uid and groups;
-- `check` asks the kernel, **as the agent**, and **fails** — or reports **UNVERIFIED**
-  when the transition does not work — the same question, measured rather than predicted.
+- `run` refuses the launch when the plan names a device the agent cannot open
+  read/write — the kernel's own rule, applied to the agent's uid and groups;
+- `check` asks the kernel, **as the agent**, with `test -r` **and** `test -w`, and
+  **fails** — or reports **UNVERIFIED** when the transition does not work — the same
+  question, measured rather than predicted.
 
 The two ways out are the operator's: drop the device from the root-owned host policy, or
-make the node readable by the agent on this host (an ACL entry for the agent user on that
-one node). The tool does not put the agent into a device group to make a plan work: a
-group membership is exactly what the boundary refuses.
+make the node openable **read/write** by the agent on this host — with the mode bits, or
+with a POSIX ACL entry for the agent on that one node (`setfacl -m u:agent:rw <node>`).
+The tool does not put the agent into a device group to make a plan work: a group
+membership is exactly what the boundary refuses.
 
 A path under `/dev` that is not a **device node** is refused as well: `--dev-bind` binds
 what the path resolves to, so a path that points at an ordinary file would put that file

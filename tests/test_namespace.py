@@ -17,8 +17,8 @@ from pathlib import Path
 
 import pytest
 
-from agent_isolation import accounts as accounts_module
-from agent_isolation.acl import calculate_grants
+from agent_isolation import acl
+from agent_isolation.acl import AclEntry, calculate_grants, system_user_name
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.git import Git
 from agent_isolation.namespace import (
@@ -32,7 +32,7 @@ from agent_isolation.namespace import (
 from agent_isolation.policy import ExecutionPlan, read_manifest
 from agent_isolation.runner import Runner
 from support.builders import build_launcher, declared_grants, make_context
-from support.fakes import AGENT, FakeStat, device_entry
+from support.fakes import AGENT, FakeDeviceReader, device_facts
 
 
 def _namespace_works() -> bool:
@@ -910,8 +910,8 @@ def _git_out(cwd, *args):
 class TestTheDevices:
     """The devices the plan names: a capability the agent has to HAVE.
 
-    `--dev-bind` makes a node VISIBLE inside the namespace and grants nothing.
-    Measured on this host with bubblewrap 0.12.0: the same process, outside
+    `--dev-bind` makes a node VISIBLE inside the namespace and grants nothing:
+    measured on this host with bubblewrap 0.12.0: the same process, outside
     the namespace and inside it, got the SAME answers — `/dev/kvm`
     (root:kvm 0660) opened read-write because the caller was in the `kvm`
     group, `/dev/loop0` (root:disk 0660) was refused with EACCES because it
@@ -920,10 +920,20 @@ class TestTheDevices:
 
     So a plan that names a device the agent cannot open promises a capability
     the agent does not have, and the launch is refused.
+
+    AND THE CAPABILITY IS READ/WRITE: a node the agent may only read is a node
+    it cannot use the way a device is used.
+
+    AND THE RULE SEES THE ACL: a POSIX ACL entry for the agent on that one
+    node is the operator's way out, and a rule that read the mode bits alone
+    would refuse exactly the grant the operator made.
     """
 
+    def _reader(self, monkeypatch, facts):
+        monkeypatch.setattr(acl, 'AclReader', lambda *args, **kwargs: FakeDeviceReader(facts))
+
     def test_a_plan_that_names_a_device_the_agent_cannot_open_is_refused(self, tree, monkeypatch):
-        monkeypatch.setattr(accounts_module, 'os', FakeStat(device_entry(0o660)))
+        self._reader(monkeypatch, device_facts(0o660))
         ctx = tree.context()
         plan = ExecutionPlan(read_write_paths=(tree.wt,), devices=('/dev/kvm',))
         with pytest.raises(AgentAccountError) as caught:
@@ -932,10 +942,37 @@ class TestTheDevices:
         assert 'devices the agent cannot open' in message, message
         assert '/dev/kvm' in message, message
 
+    def test_a_device_the_agent_may_only_read_is_refused(self, tree, monkeypatch):
+        """A device capability means the node can be OPENED read/write."""
+        self._reader(monkeypatch, device_facts(0o444))
+        ctx = tree.context()
+        plan = ExecutionPlan(read_write_paths=(tree.wt,), devices=('/dev/kvm',))
+        with pytest.raises(AgentAccountError) as caught:
+            build_launcher(ctx, plan=plan).command(('true',))
+        message = str(caught.value)
+        assert 'devices the agent cannot open' in message, message
+        assert 'read/write' in message, message
+
     def test_a_device_the_agent_may_open_is_launched(self, tree, monkeypatch):
-        monkeypatch.setattr(accounts_module, 'os', FakeStat(device_entry(0o666)))
+        self._reader(monkeypatch, device_facts(0o666))
         ctx = tree.context()
         plan = ExecutionPlan(read_write_paths=(tree.wt,), devices=('/dev/null',))
+        command = build_launcher(ctx, plan=plan).command(('true',))
+        argv, _env = namespace_of(command)
+        assert '--dev-bind' in argv, argv
+
+    def test_an_acl_entry_hands_the_agent_the_device(self, tree, monkeypatch):
+        """THE OPERATOR'S WAY OUT: an ACL entry for the agent on that one node."""
+        entries = (
+            AclEntry('user', '', 'rw-'),
+            AclEntry('user', system_user_name(2001), 'rw-'),
+            AclEntry('group', '', '---'),
+            AclEntry('mask', '', 'rw-'),
+            AclEntry('other', '', '---'),
+        )
+        self._reader(monkeypatch, device_facts(0o660, entries=entries))
+        ctx = tree.context()
+        plan = ExecutionPlan(read_write_paths=(tree.wt,), devices=('/dev/kvm',))
         command = build_launcher(ctx, plan=plan).command(('true',))
         argv, _env = namespace_of(command)
         assert '--dev-bind' in argv, argv

@@ -2155,6 +2155,31 @@ class TestTheScopeProbe:
         assert len(asked) == 1, asked
         assert any('XDG_RUNTIME_DIR=/run/wherever' in part for part in asked[0]), asked[0]
 
+    def test_a_manager_whose_directory_is_unknown_is_unverified(self, tree, monkeypatch):
+        """"I COULD NOT LOOK" IS NOT "THE CONVENTIONAL PATH IS THE ONLY ONE".
+
+        The scan of the developer's processes could not be completed, so the
+        directory their manager listens in is not known here. The probe does
+        not fall back to the conventional path — that path is a CANDIDATE, not
+        the answer by default — and it does not probe a manager the launch will
+        never reach. So the answer is UNVERIFIED (rc 3), and nobody is asked.
+        """
+        ctx = tree.context()
+        checker = build_checker(ctx)
+        asked = []
+
+        class Recorder:
+            def capture(self, *argv, **kwargs):
+                asked.append(argv)
+                return Result(rc=0, out='', err='')
+
+        checker.runner = Recorder()
+        monkeypatch.setattr(os, 'geteuid', lambda: os.getuid())
+        monkeypatch.setattr('agent_isolation.check.runtime_dir_for', lambda uid: None)
+        result = checker._scope_probe(())
+        assert result.rc == 3, result
+        assert asked == [], asked
+
 
 class TestTheDevices:
     """The devices the plan names: a promise the host has to KEEP.
@@ -2165,6 +2190,14 @@ class TestTheDevices:
     uid and groups. A plan that names a device the agent cannot open promises
     a capability the agent does not have — and `run` refuses such a launch, so
     the check has to say so too.
+
+    THE CAPABILITY IS READ/WRITE, the same as `run` asks for: the kernel is
+    asked with `test -r` AND `test -w`, and a node the agent may only read is
+    a node it cannot use the way a device is used.
+
+    AND THE NODE HAS TO BE A DEVICE: `--dev-bind` binds what the path resolves
+    to, so a path under /dev that resolves to an ordinary file would put that
+    file into the namespace.
     """
 
     def _checker(self, ctx, plan):
@@ -2181,6 +2214,24 @@ class TestTheDevices:
         _, out, _ = quiet(checker._behaviour_probes)
         assert 'CANNOT open /dev/null' in out, out
 
+    def test_the_device_is_asked_for_read_and_write(self, tree, quiet):
+        """THE CAPABILITY IS READ/WRITE — and the kernel is asked for both bits,
+        so a node the agent may only read is a node the check refuses too."""
+        ctx = tree.context()
+        plan = ExecutionPlan(devices=('/dev/null',))
+        checker = self._checker(ctx, plan)
+        checker.transition_ok = True
+        asked = []
+
+        def can(path, bits):
+            asked.append(bits)
+            return False
+
+        checker.agent_can = can
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'rw' in asked, asked
+        assert 'CANNOT open /dev/null read/write' in out, out
+
     def test_a_device_the_agent_can_open_passes(self, tree, quiet):
         ctx = tree.context()
         plan = ExecutionPlan(devices=('/dev/null',))
@@ -2188,8 +2239,21 @@ class TestTheDevices:
         checker.transition_ok = True
         checker.agent_can = lambda path, bits: path == Path('/dev/null')
         _, out, _ = quiet(checker._behaviour_probes)
-        assert 'can open /dev/null' in out, out
+        assert 'can open /dev/null read/write' in out, out
         assert 'CANNOT open /dev/null' not in out, out
+
+    def test_a_path_that_is_not_a_device_is_a_failure(self, tree, quiet, tmp_path):
+        """`--dev-bind` binds what the path RESOLVES to, so a path under /dev
+        that points at an ordinary file would put that file in the namespace."""
+        path = tmp_path / 'not-a-device'
+        path.write_text('x')
+        ctx = tree.context()
+        plan = ExecutionPlan(devices=(str(path),))
+        checker = self._checker(ctx, plan)
+        checker.transition_ok = True
+        checker.agent_can = lambda path, bits: True
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'not a device node' in out, out
 
     def test_a_device_this_host_does_not_have_is_a_failure(self, tree, quiet):
         ctx = tree.context()

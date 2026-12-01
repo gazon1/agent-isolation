@@ -15,7 +15,6 @@ import pwd
 import re
 import stat
 from dataclasses import dataclass
-from pathlib import Path
 from typing import NamedTuple
 
 from .config import SUDO_COMMAND, Config, is_within
@@ -163,97 +162,6 @@ class SystemAccounts:
 
     def current_user(self) -> str:
         return pwd.getpwuid(os.geteuid()).pw_name
-
-
-#: The permission bits the kernel's own rule is asked about: write is 2,
-#: read is 4, execute is 1.
-WRITE = 2
-READ = 4
-EXEC = 1
-
-
-def may_use(path: Path, uid: int, gids: frozenset[int], want: int) -> bool:
-    """May the identity (UID, GIDS) use PATH the way WANT says?
-
-    The permission bits are read the way the kernel reads them: the OWNER's
-    bits when the identity owns the file, the GROUP's bits when one of its
-    groups owns it, and the OTHER bits for everybody else. `stat` follows
-    links, which is what the kernel does when the path is opened — a
-    symlinked interpreter is the interpreter it points at.
-
-    ONE implementation, because the answers have to agree: the admission step
-    asks it about the tool the agent has to run, and the device check asks it
-    about the node the plan promises the agent. Two copies of the kernel's
-    rule would drift, and a drift here is a boundary that holds on one side
-    of the tool and not on the other.
-    """
-    try:
-        entry = os.stat(path)
-    except OSError:
-        return False
-    mode = entry.st_mode
-    if entry.st_uid == uid:
-        bits = (mode >> 6) & 7
-    elif entry.st_gid in gids:
-        bits = (mode >> 3) & 7
-    else:
-        bits = mode & 7
-    return bool(bits & want)
-
-
-def device_problem(device: Path, uid: int, gids: frozenset[int]) -> str:
-    """Why the identity CANNOT open DEVICE on this host, or "" when it can.
-
-    THE NAMESPACE GRANTS NO ACCESS THE HOST DOES NOT. MEASURED on this host
-    with bubblewrap 0.12.0: the same process, outside the namespace and
-    inside it, got the SAME answers — `/dev/kvm` (root:kvm 0660) opened
-    read-write because the caller is in the `kvm` group, `/dev/loop0`
-    (root:disk 0660) was refused with EACCES because the caller is not in the
-    `disk` group, and `/etc/shadow` (root, 0000) was refused inside the
-    namespace as well. A node bound with `--dev-bind` appears inside as
-    `nobody:nobody` with the host's mode bits, and the access decision is
-    still the HOST's: the owner/group/other rule, applied to the identity's
-    real uid and groups.
-
-    So a device the agent may not open on the host stays unopenable inside,
-    and a plan that names one promises a capability the agent does not have.
-
-    The node also has to BE a device: `--dev-bind` binds what the path
-    resolves to, so a path under /dev that resolves to an ordinary file
-    would put that file into the namespace.
-    """
-    try:
-        entry = os.stat(device)
-    except FileNotFoundError:
-        return "this host has no such device"
-    except OSError as error:
-        return f"it cannot be looked at ({error.strerror or error})"
-    if not stat.S_ISCHR(entry.st_mode) and not stat.S_ISBLK(entry.st_mode):
-        return "it is not a device node"
-    if may_use(device, uid, gids, READ):
-        return ""
-    owner = pwd.getpwuid(entry.st_uid).pw_name if _known_uid(entry.st_uid) else str(entry.st_uid)
-    group = grp.getgrgid(entry.st_gid).gr_name if _known_gid(entry.st_gid) else str(entry.st_gid)
-    return (
-        f"the agent may not open it: it is {owner}:{group} {entry.st_mode & 0o7777:04o}, and the "
-        "agent's own uid and groups get none of it"
-    )
-
-
-def _known_uid(uid: int) -> bool:
-    try:
-        pwd.getpwuid(uid)
-    except KeyError:
-        return False
-    return True
-
-
-def _known_gid(gid: int) -> bool:
-    try:
-        grp.getgrgid(gid)
-    except KeyError:
-        return False
-    return True
 
 
 def parse_password_status(result: Result, name: str) -> str:

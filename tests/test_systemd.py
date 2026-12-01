@@ -305,6 +305,22 @@ class TestTheVerdict:
         assert 'FAIL' in out, out
         assert 'no systemd user manager' in out, out
 
+    def test_a_manager_that_cannot_be_established_is_unverified(self, tree, quiet, monkeypatch):
+        """"I COULD NOT BE TOLD" IS NEITHER A YES NOR A NO.
+
+        The developer's processes could not be read, so the directory their
+        manager listens in is not known here. Turning that into a FAILURE
+        would report a host as broken that may be perfectly fine, and turning
+        it into a PASS would certify a host whose `run` may refuse. So the
+        answer is UNVERIFIED — the boundary was not examined.
+        """
+        checker = self._checker(tree)
+        monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
+        monkeypatch.setattr(check_module, 'scope_creatable', lambda uid: None)
+        _, out, _ = quiet(checker._resource_limits)
+        assert 'UNVERIFIED' in out, out
+        assert 'FAIL' not in out, out
+
     def test_a_scope_that_cannot_be_created_without_limits_is_a_failure(self, tree, quiet, monkeypatch):
         """The scope is not only the cap, it is the UNIT that owns the agent's
         process tree. A host that cannot hold one is a host whose `run`
@@ -475,6 +491,24 @@ class TestTheManager:
         """A user manager answers the user it belongs to, so the check asks the
         developer's manager and not the caller's."""
         assert systemd.manager_socket(1000) == systemd.Path('/run/user/1000/systemd/private')
+
+    def test_a_scan_that_could_not_be_completed_leaves_the_manager_unknown(self, monkeypatch):
+        """"I COULD NOT LOOK" IS NOT "THE CONVENTIONAL PATH IS THE ONLY ONE".
+
+        The scan of the user's processes may fail — the processes may be
+        unreadable, or gone while they were read. The hints are then UNKNOWN,
+        and a candidate list that held only the conventional path would say
+        "the manager is there" for a manager that may live somewhere else.
+
+        So the incompleteness travels: the directory is unknown, the socket is
+        unknown, and whether a scope can be created is unknown — and the check
+        reports UNVERIFIED instead of certifying a host or declaring it broken.
+        """
+        monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: None)
+        assert systemd._runtime_dir_candidates(4242) is None
+        assert systemd.runtime_dir_for(4242) is None
+        assert systemd.manager_socket(4242) is None
+        assert systemd.scope_creatable(4242) is None
 
     def test_the_manager_of_this_session_is_the_one_the_launcher_will_reach(self, tree, monkeypatch):
         """The launch asks the manager of the session it runs in, so the

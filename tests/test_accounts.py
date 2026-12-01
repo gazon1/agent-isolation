@@ -2,19 +2,12 @@
 
 import errno
 import os
-from pathlib import Path
 
 import pytest
 
-from agent_isolation import accounts as accounts_module
 from agent_isolation.accounts import (
-    EXEC,
-    READ,
-    WRITE,
     PasswdEntry,
     SystemAccounts,
-    device_problem,
-    may_use,
     require_no_running_agent,
 )
 from agent_isolation.config import Config
@@ -23,7 +16,6 @@ from agent_isolation.git import Git, validate_roots
 from agent_isolation.runner import Result
 from agent_isolation.state import StateStore
 from support.builders import AGENT, DEV, SEAM, build_provisioner
-from support.fakes import FakeStat, device_entry
 
 
 class TestRefusal:
@@ -424,97 +416,3 @@ class TestTheProcessScan:
                 Config(agent_user=AGENT, dev_name=DEV, dev_home='/home/dev'), _RealScan()
             )
         assert 'cannot enumerate the processes' in str(caught.value), str(caught.value)
-
-
-class TestTheKernelRule:
-    """The kernel's own owner/group/other decision, in one place.
-
-    The admission step asks it about the tool the agent has to run, and the
-    device check asks it about the node the plan promises the agent. ONE
-    implementation, because two copies of the kernel's rule would drift, and a
-    drift here is a boundary that holds on one side of the tool and not on the
-    other.
-    """
-
-    def test_the_owner_bits_are_the_owner_ones(self, tmp_path):
-        path = tmp_path / 'tool'
-        path.write_text('#!/bin/sh\n')
-        path.chmod(0o500)
-        assert may_use(path, os.getuid(), frozenset(), READ)
-        assert may_use(path, os.getuid(), frozenset(), EXEC)
-        assert not may_use(path, os.getuid(), frozenset(), WRITE), 'write is not granted by 0500'
-
-    def test_the_group_bits_are_the_groups_ones(self, tmp_path):
-        path = tmp_path / 'tool'
-        path.write_text('#!/bin/sh\n')
-        path.chmod(0o010)
-        gid = os.getgid()
-        assert may_use(path, os.getuid() + 1, frozenset({gid}), EXEC)
-        assert not may_use(path, os.getuid() + 1, frozenset({gid}), READ)
-        assert not may_use(path, os.getuid() + 1, frozenset(), EXEC), 'the other bits are 0'
-
-    def test_the_other_bits_are_for_everybody_else(self, tmp_path):
-        path = tmp_path / 'tool'
-        path.write_text('#!/bin/sh\n')
-        path.chmod(0o001)
-        assert may_use(path, os.getuid() + 1, frozenset(), EXEC)
-        assert not may_use(path, os.getuid() + 1, frozenset(), READ)
-
-    def test_a_symlink_is_followed(self, tmp_path):
-        """The kernel follows links when it opens a path, so the rule reads the
-        target — a symlinked interpreter is the interpreter it points at."""
-        target = tmp_path / 'tool'
-        target.write_text('#!/bin/sh\n')
-        target.chmod(0o700)
-        link = tmp_path / 'link'
-        link.symlink_to(target)
-        assert not may_use(link, os.getuid() + 1, frozenset(), EXEC)
-
-    def test_a_path_that_cannot_be_looked_at_is_not_usable(self, tmp_path):
-        assert not may_use(tmp_path / 'nope', os.getuid(), frozenset(), READ)
-
-
-class TestTheDeviceRule:
-    """A device the plan names is a capability the agent has to HAVE.
-
-    `--dev-bind` makes a node visible inside the namespace and grants nothing:
-    measured on this host, the same process got the same answers inside and
-    outside, so the access decision is the HOST's, applied to the agent's real
-    uid and groups. A device the agent may not open stays unopenable, and a
-    plan that names one promises a capability the agent does not have.
-    """
-
-    def test_a_device_the_agent_may_open_is_no_problem(self, monkeypatch):
-        monkeypatch.setattr(accounts_module, 'os', FakeStat(device_entry(0o666)))
-        assert device_problem(Path('/dev/null'), 2001, frozenset({2001})) == ''
-
-    def test_a_device_the_agent_may_not_open_is_a_problem(self, monkeypatch):
-        monkeypatch.setattr(accounts_module, 'os', FakeStat(device_entry(0o660)))
-        problem = device_problem(Path('/dev/kvm'), 2001, frozenset({2001}))
-        assert 'may not open' in problem, problem
-        assert '0660' in problem, problem
-
-    def test_the_group_may_open_it_when_the_identity_is_in_the_group(self, monkeypatch):
-        """The group bits are the group's — and the agent is deliberately kept
-        out of the privileged device groups, so this is the case that does not
-        happen for the agent, and the reason the check asks the kernel."""
-        monkeypatch.setattr(accounts_module, 'os', FakeStat(device_entry(0o660, gid=36)))
-        assert device_problem(Path('/dev/kvm'), 2001, frozenset({2001, 36})) == ''
-
-    def test_a_device_this_host_does_not_have_is_a_problem(self, monkeypatch):
-        monkeypatch.setattr(accounts_module, 'os', FakeStat(error=FileNotFoundError()))
-        problem = device_problem(Path('/dev/nope'), 2001, frozenset({2001}))
-        assert 'no such device' in problem, problem
-
-    def test_a_path_that_is_not_a_device_is_a_problem(self, monkeypatch):
-        """`--dev-bind` binds what the path RESOLVES to, so a path under /dev
-        that points at an ordinary file would put that file in the namespace."""
-        monkeypatch.setattr(accounts_module, 'os', FakeStat(os.stat_result((0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0))))
-        problem = device_problem(Path('/dev/evil'), 2001, frozenset({2001}))
-        assert 'not a device node' in problem, problem
-
-    def test_a_device_that_cannot_be_looked_at_is_a_problem(self, monkeypatch):
-        """\"I could not look\" is not \"there is none\"."""
-        monkeypatch.setattr(accounts_module, 'os', FakeStat(error=PermissionError(errno.EACCES, 'Permission denied')))
-        problem = device_problem(Path('/dev/kvm'), 2001, frozenset({2001}))
-        assert 'cannot be looked at' in problem, problem
