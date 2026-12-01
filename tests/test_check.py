@@ -16,7 +16,19 @@ from agent_isolation import check as check_module
 from agent_isolation.accounts import SUDO_COMMAND, GroupEntry, PasswdEntry, agent_uid
 from agent_isolation.acl import owner_group_of
 from agent_isolation.bootstrap import BuiltConfig, Deps
-from agent_isolation.check import Report, SharedSample, sample_shared_files
+from agent_isolation.check import (
+    FAIL,
+    NOTE,
+    PASS,
+    UNVERIFIED,
+    CheckItem,
+    CheckResult,
+    Report,
+    SharedSample,
+    evaluate_exit_code,
+    render_summary,
+    sample_shared_files,
+)
 from agent_isolation.cli import cli
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.git import Git, validate_roots
@@ -1060,6 +1072,41 @@ class TestCheck:
         # `other` bits are --x, so `test -r` on it is false. A probe that stopped
         # there reported exactly that PASS while the key was readable.
         assert f'cannot list {secret}' in out, out
+
+
+
+class TestCheckEvaluation:
+    """The exit-code contract is a pure function over a completed result."""
+
+    def test_exit_code_0_only_when_every_required_item_passes(self):
+        result = CheckResult(items=(CheckItem(PASS, 'a'), CheckItem(NOTE, 'info')))
+        assert evaluate_exit_code(result) == 0
+        assert result.exit_code == 0
+
+    def test_required_unverified_is_never_treated_as_pass(self):
+        result = CheckResult(items=(CheckItem(PASS, 'a'), CheckItem(UNVERIFIED, 'boundary')))
+        assert evaluate_exit_code(result) == 3
+        assert result.exit_code == 3
+
+    def test_failure_outranks_unverified(self):
+        result = CheckResult(items=(CheckItem(FAIL, 'bad'), CheckItem(UNVERIFIED, 'unknown')))
+        assert evaluate_exit_code(result) == 1
+
+    def test_notes_do_not_satisfy_required_verdicts(self):
+        result = CheckResult(items=(CheckItem(NOTE, 'only note'),))
+        assert evaluate_exit_code(result) == 0
+
+    def test_render_summary_does_not_mutate_result(self):
+        result = CheckResult(items=(CheckItem(PASS, 'ok'), CheckItem(UNVERIFIED, 'u')))
+        before = result
+        lines = render_summary(result)
+        assert result == before
+        assert any('not certified' in line for line in lines)
+
+    def test_completed_result_is_immutable(self):
+        result = CheckResult(items=(CheckItem(PASS, 'ok'),))
+        with pytest.raises((AttributeError, TypeError)):
+            result.items = ()  # type: ignore[misc]
 
 
 class TestLinkedWorktreeCheck:

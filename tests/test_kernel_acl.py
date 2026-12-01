@@ -436,13 +436,13 @@ def _rollback(cfg, targets, dumps):
     """The production rollback: every snapshot restored, the rest scrubbed."""
     from agent_isolation.rollback import Rollback
     from agent_isolation.runner import Runner
-    from agent_isolation.state import State, StateStore, TargetRecord
+    from agent_isolation.state import State, StateStore, record_target
 
     store = StateStore(TREE / "state")
     state = State()
     for path, kind in targets:
         name = store.write_dump(str(path), dumps[path])
-        state.targets[str(path)] = TargetRecord(kind=kind, dump=name)
+        state = record_target(state, str(path), kind, name)
     store.save(state)
     rollback = Rollback(cfg, Runner(), None, None, store)
     for key, record in state.targets.items():

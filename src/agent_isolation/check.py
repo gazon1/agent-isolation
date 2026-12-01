@@ -11,6 +11,7 @@ import os
 import shutil
 import stat
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
@@ -156,64 +157,141 @@ def sample_shared_files(
     return SharedSample(binary, runtime, True)
 
 
-class Verdict(NamedTuple):
-    """One line of the report: its level and what it says.
+# Verdict levels. NOTE is informational; PASS/FAIL/UNVERIFIED are required
+# security verdicts and participate in the exit-code contract.
+PASS = "PASS"
+FAIL = "FAIL"
+NOTE = "NOTE"
+UNVERIFIED = "UNVERIFIED"
+REQUIRED_LEVELS = frozenset({PASS, FAIL, UNVERIFIED})
 
-    `level` is `PASS`, `FAIL`, `NOTE` or `UNVERIFIED`. `message` is the text
-    printed for it.
-    """
+
+@dataclass(frozen=True)
+class CheckItem:
+    """One verdict: immutable, and separate from how it is rendered."""
 
     level: str
     message: str
 
+    @property
+    def required(self) -> bool:
+        return self.level in REQUIRED_LEVELS
 
-class Report:
-    """Three outcomes, not two. The THIRD one is why this is not a bool.
 
-    A check that could not answer is not a check that passed. Collapsing "unknown"
-    into "PASS" certifies an unverified security boundary, and collapsing it into
-    "FAIL" reports a correctly provisioned host as broken. They are different facts
-    and they get different exit codes.
+# Backward-compatible name: older code and tests import Verdict.
+Verdict = CheckItem
 
-    Only the SECURITY-BOUNDARY verdicts use UNVERIFIED. A note about the developer's
-    group membership, or about behaviour probes that could not run because the
-    transition is broken, describes the RUN rather than an unchecked boundary — and
-    in the transition case a FAIL already reports the real problem.
-    """
 
-    def __init__(self) -> None:
-        self.verdicts: list[Verdict] = []
+@dataclass(frozen=True)
+class CheckResult:
+    """The completed check outcome. Immutable; evaluation is pure."""
 
-    def _add(self, level: str, message: str) -> None:
-        self.verdicts.append(Verdict(level, message))
-        print(f"{level} {message}")
-
-    def ok(self, message: str) -> None:
-        self._add("PASS", message)
-
-    def fail(self, message: str) -> None:
-        self._add("FAIL", message)
-
-    def note(self, message: str) -> None:
-        self._add("NOTE", message)
-
-    def unverified(self, message: str) -> None:
-        self._add("UNVERIFIED", message)
+    items: tuple[CheckItem, ...]
 
     @property
-    def failures(self) -> list[str]:
-        return [verdict.message for verdict in self.verdicts if verdict.level == "FAIL"]
+    def failures(self) -> tuple[str, ...]:
+        return tuple(item.message for item in self.items if item.level == FAIL)
 
     @property
     def failed(self) -> bool:
-        return bool(self.failures)
+        return any(item.level == FAIL for item in self.items)
+
+    @property
+    def unverified_checks(self) -> tuple[str, ...]:
+        return tuple(item.message for item in self.items if item.level == UNVERIFIED)
+
+    def count(self, level: str) -> int:
+        return sum(1 for item in self.items if item.level == level)
+
+    @property
+    def exit_code(self) -> int:
+        return evaluate_exit_code(self)
+
+
+def evaluate_exit_code(result: CheckResult) -> int:
+    """Map a completed result to the documented CLI exit code.
+
+    Pure: no I/O, no host access, no rendering. Required UNVERIFIED is never a
+    pass; exit 0 means every required invariant passed.
+    """
+    if result.failed:
+        return 1
+    if result.unverified_checks:
+        return 3
+    return 0
+
+
+def render_check_item(item: CheckItem) -> str:
+    return f"{item.level} {item.message}"
+
+
+def render_summary(result: CheckResult) -> list[str]:
+    """The summary lines for a completed result. Pure; does not mutate result."""
+    passes = result.count(PASS)
+    unverified = len(result.unverified_checks)
+    if result.failed:
+        return [
+            f"=== {len(result.failures)} invariant(s) DO NOT hold "
+            f"({passes} passed, {unverified} unverified) ==="
+        ]
+    if unverified:
+        lines = [
+            f"=== {unverified} check(s) could NOT be verified "
+            f"({passes} passed) — the boundary is not certified ==="
+        ]
+        lines.extend(f"    unverified: {message}" for message in result.unverified_checks)
+        lines.append(f"=== re-run as root to verify them: sudo -n {SELF_NAME} check ... ===")
+        return lines
+    return [f"=== every invariant holds ({passes} checks) ==="]
+
+
+class Report:
+    """Mutable collector used during a check run.
+
+    It keeps the old live-printing interface for compatibility with existing
+    checks/tests, and produces an immutable `CheckResult` snapshot for pure
+    evaluation and rendering.
+    """
+
+    def __init__(self, *, emit: bool = True) -> None:
+        self.verdicts: list[CheckItem] = []
+        self._emit = emit
+
+    def _add(self, level: str, message: str) -> None:
+        item = CheckItem(level, message)
+        self.verdicts.append(item)
+        if self._emit:
+            print(render_check_item(item))
+
+    def ok(self, message: str) -> None:
+        self._add(PASS, message)
+
+    def fail(self, message: str) -> None:
+        self._add(FAIL, message)
+
+    def note(self, message: str) -> None:
+        self._add(NOTE, message)
+
+    def unverified(self, message: str) -> None:
+        self._add(UNVERIFIED, message)
+
+    @property
+    def failures(self) -> list[str]:
+        return [verdict.message for verdict in self.verdicts if verdict.level == FAIL]
+
+    @property
+    def failed(self) -> bool:
+        return any(verdict.level == FAIL for verdict in self.verdicts)
 
     @property
     def unverified_checks(self) -> list[str]:
-        return [verdict.message for verdict in self.verdicts if verdict.level == "UNVERIFIED"]
+        return [verdict.message for verdict in self.verdicts if verdict.level == UNVERIFIED]
 
     def count(self, level: str) -> int:
         return sum(1 for verdict in self.verdicts if verdict.level == level)
+
+    def snapshot(self) -> CheckResult:
+        return CheckResult(items=tuple(self.verdicts))
 
 
 class Checker:
@@ -254,7 +332,12 @@ class Checker:
         # `cannot run sudo` is a PASS only on top of an inspected policy.
         self.sudo_rules_verified = False
 
-    def run(self) -> int:
+    def collect(self) -> None:
+        """Collect observations and evaluate them into verdicts.
+
+        Ordering is preserved: later probes depend on earlier observations
+        (`transition_ok`, `sudo_rules_verified`).
+        """
         self._account()
         self._privileged_groups()
         self._seam()
@@ -267,36 +350,23 @@ class Checker:
         self._behaviour_probes()
         self._shared_pool()
         self._resource_limits()
-        return self._verdict()
+
+    def result(self) -> CheckResult:
+        return self.report.snapshot()
+
+    def run(self) -> int:
+        self.collect()
+        result = self.result()
+        for line in render_summary(result):
+            print(line)
+        return result.exit_code
 
     def _verdict(self) -> int:
-        """The exit code, and a summary that says which kind of answer this is.
-
-        Checked before "every invariant holds", because a run with an unexamined
-        boundary must not print that sentence. 3 is deliberately not 1: a caller
-        needs to tell "the boundary is broken" from "the boundary was not examined",
-        and automation that treats 0 as "verified" must not see it here.
-        """
-        report = self.report
-        passes = report.count("PASS")
-        unverified = len(report.unverified_checks)
-        if report.failed:
-            print(
-                f"=== {len(report.failures)} invariant(s) DO NOT hold "
-                f"({passes} passed, {unverified} unverified) ==="
-            )
-            return 1
-        if unverified:
-            print(
-                f"=== {unverified} check(s) could NOT be verified "
-                f"({passes} passed) — the boundary is not certified ==="
-            )
-            for message in report.unverified_checks:
-                print(f"    unverified: {message}")
-            print(f"=== re-run as root to verify them: sudo -n {SELF_NAME} check ... ===")
-            return 3
-        print(f"=== every invariant holds ({passes} checks) ===")
-        return 0
+        """Compatibility wrapper: evaluate and render the current report."""
+        result = self.result()
+        for line in render_summary(result):
+            print(line)
+        return result.exit_code
 
     # -- identities ---------------------------------------------------------
 
