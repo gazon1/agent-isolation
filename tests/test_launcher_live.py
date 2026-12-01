@@ -141,10 +141,10 @@ def _developer_file(path, content, gid, mode):
         capture_output=True, text=True, check=False,
     )
     if created.returncode != 0:
-        pytest.skip(
+        _skipped_or_failed([
             f'a developer-owned file in group {_group_name(gid)} could not be created '
             f'(`sg` failed: {created.stderr.strip()}) — the caller is not a member of it'
-        )
+        ])
     path.chmod(mode)
     status = path.stat()
     assert status.st_gid == gid, f'{path} is group {status.st_gid}, not the collaboration group {gid}'
@@ -306,17 +306,17 @@ def _grant(tree):
     and a group-writable tree would be refused by the ACL layer anyway.
     """
     if shutil.which('setfacl') is None:
-        pytest.skip('setfacl is not installed, so the tree cannot be granted to the agent')
+        _skipped_or_failed(['setfacl is not installed, so the tree cannot be granted to the agent'])
     result = subprocess.run(
         ['setfacl', '-m', f'u:{AGENT_USER}:rwx', str(tree)],
         capture_output=True, text=True, check=False,
     )
     if result.returncode != 0:
-        pytest.skip(
+        _skipped_or_failed([
             f'the tree could not be granted to {AGENT_USER} '
             f'(`setfacl -m u:{AGENT_USER}:rwx` failed: {result.stderr.strip()}) — the '
             'filesystem may not carry POSIX ACLs'
-        )
+        ])
 
 
 def _build(base, tree, monkeypatch):

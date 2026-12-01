@@ -34,40 +34,58 @@ from .state import lock_path
 RESERVED_SETTINGS = frozenset({"HEAVY_DIR", "HEAVY_POOL", "HEAVY_SLOTS", "HEAVY_HELD"})
 
 
+#: How many dot-separated numbers a version may carry. A shorter one is padded
+#: with zeros and a longer one is cut, so every numeric key has the SAME shape:
+#: without it a short tuple is a PREFIX of a longer one and sorts first, which
+#: put `1.0` ahead of `1.0.1` and `3` ahead of `3.1`.
+NUMERIC_DEPTH = 8
+
+
 def _component_rank(component: str) -> tuple:
     """One path component, ranked for a NEWEST-FIRST sort.
 
-    THREE shapes, and each needs its own rule. The numeric one was handled
-    first and the other two were wrong until they were measured:
+    EVERY SLOT IS AN INT OR A STRING IN THE SAME POSITION, and the last slot is
+    always the raw name. Both rules exist because their absence produced a
+    measured bug: a key of mixed types cannot be compared at all, and two
+    directories with the same normalised version (`3.9` and `3.09`) made the
+    order depend on whichever the glob returned first.
 
-    * a NUMERIC version — `3`, `3.10`, `1.0.0`: pieces split on dots and
-      compared as numbers, NEGATED so an ascending sort yields newest-first.
-      This is what makes `3.11` beat `3.10` beat `3.9`; a string sort gets that
-      wrong, and so does a numeric ASCENDING sort, which resolves every tool to
-      its oldest install.
-    * a PRE-RELEASE of one — `1.0.0-rc2`: the suffix number is compared by
-      NUMBER, not as text (`rc1 < rc2 < rc10`), and the whole thing ranks
-      BELOW its own release, because a release is newer than its previews.
-      A plain text compare put `rc1` after `rc10`.
+    Three shapes:
+
+    * a NUMERIC version — `3`, `3.10`, `1.0.0`: pieces as numbers, padded to
+      `NUMERIC_DEPTH` with zeros, NEGATED so ascending yields newest-first.
+      Padding is what stops a shorter tuple from winning by length, which put
+      `1.0` ahead of `1.0.1` and `3` ahead of `3.1`.
+    * a PRE-RELEASE of one — `1.0.0-rc2`: the SAME numbers, then a marker that
+      puts a release (`0`) ahead of its previews (`1`), then the suffix number
+      NEGATED as a number, so `rc10` beats `rc2` beats `rc1`. Only a DOTTED
+      numeric head counts, so `2025-01-01` is not read as a pre-release.
     * a DATE or an opaque id — `2025-01-01`, a commit hash, `latest`: text,
-      REVERSED so the newest ISO date comes first (its natural order is the
-      oldest first). A hash carries no chronology to recover; reversal only
-      keeps the order deterministic.
+      REVERSED, because a date's natural order is oldest-first. A hash carries
+      no chronology to recover; reversal only makes the order deterministic.
     """
     pieces = component.split('.')
     if all(piece.isdigit() for piece in pieces):
-        return (0, tuple(-int(piece) for piece in pieces))
+        return (0, _padded(pieces), 0, 0, component)
 
     release, dash, suffix = component.partition('-')
     base = release.split('.')
-    if dash and all(piece.isdigit() for piece in base):
+    if dash and len(base) > 1 and all(piece.isdigit() for piece in base) and not suffix.isdigit():
         digits = ''.join(char for char in suffix if char.isdigit())
-        # A release (`1.0.0`, no suffix) sorts ahead of every `1.0.0-*`.
-        return (0, tuple(-int(piece) for piece in base), 0 if not digits else 1,
-                -int(digits), suffix.rstrip('0123456789'))
+        return (0, _padded(base), 1, -int(digits) if digits else 0, component)
 
-    reversed_text = tuple(-ord(char) for char in component)
-    return (1, reversed_text)
+    return (1, (), 0, 0, tuple(-ord(char) for char in component), component)
+
+
+def _padded(pieces: list[str]) -> tuple[int, ...]:
+    """PIECES as negated numbers, padded with zeros to one fixed width.
+
+    The negation is what makes an ascending sort newest-first, and the padding
+    is what makes `3` and `3.1` compare as versions instead of as tuples of
+    different length — where the SHORTER one wins.
+    """
+    numbers = [int(piece) for piece in pieces] + [0] * NUMERIC_DEPTH
+    return tuple(-number for number in numbers[:NUMERIC_DEPTH])
 
 
 def _version_order(path: Path, installs: Path) -> tuple:

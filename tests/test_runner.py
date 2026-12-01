@@ -237,6 +237,19 @@ class TestRunPath:
             '1.0.0', '1.0.0-rc10', '1.0.0-rc2', '1.0.0-rc1'
         ], entries
 
+    def test_a_shorter_numeric_version_does_not_win_on_length(self, tree):
+        """`1.0.1` beats `1.0`, and `3.1` beats `3`.
+
+        A key built from tuples of different length compares by LENGTH first,
+        so the shorter version wins — the older one again, through a different
+        door. Measured: `1.0` came before `1.0.1`.
+        """
+        installs = tree.shared / 'mise' / 'installs'
+        for version in ('1.0', '1.0.1'):
+            (installs / 'zig' / version / 'bin').mkdir(parents=True)
+        entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/zig/' in entry]
+        assert [pathlib.Path(entry).parent.name for entry in entries] == ['1.0.1', '1.0'], entries
+
     def test_a_date_is_ordered_newest_first(self, tree):
         """An ISO date's natural order is OLDEST first — the PATH needs the
         opposite. Measured: the piecewise numeric key put 2024 ahead of 2025."""
