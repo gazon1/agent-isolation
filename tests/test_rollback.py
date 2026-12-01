@@ -22,11 +22,12 @@ from agent_isolation.runner import Result
 from agent_isolation.state import (
     State,
     StateStore,
+    SudoersRecord,
     TargetRecord,
     record_removed_group,
     record_target,
 )
-from support.builders import AGENT, DEV, SEAM, build_rollback
+from support.builders import AGENT, DEV, SEAM, build_provisioner, build_rollback
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -787,7 +788,7 @@ class TestPasswordRollback:
         assert sudoers.exists(), 'drifted sudoers content must not be removed'
         assert 'not what this script wrote' in (out + err), out + err
 
-    def test_sudoers_unreadable_at_execution_time_is_not_removed(self, tree, quiet, monkeypatch):
+    def test_sudoers_unreadable_at_execution_time_is_not_removed(self, tree, quiet):
         """A real rollback must not trust stale collected content if the execution-time
         sudoers read fails with PermissionError."""
         ctx = tree.context()
@@ -801,14 +802,9 @@ class TestPasswordRollback:
         facts = rollback.collect_facts()
         plan = rollback.build_plan(facts)
 
-        original_read_text = pathlib.Path.read_text
-
-        def fail_read(self, *args, **kwargs):
-            if self == sudoers:
-                raise PermissionError('denied')
-            return original_read_text(self, *args, **kwargs)
-
-        monkeypatch.setattr(pathlib.Path, 'read_text', fail_read)
+        # The file becomes unreadable AFTER the facts were collected: the
+        # execution reads it again, and it cannot.
+        sudoers.chmod(0o000)
         _, out, err = quiet(rollback._execute_sudoers, plan.sudoers)
         assert sudoers.exists(), 'unverifiable sudoers content must not be removed'
         assert 'cannot verify its current content' in (out + err), out + err
@@ -1026,3 +1022,98 @@ class TestRollbackCli:
         store.save(State(owned={'user': 'adopted', 'group': 'adopted'}))
         result = self._invoke_rollback(monkeypatch, ctx, store)
         assert result.exit_code == 1, result.output
+
+
+class TestTheSudoersFileIsRemovedOnlyWhenItIsOurs:
+    """The record names the FILE, so a file that took its place is kept.
+
+    Two files can hold the same rule. The bytes are not proof — the identity
+    is: the device and the inode of the file this tool created, the change
+    time and the size that say it was not touched since, and the digest that
+    says the bytes are the ones that were written.
+    """
+
+    def _installed(self, tree, quiet):
+        """A host where `apply` installed the rule — and the record of it."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        return ctx, store
+
+    def _rolled_back(self, ctx, store, quiet):
+        """The rollback's own decision about the rule, and what it said."""
+        rollback = build_rollback(ctx, store)
+        facts = rollback.collect_facts()
+        plan = rollback.build_plan(facts)
+        _result, _out, err = quiet(rollback._execute_sudoers, plan.sudoers)
+        return err
+
+    def test_the_rule_this_tool_wrote_is_removed(self, tree, quiet):
+        ctx, store = self._installed(tree, quiet)
+        self._rolled_back(ctx, store, quiet)
+        assert not ctx.cfg.sudoers_path.exists(), 'the rule this tool wrote was kept'
+
+    def test_a_file_that_replaced_ours_is_kept(self, tree, quiet):
+        """The very same rule in ANOTHER file: a look-alike is not ours."""
+        ctx, store = self._installed(tree, quiet)
+        path = ctx.cfg.sudoers_path
+        path.unlink()
+        path.write_text(ctx.cfg.sudoers_rule + '\n', encoding='utf-8')
+        err = self._rolled_back(ctx, store, quiet)
+        assert path.exists(), 'the file of somebody else was removed'
+        assert 'not the one this script created' in err, err
+
+    def test_an_adopted_file_is_kept(self, tree, quiet):
+        """A file this tool did not write is not this tool's to remove."""
+        ctx = tree.context()
+        path = ctx.cfg.sudoers_path
+        path.write_text(ctx.cfg.sudoers_rule + '\n', encoding='utf-8')
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'user': 'adopted', 'group': 'adopted'},
+                         sudoers=SudoersRecord(ownership='adopted')))
+        err = self._rolled_back(ctx, store, quiet)
+        assert path.exists(), 'an adopted file was removed'
+        assert 'adopted' in err, err
+
+    def test_a_file_that_is_taken_over_before_the_removal_is_kept(self, tree, quiet, monkeypatch):
+        """The name is taken over between the check and the removal.
+
+        The removal does not unlink the name where it stands: the file is moved
+        onto a name of the tool's own first, and what moved is looked at. So
+        the file of somebody else is put back and kept.
+        """
+        ctx, store = self._installed(tree, quiet)
+        path = ctx.cfg.sudoers_path
+        real_rename = os.rename
+        # The file of somebody else exists before the one it takes over, so
+        # the two cannot share an inode: a file that is created after the
+        # original is gone can be given the very same inode, and a takeover
+        # that keeps the inode is not a takeover the tool can see.
+        other = path.parent / 'other'
+        other.write_text('somebody else\n', encoding='utf-8')
+
+        def taking_rename(source, destination, *args, **kwargs):
+            # Somebody else takes the name between the check and the move.
+            os.replace(other, source)
+            return real_rename(source, destination, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'rename', taking_rename)
+        err = self._rolled_back(ctx, store, quiet)
+        assert path.read_text(encoding='utf-8') == 'somebody else\n', 'the file of somebody else was removed'
+        assert 'kept' in err, err
+
+    def test_a_record_that_names_no_file_keeps_it(self, tree, quiet):
+        """A record written before this tool kept an identity names no file.
+
+        The claim cannot be confirmed, and a rollback that cannot confirm it
+        keeps the file: removing somebody else's rule is worse than leaving
+        ours behind.
+        """
+        ctx = tree.context()
+        path = ctx.cfg.sudoers_path
+        path.write_text(ctx.cfg.sudoers_rule + '\n', encoding='utf-8')
+        store = StateStore(tree.tmp / 'state')
+        store.save(State.from_json('{"version": 1, "owned": {"sudoers": "created"}}'))
+        err = self._rolled_back(ctx, store, quiet)
+        assert path.exists(), 'a file that could not be confirmed was removed'
+        assert 'cannot confirm which file it created' in err, err

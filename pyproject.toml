@@ -133,7 +133,11 @@ layers = [
     # It sits below the workflows (the launch builds it) and above the leaves
     # (it asks the kernel about the lock and the pool).
     "agent_isolation.session",
-    "agent_isolation.git | agent_isolation.ansible | agent_isolation.acl | agent_isolation.state | agent_isolation.policy | agent_isolation.heavy | agent_isolation.systemd",
+    "agent_isolation.git | agent_isolation.ansible | agent_isolation.acl | agent_isolation.state | agent_isolation.policy | agent_isolation.heavy | agent_isolation.systemd | agent_isolation.sudoers",
+    # The filesystem the sudoers protocol speaks through: BELOW the leaves,
+    # because the journal and the protocol have to name the same file and may
+    # not import each other.
+    "agent_isolation.sudoers_fs",
     "agent_isolation.accounts",
     "agent_isolation.config | agent_isolation.runner",
     "agent_isolation.errors",
@@ -166,6 +170,8 @@ source_modules = [
     "agent_isolation.runner",
     "agent_isolation.session",
     "agent_isolation.state",
+    "agent_isolation.sudoers",
+    "agent_isolation.sudoers_fs",
     "agent_isolation.systemd",
 ]
 forbidden_modules = ["click"]
@@ -191,6 +197,8 @@ source_modules = [
     "agent_isolation.runner",
     "agent_isolation.session",
     "agent_isolation.state",
+    "agent_isolation.sudoers",
+    "agent_isolation.sudoers_fs",
     "agent_isolation.systemd",
 ]
 forbidden_modules = ["agent_isolation.cli", "agent_isolation.bootstrap"]
@@ -210,6 +218,8 @@ source_modules = [
     "agent_isolation.policy",
     "agent_isolation.runner",
     "agent_isolation.state",
+    "agent_isolation.sudoers",
+    "agent_isolation.sudoers_fs",
     "agent_isolation.systemd",
 ]
 forbidden_modules = [
@@ -276,6 +286,8 @@ source_modules = [
     "agent_isolation.policy",
     "agent_isolation.runner",
     "agent_isolation.state",
+    "agent_isolation.sudoers",
+    "agent_isolation.sudoers_fs",
     "agent_isolation.systemd",
 ]
 forbidden_modules = [

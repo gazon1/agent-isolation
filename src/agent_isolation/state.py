@@ -21,12 +21,13 @@ import shutil
 import tempfile
 from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
 
 from .config import _absolute_utf8, require_storable
 from .errors import AgentAccountError, describe_validation_error
+from .sudoers_fs import FileIdentity
 
 #: The lock that keeps two applies from interleaving. It is also the ANSWER to
 #: "is this host being changed right now?", which the agent's launch has to
@@ -76,6 +77,41 @@ class TargetRecord(_Model):
     dump: str | None  # file name under acl/, the `getfacl` output from BEFORE apply
 
 
+# `FileIdentity` is the identity of a file: device, inode, change time (ns),
+# size, sha256. It lives BELOW the journal, in the filesystem the sudoers
+# protocol speaks through: the journal and the protocol are in the same layer
+# and may not import each other, so the boundary between them is the value
+# itself.
+
+
+class SudoersRecord(_Model):
+    """The claim for the sudoers file, and the file the claim is about.
+
+    The ownership says whether this tool CREATED the file or only found it
+    there. The identity says WHICH file: the device and the inode name it,
+    the change time and the size say it was not touched since, and the digest
+    says the bytes are the ones that were written.
+
+    A record without an identity is a record from before this tool kept one —
+    and a file whose identity was never recorded is a file a rollback KEEPS:
+    it cannot be confirmed as this tool's.
+    """
+
+    ownership: Literal["created", "adopted"]
+    device: int | None = None
+    inode: int | None = None
+    ctime_ns: int | None = None
+    size: int | None = None
+    sha256: str | None = None
+
+    @property
+    def identity(self) -> FileIdentity | None:
+        """The identity of the file — or None when it was never recorded."""
+        if None in (self.device, self.inode, self.ctime_ns, self.size, self.sha256):
+            return None
+        return FileIdentity(self.device, self.inode, self.ctime_ns, self.size, self.sha256)
+
+
 class GrantRecord(_Model):
     """One ACL entry this tool WROTE, kept so a later apply can take it back.
 
@@ -102,8 +138,10 @@ class GrantRecord(_Model):
 
 
 class State(_Model):
-    version: Literal[1] = 1
-    # user | group | own-group | sudoers | heavy-pool | heavy-base -> created | adopted
+    version: Literal[1, 2] = 2
+    # user | group | own-group | heavy-pool | heavy-base -> created | adopted
+    # "sudoers" was here before version 2: it is MIGRATED into its own field,
+    # and the key is only read to do that.
     owned: dict[
         Literal["user", "group", "own-group", "sudoers", "heavy-pool", "heavy-base"],
         Literal["created", "adopted"],
@@ -117,6 +155,36 @@ class State(_Model):
     # what it writes now and removes the ones that are no longer declared: a
     # resource the operator dropped must not keep its grant.
     grants: list[GrantRecord] = []
+    # The claim for the SUDOERS FILE: its ownership AND the identity of the
+    # file it is about. Its own field, because the file is told apart by more
+    # than a word: two files can hold the same rule, and only one of them is
+    # the one this tool wrote.
+    sudoers: SudoersRecord | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _the_sudoers_claim_lives_in_its_own_field(cls, data: Any) -> Any:
+        """A record written before version 2 is MIGRATED, wherever it comes from.
+
+        The old record said only "created" or "adopted" — it did not say WHICH
+        file. The migration keeps that word and adds NO identity: a file whose
+        identity was never recorded is a file a rollback keeps, because it
+        cannot be confirmed as this tool's.
+        """
+        if not isinstance(data, dict):
+            return data
+        owned = data.get("owned")
+        if not isinstance(owned, dict):
+            owned = {}
+        legacy = "sudoers" in owned
+        if not legacy and data.get("version") != 1:
+            return data
+        migrated = dict(data)
+        migrated["owned"] = {key: how for key, how in owned.items() if key != "sudoers"}
+        migrated["version"] = 2
+        if legacy and migrated.get("sudoers") is None:
+            migrated["sudoers"] = {"ownership": owned["sudoers"]}
+        return migrated
 
     @field_validator("targets")
     @classmethod
@@ -126,6 +194,8 @@ class State(_Model):
         return targets
 
     def owns(self, key: str) -> bool:
+        if key == "sudoers":
+            return self.sudoers is not None and self.sudoers.ownership == "created"
         return self.owned.get(key) == "created"
 
     def was_member(self, subject: str, group: str) -> bool:
@@ -179,6 +249,7 @@ def _next_state(
     removed_groups: list[RemovedGroup] | None = None,
     targets: dict[str, TargetRecord] | None = None,
     grants: list[GrantRecord] | None = None,
+    sudoers: SudoersRecord | None = ...,  # type: ignore[assignment]
 ) -> State:
     return State(
         version=state.version,
@@ -188,6 +259,7 @@ def _next_state(
         removed_groups=_copy_removed_groups(state.removed_groups) if removed_groups is None else _copy_removed_groups(removed_groups),
         targets=_copy_targets(state.targets) if targets is None else _copy_targets(targets),
         grants=_copy_grants(state.grants) if grants is None else _copy_grants(grants),
+        sudoers=state.sudoers if sudoers is ... else sudoers,  # type: ignore[arg-type]
     )
 
 
@@ -219,6 +291,61 @@ def unown(state: State, key: str, previous: str | None = None) -> State:
     else:
         owned[key] = previous
     return _next_state(state, owned=owned)
+
+
+def record_sudoers(state: State, ownership: str, identity: FileIdentity | None) -> State:
+    """The claim for the sudoers file, and the file the claim is about.
+
+    The identity is written when THIS apply created the file — it is the only
+    file this tool can prove it owns. A file that was already there is not this
+    tool's file, and a look-alike that took the place of ours must not become
+    the file the record is about: so an identity is never replaced by the
+    identity of a file this apply did not write.
+
+    A claim of "created" WITHOUT an identity keeps the record it had: the file
+    at the path is still the one this tool wrote, and the identity of that file
+    is the identity this tool recorded. A claim of "adopted" is a claim about
+    somebody else's file, and it holds no identity at all.
+    """
+    previous = state.sudoers
+    if identity is not None:
+        record = SudoersRecord(
+            ownership=ownership,
+            device=identity.device,
+            inode=identity.inode,
+            ctime_ns=identity.ctime_ns,
+            size=identity.size,
+            sha256=identity.sha256,
+        )
+    elif ownership == "adopted":
+        record = SudoersRecord(ownership="adopted")
+    elif previous is not None:
+        record = previous.model_copy(update={"ownership": ownership})
+    else:
+        record = SudoersRecord(ownership=ownership)
+    return _next_state(state, sudoers=record)
+
+
+def unown_sudoers(state: State, previous: tuple[str, FileIdentity | None] | None) -> State:
+    """Take back a claim for the sudoers file that turned out to be untrue.
+
+    The record goes back to what it was before this claim — the file this tool
+    wrote, with its identity — or it goes away.
+    """
+    if previous is None:
+        return _next_state(state, sudoers=None)
+    ownership, identity = previous
+    record = SudoersRecord(ownership=ownership)
+    if identity is not None:
+        record = SudoersRecord(
+            ownership=ownership,
+            device=identity.device,
+            inode=identity.inode,
+            ctime_ns=identity.ctime_ns,
+            size=identity.size,
+            sha256=identity.sha256,
+        )
+    return _next_state(state, sudoers=record)
 
 
 def observe_member(state: State, subject: str, group: str, is_member: bool) -> State:
@@ -405,8 +532,12 @@ class StateStore:
             for line in legacy_state.read_text(encoding="utf-8", errors="surrogateescape").split("\n"):
                 f = line.split("\t")
                 key = f[0]
-                if key in ("user", "group", "own-group", "sudoers") and len(f) >= 2:
+                if key in ("user", "group", "own-group") and len(f) >= 2:
                     state = record_owned(state, key, f[1])
+                elif key == "sudoers" and len(f) >= 2:
+                    # The fish version said only WHO owns the file: there is no
+                    # identity in it, so the file cannot be confirmed as ours.
+                    state = record_sudoers(state, f[1], None)
                 elif key == "member" and len(f) >= 3:
                     state = observe_member(state, f[1], f[2], True)
                 elif key in ("removed-group", "removed-primary-group") and len(f) >= 3:
@@ -453,6 +584,33 @@ class Journal:
 
     def unowned(self, key: str, previous: str | None = None) -> None:
         self._commit(unown(self.state, key, previous))
+
+    def previous_ownership(self, key: str) -> str | None:
+        """What was recorded for this key BEFORE this apply.
+
+        A claim that has to be taken back needs the value that was there
+        before it: the record goes back to what it was, not to nothing.
+        """
+        return self.state.owned.get(key)
+
+    def previous_sudoers(self) -> tuple[str, FileIdentity | None] | None:
+        """What was recorded for the sudoers file BEFORE this apply.
+
+        The ownership and the identity of the file it is about — or None when
+        there was no claim at all.
+        """
+        record = self.state.sudoers
+        if record is None:
+            return None
+        return (record.ownership, record.identity)
+
+    def record_sudoers(self, ownership: str, identity: FileIdentity | None) -> None:
+        """The claim for the sudoers file, and the file it is about."""
+        self._commit(record_sudoers(self.state, ownership, identity))
+
+    def restore_sudoers(self, previous: tuple[str, FileIdentity | None] | None) -> None:
+        """Put the claim for the sudoers file back the way it was."""
+        self._commit(unown_sudoers(self.state, previous))
 
     def observe_member(self, subject: str, group: str, is_member: bool) -> None:
         self._commit(observe_member(self.state, subject, group, is_member))

@@ -20,8 +20,11 @@ from agent_isolation.state import (
     record_owned,
     record_passwd,
     record_removed_group,
+    record_sudoers,
     record_target,
+    unown_sudoers,
 )
+from agent_isolation.sudoers_fs import FileIdentity
 from support.builders import AGENT, DEV, SEAM, build_provisioner
 
 #: The `passwd --status` answers that cannot be read as a state.
@@ -287,7 +290,7 @@ class TestJournal:
         ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 2001, 969, str(tree.agent_home), '/bin/bash')
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
-        plan = provisioner._plan_account(ctx.accounts.passwd(AGENT))
+        plan = provisioner._plan_account(ctx.accounts.passwd(AGENT), *provisioner._group_facts())
         primary = [r for r in plan.removed if r.primary]
         assert [r.group for r in primary] == ['docker']
 
@@ -358,7 +361,7 @@ class TestPasswordState:
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
         account = ctx.accounts.passwd(AGENT)
-        plan = provisioner._plan_account(account)
+        plan = provisioner._plan_account(account, *provisioner._group_facts())
         return provisioner._plan_memberships(account, plan.passwd_code)[0]
 
     def _locked(self, tree, ctx) -> bool:
@@ -442,3 +445,75 @@ class TestGrantRecords:
             State.from_json(
                 '{"version": 1, "grants": [{"path": "relative/path", "entity": "agent", "etype": "user"}]}'
             )
+
+
+class TestTheSudoersRecord:
+    """The claim for the sudoers file has its own field, and it names the file.
+
+    Version 1 kept the claim in `owned`, and the claim said only WHO owns the
+    file — not WHICH file. Version 2 has a field of its own that says both, so
+    a rollback can tell this tool's file from a file that took its place.
+    """
+
+    #: An identity: device, inode, change time, size, digest.
+    IDENTITY = FileIdentity(1, 2, 3, 4, 'a' * 64)
+
+    def test_a_record_written_before_version_two_is_migrated(self):
+        state = State.from_json('{"version": 1, "owned": {"sudoers": "created", "user": "adopted"}}')
+        assert state.version == 2
+        assert state.sudoers is not None
+        assert state.sudoers.ownership == 'created'
+        assert state.owned.get('sudoers') is None, 'the old key is only read to migrate it'
+        assert state.owned.get('user') == 'adopted', 'the other claims are untouched'
+        assert state.owns('sudoers'), 'the claim survived the migration'
+
+    def test_a_migrated_record_names_no_file(self):
+        """The old record did not say which file it was about — so it says nothing.
+
+        A file whose identity was never recorded cannot be confirmed as this
+        tool's, and a rollback that cannot confirm it keeps the file.
+        """
+        state = State.from_json('{"version": 1, "owned": {"sudoers": "created"}}')
+        assert state.sudoers is not None
+        assert state.sudoers.identity is None
+
+    def test_the_claim_keeps_the_file_it_is_about(self):
+        state = record_sudoers(State(), 'created', self.IDENTITY)
+        assert state.sudoers is not None
+        assert state.sudoers.identity == self.IDENTITY
+        assert state.owns('sudoers')
+
+    def test_a_claim_without_an_identity_keeps_the_one_it_had(self):
+        """A second apply that found the file records "created" without an identity.
+
+        The file at the path is still the one this tool wrote, so the identity
+        this tool recorded is the identity it keeps.
+        """
+        state = record_sudoers(State(), 'created', self.IDENTITY)
+        again = record_sudoers(state, 'created', None)
+        assert again.sudoers is not None
+        assert again.sudoers.ownership == 'created'
+        assert again.sudoers.identity == self.IDENTITY
+
+    def test_an_adopted_claim_holds_no_identity(self):
+        """A file this tool did not write is not the file a claim is about."""
+        state = record_sudoers(State(), 'created', self.IDENTITY)
+        adopted = record_sudoers(state, 'adopted', None)
+        assert adopted.sudoers is not None
+        assert adopted.sudoers.identity is None
+        assert not adopted.owns('sudoers'), 'an adopted file is not this tool to remove'
+
+    def test_a_claim_that_is_taken_back_restores_the_previous_record(self):
+        state = record_sudoers(State(), 'created', self.IDENTITY)
+        taken = unown_sudoers(state, None)
+        assert taken.sudoers is None
+        assert not taken.owns('sudoers')
+
+    def test_the_journal_hands_out_what_it_recorded(self, tree):
+        store = StateStore(tree.tmp / 'state')
+        journal = Journal(store, State())
+        assert journal.previous_sudoers() is None
+        journal.record_sudoers('created', self.IDENTITY)
+        assert journal.previous_sudoers() == ('created', self.IDENTITY)
+        journal.restore_sudoers(None)
+        assert journal.previous_sudoers() is None

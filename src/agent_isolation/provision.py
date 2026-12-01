@@ -8,15 +8,10 @@ which resources may be removed, what the ACLs were, and who wrote the sudoers fi
 
 from __future__ import annotations
 
-import contextlib
-import ctypes
-import errno
-import functools
 import os
 import shlex
 import stat
-import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -69,6 +64,7 @@ from .heavy import (
 )
 from .runner import Runner
 from .state import GrantRecord, Journal, RemovedGroup, State, StateStore
+from .sudoers import SudoersPromoter
 
 #: The first uid a NEW agent account may take. The uid is RESERVED here — the
 #: account is created WITH it — because a uid that is in no passwd database is
@@ -85,58 +81,6 @@ FIRST_FREE_GID = 1000
 #: is what makes the reservation trustworthy, so a scope it cannot finish
 #: reading is a REFUSAL, not a guess.
 OWNERSHIP_SCAN_LIMIT = 200_000
-
-#: `AT_FDCWD`: "the directory the path itself is in". The move below names both
-#: sides of it, so neither side is resolved through a directory descriptor
-#: somebody else could hold.
-_AT_FDCWD = -100
-
-#: `RENAME_NOREPLACE`: the move fails with `EEXIST` instead of replacing what
-#: is already there. This is the flag that makes a move unable to destroy a
-#: file of somebody else's.
-_RENAME_NOREPLACE = 1
-
-
-@functools.lru_cache(maxsize=1)
-def _the_move_that_never_replaces() -> Callable[..., int] | None:
-    """The kernel call that moves a file onto a name that is FREE.
-
-    `renameat2(..., RENAME_NOREPLACE)` is the only move that cannot destroy
-    what is already there: `os.rename` replaces, so a name somebody else took
-    in the meantime would be destroyed by it — and so would a file of
-    somebody else's that a placeholder of this script's was replaced with.
-
-    `None` when the kernel has no such call. The caller then does NOT move:
-    refusing is safe, overwriting somebody else's file is not.
-    """
-    try:
-        library = ctypes.CDLL(None, use_errno=True)
-        call = library.renameat2
-    except (AttributeError, OSError):
-        return None
-    call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    call.restype = ctypes.c_int
-    return call
-
-
-def _rename_without_replacing(source: Path, target: Path) -> None:
-    """Move `source` onto `target` — and only onto a name that is free.
-
-    The move is ONE kernel call: the file is never under two names at once,
-    and a name that is taken is never replaced. `FileExistsError` says the
-    name is taken and the caller may try another one; any other `OSError`
-    says the move did not happen at all.
-    """
-    call = _the_move_that_never_replaces()
-    if call is None:
-        raise OSError(errno.ENOSYS, "the kernel cannot move a file without replacing one")
-    result = call(
-        _AT_FDCWD, os.fsencode(source), _AT_FDCWD, os.fsencode(target), _RENAME_NOREPLACE
-    )
-    if result == 0:
-        return
-    code = ctypes.get_errno()
-    raise OSError(code, os.strerror(code), str(target))
 
 
 class AccountPlan(NamedTuple):
@@ -155,6 +99,97 @@ class AccountPlan(NamedTuple):
     passwd_code: str | None
     #: The privileged groups this apply takes back, and the gid they had.
     removed: tuple[RemovedGroup, ...]
+
+
+class Preflight(NamedTuple):
+    """What this apply decided BEFORE it changed anything.
+
+    The host is read once, in the preflight, and the answers are kept here:
+    the identity the calculation was done for, the memberships the playbook
+    applies, the ownership the journal records and the sudoers rule that is
+    about to be installed. Every refusal that could be known is raised BEFORE
+    this value exists — a refusal after it would leave the host touched.
+    """
+
+    #: The home the agent gets, and the account as it was BEFORE this apply.
+    agent_home: str
+    account: PasswdEntry | None
+    #: Whether the collaboration group is already there.
+    group_exists: bool
+    #: Whether the shared pool's BASE and its POOL were absent before this
+    #: apply — the two ownership units have independent lifetimes, and the
+    #: claim is about the moment BEFORE the playbook created them.
+    heavy_absent: tuple[bool, bool]
+    #: The account plan and the memberships, as decided in the preflight.
+    plan: AccountPlan
+    updates: list[dict[str, object]]
+    members: tuple[tuple[str, str, bool], ...]
+    #: How the SUDOERS rule is to be recorded: "created", "adopted",
+    #: "unverifiable", or None when there is nothing to record (a dry run).
+    sudoers_ownership: str | None
+
+
+def account_ownership(created: bool, group_exists: bool, own_group_exists: bool) -> tuple[tuple[str, str], ...]:
+    """The (key, how) pairs the journal records for the account and its groups.
+
+    Pure: the facts are read once, in the preflight, and the answer is the same
+    whether the account is new or adopted. The group is INDEPENDENT of the
+    account: a host may carry the collaboration group and no `agent`, and
+    recording it as created without asking would make rollback delete a group
+    this script never made.
+    """
+    return (
+        ("user", "created" if created else "adopted"),
+        ("group", "adopted" if group_exists else "created"),
+        ("own-group", "adopted" if own_group_exists else "created"),
+    )
+
+
+def needs_own_group(own_group_exists: bool, created: bool, updates: list[dict[str, object]]) -> bool:
+    """Does the private group have to be CREATED for this apply?
+
+    A new account needs it — it is the account's primary group. An adopted
+    account needs it only when its primary group is being changed onto it,
+    because `usermod` refuses a group that does not exist.
+
+    Pure: the facts are the group's existence, whether the account is new, and
+    the membership updates — no host, no account database.
+    """
+    if own_group_exists:
+        return False
+    return created or any("primary_group" in update for update in updates)
+
+
+def missing_toolchain_refusal(missing: Sequence[Path], shared_root: Path) -> str | None:
+    """The refusal for a REQUIRED shared path that is not there — or None.
+
+    Pure: the facts are the paths that are missing and the root they have to
+    live under. A missing one is an error, not a skipped line: the host asked
+    for a toolchain the agent needs, and a silent skip left a provisioned-looking
+    host whose agent could not run its toolchain.
+    """
+    if not missing:
+        return None
+    return (
+        "required shared path is missing: "
+        + ", ".join(str(directory) for directory in missing)
+        + f" — a toolchain the agent needs has to live under {shared_root} "
+        "(move it there, or bind-mount it there), not in the developer's home"
+    )
+
+
+def optional_toolchain_refusal(directory: Path, is_directory: bool) -> str | None:
+    """The refusal for an optional shared path that is there and is NOT a
+    directory — or None.
+
+    Pure: the fact is what the path is. An optional resource may be ABSENT; it
+    may not be something else, and skipping it silently would hide the
+    mistake. A DANGLING symlink is such a mistake too: the link is there, the
+    toolchain behind it is not.
+    """
+    if is_directory:
+        return None
+    return f"optional shared path is not a directory: {directory} — a toolchain has to be a directory"
 
 
 def _entry_is_absent(path: Path) -> bool:
@@ -208,6 +243,12 @@ class Provisioner:
         self.ansible = ansible
         self.store = store
         self.journal = Journal(store, store.load())
+        #: The sudoers rule and the protocol that promotes it. The coordinator
+        #: keeps the ORDER — check before the record, install after it — and the
+        #: protocol keeps the guarantees: see `agent_isolation.sudoers`.
+        self.sudoers = SudoersPromoter(
+            cfg.sudoers_path, cfg.sudoers_rule, runner, self.journal, dry_run=cfg.dry_run
+        )
         #: The admission lock the pool's own maintenance takes while the
         #: playbook retires the slot files the budget no longer covers.
         self._retirement: Retirement | None = None
@@ -258,114 +299,18 @@ class Provisioner:
             self._release_surplus_slots()
 
     def _apply(self) -> None:
-        cfg = self.cfg
-        agent_home_dir = agent_home(self.cfg, self.accounts)
-        # Asked before the first write: `apply` chmods this path and installs the
-        # agent's private state in it.
-        require_own_home(self.cfg, self.accounts, agent_home_dir)
-        print(f"=== agent account: {cfg.agent_user} (group {cfg.agent_group}) for {cfg.dev_name} ===")
+        """The ORDER of the run, and nothing else.
 
-        account = self.accounts.passwd(cfg.agent_user)
-        # A REQUIRED shared resource that is not there is a refusal, and it happens
-        # BEFORE the first write: the host asked for a toolchain the agent needs,
-        # and skipping it silently left a provisioned-looking host whose agent
-        # could not run its toolchain.
-        missing = cfg.missing_required
-        if missing:
-            raise AgentAccountError(
-                "required shared path is missing: "
-                + ", ".join(str(directory) for directory in missing)
-                + f" — a toolchain the agent needs has to live under {cfg.shared_root} "
-                "(move it there, or bind-mount it there), not in the developer's home"
-            )
-        for directory in cfg.optional_toolchain_dirs:
-            if is_absent(directory):
-                print(f"note: optional shared path is absent, as declared: {directory}")
-            elif not directory.is_dir():
-                # Present, but NOT a directory: a malformed declaration. An
-                # optional resource may be ABSENT; it may not be something else,
-                # and skipping it silently would hide the mistake. A DANGLING
-                # symlink is such a mistake too: the link is there, the
-                # toolchain behind it is not, and `Path.exists()` follows the
-                # link — so absence is asked about the entry, not the target.
-                raise AgentAccountError(
-                    f"optional shared path is not a directory: {directory} — a toolchain has to be a directory"
-                )
-        # The PLAN: what this apply INTENDS to do to the account and the groups.
-        # It is a reading of the host, and NOTHING is recorded yet: a record
-        # written before the observations would claim an account this script may
-        # never create — and `rollback` believes such a claim.
-        plan = self._plan_account(account)
-        updates, members = self._plan_memberships(account, plan.passwd_code)
-        # The IDENTITY the declaration is calculated for: the uid the account
-        # will have and the groups it will be in. Both are decided BEFORE the
-        # host is observed, because a uid that is in no passwd database may
-        # still own a directory — and the account is created WITH the uid, so
-        # the calculation and the playbook talk about the same person.
-        self._planned_uid = self._planned_agent_uid(account)
-        # The gid is reserved ONLY when the private group is really created
-        # below: a gid nobody will use is a number nobody asked for, and
-        # reserving it would make this apply scan the ownership scope — and
-        # refuse the host — over an identity that does not exist.
-        self._planned_gid = (
-            self._planned_agent_gid() if self._needs_own_group(account is None, updates) else None
-        )
-        self._planned_groups = self._planned_agent_groups(account, updates)
-        # The shared toolchain belongs to the HOST: the agent reads it and runs it,
-        # and never writes it. A shared path the agent can write is a path it can
-        # replace the toolchain in — and the read-only ACL on the toolchain does
-        # not protect its parent, because a rename needs write on the DIRECTORY.
-        # `apply` never changes the shared root's ownership or mode (that is the
-        # host's business), so the only honest answer to a path the agent can
-        # write is to refuse and name it — BEFORE the first write.
-        #
-        # The shared tree is weighed FIRST: a toolchain the agent can replace is
-        # the more urgent of the two refusals, and the agent's OWN uid is what
-        # both questions are asked about — a host whose agent owns the developer's
-        # home would otherwise be reported as a home problem while the writable
-        # toolchain underneath it went unnamed.
-        self._refuse_writable_shared()
-        # The developer's home is the boundary this whole change is about: the
-        # old grant on it is removed below, and that only closes the home when
-        # the home is closed for everybody else too. A world-traversable home
-        # leaves the agent the ordinary traverse permission, so it is refused
-        # here, BEFORE the first write.
-        self._refuse_traversable_home()
-        # The DECLARATION is computed ONCE, BEFORE the first thing that touches
-        # the host. The observations it needs are the host's own, so a host that
-        # cannot be observed — a git metadata directory that cannot be read, a
-        # mask that would grow over somebody else's entry — is refused while the
-        # host is still untouched, instead of after the account, the groups and
-        # the private directories are already in place. The same immutable
-        # declaration is what both playbook phases are given.
-        #
-        # It is computed before the POOL preflight below too: the retirement
-        # there closes the slot files, and a declaration computed after a
-        # mutation would be a declaration about a host this run has already
-        # changed.
-        self._grants()
-        # The pool's own path has to be a real directory before anything is
-        # written: the playbook resolves it, and a symlink there would have
-        # the ownership and the mode of whatever it points at changed.
-        self._refuse_a_pool_path_that_is_not_a_directory()
-        # An entry in the shared pool that is named like a slot and is not a
-        # plain file is a file `heavy` would open instead of a slot — and the
-        # maintenance that shrinks the pool would follow it, as root. Refused
-        # here too, before the first write.
-        self._refuse_a_pool_that_holds_something_else()
-        # The agent's workloads must be STOPPED before the pool is provisioned:
-        # a session that is running now keeps running against the pool it
-        # started with — the agent's PRIVATE one — while the developer counts
-        # against the shared one that has just appeared. The two would
-        # oversubscribe the machine, and both sides would report success.
-        #
-        # It is asked HERE, in the preflight, and not only before the
-        # playbook: every other refusal in this block happens before the
-        # first write, and this one was asked after the journal had already
-        # recorded the account, the pool and the memberships — so a refused
-        # host was NOT untouched. The second check below the preflight is
-        # kept, because the preflight and the playbook are minutes apart.
-        require_no_running_agent(cfg, self.accounts)
+        The preflight decides and refuses → the snapshots and the baseline are
+        written → the sudoers rule is installed → the playbook runs its two
+        phases → the ownership is recorded → the grants are recorded → the
+        host is verified.
+        """
+        cfg = self.cfg
+        preflight = self._preflight()
+        account = preflight.account
+        updates = preflight.updates
+        agent_home_dir = preflight.agent_home
         # The pool may have to SHRINK, and a slot file that a participant holds
         # must not be retired under them. The slot files are CLOSED to new
         # participants here — and proved to be empty — and they stay closed
@@ -379,40 +324,23 @@ class Provisioner:
         # claimed an ownership the run never established — and "a refused host
         # is untouched" was not true of it. The order is the fix: everything
         # that can refuse comes first, and the journal is written afterwards.
+        #
+        # It is also the FIRST WRITE of the run — it closes the slot files —
+        # so every refusal the preflight knows was asked before the host was
+        # touched.
         self._retire_surplus_slots()
-        # The seam is the collaboration group, and it is documented as the
-        # developer and the agent ONLY: a third member would receive the same
-        # recursive write access to every authorized worktree. That is asked
-        # here too, before the first record — a refusal after the records is a
-        # refusal that left something behind. The plan asked it as well, when
-        # the memberships were computed: one predicate, one message, two
-        # places to ask it.
-        self._refuse_foreign_members()
-        # Sudo preflight before provisioning: adopted accounts are checked before
-        # any write. Newly created accounts are checked after identity/group setup
-        # but before granting worktree access.
-        if account is not None:
-            self.audit_sudo(preflight=True)
+        # The SNAPSHOTS come first: they are the state the mutations below
+        # overwrite, and a rollback without them cannot put anything back.
         self._snapshot_targets(agent_home_dir)
-        # The SUDOERS RULE is checked BEFORE the baseline is recorded: the file
-        # this apply installs can be refused (a symlink, a file somebody else
-        # wrote, a rule that does not parse), and a refusal after the record
-        # would leave a sticky "created" for an account this apply never made.
-        # The check itself writes nothing but a temporary file, which it removes.
-        sudoers_ownership = self._check_sudoers()
         # The BASELINE is recorded NOW: every reading has succeeded, and the
-        # first mutation has not happened yet. A record written earlier would
-        # claim an account this script may never create — and a later rollback
-        # would delete an account somebody else made, because the claim is
-        # STICKY.
-        self._persist_plan(plan, members)
-        # The POOL's ownership is recorded separately, and at the same moment:
-        # the base directory and the pool directory have independent lifetimes,
-        # and both are recorded before the playbook creates them.
-        self._record_heavy_pool()
-        self._install_sudoers(sudoers_ownership)
-        group_exists = self.accounts.group(cfg.agent_group) is not None
-        if cfg.dry_run and not group_exists:
+        # first mutation has not happened yet. It holds FACTS about the host
+        # as it was — the password state, the privileged groups taken back,
+        # the memberships observed — and no claim about ownership: a claim
+        # about a resource that does not exist yet is a claim `rollback`
+        # believes, and it would delete an account this script never made.
+        self._persist_plan(preflight.plan, preflight.members)
+        self.sudoers.install(preflight.sudoers_ownership)
+        if cfg.dry_run and not preflight.group_exists:
             # Ansible cannot declare this in check mode (it validates the group on
             # an existing account, and the group task above only "would create" it),
             # so the plan says it here. Still one code path: the playbook performs
@@ -461,6 +389,14 @@ class Provisioner:
             self._variables(agent_home_dir, account, updates, include_acl_grants=False),
             check=False,
         )
+        # The OWNERSHIP claims are written HERE — after the playbook that
+        # creates the resources has run. A claim written before the resource
+        # exists is a claim `rollback` believes, and it would delete an
+        # account this script never created. A playbook that FAILED leaves no
+        # claim at all: the file is kept by every rollback, which is the safe
+        # side of a leak.
+        self._record_ownership(preflight.plan)
+        self._record_heavy_pool(preflight.heavy_absent)
         if account is None:
             # Newly created account: verify effective sudo permissions after
             # identity/group setup and before granting worktree access.
@@ -479,6 +415,160 @@ class Provisioner:
         self.audit_sudo()
         roots = " ".join(shlex.quote(str(r)) for r in cfg.roots)
         print(f"=== done; verify with: {SELF_NAME} check {roots} ===")
+
+    def _preflight(self) -> Preflight:
+        """Everything this apply DECIDES before it changes anything.
+
+        The host is READ here, and only here: the identity the calculation is
+        done for, the memberships the playbook applies, the ownership the
+        journal records and the sudoers rule that is about to be installed.
+        Every refusal that could be known is raised HERE, while the host is
+        still untouched — nothing in this method leaves a change behind.
+        """
+        cfg = self.cfg
+        agent_home_dir = agent_home(cfg, self.accounts)
+        # Asked before the first write: `apply` chmods this path and installs the
+        # agent's private state in it.
+        require_own_home(cfg, self.accounts, agent_home_dir)
+        print(f"=== agent account: {cfg.agent_user} (group {cfg.agent_group}) for {cfg.dev_name} ===")
+
+        account = self.accounts.passwd(cfg.agent_user)
+        # A REQUIRED shared resource that is not there is a refusal, and it happens
+        # BEFORE the first write: the host asked for a toolchain the agent needs,
+        # and skipping it silently left a provisioned-looking host whose agent
+        # could not run its toolchain.
+        refusal = missing_toolchain_refusal(cfg.missing_required, cfg.shared_root)
+        if refusal:
+            raise AgentAccountError(refusal)
+        for directory in cfg.optional_toolchain_dirs:
+            if is_absent(directory):
+                print(f"note: optional shared path is absent, as declared: {directory}")
+                continue
+            # Present, but NOT a directory: a malformed declaration. An
+            # optional resource may be ABSENT; it may not be something else,
+            # and skipping it silently would hide the mistake. A DANGLING
+            # symlink is such a mistake too: the link is there, the
+            # toolchain behind it is not, and `Path.exists()` follows the
+            # link — so absence is asked about the entry, not the target.
+            refusal = optional_toolchain_refusal(directory, directory.is_dir())
+            if refusal:
+                raise AgentAccountError(refusal)
+        # The GROUPS are asked ONCE: the ownership the journal records and the
+        # decision about the private group are both made from these facts, and
+        # a second read could disagree with the first.
+        group_exists, own_group_exists = self._group_facts()
+        # The PLAN: what this apply INTENDS to do to the account and the groups.
+        # It is a reading of the host, and NOTHING is recorded yet: a record
+        # written before the observations would claim an account this script may
+        # never create — and `rollback` believes such a claim.
+        plan = self._plan_account(account, group_exists, own_group_exists)
+        updates, members = self._plan_memberships(account, plan.passwd_code)
+        # The IDENTITY the declaration is calculated for: the uid the account
+        # will have and the groups it will be in. Both are decided BEFORE the
+        # host is observed, because a uid that is in no passwd database may
+        # still own a directory — and the account is created WITH the uid, so
+        # the calculation and the playbook talk about the same person.
+        self._planned_uid = self._planned_agent_uid(account)
+        # The gid is reserved ONLY when the private group is really created
+        # below: a gid nobody will use is a number nobody asked for, and
+        # reserving it would make this apply scan the ownership scope — and
+        # refuse the host — over an identity that does not exist.
+        self._planned_gid = (
+            self._planned_agent_gid() if needs_own_group(own_group_exists, account is None, updates) else None
+        )
+        self._planned_groups = self._planned_agent_groups(account, updates)
+        # The shared toolchain belongs to the HOST: the agent reads it and runs it,
+        # and never writes it. A shared path the agent can write is a path it can
+        # replace the toolchain in — and the read-only ACL on the toolchain does
+        # not protect its parent, because a rename needs write on the DIRECTORY.
+        # `apply` never changes the shared root's ownership or mode (that is the
+        # host's business), so the only honest answer to a path the agent can
+        # write is to refuse and name it — BEFORE the first write.
+        #
+        # The shared tree is weighed FIRST: a toolchain the agent can replace is
+        # the more urgent of the two refusals, and the agent's OWN uid is what
+        # both questions are asked about — a host whose agent owns the developer's
+        # home would otherwise be reported as a home problem while the writable
+        # toolchain underneath it went unnamed.
+        self._refuse_writable_shared()
+        # The developer's home is the boundary this whole change is about: the
+        # old grant on it is removed below, and that only closes the home when
+        # the home is closed for everybody else too. A world-traversable home
+        # leaves the agent the ordinary traverse permission, so it is refused
+        # here, BEFORE the first write.
+        self._refuse_traversable_home()
+        # The DECLARATION is computed ONCE, BEFORE the first thing that touches
+        # the host. The observations it needs are the host's own, so a host that
+        # cannot be observed — a git metadata directory that cannot be read, a
+        # mask that would grow over somebody else's entry — is refused while the
+        # host is still untouched, instead of after the account, the groups and
+        # the private directories are already in place. The same immutable
+        # declaration is what both playbook phases are given.
+        #
+        # It is computed before the POOL preflight too: the retirement closes
+        # the slot files, and a declaration computed after that write would be
+        # a declaration about a host this run has already changed.
+        self._grants()
+        # The pool's own path has to be a real directory before anything is
+        # written: the playbook resolves it, and a symlink there would have
+        # the ownership and the mode of whatever it points at changed.
+        self._refuse_a_pool_path_that_is_not_a_directory()
+        # An entry in the shared pool that is named like a slot and is not a
+        # plain file is a file `heavy` would open instead of a slot — and the
+        # maintenance that shrinks the pool would follow it, as root. Refused
+        # here too, before the first write.
+        self._refuse_a_pool_that_holds_something_else()
+        # The agent's workloads must be STOPPED before the pool is provisioned:
+        # a session that is running now keeps running against the pool it
+        # started with — the agent's PRIVATE one — while the developer counts
+        # against the shared one that has just appeared. The two would
+        # oversubscribe the machine, and both sides would report success.
+        #
+        # It is asked HERE, in the preflight, and not only before the
+        # playbook: every other refusal in this block happens before the
+        # first write, and this one was asked after the journal had already
+        # recorded the account, the pool and the memberships — so a refused
+        # host was NOT untouched. The second check, the one before the
+        # playbook, is kept, because the preflight and the playbook are
+        # minutes apart.
+        require_no_running_agent(cfg, self.accounts)
+        # The seam is the collaboration group, and it is documented as the
+        # developer and the agent ONLY: a third member would receive the same
+        # recursive write access to every authorized worktree. That is asked
+        # here too, before the first record — a refusal after the records is a
+        # refusal that left something behind. The plan asked it as well, when
+        # the memberships were computed: one predicate, one message, two
+        # places to ask it.
+        self._refuse_foreign_members()
+        # Sudo preflight before provisioning: adopted accounts are checked before
+        # any write. Newly created accounts are checked after identity/group setup
+        # but before granting worktree access.
+        if account is not None:
+            self.audit_sudo(preflight=True)
+        # The SUDOERS RULE is checked BEFORE anything is written: the file
+        # this apply installs can be refused (a symlink, a file somebody else
+        # wrote, a rule that does not parse), and a refusal after the record
+        # would leave a sticky "created" for an account this apply never made.
+        # The check itself writes nothing but a temporary file, which it removes.
+        sudoers_ownership = self.sudoers.check()
+        # The POOL's two ownership units are read BEFORE the playbook creates
+        # them: the claim is about the moment before, and the pool that is
+        # there after the playbook ran would look like a pool somebody else
+        # made.
+        heavy_absent = (
+            _entry_is_absent(base_dir(cfg)),
+            _entry_is_absent(pool_dir(cfg)),
+        )
+        return Preflight(
+            agent_home=agent_home_dir,
+            account=account,
+            group_exists=group_exists,
+            heavy_absent=heavy_absent,
+            plan=plan,
+            updates=updates,
+            members=members,
+            sudoers_ownership=sudoers_ownership,
+        )
 
     def _agent_groups(self) -> list[str]:
         """Every group the agent is in AFTER this apply.
@@ -1373,33 +1463,42 @@ class Provisioner:
         )
         return traverses_without_ours(facts, self._agent_uid(), groups)
 
-    def _plan_account(self, account: PasswdEntry | None) -> AccountPlan:
+    def _group_facts(self) -> tuple[bool, bool]:
+        """Whether the collaboration group and the agent's OWN group are there.
+
+        Read ONCE, in the preflight: the ownership the journal records and the
+        decision about the private group are both made from these facts, and
+        two reads of the same question can disagree.
+        """
+        return (
+            self.accounts.group(self.cfg.agent_group) is not None,
+            self.accounts.group(self.cfg.agent_user) is not None,
+        )
+
+    def _plan_account(
+        self,
+        account: PasswdEntry | None,
+        group_exists: bool,
+        own_group_exists: bool,
+    ) -> AccountPlan:
         """Everything about the ACCOUNT that must be known before it is written.
 
         Nothing is recorded here: this is the plan, and the plan becomes a
         record only once every reading of the host has succeeded.
+
+        The ownership is DECIDED by `account_ownership`, over facts the
+        preflight read: the account is new or not, and the two groups are
+        there or not.
         """
         cfg = self.cfg
-        ownership: list[tuple[str, str]] = []
+        ownership = account_ownership(account is None, group_exists, own_group_exists)
         if account is None:
-            ownership.append(("user", "created"))
-            # The group is INDEPENDENT of the account: a host may carry the collaboration group
-            # and no `agent`. Recording it as created without asking made rollback
-            # delete a group this script never made.
-            ownership.append(("group", "created" if self.accounts.group(cfg.agent_group) is None else "adopted"))
-            # The PRIVATE group — the one named after the user — is created by the
-            # playbook, and it is recorded like any other adoption, BEFORE the
-            # account that will own it.
-            ownership.append(("own-group", "created" if self.accounts.group(cfg.agent_user) is None else "adopted"))
-            return AccountPlan(tuple(ownership), None, ())
+            return AccountPlan(ownership, None, ())
 
         print(
             f"account exists: {account.name} (uid {account.uid}, home {account.home}, shell {account.shell})"
             " — adopted, not created by this script"
         )
-        ownership.append(("user", "adopted"))
-        ownership.append(("group", "created" if self.accounts.group(cfg.agent_group) is None else "adopted"))
-        ownership.append(("own-group", "adopted" if self.accounts.group(cfg.agent_user) else "created"))
         if account.shell.endswith(("/nologin", "/false")):
             raise AgentAccountError(f"{cfg.agent_user} has no shell ({account.shell}); an agent cannot run in it")
 
@@ -1423,7 +1522,7 @@ class Provisioner:
             entry = self.accounts.group(group)
             held_as_primary = primary == group
             removed.append(RemovedGroup(group=group, gid=entry.gid if entry else None, primary=held_as_primary))
-        return AccountPlan(tuple(ownership), passwd_code, tuple(removed))
+        return AccountPlan(ownership, passwd_code, tuple(removed))
 
     def _retire_surplus_slots(self) -> None:
         """Take the slot files the budget no longer covers away from the pool.
@@ -1474,26 +1573,34 @@ class Provisioner:
         self._retirement.release()
         self._retirement = None
 
-    def _record_heavy_pool(self) -> None:
+    def _record_ownership(self, plan: AccountPlan) -> None:
+        """The claims about the account and its groups — written AFTER they exist.
+
+        The claim says whether this script CREATED the resource or only found
+        it there, and `rollback` believes it: a "created" for an account this
+        script never made makes a later rollback delete somebody else's
+        account. So the claim is written when the playbook that creates the
+        resource has run, and not one moment earlier.
+        """
+        for key, how in plan.ownership:
+            self.journal.owned(key, how)
+
+    def _record_heavy_pool(self, absent_before: tuple[bool, bool]) -> None:
         """Whether the shared `heavy` pool, and the base that holds it, are ours.
 
-        Recorded BEFORE the playbook creates them, and recorded SEPARATELY: the
-        two directories have independent lifetimes. A base directory that
-        predated `apply` may hold a pool this tool created — and then rollback
-        has to remove that pool and LEAVE the base exactly as it found it. One
-        ownership unit for the whole tree cannot say that, and would either
-        leave a pool of ours behind or delete a base that was not ours.
+        Recorded SEPARATELY: the two directories have independent lifetimes. A
+        base directory that predated `apply` may hold a pool this tool created
+        — and then rollback has to remove that pool and LEAVE the base exactly
+        as it found it. One ownership unit for the whole tree cannot say that,
+        and would either leave a pool of ours behind or delete a base that was
+        not ours.
 
-        "Created" and "adopted" are asked about the ENTRY, with `lstat`:
-        `Path.exists()` follows a symlink, so a link at the pool's path would
-        be reported as "there" and adopted — and the playbook would then
-        resolve that link as the directory it owns. A path that is not there
-        AT ALL is the only thing this tool may claim it made; everything else
-        is adopted, and a symlink is refused before it gets that far.
+        "Created" and "adopted" are asked about the moment BEFORE the
+        playbook ran: a path that was not there AT ALL is the only thing this
+        tool may claim it made; everything else is adopted.
         """
-        cfg = self.cfg
-        self.journal.owned("heavy-base", "created" if _entry_is_absent(base_dir(cfg)) else "adopted")
-        self.journal.owned("heavy-pool", "created" if _entry_is_absent(pool_dir(cfg)) else "adopted")
+        for key, was_absent in (("heavy-base", absent_before[0]), ("heavy-pool", absent_before[1])):
+            self.journal.owned(key, "created" if was_absent else "adopted")
 
     def _refuse_foreign_members(self) -> None:
         """The seam group is the developer's and the agent's — nobody else.
@@ -1580,13 +1687,12 @@ class Provisioner:
     ) -> None:
         """The baseline, recorded NOW — after every reading, before the first write.
 
-        The record is what `rollback` acts on, and it is STICKY: a "created" that
-        was written for an account this script never created makes a later
-        rollback delete somebody else's account. So it is written when the plan
-        is about to be REALISED, and not one moment earlier.
+        These are FACTS about the host as it was: the password state before the
+        first lock, the privileged groups this apply takes back, and who was a
+        member before the first apply. The claim about WHO owns the account
+        and its groups is not here: it is written after the playbook has
+        created them.
         """
-        for key, how in plan.ownership:
-            self.journal.owned(key, how)
         if plan.passwd_code is not None:
             self.journal.passwd(plan.passwd_code)
         for removed in plan.removed:
@@ -1655,1027 +1761,6 @@ class Provisioner:
             eprint(f"note: {target} was recorded as '{record.kind}'; upgraded to tree")
         self.journal.target(key, kind, self.store.write_dump(key, result.out))
 
-    def _check_sudoers(self) -> str | None:
-        """Everything that can REFUSE the sudoers rule, asked BEFORE the record.
-
-        The rule is checked here, while the journal still holds nothing: a
-        refusal after the baseline was recorded would leave a sticky "created"
-        for an account this apply never created — and `rollback` believes the
-        record. The check writes nothing but a temporary file, which it
-        removes again.
-
-        It answers the same question the install does — is the target ours to
-        replace, and does the rule parse — and returns how the file is to be
-        recorded: `adopted` when it already holds exactly this rule,
-        `created` when it is not there at all, and None when there is nothing
-        to record (a dry run).
-
-        The record itself is written by `_install_sudoers`, and only once the
-        file is in place: a claim on a file that never landed is a claim
-        `rollback` would act on.
-        """
-        path, rule = self.cfg.sudoers_path, self.cfg.sudoers_rule
-        if self.cfg.dry_run:
-            return None
-        if path.exists() or path.is_symlink():
-            if path.is_symlink():
-                raise AgentAccountError(
-                    f"{path} is a symlink; refusing to replace or follow it — inspect it, then remove it by hand"
-                )
-            # One matching line is not proof: a file that ALSO holds other
-            # administrators' grants would lose them. It is ours only when it is
-            # exactly this one rule — and then it is ADOPTION, not authorship.
-            try:
-                current = path.read_text(encoding="utf-8").strip()
-            except OSError as error:
-                raise AgentAccountError(f"cannot read {path}: {error}") from error
-            if current != rule:
-                raise AgentAccountError(
-                    f"{path} holds content this script did not write — inspect it, then remove it by hand"
-                )
-            ownership = "adopted"
-        else:
-            ownership = "created"
-        # The rule has to PARSE before it lands where sudo reads it. The check
-        # runs on a temporary copy in the target's own directory, so the
-        # question is asked about the very bytes that would be installed — and
-        # the copy is gone before this method returns.
-        fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
-        tmp = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(rule + "\n")
-            if self.runner.capture("visudo", "--check", "--file", str(tmp)).rc != 0:
-                raise AgentAccountError(f"{path} does not parse")
-        finally:
-            with contextlib.suppress(OSError):
-                tmp.unlink()
-        return ownership
-
-    def _install_sudoers(self, ownership: str | None) -> None:
-        """One rule: the DEVELOPER may re-execute /usr/bin/env AS the agent.
-
-        The account being sandboxed is the one that must hold no sudo right of its
-        own. A file this script does not own is never replaced, and the new one is
-        validated BEFORE it lands where sudo reads it.
-
-        This one resource is NOT declared in the playbook: `template` would replace
-        the target without asking who wrote it, and the path is shared.
-
-        The refusals were already asked by `_check_sudoers`, before the
-        baseline was recorded, and the bytes installed here are the very bytes
-        that were validated: the same rule, written the same way. So the
-        installation has no refusal of its own left, and the ownership is
-        recorded only AFTER the file is in place — a claim on a file that never
-        landed is a claim `rollback` would act on.
-
-        The file and the claim are ONE operation: when the claim cannot be
-        persisted, the installation is taken back, so the host and the record
-        always agree about the file. See `_claim_the_installed_file`.
-        """
-        path, rule = self.cfg.sudoers_path, self.cfg.sudoers_rule
-        if self.cfg.dry_run:
-            self.runner.plan(f"printf '%s\\n' {shlex.quote(rule)} > {shlex.quote(str(path))}")
-            return
-        # A UNIQUE temporary file, in the target's own directory (so the rename is
-        # atomic on one filesystem), created with mkstemp.
-        #
-        # The fixed `<target>.tmp` this used to use came with
-        # `unlink(missing_ok=True)`, which deleted a file of that name whether or not
-        # this script created it — an administrator's own file, or another run's. And
-        # two concurrent applies shared one path, so one could rename the other's
-        # half-written content into place. `mkstemp` is O_EXCL in effect: the name is
-        # ours because the kernel just made it.
-        #
-        # The mode is set on the DESCRIPTOR before anything is written, so the rule is
-        # never readable by anyone but root, not even between write and chmod. sudo
-        # ignores include-dir names containing a dot, so a `tmp` suffix is safe.
-        fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
-        tmp = Path(tmp_name)
-        renamed = False
-        # A copy of the descriptor is kept open from the very beginning, so the
-        # identity of the file this apply created is always readable — even
-        # when the write itself fails — and no name can point the answer at
-        # another file. It is closed in the `finally` below.
-        keep = os.dup(fd)
-        try:
-            os.fchmod(fd, 0o440)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(rule + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            # The identity of the file this apply wrote, read from the DESCRIPTOR
-            # it wrote it through: the device and the inode of that very object.
-            # A name can be pointed at another file at any moment, a descriptor
-            # cannot, so this pair is what the file this apply is about to
-            # install IS — and what a later take-back measures it against.
-            written = self._identity_of_fd(keep)
-            if written is None:
-                raise AgentAccountError(
-                    f"the file {tmp} was written to could not be identified — run this again"
-                )
-            # The NAME of that file could have been taken by somebody else
-            # while it was being written. Only a file that IS the one this
-            # apply wrote is allowed to land where sudo reads it, so the name
-            # is checked against the descriptor before the file is moved into
-            # place.
-            if self._identity_of_entry(tmp) != written:
-                raise AgentAccountError(
-                    f"{tmp} is not the file this apply wrote — it was taken over "
-                    "while it was being written; the file was not installed, "
-                    "look at it before running this again"
-                )
-            # Nothing about the EXISTING file has been touched until here: the rule
-            # was validated by `_check_sudoers`, so the replacement cannot leave sudo
-            # without a working rule.
-            os.replace(tmp, path)
-            renamed = True
-            # The file that LANDED is checked against the descriptor it was
-            # written through. The NAME of the temporary file could have been
-            # taken between the check above and the rename, and then the rename
-            # installs somebody else's file where sudo reads it. Only the file
-            # this apply wrote may stay there: anything else is moved OUT of
-            # the include directory — it is not this script's to remove — and
-            # the operator is told where it went.
-            if self._identity_of_entry(path) != written:
-                raise self._refuse_a_file_that_is_not_ours(
-                    path, "it was taken over while it was being installed"
-                )
-            # The file IS installed. The claim is a fact NOW, and it is written
-            # before the directory is synced: a crash — or a failing fsync —
-            # between the two leaves the file and the claim consistent, and no
-            # installed file that the journal does not know about.
-            if ownership is not None:
-                self._claim_the_installed_file(path, rule, ownership, keep)
-            # The rename is durable only once the DIRECTORY entry is, too.
-            directory = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        except BaseException:
-            # Only the file this call created; never a path we merely guessed.
-            # After the rename there is no temporary file left to remove: the
-            # file is installed, and the journal says so. And the name is only
-            # removed when it still holds the file this apply created: a name
-            # that was taken over is somebody else's file. The identity comes
-            # from the descriptor, so this holds even when the write itself is
-            # what failed.
-            if not renamed:
-                ours = self._identity_of_fd(keep)
-                if ours is not None and self._identity_of_entry(tmp) == ours:
-                    with contextlib.suppress(OSError):
-                        tmp.unlink()
-            raise
-        finally:
-            with contextlib.suppress(OSError):
-                os.close(keep)
-
-    def _identity_of_fd(self, fd: int) -> tuple[int, int] | None:
-        """The device and the inode an open descriptor refers to.
-
-        The pair says WHICH file this is, not what it looks like: two files can
-        hold the same bytes and still be two different files, and only the
-        first one is ours to remove. It is read from the descriptor, so no name
-        can point the answer at another file.
-        """
-        try:
-            status = os.fstat(fd)
-        except OSError:
-            return None
-        return (status.st_dev, status.st_ino)
-
-    def _identity_of_entry(self, path: Path) -> tuple[int, int] | None:
-        """The device and the inode a NAME points at — or None.
-
-        The name is looked at WITHOUT following a symlink: a link is inspected
-        as itself, never as whatever it points at. This is what a NAME is worth
-        — a hint, checked against a descriptor before anything is acted on.
-        """
-        try:
-            status = os.stat(path, follow_symlinks=False)
-        except OSError:
-            return None
-        return (status.st_dev, status.st_ino)
-
-    def _pin_the_entry(self, path: Path) -> tuple[int, tuple[int, int]] | None:
-        """Hold the file a NAME points at, and say WHICH file it is.
-
-        A NAME is a promise about a file, and the promise can be broken at any
-        moment: the name can be pointed at another file, and the number of the
-        file it pointed at before can be handed to that other file. A
-        comparison of two names can therefore compare two files that are not
-        the same file at all.
-
-        A DESCRIPTOR cannot be pointed at another file. And while it is open,
-        the inode it refers to is ALIVE — the kernel cannot hand its number to
-        another file — so the pair read from it is about ONE file for as long
-        as it is held. Two identities compared while the first is pinned are
-        two files, not two numbers that may happen to coincide.
-
-        The entry is opened WITHOUT following a symlink: a link is taken as
-        itself, never as whatever it points at. `O_PATH` opens it without
-        reading it, so the file itself is not touched — only its identity is
-        read. The caller closes the descriptor.
-        """
-        try:
-            descriptor = os.open(path, getattr(os, "O_PATH", 0) | os.O_NOFOLLOW)
-        except OSError:
-            return None
-        identity = self._identity_of_fd(descriptor)
-        if identity is None:
-            with contextlib.suppress(OSError):
-                os.close(descriptor)
-            return None
-        return descriptor, identity
-
-    def _identity_of_the_file_that_landed(self, path: Path) -> tuple[int, int] | None:
-        """The identity of the file that LANDED — read from a descriptor.
-
-        The name is looked up, the file is opened, and the answer comes from
-        the descriptor. A name that was taken over in the meantime points at
-        another file, and this reads the OTHER one: the answer is about the
-        file that is really there, not about the number a name is worth.
-        """
-        pinned = self._pin_the_entry(path)
-        if pinned is None:
-            return None
-        descriptor, identity = pinned
-        with contextlib.suppress(OSError):
-            os.close(descriptor)
-        return identity
-
-    def _claim_the_installed_file(
-        self,
-        path: Path,
-        rule: str,
-        ownership: str,
-        keep: int,
-    ) -> None:
-        """The claim of a file that IS installed — or the installation is undone.
-
-        The file and the claim have to agree. A file nobody owns is a file a
-        `rollback` keeps, and a claim on a file that is not there is a claim
-        `rollback` would act on. The claim is written AFTER the rename — a
-        claim on a file that never landed is worse than no claim — so the two
-        can only disagree for one reason: the record itself could not be
-        persisted.
-
-        Then the operation is UNDONE, and the two agree again:
-
-        * this apply CREATED the file — it was not there a moment ago — so the
-          file is taken back and the host is what it was;
-        * this apply ADOPTED the file — it was already there, with exactly
-          these bytes — so there is nothing to take back: the file holds what
-          it held, and the next apply records it as adopted, which is what
-          `rollback` does with an adopted file anyway.
-
-        Either way there is never an installed file the journal knows nothing
-        about.
-
-        `keep` is the descriptor this apply wrote the rule through. It is what
-        the take-back measures the file against: a descriptor cannot be
-        pointed at another file, so the answer to "is this still our file?"
-        does not depend on a name.
-
-        The claim itself is checked on both sides. Before it is written, the
-        file at the path is compared with the descriptor — the claim says
-        "the file at this path is this script's", and it must not say that
-        about somebody else's file. And after it is written, the same
-        comparison is made again: a claim that has become untrue is taken
-        back, because a claim `rollback` believes is worse than no claim.
-        """
-        installed = self._identity_of_fd(keep)
-        if installed is None or self._identity_of_entry(path) != installed:
-            raise self._refuse_a_file_that_is_not_ours(
-                path, "it was taken over while the claim for it was being written"
-            )
-        previous = self.journal.state.owned.get("sudoers")
-        try:
-            self.journal.owned("sudoers", ownership)
-        except BaseException as error:
-            if ownership == "created":
-                removed, problem = self._take_the_installed_file_back(path, rule, keep)
-                if not removed or problem:
-                    raise AgentAccountError(
-                        f"the sudoers rule was installed at {path} but its ownership "
-                        f"could not be recorded ({error}); {problem or 'the file was not removed'} "
-                        "— inspect the file, then run this again"
-                    ) from error
-            raise
-        # The claim is written, and it says that the file at this path is
-        # this script's. It has to STILL be true: a claim that is not true is
-        # worse than no claim, because `rollback` believes it. So it is taken
-        # back — and the file that took the place is moved out of the
-        # directory where sudo reads the rule.
-        if self._identity_of_entry(path) != installed:
-            try:
-                self.journal.unowned("sudoers", previous)
-            except BaseException as error:
-                raise AgentAccountError(
-                    f"{path} was taken over after the claim for it was written, and the "
-                    f"claim could not be taken back ({error}) — remove {path} by hand, "
-                    "then run this again"
-                ) from error
-            raise self._refuse_a_file_that_is_not_ours(
-                path, "it was taken over after the claim for it was written"
-            )
-
-    def _take_the_installed_file_back(
-        self, path: Path, rule: str, keep: int
-    ) -> tuple[bool, str]:
-        """Move the installed file somewhere private, check THAT it is ours, and only then remove it.
-
-        WHAT this apply installed is decided by the DESCRIPTOR it wrote the
-        rule through (`keep`), not by any name: the device and the inode are
-        read from that descriptor, so nothing that happens to the name of the
-        file can change the answer.
-
-        The file is moved into a PRIVATE directory — mode 0700, a name of its
-        own, in the directory the rule lives in, so the move stays on one
-        filesystem — and everything that happens to the file afterwards happens
-        THROUGH that directory's descriptor: the move, the opening, the check
-        and the removal. Whoever can only write in the directory the rule
-        lives in cannot substitute anything in the private place.
-
-        What is checked is the object that was OPENED: it is identified by
-        the descriptor it was opened with, not by a separate look at its name,
-        so there is no window between "looking at the name" and "opening the
-        name". The content is read from that same descriptor.
-
-        Before the removal the name is checked once more: the file is removed
-        only while the name still points at the very object that was opened
-        and read. If it does not, the file is left alone and the operator is
-        told. After the removal the removal is PROVEN, by the link count of
-        the descriptor that was read: the file this apply installed has no
-        name left.
-
-        A file that is not this apply's is put back where it was, under a link
-        of its own name, so it cannot overwrite a file that appeared there in
-        the meantime.
-
-        Returns whether the file this apply installed is gone, and what is
-        left of it in words.
-        """
-        installed = self._identity_of_fd(keep)
-        if installed is None:
-            return False, (
-                f"the identity of the file this apply installed could not be read "
-                f"— remove {path} by hand"
-            )
-        try:
-            # A private place of our own: nobody but the owner of this
-            # directory can put anything in it. Its name carries a dot, so
-            # sudo ignores it in an include directory.
-            place, directory, identity, held = self._make_a_private_place(path.parent)
-        except AgentAccountError as error:
-            return False, f"{error} — remove {path} by hand"
-        removed = False
-        problem = ""
-        try:
-            removed, problem = self._take_the_file_out_of_the_private_place(
-                path, rule, directory, place, installed
-            )
-        finally:
-            # The place is removed BY NAME, and only while the name is ours.
-            cleanup = self._remove_the_private_place(place, directory, identity)
-            with contextlib.suppress(OSError):
-                os.close(directory)
-            # The place is held until it is gone: while it is held, the number
-            # of the directory this apply made cannot be handed to another
-            # directory.
-            with contextlib.suppress(OSError):
-                os.close(held)
-        if cleanup:
-            problem = f"{problem}; {cleanup}" if problem else cleanup
-        # The move, the removal and the removal of the private place all change
-        # the directory the rule lives in, so that directory is synced.
-        sync = self._sync_the_directory(path.parent)
-        if sync:
-            problem = f"{problem}; {sync}" if problem else sync
-        return removed, problem
-
-    def _make_a_private_place(self, parent: Path) -> tuple[Path, int, tuple[int, int], int]:
-        """A private directory of this apply's own — opened and identified, or refused.
-
-        The place is where a file that is not this apply's is moved to, so it
-        has to be a directory nobody else can put anything into. It is made
-        with a name the kernel just created, and it is a directory of mode
-        0700 owned by this script's own user: a directory that is not that is
-        refused outright, and nothing is moved into it.
-
-        The directory is HELD right away, by a descriptor, and it stays held
-        until the place is removed. A held inode is alive: the kernel cannot
-        hand its number to another directory, so a directory that takes the
-        name has a number of its own, and every comparison of identities from
-        here on is a comparison of TWO FILES and not of two numbers that may
-        happen to coincide.
-
-        The name is read again after the place is held, and once more after
-        the place is opened: a name that was taken over in between is caught,
-        and the private place is then not used at all. A place that was taken
-        over BEFORE it could be held is caught by the checks that follow: the
-        place has to be a private directory of this script's own — mode 0700,
-        its own owner, empty — and a directory of somebody else is not.
-
-        Everything that happens in the place afterwards happens THROUGH the
-        descriptor that opened it.
-
-        A REFUSAL never removes the place by its name. A name can be taken
-        over, and a removal by the name would then destroy the directory that
-        took it — somebody else's directory, with somebody else's files in
-        it. The kernel has no "remove this directory only if it is this one",
-        so a place whose identity could not be established is LEFT where it
-        is, for the operator, and every refusal closes what it opened.
-        """
-        try:
-            place = Path(
-                tempfile.mkdtemp(prefix=".agent-isolation-taken-back.", dir=str(parent))
-            )
-        except OSError as error:
-            raise AgentAccountError(
-                f"no private place to move a file aside could be made ({error})"
-            ) from error
-        # The place is HELD: the descriptor keeps the inode alive, so the
-        # number of this directory cannot be handed to another directory.
-        pinned = self._pin_the_entry(place)
-        if pinned is None:
-            # The place cannot be identified, so it cannot be removed BY NAME:
-            # without an identity there is no way to tell our directory from
-            # the one that took its name, and a removal that might destroy
-            # somebody else's directory is not made. The place is LEFT where
-            # it is, for the operator.
-            raise AgentAccountError(
-                f"the private place {place} cannot be identified — it was left where it "
-                "is; look for it by hand"
-            )
-        held, identity = pinned
-        directory: int | None = None
-        try:
-            try:
-                directory = os.open(place, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            except OSError as error:
-                raise AgentAccountError(
-                    f"the private place {place} cannot be opened ({error}) — it was left "
-                    "where it is; look for it by hand"
-                ) from error
-            opened = self._identity_of_fd(directory)
-            if opened is None:
-                # The identity of the opened place cannot be read: that is not
-                # the same as a takeover, and the refusal says what is known.
-                raise AgentAccountError(
-                    f"the private place {place} cannot be identified while it is being "
-                    "opened — nothing was moved into it; look for it by hand"
-                )
-            if opened != identity:
-                raise AgentAccountError(
-                    f"the private place {place} was taken over while it was being opened — "
-                    "nothing was moved into it; look for it by hand"
-                )
-            # The name is looked at once more. The place is HELD, so the number of
-            # the directory this apply made cannot be handed to another directory:
-            # a directory that took the name in the meantime has a number of its
-            # own, and the comparison decides. A name that cannot be READ is not
-            # the same as a name that holds something else, and the refusal says
-            # which of the two it is.
-            try:
-                current = os.stat(place, follow_symlinks=False)
-            except OSError as error:
-                raise AgentAccountError(
-                    f"the private place {place} cannot be identified after it was opened "
-                    f"({error}) — nothing was moved into it; look for it by hand"
-                ) from error
-            if (current.st_dev, current.st_ino) != identity:
-                raise AgentAccountError(
-                    f"the private place {place} was taken over after it was opened — "
-                    "nothing was moved into it; look for it by hand"
-                )
-            try:
-                status = os.fstat(directory)
-            except OSError as error:
-                raise AgentAccountError(
-                    f"the private place {place} cannot be checked ({error}) — it was left "
-                    "where it is; look for it by hand"
-                ) from error
-            if status.st_mode & 0o777 != 0o700 or status.st_uid != os.geteuid():
-                raise AgentAccountError(
-                    f"the private place {place} is not a private directory of this script's "
-                    f"own (mode {oct(status.st_mode & 0o777)}, owner {status.st_uid}) — "
-                    "nothing was moved into it"
-                )
-            try:
-                entries = os.listdir(directory)
-            except OSError as error:
-                raise AgentAccountError(
-                    f"the private place {place} cannot be listed ({error}) — it was left "
-                    "where it is; look for it by hand"
-                ) from error
-            if entries:
-                raise AgentAccountError(
-                    f"the private place {place} was not empty when it was opened — "
-                    "nothing was moved into it"
-                )
-        except BaseException:
-            # Every refusal closes what it opened: a descriptor left open is a
-            # descriptor that leaks, and the place that was opened is not used
-            # by anybody afterwards.
-            if directory is not None:
-                with contextlib.suppress(OSError):
-                    os.close(directory)
-            with contextlib.suppress(OSError):
-                os.close(held)
-            raise
-        # The place stays HELD until it is removed: the number of this
-        # directory cannot be handed to another directory while it lives, so
-        # every later comparison of identities decides.
-        return place, directory, identity, held
-
-    def _remove_the_private_place(
-        self, place: Path, directory: int, identity: tuple[int, int]
-    ) -> str:
-        """The private place is removed by the name that STILL HOLDS IT.
-
-        A name on its own is not enough: the name can be taken over while the
-        directory itself is renamed away, and then the name holds somebody
-        else's directory. So the place is looked up by its OWN identity — the
-        parent is scanned for the entry that still holds the directory this
-        apply opened — and that entry, and only that entry, is removed. A name
-        that holds somebody else's directory is left alone, and so is a name
-        our directory was moved away from.
-
-        A place that still holds a file is left for the operator — that file
-        is theirs. The removal is then PROVEN by the descriptor: a directory
-        that was removed has no name left, so the link count of the descriptor
-        drops to zero.
-
-        The LAST look at the name and the removal itself are two steps, and
-        that gap cannot be closed: there is no "remove this directory only if
-        it is this one" in the kernel. Only an actor who can put entries into
-        the directory the rule lives in can use that gap — root, for a rule
-        in /etc/sudoers.d — and such an actor can write any rule there
-        anyway.
-        """
-        try:
-            entries = os.listdir(directory)
-        except OSError as error:
-            return f"the private place {place} cannot be listed ({error})"
-        if entries:
-            return (
-                f"the private place {place} still holds {', '.join(sorted(entries))} — "
-                "it was not removed"
-            )
-        target, problem = self._where_the_private_place_is(place, identity)
-        if problem:
-            return problem
-        if target is not None:
-            # The name that still holds our directory, looked at once more,
-            # right before it is removed.
-            try:
-                current = os.stat(target, follow_symlinks=False)
-            except OSError as error:
-                return f"the private place {target} cannot be checked ({error})"
-            if (current.st_dev, current.st_ino) != identity:
-                return f"the private place {target} was taken over — it was not removed"
-            try:
-                os.rmdir(target)
-            except OSError as error:
-                return f"the private place {target} cannot be removed ({error})"
-            try:
-                left = os.fstat(directory).st_nlink
-            except OSError as error:
-                return (
-                    f"the private place {target} was removed but cannot be checked ({error})"
-                )
-            if left != 0:
-                return (
-                    f"the private place {target} that was removed was not the one this apply "
-                    "made — look at it before running this again"
-                )
-        else:
-            # Our directory is not in the parent under any name. If it is
-            # gone altogether, there is nothing of ours left to remove; if it
-            # is alive, it was moved away and only the operator can find it.
-            try:
-                left = os.fstat(directory).st_nlink
-            except OSError as error:
-                return f"the private place {place} cannot be checked ({error})"
-            if left != 0:
-                return (
-                    f"the private place {place} was moved away — it was not removed; "
-                    "look for it by hand"
-                )
-        if os.path.lexists(place):
-            return (
-                f"the private place {place} was taken over — it was not removed; "
-                "look at it by hand"
-            )
-        return ""
-
-    def _where_the_private_place_is(
-        self, place: Path, identity: tuple[int, int]
-    ) -> tuple[Path | None, str]:
-        """The entry in the parent that STILL HOLDS the private place.
-
-        The parent is scanned and every entry is looked at by its own
-        identity, so a name that was taken over — the name our directory was
-        renamed away from — is never mistaken for the directory itself.
-        """
-        parent = place.parent
-        try:
-            names = os.listdir(parent)
-        except OSError as error:
-            return None, f"the private place {place} cannot be looked for ({error})"
-        for name in names:
-            entry = parent / name
-            try:
-                status = os.stat(entry, follow_symlinks=False)
-            except OSError:
-                continue
-            if (status.st_dev, status.st_ino) == identity:
-                return entry, ""
-        return None, ""
-
-    def _refuse_a_file_that_is_not_ours(self, path: Path, why: str) -> AgentAccountError:
-        """The refusal for a file at the rule's path that is NOT this apply's.
-
-        The file is moved out of the directory where sudo reads the rule, if
-        that can be done safely — it is never removed, it is not this
-        script's to remove. When it cannot be moved aside, the refusal says
-        so as an UNRESOLVED state: a file nobody validated is still where
-        sudo reads it, and only the operator can end that.
-        """
-        moved, where = self._park_a_file_that_is_not_ours(path)
-        if moved:
-            return AgentAccountError(
-                f"{path} does not hold the file this apply wrote — {why}; the rule was "
-                f"not installed; {where}"
-            )
-        return AgentAccountError(
-            f"{path} does not hold the file this apply wrote — {why}; the rule was not "
-            f"installed; UNRESOLVED: {where}"
-        )
-
-    def _park_a_file_that_is_not_ours(self, path: Path) -> tuple[bool, str]:
-        """Move a file that is not this apply's OUT of the place sudo reads.
-
-        It is moved into a private directory of this apply's making, where it
-        stays: it is not this script's to remove. When that private place
-        cannot be made — or cannot be used — the file is given a NAME of its
-        own in the same directory instead: a name with a dot in it, which sudo
-        ignores in an include directory. The file itself is never removed
-        either way.
-
-        Returns whether the file is out of the place where sudo reads the
-        rule, and what was done about it.
-        """
-        try:
-            place, directory, identity, held = self._make_a_private_place(path.parent)
-        except AgentAccountError as error:
-            return self._move_the_file_out_of_the_way(path, str(error))
-        except OSError as error:
-            # A failure of the filesystem is a REFUSAL, not a crash: the file
-            # that is not this apply's is still moved out of the place where
-            # sudo reads it, by a name of its own.
-            return self._move_the_file_out_of_the_way(
-                path, f"no private place could be made ({error})"
-            )
-        problem = ""
-        try:
-            os.rename(path, "entry", dst_dir_fd=directory)
-        except OSError as error:
-            problem = f"it cannot be moved into a private place ({error})"
-        finally:
-            cleanup = self._remove_the_private_place(place, directory, identity)
-            with contextlib.suppress(OSError):
-                os.close(directory)
-            with contextlib.suppress(OSError):
-                os.close(held)
-        if problem:
-            moved, where = self._move_the_file_out_of_the_way(path, problem)
-            if cleanup:
-                return moved, f"{where}; {cleanup}"
-            return moved, where
-        sync = self._sync_the_directory(path.parent)
-        where = (
-            "the file that is not this script's was moved out of the include directory; "
-            f"it is at {place / 'entry'} — remove it by hand"
-        )
-        if sync:
-            where = f"{where}; {sync}"
-        return True, where
-
-    def _move_the_file_out_of_the_way(self, path: Path, why: str) -> tuple[bool, str]:
-        """Give a file that is not this apply's a name of its own, in place.
-
-        A private place may not be available; a NAME will do. The name
-        carries a dot, so sudo ignores it in an include directory. The file
-        is MOVED, not removed: a move cannot destroy a file, and the move
-        lands on a name that is free, so nothing of somebody else's is ever
-        overwritten by it.
-
-        Returns whether the file is out of the place where sudo reads the
-        rule, and what was done about it.
-        """
-        moved, where = self._give_the_file_a_name_of_its_own(path, why)
-        if moved:
-            return True, (
-                "the file that is not this script's was moved out of the include "
-                f"directory — {where} ({why})"
-            )
-        return False, (
-            "a file that is not this script's is not confirmed to be out of the place "
-            f"where sudo reads it ({path}) — {where}; remove it by hand before running "
-            "this again"
-        )
-
-    def _give_the_file_a_name_of_its_own(self, path: Path, why: str) -> tuple[bool, str]:
-        """Give a file that is not this apply's a name of its own, in place.
-
-        A private place may not be available; a NAME will do. The name
-        carries a dot, so sudo ignores it in an include directory.
-
-        The file is MOVED, never removed: a move cannot destroy a file. The
-        move is the kernel's `renameat2` with `RENAME_NOREPLACE`, so it lands
-        on a name that is FREE: a name somebody else took in the meantime is
-        never replaced, and this script's own placeholder is not needed at
-        all — there is nothing of somebody else's that the move could
-        overwrite.
-
-        What is moved is looked at before and after the move, and BOTH
-        identities have to be readable and equal for the move to count:
-
-        * a file whose identity cannot be read is NOT moved — a file that
-          cannot be identified is not this script's to move;
-        * a file whose identity cannot be read AFTER the move is left where
-          it landed, and the refusal says the state is unresolved;
-        * a file that took the name in the meantime is not destroyed either:
-          it goes back where it was, and the move is refused.
-
-        The identity BEFORE the move is read from a DESCRIPTOR, not from a
-        name: the file is pinned while the move is made, so its inode is
-        alive and its number cannot be handed to the file that took its
-        place. The identity AFTER the move is read from a descriptor too, so
-        the two answers are about two files and not about two numbers that
-        may happen to coincide.
-
-        Returns whether the file is out of the place where sudo reads the
-        rule, and what was done about it.
-        """
-        for attempt in range(8):
-            candidate = path.parent / f".{path.name}.not-ours-{os.getpid()}-{attempt}"
-            if self._identity_of_entry(path) is None:
-                # A file that cannot be identified is not this script's to
-                # move: moving it would be moving somebody else's file
-                # without knowing which file that is.
-                return False, (
-                    f"it cannot be identified, so it was not moved — look at {path} by hand"
-                )
-            pinned = self._pin_the_entry(path)
-            if pinned is None:
-                # The file cannot be HELD, so it cannot be pinned: the
-                # identity of the file that is moved could not be held
-                # against the file that took its place.
-                return False, (
-                    f"it cannot be held, so it was not moved — look at {path} by hand"
-                )
-            descriptor, expected = pinned
-            try:
-                try:
-                    _rename_without_replacing(path, candidate)
-                except FileExistsError:
-                    # Somebody else has that name: it is left alone, untouched,
-                    # and the next name is tried.
-                    continue
-                except OSError as error:
-                    return False, f"it cannot be given a name of its own ({error})"
-                landed = self._identity_of_the_file_that_landed(candidate)
-                if landed is None:
-                    # The file IS moved, but what landed cannot be identified.
-                    # The destination is kept as it is — nothing is removed —
-                    # and the refusal says the state is unresolved.
-                    return False, (
-                        f"it was moved to {candidate}, but the file there cannot be identified "
-                        f"— look at {candidate} by hand"
-                    )
-                if landed != expected:
-                    # A file took the name while the move was made. It is not
-                    # destroyed: it goes back where it was, and the move is
-                    # refused.
-                    try:
-                        _rename_without_replacing(candidate, path)
-                    except FileExistsError:
-                        return False, (
-                            f"a file that is not this script's took the name {path} while it "
-                            f"was being moved; it is now at {candidate} — look at both by hand"
-                        )
-                    except OSError as error:
-                        return False, (
-                            f"a file that is not this script's took the name {path} while it "
-                            f"was being moved; it is now at {candidate} and cannot be put "
-                            f"back ({error}) — look at both by hand"
-                        )
-                    return False, (
-                        f"a file that is not this script's took the name {path} while it was "
-                        "being moved — nothing was moved; look at it by hand"
-                    )
-                return True, f"it is now called {candidate}"
-            finally:
-                with contextlib.suppress(OSError):
-                    os.close(descriptor)
-        return False, f"it cannot be given a name of its own ({why})"
-
-
-    def _take_the_file_out_of_the_private_place(
-        self,
-        path: Path,
-        rule: str,
-        directory: int,
-        quarantine: Path,
-        installed: tuple[int, int],
-    ) -> tuple[bool, str]:
-        """The move, the check and the removal — all through the private directory.
-
-        Every step names the file INSIDE the private place, with the private
-        place's own descriptor, so no name outside it is ever acted on.
-        """
-        try:
-            os.rename(path, "entry", dst_dir_fd=directory)
-        except FileNotFoundError:
-            # Already gone: there is nothing to take back.
-            return True, ""
-        except OSError as error:
-            return False, f"{path} cannot be moved aside ({error}) — remove it by hand"
-        try:
-            opened = os.open("entry", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
-        except OSError as error:
-            # A link cannot even be opened without following it, and a file
-            # this apply installed is a plain file.
-            return self._put_the_unexpected_entry_back(
-                path,
-                directory,
-                quarantine,
-                f"it cannot be opened as the file this apply installed ({error})",
-            )
-        try:
-            moved = self._identity_of_fd(opened)
-            if moved is None:
-                return self._put_the_unexpected_entry_back(
-                    path, directory, quarantine, "it cannot be identified"
-                )
-            if moved != installed:
-                # Not the file this apply installed: it goes back where it was,
-                # under a link of its own name, so it cannot overwrite a file
-                # that appeared there in the meantime.
-                return self._put_the_unexpected_entry_back(
-                    path,
-                    directory,
-                    quarantine,
-                    f"it is another file (device {moved[0]}, inode {moved[1]}), not the one this apply installed",
-                )
-            content = self._read_from_descriptor(opened)
-            if content.strip() != rule:
-                # Our own inode, but the bytes are not ours: it was changed
-                # under us. It is not removed either — the tool does not know
-                # what the file is now.
-                return self._put_the_unexpected_entry_back(
-                    path, directory, quarantine, "its content is not the rule this apply wrote"
-                )
-            # The last look at the NAME: the file is removed only while the
-            # name still points at the very object that was opened and read.
-            # This is the check that closes the window between the read and
-            # the removal: whatever happened to the name in between, the
-            # name is looked at AGAIN, and only a name that still holds the
-            # file this apply wrote is removed.
-            try:
-                current = os.stat("entry", dir_fd=directory, follow_symlinks=False)
-            except OSError as error:
-                return False, (
-                    f"the file this apply installed is at {quarantine / 'entry'} and cannot be "
-                    f"checked ({error}) — remove it by hand"
-                )
-            if (current.st_dev, current.st_ino) != installed:
-                return self._put_the_unexpected_entry_back(
-                    path,
-                    directory,
-                    quarantine,
-                    "it was replaced while it was being checked",
-                )
-            # The DESCRIPTOR says how many names the file that was read has.
-            # The name was just checked, so it has at least this one; more than
-            # one means it also has a name somewhere else, and then the entry
-            # in this private place is not provably the only name of the file
-            # that was read, so it is not removed. It stays HERE, where sudo
-            # does not read it, and the operator is told where it is.
-            try:
-                links = os.fstat(opened).st_nlink
-            except OSError as error:
-                return False, (
-                    f"the file this apply installed is at {quarantine / 'entry'} and cannot be "
-                    f"checked ({error}) — remove it by hand"
-                )
-            if links > 1:
-                # It has a name somewhere else: the entry in this private
-                # place is not provably the only name of the file that was
-                # read, so it is not removed. It stays HERE, where sudo does
-                # not read it, and the operator is told where it is.
-                return False, (
-                    f"the file this apply installed is at {quarantine / 'entry'} and has "
-                    f"{links} names, so it cannot be told apart from another copy of it — "
-                    "remove it by hand"
-                )
-            try:
-                os.unlink("entry", dir_fd=directory)
-            except OSError as error:
-                return False, (
-                    f"the file this apply installed is at {quarantine / 'entry'} and cannot be removed "
-                    f"({error}) — remove it by hand"
-                )
-            # The removal is PROVEN, not assumed: the descriptor that was
-            # read has no name left, and it had exactly one before. If it
-            # still has a name, the name that was removed was not its own.
-            # What could still be substituted here is the name INSIDE this
-            # private place — and the place is a directory of mode 0700 that
-            # this apply made, so nobody but its owner can write in it.
-            try:
-                left = os.fstat(opened).st_nlink
-            except OSError as error:
-                return False, (
-                    f"the entry that was removed in {quarantine} cannot be checked ({error}) — "
-                    "look at it before running this again"
-                )
-            if left != 0:
-                return False, (
-                    f"the entry that was removed in {quarantine} was not the file this apply "
-                    f"installed — the file this apply installed is not at "
-                    f"{quarantine / 'entry'} any more — look at it before running this again"
-                )
-            with contextlib.suppress(OSError):
-                os.fsync(directory)
-        finally:
-            with contextlib.suppress(OSError):
-                os.close(opened)
-        return True, ""
-
-    def _put_the_unexpected_entry_back(
-        self, path: Path, directory: int, quarantine: Path, why: str
-    ) -> tuple[bool, str]:
-        """An entry that is not this apply's goes back where it was — or is kept.
-
-        The link is made WITHOUT following a symlink, so a link that was
-        substituted is put back as a link, not as the file it points at. A
-        path that was taken in the meantime is never overwritten: the entry
-        stays in the private place and the operator is told where it is.
-        """
-        try:
-            os.link("entry", path, src_dir_fd=directory, follow_symlinks=False)
-        except FileExistsError:
-            return False, (
-                f"the file at {path} is not this script's ({why}), and {path} was taken by "
-                f"somebody else while it was moved aside; the file is at {quarantine / 'entry'} "
-                "— move it back by hand"
-            )
-        except (OSError, NotImplementedError) as error:
-            return False, (
-                f"the file at {path} is not this script's ({why}) and cannot be put back "
-                f"({error}); it is at {quarantine / 'entry'} — move it back by hand"
-            )
-        with contextlib.suppress(OSError):
-            os.unlink("entry", dir_fd=directory)
-        return False, (
-            f"the file at {path} is not this script's ({why}); it was put back where it was "
-            "— look at it before running this again"
-        )
-
-    def _read_from_descriptor(self, fd: int) -> str:
-        """Read a file through the descriptor that was opened for it.
-
-        The content comes from the object the descriptor refers to, so it is
-        the content of that object and of nothing else.
-        """
-        blocks = []
-        while True:
-            block = os.read(fd, 65536)
-            if not block:
-                break
-            blocks.append(block)
-        return b"".join(blocks).decode("utf-8", errors="replace")
-
-    def _sync_the_directory(self, directory: Path) -> str:
-        """Make a directory entry durable — or say that it could not be.
-
-        A removal that is not synced can come back after a crash, so this is
-        not a formality: the caller has to be able to tell the operator that
-        the host is not yet in the state the tool believes it is.
-        """
-        try:
-            fd = os.open(directory, os.O_RDONLY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        except OSError as error:
-            return f"the directory {directory} cannot be synced ({error}) — the change may not survive a crash"
-        return ""
 
     def _variables(
         self,
@@ -2687,6 +1772,10 @@ class Provisioner:
     ) -> dict:
         cfg = self.cfg
         created = account is None
+        # The group facts are asked HERE, and not taken from the preflight:
+        # the playbook runs in two phases, and the second one has to see the
+        # group the first one created. The preflight's copy of the facts is
+        # for the journal and the plan.
         variables = {
             "agent_account_state": "present",
             "agent_user": cfg.agent_user,
@@ -2707,7 +1796,9 @@ class Provisioner:
             # group an adopted account is moved onto when its primary group is
             # privileged. It is declared BY NAME, so the primary group does not
             # depend on the host's own account-creation policy.
-            "agent_create_own_group": self._needs_own_group(created, updates),
+            "agent_create_own_group": needs_own_group(
+                self.accounts.group(cfg.agent_user) is not None, created, updates
+            ),
             "agent_own_group_exists": self.accounts.group(cfg.agent_user) is not None,
             # The shared `heavy` pool. The slot budget is the one this host
             # already has, so an operator's own number survives a re-apply.
@@ -2741,19 +1832,6 @@ class Provisioner:
             # an adopted account keeps the uid it has.
             variables["agent_uid"] = self._agent_uid()
         return variables
-
-    def _needs_own_group(self, created: bool, updates: list[dict[str, object]]) -> bool:
-        """Does the private group have to be CREATED for this apply?
-
-        A new account needs it — it is the account's primary group. An adopted
-        account needs it only when its primary group is being changed onto it,
-        because `usermod` refuses a group that does not exist.
-        """
-        if self.accounts.group(self.cfg.agent_user) is not None:
-            return False
-        if created:
-            return True
-        return any("primary_group" in update for update in updates)
 
     def audit_sudo(self, *, preflight: bool = False, account_expected: bool = False) -> None:
         """The escalation this change forbids: a sudo rule for `agent`, or one that
