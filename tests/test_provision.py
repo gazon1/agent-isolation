@@ -3305,6 +3305,62 @@ class TestTheSudoersIsRecoverable:
         assert len(others) == 1, others
         assert others[0].read_text(encoding='utf-8') == 'somebody else\n'
 
+    def test_the_private_place_that_cannot_be_identified_by_its_name_is_not_used(
+        self, tree, quiet, monkeypatch
+    ):
+        """The NAME of the private place cannot be read — it is not a takeover.
+
+        A name that cannot be read and a name that holds something else are
+        different facts, and only one of them is an intervention of somebody
+        else. The refusal says what is known: the identity of the place cannot
+        be established after it was opened. Nothing is moved into the place,
+        every descriptor the refusal opened is closed, and the file that is not
+        this apply's is moved out of the place where sudo reads it by a name of
+        its own.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
+        real_stat = os.stat
+        real_replace = os.replace
+
+        def failing_stat(path, *args, **kwargs):
+            if kwargs.get('follow_symlinks') is False:
+                try:
+                    candidate = pathlib.Path(os.fspath(path))
+                except TypeError:
+                    candidate = None
+                if candidate is not None \
+                        and candidate.name.startswith('.agent-isolation-taken-back.'):
+                    raise OSError(5, 'Input/output error', str(candidate))
+            return real_stat(path, *args, **kwargs)
+
+        def taking_replace(source, destination, *args, **kwargs):
+            if os.fspath(destination) == str(ctx.cfg.sudoers_path):
+                name = pathlib.Path(os.fspath(source))
+                name.unlink()
+                name.write_text('somebody else\n', encoding='utf-8')
+            return real_replace(source, destination, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'stat', failing_stat)
+        monkeypatch.setattr(os, 'replace', taking_replace)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'cannot be identified after it was opened' in str(caught.value), str(caught.value)
+        assert 'was taken over after it was opened' not in str(caught.value), str(caught.value)
+        assert self._descriptors_on_the_private_places() == [], \
+            self._descriptors_on_the_private_places()
+        places = self._private_places(ctx)
+        assert len(places) == 1, places
+        assert list(places[0].iterdir()) == [], \
+            'something was moved into a place that could not be identified'
+        assert not ctx.cfg.sudoers_path.exists(), \
+            'the file of somebody else was left where sudo reads it'
+        others = list(ctx.cfg.sudoers_path.parent.glob(f'.{ctx.cfg.sudoers_path.name}.not-ours-*'))
+        assert len(others) == 1, others
+        assert others[0].read_text(encoding='utf-8') == 'somebody else\n'
+
     @pytest.mark.parametrize('with_content', [False, True])
     def test_the_private_place_that_is_taken_over_before_it_is_opened_is_not_removed(
         self, tree, quiet, monkeypatch, with_content

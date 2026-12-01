@@ -1872,8 +1872,17 @@ class Provisioner:
             # The name is looked at once more. The place is HELD, so the number of
             # the directory this apply made cannot be handed to another directory:
             # a directory that took the name in the meantime has a number of its
-            # own, and the comparison decides.
-            if self._identity_of_entry(place) != identity:
+            # own, and the comparison decides. A name that cannot be READ is not
+            # the same as a name that holds something else, and the refusal says
+            # which of the two it is.
+            try:
+                current = os.stat(place, follow_symlinks=False)
+            except OSError as error:
+                raise AgentAccountError(
+                    f"the private place {place} cannot be identified after it was opened "
+                    f"({error}) — nothing was moved into it; look for it by hand"
+                ) from error
+            if (current.st_dev, current.st_ino) != identity:
                 raise AgentAccountError(
                     f"the private place {place} was taken over after it was opened — "
                     "nothing was moved into it; look for it by hand"

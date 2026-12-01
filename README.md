@@ -85,16 +85,17 @@ descriptor once more, immediately before the claim — and it is compared once m
 claim is written: a claim that has become untrue is **taken back**, because a claim `rollback`
 believes is worse than no claim.
 
-The private place is **held** by a descriptor from the moment it is created, and it stays
-held until it is removed: a held inode is alive, so the number of the directory this apply
-made cannot be handed to another directory, and every later comparison of identities
-decides. The name is looked at again after the place is opened, and a place that was taken
-over in the meantime is refused — nothing is moved into it, and the operator is told to
-look for it by hand. A place that was taken over before it could be held is refused as
-well: the place has to be a private directory of this script's own — mode `0700`, its own
-owner, empty — and a directory of somebody else is not. The place is removed by **the name
-that still holds it**, not by the name it was created with: the
-directory is looked up by its own identity, so a place that was renamed away is removed
+The private place is **held** by a descriptor from the moment it is created — the interval
+between the creation and the pin is one system call — and on the path where the place is
+used and then removed it stays held until it is removed: a held inode is alive, so the
+number of the directory this apply made cannot be handed to another directory, and every
+later comparison of identities decides. The name is looked at again after the place is
+opened, and a place that was taken over in the meantime is refused — nothing is moved into
+it, and the operator is told to look for it by hand. A place that was taken over before it
+could be held is refused as well: the place has to be a private directory of this script's
+own — mode `0700`, its own owner, empty — and a directory of somebody else is not. The
+place is removed by **the name that still holds it**, not by the name it was created with:
+the directory is looked up by its own identity, so a place that was renamed away is removed
 under the name it now has, and the name that was taken over — with an empty directory or
 with any other — is somebody else's and is left alone. The last look at that name and the
 removal are two steps, and the kernel has no "remove this directory only if it is this one":
@@ -107,7 +108,10 @@ checked or listed is **left where it is**, for the operator: the kernel has no "
 directory only if it is this one", and a removal by the name would destroy the directory
 that took the name — somebody else's directory, with somebody else's files in it. Every
 descriptor such a refusal opened is closed, and the file that is not this apply's is still
-moved out of the place where sudo reads it, by a name of its own.
+moved out of the place where sudo reads it, by a name of its own. A refusal says what it
+knows: a place whose identity cannot be **read** is not reported as a place that was taken
+over — the two are different facts, and only one of them is an intervention of somebody
+else.
 
 The agent cannot write Git config or hooks: `.git/config` and `.git/hooks` are explicitly
 denied, and the grant is on the common Git directory (which a linked worktree does not
