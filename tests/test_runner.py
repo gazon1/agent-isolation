@@ -301,9 +301,13 @@ class TestRunPath:
             directory = installs / 'mix' / version
             directory.mkdir(parents=True)
             (directory / 'mix').write_text('#!/bin/sh\n', encoding='utf-8')
-        entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/mix/' in entry]
-        assert [pathlib.Path(entry).name for entry in entries][0] == '3.10', entries
-        assert set(pathlib.Path(entry).name for entry in entries[1:]) == {'latest', 'abc123'}, entries
+        names = [
+            pathlib.Path(entry).name
+            for entry in bin_dirs(tree.context().cfg).split(':')
+            if 'installs/mix/' in entry
+        ]
+        assert names[0] == '3.10', names
+        assert sorted(names[1:]) == ['abc123', 'latest'], names
 
     def test_a_text_version_directory_does_not_beat_a_numbered_one(self, tree):
         """`heavy/latest` is an alias an operator made; a numbered install wins.
