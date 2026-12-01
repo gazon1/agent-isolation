@@ -1817,6 +1817,13 @@ class Provisioner:
 
         Everything that happens in the place afterwards happens THROUGH the
         descriptor that opened it.
+
+        A REFUSAL never removes the place by its name. A name can be taken
+        over, and a removal by the name would then destroy the directory that
+        took it — somebody else's directory, with somebody else's files in
+        it. The kernel has no "remove this directory only if it is this one",
+        so a place whose identity could not be established is LEFT where it
+        is, for the operator, and every refusal closes what it opened.
         """
         try:
             place = Path(
@@ -1830,63 +1837,82 @@ class Provisioner:
         # number of this directory cannot be handed to another directory.
         pinned = self._pin_the_entry(place)
         if pinned is None:
-            with contextlib.suppress(OSError):
-                place.rmdir()
-            raise AgentAccountError(f"the private place {place} cannot be identified")
+            # The place cannot be identified, so it cannot be removed BY NAME:
+            # without an identity there is no way to tell our directory from
+            # the one that took its name, and a removal that might destroy
+            # somebody else's directory is not made. The place is LEFT where
+            # it is, for the operator.
+            raise AgentAccountError(
+                f"the private place {place} cannot be identified — it was left where it "
+                "is; look for it by hand"
+            )
         held, identity = pinned
+        directory: int | None = None
         try:
-            directory = os.open(place, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except OSError as error:
+            try:
+                directory = os.open(place, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError as error:
+                raise AgentAccountError(
+                    f"the private place {place} cannot be opened ({error}) — it was left "
+                    "where it is; look for it by hand"
+                ) from error
+            opened = self._identity_of_fd(directory)
+            if opened is None:
+                # The identity of the opened place cannot be read: that is not
+                # the same as a takeover, and the refusal says what is known.
+                raise AgentAccountError(
+                    f"the private place {place} cannot be identified while it is being "
+                    "opened — nothing was moved into it; look for it by hand"
+                )
+            if opened != identity:
+                raise AgentAccountError(
+                    f"the private place {place} was taken over while it was being opened — "
+                    "nothing was moved into it; look for it by hand"
+                )
+            # The name is looked at once more. The place is HELD, so the number of
+            # the directory this apply made cannot be handed to another directory:
+            # a directory that took the name in the meantime has a number of its
+            # own, and the comparison decides.
+            if self._identity_of_entry(place) != identity:
+                raise AgentAccountError(
+                    f"the private place {place} was taken over after it was opened — "
+                    "nothing was moved into it; look for it by hand"
+                )
+            try:
+                status = os.fstat(directory)
+            except OSError as error:
+                raise AgentAccountError(
+                    f"the private place {place} cannot be checked ({error}) — it was left "
+                    "where it is; look for it by hand"
+                ) from error
+            if status.st_mode & 0o777 != 0o700 or status.st_uid != os.geteuid():
+                raise AgentAccountError(
+                    f"the private place {place} is not a private directory of this script's "
+                    f"own (mode {oct(status.st_mode & 0o777)}, owner {status.st_uid}) — "
+                    "nothing was moved into it"
+                )
+            try:
+                entries = os.listdir(directory)
+            except OSError as error:
+                raise AgentAccountError(
+                    f"the private place {place} cannot be listed ({error}) — it was left "
+                    "where it is; look for it by hand"
+                ) from error
+            if entries:
+                raise AgentAccountError(
+                    f"the private place {place} was not empty when it was opened — "
+                    "nothing was moved into it"
+                )
+        except BaseException:
+            # Every refusal closes what it opened: a descriptor left open is a
+            # descriptor that leaks, and the place that was opened is not used
+            # by anybody afterwards.
+            if directory is not None:
+                with contextlib.suppress(OSError):
+                    os.close(directory)
             with contextlib.suppress(OSError):
                 os.close(held)
-            with contextlib.suppress(OSError):
-                place.rmdir()
-            raise AgentAccountError(
-                f"the private place {place} cannot be opened ({error})"
-            ) from error
-        opened = self._identity_of_fd(directory)
-        if opened != identity:
-            with contextlib.suppress(OSError):
-                os.close(directory)
-            with contextlib.suppress(OSError):
-                os.close(held)
-            raise AgentAccountError(
-                f"the private place {place} was taken over while it was being opened — "
-                "nothing was moved into it; look for it by hand"
-            )
-        # The name is looked at once more. The place is HELD, so the number of
-        # the directory this apply made cannot be handed to another directory:
-        # a directory that took the name in the meantime has a number of its
-        # own, and the comparison decides.
-        if self._identity_of_entry(place) != identity:
-            with contextlib.suppress(OSError):
-                os.close(directory)
-            with contextlib.suppress(OSError):
-                os.close(held)
-            raise AgentAccountError(
-                f"the private place {place} was taken over after it was opened — "
-                "nothing was moved into it; look for it by hand"
-            )
-        status = os.fstat(directory)
-        if status.st_mode & 0o777 != 0o700 or status.st_uid != os.geteuid():
-            with contextlib.suppress(OSError):
-                os.close(directory)
-            with contextlib.suppress(OSError):
-                os.close(held)
-            raise AgentAccountError(
-                f"the private place {place} is not a private directory of this script's "
-                f"own (mode {oct(status.st_mode & 0o777)}, owner {status.st_uid}) — "
-                "nothing was moved into it"
-            )
-        if os.listdir(directory):
-            with contextlib.suppress(OSError):
-                os.close(directory)
-            with contextlib.suppress(OSError):
-                os.close(held)
-            raise AgentAccountError(
-                f"the private place {place} was not empty when it was opened — "
-                "nothing was moved into it"
-            )
+            raise
         # The place stays HELD until it is removed: the number of this
         # directory cannot be handed to another directory while it lives, so
         # every later comparison of identities decides.
@@ -2034,6 +2060,13 @@ class Provisioner:
             place, directory, identity, held = self._make_a_private_place(path.parent)
         except AgentAccountError as error:
             return self._move_the_file_out_of_the_way(path, str(error))
+        except OSError as error:
+            # A failure of the filesystem is a REFUSAL, not a crash: the file
+            # that is not this apply's is still moved out of the place where
+            # sudo reads it, by a name of its own.
+            return self._move_the_file_out_of_the_way(
+                path, f"no private place could be made ({error})"
+            )
         problem = ""
         try:
             os.rename(path, "entry", dst_dir_fd=directory)
@@ -2075,7 +2108,7 @@ class Provisioner:
         if moved:
             return True, (
                 "the file that is not this script's was moved out of the include "
-                f"directory — {where}"
+                f"directory — {where} ({why})"
             )
         return False, (
             "a file that is not this script's is not confirmed to be out of the place "

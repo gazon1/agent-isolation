@@ -102,6 +102,13 @@ the gap is left open on purpose, and only an actor who can put entries into the 
 the rule lives in can use it — root, for a rule in `/etc/sudoers.d` — and such an actor can
 write any rule there anyway.
 
+A refusal never removes the place by its name. A place that cannot be identified, opened,
+checked or listed is **left where it is**, for the operator: the kernel has no "remove this
+directory only if it is this one", and a removal by the name would destroy the directory
+that took the name — somebody else's directory, with somebody else's files in it. Every
+descriptor such a refusal opened is closed, and the file that is not this apply's is still
+moved out of the place where sudo reads it, by a name of its own.
+
 The agent cannot write Git config or hooks: `.git/config` and `.git/hooks` are explicitly
 denied, and the grant is on the common Git directory (which a linked worktree does not
 carry) so commits still work.

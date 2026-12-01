@@ -3169,6 +3169,211 @@ class TestTheSudoersIsRecoverable:
         for place in self._private_places(ctx):
             assert not (place / 'entry').exists(), 'something was moved into a place of somebody else'
 
+    def _descriptors_on_the_private_places(self):
+        """The open descriptors that point at a private place."""
+        found = []
+        for entry in pathlib.Path('/proc/self/fd').iterdir():
+            try:
+                target = os.readlink(entry)
+            except OSError:
+                continue
+            if '.agent-isolation-taken-back.' in target:
+                found.append((entry.name, target))
+        return found
+
+    def _a_failure_in_the_check_of_the_place(self, monkeypatch, when):
+        """The check of the private place fails — the failure is injected.
+
+        `when` says WHICH check fails: `checked` — the status of the place
+        cannot be read, `listed` — the place cannot be listed.
+
+        The failure is injected into the real system calls, so the production
+        code meets the failure the way the kernel would deliver it.
+        """
+        real_open = os.open
+        real_fstat = os.fstat
+        real_listdir = os.listdir
+        counts = {}
+
+        def points_at_a_place(descriptor):
+            try:
+                target = os.readlink(f'/proc/self/fd/{descriptor}')
+            except OSError:
+                return False
+            return '.agent-isolation-taken-back.' in target
+
+        def tracking_open(path, flags, *args, **kwargs):
+            descriptor = real_open(path, flags, *args, **kwargs)
+            counts[descriptor] = 0
+            return descriptor
+
+        def failing_fstat(descriptor):
+            counts[descriptor] = counts.get(descriptor, 0) + 1
+            # The identity of the place is read first — through the descriptor
+            # that holds it and through the one that opened it — and the STATUS
+            # of the place is read after that. The failure belongs to the
+            # second read, which is the check of the place itself.
+            if when == 'checked' and counts[descriptor] >= 2 and points_at_a_place(descriptor):
+                raise OSError(5, 'Input/output error')
+            return real_fstat(descriptor)
+
+        def failing_listdir(path):
+            if when == 'listed' and isinstance(path, int) and points_at_a_place(path):
+                raise OSError(5, 'Input/output error')
+            return real_listdir(path)
+
+        monkeypatch.setattr(os, 'open', tracking_open)
+        monkeypatch.setattr(os, 'fstat', failing_fstat)
+        monkeypatch.setattr(os, 'listdir', failing_listdir)
+
+    def test_the_private_place_that_cannot_be_checked_is_not_used(self, tree, quiet, monkeypatch):
+        """The status of the private place cannot be read — nothing is moved into it.
+
+        A place whose mode and owner cannot be read is a place this apply
+        cannot prove to be its own, so nothing is moved into it. Every
+        descriptor the refusal opened is closed, and the file that is not this
+        apply's is moved out of the place where sudo reads it by a name of its
+        own.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
+        self._a_failure_in_the_check_of_the_place(monkeypatch, 'checked')
+        real_replace = os.replace
+
+        def taking_replace(source, destination, *args, **kwargs):
+            if os.fspath(destination) == str(ctx.cfg.sudoers_path):
+                # Somebody else takes the name of the temporary file, so the
+                # file that lands is not this apply's.
+                name = pathlib.Path(os.fspath(source))
+                name.unlink()
+                name.write_text('somebody else\n', encoding='utf-8')
+            return real_replace(source, destination, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'replace', taking_replace)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'cannot be checked' in str(caught.value), str(caught.value)
+        assert self._descriptors_on_the_private_places() == [], \
+            self._descriptors_on_the_private_places()
+        places = self._private_places(ctx)
+        assert len(places) == 1, places
+        assert list(places[0].iterdir()) == [], \
+            'something was moved into a place that could not be checked'
+        assert not ctx.cfg.sudoers_path.exists(), \
+            'the file of somebody else was left where sudo reads it'
+        others = list(ctx.cfg.sudoers_path.parent.glob(f'.{ctx.cfg.sudoers_path.name}.not-ours-*'))
+        assert len(others) == 1, others
+        assert others[0].read_text(encoding='utf-8') == 'somebody else\n'
+
+    def test_the_private_place_that_cannot_be_listed_is_not_used(self, tree, quiet, monkeypatch):
+        """The private place cannot be listed — nothing is moved into it.
+
+        A place that cannot be listed cannot be proven to be empty, so nothing
+        is moved into it. Every descriptor the refusal opened is closed, and
+        the file that is not this apply's is moved out of the place where sudo
+        reads it by a name of its own.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
+        self._a_failure_in_the_check_of_the_place(monkeypatch, 'listed')
+        real_replace = os.replace
+
+        def taking_replace(source, destination, *args, **kwargs):
+            if os.fspath(destination) == str(ctx.cfg.sudoers_path):
+                name = pathlib.Path(os.fspath(source))
+                name.unlink()
+                name.write_text('somebody else\n', encoding='utf-8')
+            return real_replace(source, destination, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'replace', taking_replace)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'cannot be listed' in str(caught.value), str(caught.value)
+        assert self._descriptors_on_the_private_places() == [], \
+            self._descriptors_on_the_private_places()
+        places = self._private_places(ctx)
+        assert len(places) == 1, places
+        assert list(places[0].iterdir()) == [], \
+            'something was moved into a place that could not be listed'
+        assert not ctx.cfg.sudoers_path.exists(), \
+            'the file of somebody else was left where sudo reads it'
+        others = list(ctx.cfg.sudoers_path.parent.glob(f'.{ctx.cfg.sudoers_path.name}.not-ours-*'))
+        assert len(others) == 1, others
+        assert others[0].read_text(encoding='utf-8') == 'somebody else\n'
+
+    @pytest.mark.parametrize('with_content', [False, True])
+    def test_the_private_place_that_is_taken_over_before_it_is_opened_is_not_removed(
+        self, tree, quiet, monkeypatch, with_content
+    ):
+        """Somebody else takes the name of the private place, and it cannot be opened.
+
+        The refusal does NOT remove the place by its name: the directory that
+        took the name is somebody else's — and so is the file in it — and both
+        SURVIVE, empty or not. The file that is not this apply's is still
+        moved out of the place where sudo reads it, by a name of its own, and
+        every descriptor the refusal opened is closed.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
+        real_open = os.open
+        real_replace = os.replace
+        state = {'opens': 0, 'done': False}
+        keeper = {}
+
+        def failing_open(path, flags, *args, **kwargs):
+            try:
+                candidate = pathlib.Path(os.fspath(path))
+            except TypeError:
+                candidate = None
+            if candidate is not None \
+                    and candidate.name.startswith('.agent-isolation-taken-back.'):
+                state['opens'] += 1
+                # The first open of the place is the one that HOLDS it, the
+                # second is the one that opens it for use.
+                if not state['done'] and state['opens'] == 2:
+                    state['done'] = True
+                    # Somebody else takes the name of the private place, and
+                    # the place cannot be opened afterwards.
+                    os.rmdir(candidate)
+                    candidate.mkdir(mode=0o700)
+                    keeper['place'] = candidate
+                    if with_content:
+                        keeper['file'] = candidate / 'somebody-elses-file'
+                        keeper['file'].write_text('somebody else\n', encoding='utf-8')
+                    raise OSError(13, 'Permission denied', str(candidate))
+            return real_open(path, flags, *args, **kwargs)
+
+        def taking_replace(source, destination, *args, **kwargs):
+            if os.fspath(destination) == str(ctx.cfg.sudoers_path):
+                name = pathlib.Path(os.fspath(source))
+                name.unlink()
+                name.write_text('somebody else\n', encoding='utf-8')
+            return real_replace(source, destination, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'open', failing_open)
+        monkeypatch.setattr(os, 'replace', taking_replace)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'cannot be opened' in str(caught.value), str(caught.value)
+        assert state['done'], 'the private place was never opened'
+        assert keeper['place'].is_dir(), 'the directory that took the name of the place was removed'
+        if with_content:
+            assert keeper['file'].exists(), 'the file in the directory that took the name was removed'
+            assert keeper['file'].read_text(encoding='utf-8') == 'somebody else\n'
+        assert self._descriptors_on_the_private_places() == [], \
+            self._descriptors_on_the_private_places()
+        assert not ctx.cfg.sudoers_path.exists(), \
+            'the file of somebody else was left where sudo reads it'
+        others = list(ctx.cfg.sudoers_path.parent.glob(f'.{ctx.cfg.sudoers_path.name}.not-ours-*'))
+        assert len(others) == 1, others
+        assert others[0].read_text(encoding='utf-8') == 'somebody else\n'
+
     def test_the_private_place_that_was_taken_over_is_not_removed(self, tree, quiet, monkeypatch):
         """Somebody else takes the name of the private place before it is removed.
 
