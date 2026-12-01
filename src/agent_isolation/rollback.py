@@ -15,11 +15,13 @@ from .accounts import (
     agent_home,
     in_group,
     parse_password_status,
+    require_no_running_agent,
 )
 from .acl import dump_paths, walk_below
 from .ansible import Ansible
 from .config import Config
 from .errors import AgentAccountError, eprint
+from .heavy import Retirement, base_dir, pool_dir, prove_the_pool_is_free, slot_files
 from .runner import Runner
 from .state import StateStore, TargetRecord
 
@@ -42,6 +44,10 @@ class Rollback:
         self.ansible = ansible
         self.store = store
         self.state = store.load()
+        #: The admission lock the rollback takes while the playbook removes the
+        #: pool. It is taken BEFORE anything else is changed, so it is also the
+        #: preflight: a refusal here happens before the first mutation.
+        self._retirement: Retirement | None = None
 
     def run(self) -> bool:
         """Undo what apply did, from the record it left.
@@ -59,47 +65,114 @@ class Rollback:
         # The ACCOUNT may be gone while this script's own writes are not: a failed
         # `apply` that created the group and then could not create the account left
         # both behind. The record decides what is rolled back — not the passwd database.
-        if existing is None and not state.targets and not state.owns("group"):
+        if existing is None and not state.targets and not state.owns("group") and not state.owns("heavy-pool") and not state.owns("heavy-base"):
             print(f"nothing to roll back: no {cfg.agent_user}")
             return True
         if existing is None:
             eprint(f"the {cfg.agent_user} account is already gone; undoing this script's remaining writes")
 
-        # The roots passed to `rollback` are NOT a licence to clean them: a target is
-        # this script's only when the RECORD says so.
-        for root in cfg.roots:
-            if root.is_dir() and str(root) not in state.targets:
-                eprint(f"kept {root}: this script never provisioned it, so its ACL is not ours to change")
+        # The shared pool is taken away BEFORE anything else changes, and the
+        # taking-away IS the proof: a refusal here leaves the host exactly as
+        # it was found, and a pool that passes is a pool that is already closed
+        # to participants, so nothing can slip in between the check and the
+        # removal.
+        #
+        # And the pool must not be taken away UNDER a running agent session:
+        # the session keeps counting against the pool it started with, and
+        # the developer's builds would count against a budget that no longer
+        # exists. The same precondition the provisioning side enforces — one
+        # predicate, one message, both sides refuse.
+        require_no_running_agent(cfg, accounts)
+        if state.owns("heavy-pool"):
+            self._take_the_pool()
+        try:
+            # The roots passed to `rollback` are NOT a licence to clean them: a target is
+            # this script's only when the RECORD says so.
+            for root in cfg.roots:
+                if root.is_dir() and str(root) not in state.targets:
+                    eprint(f"kept {root}: this script never provisioned it, so its ACL is not ours to change")
 
-        # Every target this script ever touched, not only the roots passed in:
-        # undoing wt1 and leaving wt2 writable would then delete the group whose gid
-        # those entries name.
-        for key, record in state.targets.items():
-            if not os.path.exists(key):
-                eprint(f"note: recorded target {key} no longer exists")
-                continue
-            if self._restore(key, record):
-                print(f"restored {key} (the ACL it had before apply)")
-                self._scrub(key, record)
+            # Every target this script ever touched, not only the roots passed in:
+            # undoing wt1 and leaving wt2 writable would then delete the group whose gid
+            # those entries name.
+            for key, record in state.targets.items():
+                if not os.path.exists(key):
+                    eprint(f"note: recorded target {key} no longer exists")
+                    continue
+                if self._restore(key, record):
+                    print(f"restored {key} (the ACL it had before apply)")
+                    self._scrub(key, record)
+                else:
+                    # No snapshot: the entry is ours to remove. `-x` leaves the `mask::`
+                    # and the `default:` block it created, which is why a snapshot exists.
+                    self.runner.run("setfacl", "--recursive", "-x", f"u:{cfg.agent_user}", "-x", f"d:u:{cfg.agent_user}", key)
+                    self.runner.run("setfacl", "--recursive", "-x", f"g:{cfg.agent_group}", "-x", f"d:g:{cfg.agent_group}", key)
+
+            self._sudoers()
+            complete = self._account_and_groups(existing)
+            # The record is removed LAST: a failed step above (`userdel` refuses an
+            # account with running processes) must leave the snapshots in place, or the
+            # next rollback falls back to REMOVING entries instead of restoring them.
+            # An unresolvable step is the same shape: nothing is destroyed until every
+            # step that could run has run, and the journal is kept when one could not.
+            if complete:
+                self.store.destroy()
+                print("=== rolled back; the worktrees, their branches and their git data were not touched ===")
             else:
-                # No snapshot: the entry is ours to remove. `-x` leaves the `mask::`
-                # and the `default:` block it created, which is why a snapshot exists.
-                self.runner.run("setfacl", "--recursive", "-x", f"u:{cfg.agent_user}", "-x", f"d:u:{cfg.agent_user}", key)
-                self.runner.run("setfacl", "--recursive", "-x", f"g:{cfg.agent_group}", "-x", f"d:g:{cfg.agent_group}", key)
+                eprint(f"the journal for {cfg.agent_user} was kept: its password state could not be restored, so the rollback is incomplete")
+            return complete
+        finally:
+            # The pool stays closed and locked until the playbook has removed it.
+            # A rollback that failed restores the modes, so a pool that was NOT
+            # removed is a pool that still works.
+            self._release_pool()
 
-        self._sudoers()
-        complete = self._account_and_groups(existing)
-        # The record is removed LAST: a failed step above (`userdel` refuses an
-        # account with running processes) must leave the snapshots in place, or the
-        # next rollback falls back to REMOVING entries instead of restoring them.
-        # An unresolvable step is the same shape: nothing is destroyed until every
-        # step that could run has run, and the journal is kept when one could not.
-        if complete:
-            self.store.destroy()
-            print("=== rolled back; the worktrees, their branches and their git data were not touched ===")
-        else:
-            eprint(f"the journal for {cfg.agent_user} was kept: its password state could not be restored, so the rollback is incomplete")
-        return complete
+    def _take_the_pool(self) -> None:
+        """Take the shared pool away — or refuse, before anything is changed.
+
+        THE PREFLIGHT IS THE RETIREMENT. There is no separate "is the pool
+        busy?" question and no separate answer to keep in step with it: the
+        question is asked once, with the predicate the removal itself uses.
+
+        Removing a slot file that somebody holds does not take the lock away
+        from them: their build keeps running against an inode nobody else can
+        open, and the next pool with a fresh file of the same name is a second
+        lock for one logical slot — which is exactly how a pool oversubscribes.
+        And a participant that has OPENED the file and is waiting for the lock
+        is not stopped by a lock that is held, so "nobody holds the lock" was
+        never the whole question: the open descriptors are part of it, and so
+        are the waiters.
+
+        So the pool is CLOSED (every slot file becomes owner-only, which no
+        participant may open), LOCKED, and PROVEN empty — in that order, and
+        before a single ACL is restored or a single account is touched. A
+        refusal at any step puts the modes back, so a refusal leaves the host
+        exactly as it was found. The pool stays closed and locked until the
+        playbook has removed it.
+
+        A DRY RUN cannot close a file to new participants — that would change
+        the host it is only reporting about — so it asks the SAME question
+        read-only: the kernel's lock table (holders AND waiters) and the open
+        descriptors. Same predicate, same refusal, no mutation.
+        """
+        paths = slot_files(self.cfg)
+        if self.cfg.dry_run:
+            prove_the_pool_is_free(paths, "be removed")
+            return
+        self._retirement = Retirement(paths, action="be removed")
+        self._retirement.close()
+
+    def _release_pool(self) -> None:
+        """Let go of the shared pool's files.
+
+        The modes go back with them: a rollback that did not remove the pool
+        must leave a pool that still works, and a closed slot is a slot no
+        participant may take.
+        """
+        if self._retirement is None:
+            return
+        self._retirement.release()
+        self._retirement = None
 
     def _restore(self, key: str, record: TargetRecord) -> bool:
         """Put a snapshot back. A path named in the dump may be gone by now — a file
@@ -302,7 +375,21 @@ class Rollback:
             "agent_user_updates": updates,
             # The snapshot restored the entries; the playbook must not re-write them.
             "agent_acl_grants": [],
+            # The shared `heavy` pool: removed only when the JOURNAL says this tool
+            # created it. The pool and the base that holds it are SEPARATE
+            # ownership units, because they have separate lifetimes: a base that
+            # predated `apply` may hold a pool this tool created, and then the
+            # pool goes and the base stays exactly as it was found.
+            # The playbook does it before `store.destroy()`, whose `rmdir` would
+            # otherwise leave the `heavy/` directory behind.
+            "agent_heavy_base": str(base_dir(cfg)),
+            "agent_heavy_pool": str(pool_dir(cfg)),
+            "agent_heavy_remove_base": state.owns("heavy-base"),
+            "agent_heavy_remove_pool": state.owns("heavy-pool"),
         }
+        # The pool's slot files are already closed and locked: `run` took the
+        # pool away before it touched anything else, so the removal cannot
+        # happen under a participant that arrives now.
         self.ansible.run(variables, check=cfg.dry_run)
         return restorable
 

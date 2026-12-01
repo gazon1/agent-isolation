@@ -6,9 +6,11 @@ which is why `Report` has UNVERIFIED and the exit code distinguishes it.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
-from collections.abc import Mapping
+import stat
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -47,8 +49,18 @@ from .acl import (
 from .config import Config, is_absent, is_inside_home
 from .errors import SELF_NAME, AgentAccountError
 from .git import Git
+from .heavy import base_dir, budget_path, entries_that_are_not_slots, existing_slots, pool_dir, read_budget
+from .policy import ExecutionPlan, read_host_limits
 from .runner import Result, Runner
 from .state import StateStore
+from .systemd import (
+    CONTROL_FILES,
+    agent_runtime_dir,
+    expected_value,
+    probe_command,
+    scope_argv,
+    scope_reachable,
+)
 
 #: Representative files in the developer's home that are world-readable on an
 #: ordinary host. They are the EVIDENCE for "the agent cannot open a known file in
@@ -83,7 +95,7 @@ class SharedSample(NamedTuple):
     """The files the kernel probe asks about, taken from a shared tree.
 
     `binary` is an executable file in the tree, `runtime` is a NON-executable
-    one, and `whole_tree` says the walk saw the WHOLE tree. `whole_tree` False
+    one, and `whole_tree` says whether the walk saw the WHOLE tree. `whole_tree` False
     means the bound stopped it — and then "no executable found" is not the same
     answer as "there is none here", because the executable may sit further down.
     """
@@ -208,11 +220,16 @@ class Checker:
     """`check`. Reads the host and prints verdicts; changes nothing, so it needs no
     git store to write to — only the same worktree predicate `apply` used."""
 
-    def __init__(self, cfg: Config, runner: Runner, accounts: SystemAccounts, git: Git):
+    def __init__(self, cfg: Config, runner: Runner, accounts: SystemAccounts, git: Git,
+                 plan: ExecutionPlan | None = None):
         self.cfg = cfg
         self.runner = runner
         self.accounts = accounts
         self.git = git
+        #: The resolved plan, when there is one. The devices it names are a
+        #: promise the host has to keep, so the check asks the kernel whether
+        #: it does.
+        self.plan = plan
         self.report = Report()
         # The ACLs are read from the kernel's own xattr — one syscall per path,
         # no subprocess. The agent's uid is mapped to the agent's name even when
@@ -248,6 +265,8 @@ class Checker:
         # And now ask the KERNEL, not `getfacl`: access(2) also weighs SELinux, the
         # modes of every parent directory and the mount options.
         self._behaviour_probes()
+        self._shared_pool()
+        self._resource_limits()
         return self._verdict()
 
     def _verdict(self) -> int:
@@ -1050,6 +1069,20 @@ class Checker:
         """
         return all(self._as_agent("test", f"-{bit}", str(path)).rc == 0 for bit in bits)
 
+    def _is_device_node(self, path: Path) -> bool:
+        """Is this path a DEVICE node at all?
+
+        `--dev-bind` binds what the path resolves to, so a path under /dev that
+        resolves to an ordinary file would put that file into the namespace.
+        The question is about the OBJECT, so it is asked of the object: the
+        mode, not the name.
+        """
+        try:
+            mode = path.stat().st_mode
+        except OSError:
+            return False
+        return stat.S_ISCHR(mode) or stat.S_ISBLK(mode)
+
     def _execute_as_agent(self, binary: Path) -> str:
         """Did the kernel EXECUTE this binary as the agent? `executed`/`cannot`/`unknown`.
 
@@ -1111,6 +1144,12 @@ class Checker:
                 f"{agent}'s write access to the shared toolchain is UNVERIFIED (needs root to run "
                 f"a command as the agent): sudo -n -u {agent} test -w <shared path>"
             )
+            if self.plan and self.plan.devices:
+                report.unverified(
+                    f"{agent}'s access to the devices the plan names "
+                    f"({', '.join(self.plan.devices)}) is UNVERIFIED (needs root to run a command as "
+                    f"the agent): sudo -n -u {agent} test -r <device> -a -w <device>"
+                )
             return
 
         # An OPTIONAL toolchain that is PRESENT is a toolchain like any other:
@@ -1313,3 +1352,445 @@ class Checker:
                 report.fail(f"{agent} CAN write /dev/kvm — the emulator boundary is open")
             else:
                 report.ok(f"{agent} cannot write /dev/kvm")
+
+        # The devices the PLAN names. `--dev-bind` makes a node VISIBLE inside
+        # the namespace and grants nothing: measured on this host, the same
+        # process got the same answers inside and outside, so the access
+        # decision is the HOST's, applied to the agent's real uid and groups.
+        # The kernel is asked here, as the agent, because a plan that promises
+        # a device the agent cannot open is a promise the host does not keep —
+        # and `run` refuses such a launch.
+        #
+        # THE SAME REQUIREMENT AS `run`: the node has to BE a device node, and
+        # the agent has to be able to OPEN it read/write. A device capability
+        # means the node can be used as a device — `/dev/kvm` opened read-only
+        # is not a hypervisor — so read/write is what the capability is.
+        for device in self.plan.devices if self.plan else ():
+            path = Path(device)
+            if not path.exists():
+                report.fail(f"the plan names {device}, which this host does not have")
+            elif not self._is_device_node(path):
+                report.fail(
+                    f"the plan names {device}, which is not a device node — `run` refuses it, "
+                    "because `--dev-bind` binds what the path resolves to"
+                )
+            elif self.agent_can(path, "rw"):
+                report.ok(f"{agent} can open {device} read/write (kernel, not the plan's word for it)")
+            else:
+                report.fail(
+                    f"{agent} CANNOT open {device} read/write — the plan declares it, and the "
+                    "namespace grants no access the host does not"
+                )
+
+    # -- the shared `heavy` pool --------------------------------------------
+
+    def _pool_file(
+        self,
+        path: Path,
+        gid: int | None,
+        *,
+        group_writable: bool,
+        group_readable: bool = False,
+        directory: bool = False,
+    ) -> None:
+        """One entry of the shared pool: who owns it, and who may write it.
+
+        ROOT owns every entry, because an entry either identity can REPLACE is
+        an entry the budget is not written in: a replaced slot file is a second
+        inode, and two inodes are two locks, which is exactly how a pool
+        oversubscribes.
+
+        The group may WRITE the slot files (both identities have to open them
+        and take the `flock`) and may NOT write the directories or the budget
+        file: a group-writable directory is a directory a participant can put a
+        slot file of its own into, and a group-writable budget is a ceiling one
+        identity can raise for the other.
+
+        A slot file has to be group READABLE as well: MEASURED on `heavy`
+        v0.1.2, it opens a slot file read/write, so a slot the group may write
+        but not read is a slot `heavy` cannot open at all.
+
+        The world may write nothing at all. A world-writable shared lock
+        directory is the one thing this pool may never become.
+        """
+        report = self.report
+        try:
+            info = os.lstat(path)
+        except OSError as error:
+            report.fail(f"{path}: cannot stat ({error.strerror or error})")
+            return
+        if directory and not stat.S_ISDIR(info.st_mode):
+            report.fail(f"{path} is not a directory")
+            return
+        if not directory and not stat.S_ISREG(info.st_mode):
+            report.fail(f"{path} is not a regular file")
+            return
+        if info.st_uid != 0:
+            report.fail(f"{path} is owned by uid {info.st_uid}, not by root")
+        if gid is not None and info.st_gid != gid:
+            report.fail(
+                f"{path} is not owned by the {self.cfg.agent_group} group (gid {info.st_gid}, "
+                f"expected {gid})"
+            )
+        if info.st_mode & stat.S_IWOTH:
+            report.fail(f"{path} is world writable — a shared lock directory never is")
+        elif group_writable:
+            if not info.st_mode & stat.S_IWGRP:
+                report.fail(f"{path} is not group writable — neither identity could open it")
+        elif info.st_mode & stat.S_IWGRP:
+            report.fail(f"{path} is group writable — a participant could change the pool itself")
+        if group_readable and not info.st_mode & stat.S_IRGRP:
+            report.fail(
+                f"{path} is not group readable — `heavy` opens a slot file read/write, so the group "
+                "has to be able to read it as well as write it"
+            )
+
+    def _shared_pool(self) -> None:
+        """The pool the developer and the agent both count against.
+
+        Every verdict here is about a SHARED directory, so the rules are the
+        shared ones: root owns it, the collaboration group may use it, and
+        nobody may extend it. The budget is one file both identities read, so
+        the two cannot disagree about how many slots there are.
+
+        A pool that is NOT THERE is a NOTE, not a failure: the launcher falls
+        back to the agent's own private pool and says so on the way out, so
+        nothing is silently shared and nothing is silently broken. A pool that
+        IS there and is not what it has to be IS a failure — that is a broken
+        budget, and a broken budget is how a pool oversubscribes.
+        """
+        cfg, report = self.cfg, self.report
+        group = self.accounts.group(cfg.agent_group)
+        gid = group.gid if group else None
+        base, pool = base_dir(cfg), pool_dir(cfg)
+        # A LINK at the pool's path is a failure of its own, and it is asked
+        # about the ENTRY: `Path.is_dir()` follows the link, so a link with no
+        # directory behind it would be reported as "not provisioned" — a note —
+        # and a link with one would be inspected as if it were the pool.
+        # `apply` refuses such a path, and so does this.
+        #
+        # The three answers are told apart: an entry that is NOT THERE is
+        # absence, an entry that is there and is not a real directory is a
+        # FAILURE, and an entry this reader CANNOT INSPECT is neither — it is
+        # UNVERIFIED, because "I could not look" is not "it is not there". The
+        # old handler caught every `OSError` and carried on, so an
+        # uninspectable pool fell through to the "not provisioned" NOTE and a
+        # broken pool was reported as an ordinary unprovisioned host.
+        absent: list[Path] = []
+        for path in (base, pool):
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                absent.append(path)
+                continue
+            except OSError as error:
+                report.unverified(
+                    f"cannot inspect {path} ({error.strerror or error}) — whether the shared heavy "
+                    "pool is provisioned is unverified"
+                )
+                return
+            if stat.S_ISLNK(info.st_mode):
+                report.fail(
+                    f"{path} is a symlink — the pool's path has to be a real directory, and a link "
+                    "there would have the ownership and the mode of whatever it points at changed"
+                )
+                return
+            if not stat.S_ISDIR(info.st_mode):
+                report.fail(
+                    f"{path} is not a real directory — the pool's path has to be a directory, and a "
+                    "file, a link or a device there is a broken pool, not an absent one"
+                )
+                return
+        if absent:
+            report.note(
+                f"the shared heavy pool is not provisioned ({pool}) — the agent counts against its own "
+                f"private pool, so the developer and the agent do NOT share a budget; run "
+                f"'{SELF_NAME} apply' to create one"
+            )
+            return
+        self._pool_file(base, gid, group_writable=False, directory=True)
+        self._pool_file(pool, gid, group_writable=False, directory=True)
+        budget = read_budget(cfg)
+        if budget is None:
+            report.fail(
+                f"{budget_path(cfg)} does not carry a usable slot budget — the shared pool is broken; "
+                "remove it and re-run apply, or put the slot count back into the file"
+            )
+            return
+        slots = existing_slots(cfg)
+        # An entry that is NAMED like a slot and is not a plain file is named
+        # before the count is compared: `heavy` opens `slot-N`, so a link
+        # there is a file the pool opens instead of a slot, and the count
+        # would say "the budget agrees" about a pool that is not one.
+        rogue = entries_that_are_not_slots(cfg)
+        if rogue:
+            for path in rogue:
+                report.fail(
+                    f"{path} is not a regular file — the pool holds plain slot files, or `heavy` opens "
+                    "whatever such an entry points at"
+                )
+            return
+        # The slot files ARE the budget: `heavy` creates the ones that are
+        # missing, and it cannot create them in a directory the group may not
+        # write — so a pool whose files and whose budget disagree is a pool
+        # where a participant waits for a slot that will never arrive.
+        if slots != list(range(budget)):
+            report.fail(
+                f"the pool holds slot file(s) {slots or '[]'} and the budget says {budget} — the slot "
+                "files must be slot-0 … slot-N-1, or `heavy` cannot open the pool"
+            )
+            return
+        for number in slots:
+            # The slot file is the lock AND the holder record: `heavy` opens it
+            # read/write, flocks it, and writes the pid, the timestamp and the
+            # command into it. So it has to be readable and writable by the
+            # participant — and it has to be there already, because creating it
+            # needs write permission on the DIRECTORY, which the group does not
+            # have, and must not have.
+            self._pool_file(pool / f"slot-{number}", gid, group_writable=True, group_readable=True)
+        self._pool_file(budget_path(cfg), gid, group_writable=False)
+        report.ok(f"the shared heavy pool holds {budget} slot(s) at {pool}")
+        if not self.transition_ok:
+            report.note(
+                "the agent's access to the pool is unverified: the transition itself does not work yet"
+            )
+            return
+        # The kernel, not the modes: what `heavy` does is open the slot file
+        # read/write — the flock is taken on it, and the holder record is
+        # written INTO it. Both identities have to be able to do that, and only
+        # the kernel can answer it.
+        #
+        # EVERY slot is probed, not just the first one: the modes are a
+        # declaration and the kernel is the fact, and a slot the modes call
+        # group read/write can still be unreachable — a different mount, a
+        # different parent directory, SELinux — while its neighbours are not.
+        unreachable = [
+            pool / f"slot-{number}" for number in slots if not self.agent_can(pool / f"slot-{number}", "rw")
+        ]
+        if unreachable:
+            report.fail(
+                f"{self.cfg.agent_user} cannot open {', '.join(str(slot) for slot in unreachable)} "
+                "read/write — the modes say so, the kernel does not (SELinux, a parent directory's mode, "
+                "or a mount option)"
+            )
+        else:
+            report.ok(
+                f"{self.cfg.agent_user} can open every one of the {len(slots)} slot(s) read/write "
+                "(kernel, not modes)"
+            )
+        # The budget is a file BOTH identities read: it is how the developer
+        # and the agent agree on how many slots there are. A budget the agent
+        # cannot read is a budget the two identities cannot agree on — one of
+        # them counts against a number the other never saw. The mode says
+        # 0644; the kernel is asked.
+        if not self.agent_can(budget_path(cfg), "r"):
+            report.fail(
+                f"{self.cfg.agent_user} cannot read {budget_path(cfg)} — the budget is the file both "
+                "identities count against, and a budget one of them cannot read is a budget they can "
+                "disagree about"
+            )
+        else:
+            report.ok(f"{self.cfg.agent_user} can read {budget_path(cfg)} (the shared budget)")
+
+    # -- the resource limits ------------------------------------------------
+
+    def _manager_available(self) -> bool | None:
+        """Whether the AGENT's own manager can hold the scope, or None.
+
+        The scope is what makes the agent's process tree a unit, so the manager
+        is needed for every launch — with or without limits.
+
+        It is the SAME predicate the launcher uses: the tool that creates the
+        scope has to be there, at the absolute path the launcher puts in its
+        argv, AND the manager has to be able to hold it. A socket on its own
+        is not enough, and a check that certifies a host whose `run` refuses
+        is a check that lies.
+
+        THE AGENT'S MANAGER, AND NOT THE DEVELOPER'S: a manager belongs to ONE
+        user and answers that user and nobody else, so a scope created in the
+        developer's manager does not hold the agent's tree — MEASURED on this
+        host: the unit was gone (`LoadState=not-found`) after the uid
+        transition, the agent's process sat in the session scope systemd gives
+        a process that changed its uid, and the declared limits were not
+        applied to it (`memory.max` = `max`).
+
+        None when it CANNOT BE ESTABLISHED: the agent's account is not on the
+        host, or its processes could not be read, so the directory their
+        manager listens in is not known here. "I cannot be told" is neither a
+        yes nor a no, and a check that turns it into a no reports a host as
+        broken that may be perfectly fine.
+        """
+        agent = self.accounts.passwd(self.cfg.agent_user)
+        if agent is None:
+            return False
+        return scope_reachable(agent.uid)
+
+    def _scope_probe(self, properties: Sequence[tuple[str, str]]) -> Result:
+        """Create a scope as the AGENT and run the probe inside it.
+
+        The probe runs in the agent's OWN user manager: that is the manager
+        the launcher creates the agent's scope in, and a verdict about a
+        different manager would be about a different host — and, worse, about
+        a manager that cannot hold the tree at all.
+
+        So the manager is ADDRESSED the way the launcher will address it: the
+        scope is created INSIDE the `sudo` transition, by the identity that
+        owns it, with the agent's own runtime directory in the environment.
+        That is the production path itself, and the probe is the same command
+        the launch runs — only the command inside the scope is a reader
+        instead of the agent's work.
+
+        AND THERE IS NO FALLBACK. A check that answers about a manager the
+        launch will never reach certifies a launch that cannot start: the
+        launch reaches the agent's own manager, and if that one is gone the
+        launch refuses. So the probe asks that manager and reports what it
+        says.
+        """
+        cfg = self.cfg
+        agent = self.accounts.passwd(cfg.agent_user)
+        if agent is None:
+            return Result(rc=1, out="", err=f"no {cfg.agent_user} account")
+        unit = f"agent-check-{os.getpid()}"
+        scope = scope_argv(unit, properties, probe_command())
+        directory = agent_runtime_dir(agent.uid)
+        if os.geteuid() == agent.uid:
+            # The agent's own session: the manager is right there, and it is
+            # the one the launcher will reach — so it is the only one the
+            # probe may ask. A fallback would certify a manager the launch
+            # will never use.
+            argv = ("/usr/bin/env", f"XDG_RUNTIME_DIR={directory}", *scope)
+        else:
+            # As anybody else — the developer or root: the agent's manager,
+            # reached AS the agent, because systemd's user manager only
+            # answers the user it belongs to. The transition is the one the
+            # launch itself uses, so it needs no rule of its own.
+            argv = (
+                "sudo", "--non-interactive", f"--user={cfg.agent_user}", "--",
+                "/usr/bin/env", "-i", f"XDG_RUNTIME_DIR={directory}", *scope,
+            )
+        return self.runner.capture(*argv)
+
+    def _resource_limits(self) -> None:
+        """Whether the limits the host policy declares are ENFORCED.
+
+        The declaration is a request; the cgroup is the answer. So a scope is
+        created with the SAME properties and the kernel's own limits are read
+        back from INSIDE it — a scope cannot be told to stay after its command
+        exits (`--remain-after-exit` is refused in scope mode), so it is gone
+        before `systemctl show` could ask it anything.
+
+        The probe runs as the AGENT, in the agent's own user manager: that is
+        the manager the launcher creates the agent's scope in, and a verdict
+        about a different manager would be about a different host — and about
+        a manager that cannot hold the agent's tree at all.
+        """
+        cfg, report = self.cfg, self.report
+        try:
+            limits = read_host_limits(cfg.host_policy_path)
+        except AgentAccountError as error:
+            report.fail(f"the host policy's resource limits cannot be trusted: {error}")
+            return
+        available = self._manager_available()
+        if available is None:
+            report.unverified(
+                f"the {self.cfg.agent_user} account's systemd user manager could not be established "
+                "here — the account is not on this host, so the directory the manager listens in is "
+                "not known to this check"
+            )
+            return
+        if not available:
+            report.fail(
+                f"the {self.cfg.agent_user} account has no systemd user manager (or no systemd-run to "
+                "reach it with), so an agent session cannot be tracked and terminated as a unit — "
+                "`run` will refuse"
+            )
+            return
+        if limits is None:
+            # The scope is checked even when the policy declares no limits: it is
+            # not only the cap, it is the unit that owns the agent's process
+            # tree. A host that cannot hold one is a host whose `run` refuses,
+            # and a check that passes such a host certifies a lifecycle
+            # management that does not work.
+            result = self._scope_probe(())
+            if result.rc == 3:
+                # The manager the launch will reach could not be established:
+                # the boundary was not examined, and that is not a pass and
+                # not a failure.
+                report.unverified(
+                    f"the scope could not be examined here: {(result.err or result.out).strip()} — "
+                    "the agent's manager, which the launch will reach, is not known to this check"
+                )
+                return
+            if result.rc != 0:
+                detail = (result.err or result.out).strip() or f"exit {result.rc}"
+                report.fail(
+                    f"a scope cannot be created here: systemd-run failed ({detail}) — `run` will refuse"
+                )
+                return
+            report.note(
+                "the host policy declares no resource limits — an agent session runs in a scope "
+                "without a cap (`heavy` coordinates, it does not cap). The scope is the unit that "
+                "tracks and terminates the agent's process tree, and that does not need a "
+                "controller: it works on every hierarchy"
+            )
+            report.ok("a scope can be created here, so the agent's process tree is one unit")
+            return
+        result = self._scope_probe(limits.systemd_properties())
+        if result.rc == 3:
+            report.unverified(
+                f"the declared limits could not be examined here: {(result.err or result.out).strip()} — "
+                "the agent's manager, which the launch will reach, is not known to this check"
+            )
+            return
+        if result.rc != 0:
+            detail = (result.err or result.out).strip() or f"exit {result.rc}"
+            report.fail(f"the declared limits could not be enforced here: systemd-run failed ({detail})")
+            return
+        lines = result.out.strip().splitlines()
+        try:
+            observed = json.loads(lines[-1])
+        except (ValueError, IndexError):
+            report.fail(f"the declared limits could not be read back: {result.out.strip()!r}")
+            return
+        hierarchy = observed.get("hierarchy")
+        if hierarchy != "unified":
+            # The probe reads the UNIFIED hierarchy's files. A host that runs
+            # the legacy (v1) controllers — or a hybrid of the two — has no
+            # `cpu.max` and no `memory.max` to read.
+            #
+            # AND THE MANAGER THAT HOLDS THIS SCOPE IS THE AGENT'S OWN USER
+            # MANAGER, so the limits are not merely unverifiable here: systemd
+            # does not grant the controllers to an unprivileged service on the
+            # legacy hierarchy at all (systemd.resource-control(5): "access to
+            # the specified controllers will not be granted to unprivileged
+            # services on the legacy hierarchy, even when requested"), and on a
+            # hybrid host this tool cannot establish which controllers the
+            # manager applies. So the answer is UNVERIFIED, not FAIL — the
+            # limits are DECLARED to systemd, and this tool does not read the
+            # v1 path back — and the LAUNCH refuses a host that declares
+            # limits it cannot enforce.
+            which = "the legacy cgroup v1" if hierarchy == "legacy" else (
+                "a hybrid" if hierarchy == "hybrid" else "an unknown"
+            )
+            report.unverified(
+                f"this host runs {which} cgroup hierarchy, not the unified cgroup v2 one, so the "
+                "declared limits cannot be read back from the cgroup's own files — and a systemd USER "
+                "manager may not enforce resource control there at all: systemd.resource-control(5) "
+                "says the controllers are not granted to unprivileged services on the legacy "
+                "hierarchy, even when requested. The limits are DECLARED to systemd; they are not "
+                "VERIFIED here, and `run` will REFUSE a launch that declares limits on this "
+                "hierarchy. The scope itself still tracks and terminates the agent's process tree "
+                "as a unit."
+            )
+            return
+        for name, value in limits.systemd_properties():
+            control = CONTROL_FILES[name]
+            expected = expected_value(name, value)
+            actual = observed.get(control)
+            if actual == expected:
+                report.ok(f"{control} = {actual} — {name}={value} is enforced by the cgroup")
+            else:
+                report.fail(
+                    f"{control} is {actual!r}, not {expected!r} — the declared {name}={value} is not "
+                    "what the kernel enforces"
+                )

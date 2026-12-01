@@ -8,6 +8,7 @@ because the whole design rests on the manifest being unable to widen what the
 host granted.
 """
 
+import errno
 import json
 import os
 import shutil
@@ -24,6 +25,7 @@ from agent_isolation.policy import (
     MANIFEST_NAME,
     ExecutionPlan,
     assert_trusted_host_policy,
+    read_host_limits,
     read_host_policy,
     read_manifest,
     resolve,
@@ -297,6 +299,77 @@ class TestTheTrustAnchor:
         policy_path.chmod(0o666)
         deps = Deps(geteuid=lambda: 1000, host_policy_path=policy_path)
         assert project_plan(deps, root) is not None
+
+    def test_an_untrusted_policy_is_refused_even_when_it_declares_no_limits(self, tmp_path):
+        """The trust is demanded of the FILE, not of its contents: a policy that
+        declares no limits is still the operator's word, and a file an
+        unprivileged user can rewrite is not the operator's word at all.
+
+        Only a policy that is genuinely NOT THERE gives the no-limits default."""
+        _, policy_path = project(tmp_path, manifest='version: 1\n', policy='version: 1\n')
+        policy_path.chmod(0o666)
+        with pytest.raises(AgentAccountError) as caught:
+            read_host_limits(policy_path, owner_uid=os.geteuid())
+        assert 'writable by group or other' in str(caught.value), str(caught.value)
+
+    def test_an_absent_policy_declares_no_limits(self, tmp_path):
+        """No policy at all is not a broken policy: the host behaves exactly as
+        it did before limits existed."""
+        assert read_host_limits(tmp_path / 'absent.yaml', owner_uid=os.geteuid()) is None
+
+    def test_a_policy_this_reader_cannot_inspect_is_not_an_absent_policy(self, tmp_path, monkeypatch):
+        """"I could not look" is not "it is not there".
+
+        The question used to be asked with `os.path.lexists`, which answers
+        False for every error but ENOENT — so a policy under a directory the
+        developer may not traverse looked exactly like a host that declares no
+        limits, and the agent ran UNCAPPED. A cap that cannot be read is a cap
+        that cannot be applied, so the launch is refused.
+        """
+        _, policy_path = project(tmp_path, manifest='version: 1\n', policy='version: 1\n')
+        real_lstat = os.lstat
+
+        def refusing_lstat(path, *args, **kwargs):
+            if os.fspath(path) == os.fspath(policy_path):
+                raise PermissionError(errno.EACCES, 'Permission denied', os.fspath(path))
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'lstat', refusing_lstat)
+        with pytest.raises(AgentAccountError) as caught:
+            read_host_limits(policy_path, owner_uid=os.geteuid())
+        assert 'cannot inspect the host policy' in str(caught.value), str(caught.value)
+
+    def test_a_trusted_policy_without_limits_declares_no_limits(self, tmp_path):
+        _, policy_path = project(tmp_path, manifest='version: 1\n', policy='version: 1\n')
+        assert read_host_limits(policy_path, owner_uid=os.geteuid()) is None
+
+    def test_a_policy_with_a_lowercase_memory_suffix_is_refused_before_the_launch(self, tmp_path):
+        """The limit is read at the launch, so an invalid one has to be refused
+        where it is written — not at systemd's parser, half a launch later.
+
+        MEASURED on this host (systemd 259): `MemoryMax=192.192t` is "Failed to
+        parse MemoryMax= value '192.192t': Invalid argument". The policy used
+        to accept the lowercase spelling and normalise it, so the host policy
+        promised a limit that systemd never applied.
+        """
+        _, policy_path = project(
+            tmp_path,
+            manifest='version: 1\n',
+            policy='version: 1\nlimits:\n  memory_max: 512m\n',
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            read_host_limits(policy_path, owner_uid=os.geteuid())
+        assert 'UPPERCASE' in str(caught.value), str(caught.value)
+
+    def test_a_policy_with_an_uppercase_memory_suffix_is_accepted(self, tmp_path):
+        _, policy_path = project(
+            tmp_path,
+            manifest='version: 1\n',
+            policy='version: 1\nlimits:\n  memory_max: 512M\n',
+        )
+        limits = read_host_limits(policy_path, owner_uid=os.geteuid())
+        assert limits is not None
+        assert limits.memory_max == '512M'
 
 
 class TestThePlan:

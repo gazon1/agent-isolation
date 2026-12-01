@@ -1,0 +1,1355 @@
+"""The shared `heavy` pool: one directory both identities may lock in, and one
+budget both of them count against.
+
+`heavy` is a COOPERATIVE counting semaphore: it takes a slot by holding an
+exclusive `flock` on a file, and the kernel gives the slot back when the
+holder dies. It is not a resource boundary, and nothing here pretends it is:
+
+* a participant that is killed while its child keeps running gives the slot
+  back while the work still runs — the wrapper's death is not the work's
+  death;
+* `heavy` takes NO slot when `CI` is present in the environment and NOT EMPTY
+  (MEASURED on v0.1.2: `CI=1`, `CI=true`, `CI=0` and `CI=false` all skip the
+  slot; an empty `CI=` still takes one), and it takes no second slot when
+  `HEAVY_HELD` NAMES the pool it is about to use — that is how a nested
+  command never deadlocks. `HEAVY_HELD` is therefore a claim, not a proof,
+  and the pool's own tooling checks the kernel before believing it;
+* `--on-timeout run` runs the command without a slot.
+
+So the pool is a way for the developer and the agent to take turns on a busy
+machine. It is not a way to cap the machine: the enforceable limits are
+cgroups' job, and they are declared in the root-owned host policy.
+
+THE LAYOUT, and why every mode is what it is:
+
+    <state_dir>/heavy/                     root:agent-dev  2750   the BASE
+    <state_dir>/heavy/default/             root:agent-dev  2750   the POOL
+    <state_dir>/heavy/default/slot-0       root:agent-dev  0660
+    <state_dir>/heavy/default/slots        root:agent-dev  0644   the BUDGET
+
+`heavy` puts the pool at `$HEAVY_DIR/$HEAVY_POOL`, so the base directory is
+`HEAVY_DIR` and the pool is the `default` subdirectory of it.
+
+There is no separate holder file. MEASURED on `heavy` v0.1.2: it opens the
+slot file itself read/write, takes an exclusive `flock` on it, and writes
+the holder record — the pid, the timestamp and the command — INTO that same
+file, which it truncates when it releases the slot. A slot file therefore
+has to be writable by the participant, and the record lives in the lock.
+
+Neither directory is writable by the group, and that is the whole design:
+
+* the base directory is not group-writable, so neither identity can put a
+  pool of its own beside the shared one. `HEAVY_POOL=something-else` cannot
+  even be created, and heavy fails instead of counting against a pool nobody
+  else can see;
+* the pool directory is not group-writable either, so the slot files cannot be
+  added or removed by a participant. The number of slot files IS the budget:
+  `heavy` opens `slot-0 … slot-N-1` and CREATES any that are missing, so a
+  participant that asks for MORE slots than the pool has is refused by the
+  filesystem with `EACCES` instead of getting extra slots, and one that asks
+  for fewer simply uses fewer;
+* the slot files are group read/write, so both identities can open them,
+  take the `flock`, and write their holder record into them. Their owner is
+  root, so neither identity can replace one: a replaced slot file is a
+  second inode, and two inodes are two locks, which is precisely how a pool
+  oversubscribes;
+* the budget file is root-owned and read-only for everybody else, so neither
+  identity can raise the other's ceiling. Both sides read it, so the two
+  identities cannot disagree about how many slots the pool has.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import fcntl
+import os
+import stat
+from collections.abc import Sequence
+from pathlib import Path
+from typing import IO
+
+from .config import Config
+from .errors import AgentAccountError
+
+#: The pool's name. `heavy` keeps one directory per pool under `HEAVY_DIR`, so
+#: the pool directory is `<base>/default`.
+DEFAULT_POOL = "default"
+
+#: How many slots the shared pool has. A slot is a concurrent heavy build, so
+#: this is the machine-wide number of heavy builds the developer and the agent
+#: may run BETWEEN them — not one number each.
+DEFAULT_SLOTS = 4
+
+#: The base directory and the pool directory: root-owned, group-traversable,
+#: and NOT group-writable. Setgid, so a file created here belongs to the
+#: collaboration group whatever the creator's primary group is.
+BASE_MODE = 0o2750
+POOL_MODE = 0o2750
+
+#: A slot file: group read/write, so both identities can open it read/write,
+#: take the `flock` and write their holder record into it, and root-owned, so
+#: neither can replace it.
+SLOT_MODE = 0o660
+
+#: The budget file: readable by everybody, writable by root only.
+BUDGET_NAME = "slots"
+BUDGET_MODE = 0o644
+
+#: THE THREE ANSWERS to "does one of OUR ancestors really hold a slot of the
+#: shared pool?".
+#:
+#: `HELD` is a PROOF: the kernel names one of our ancestors as the holder of an
+#: exclusive `flock` on one of the pool's slot files, and that ancestor holds
+#: the file open. `ABSENT` is a proof too: the kernel was asked, and it named
+#: nobody of ours. `UNKNOWN` is NEITHER: the kernel could not be asked, the
+#: ancestor chain could not be walked, or the holder could not be confirmed.
+#:
+#: "I could not ask" is not "no" — and a caller that treats it as one launches
+#: into a budget it cannot vouch for, and calls a pool free that may be busy.
+RESERVATION_HELD = "held"
+RESERVATION_ABSENT = "absent"
+RESERVATION_UNKNOWN = "unknown"
+
+
+def base_dir(cfg: Config) -> Path:
+    """`HEAVY_DIR`: the directory that holds every pool."""
+    return cfg.state_dir / "heavy"
+
+
+def pool_dir(cfg: Config) -> Path:
+    """The shared pool itself: `<base>/default`."""
+    return base_dir(cfg) / DEFAULT_POOL
+
+
+def budget_path(cfg: Config) -> Path:
+    """The file that carries the slot budget both identities count against."""
+    return pool_dir(cfg) / BUDGET_NAME
+
+
+def slot_names(slots: int) -> list[str]:
+    """The files a pool of `slots` slots consists of.
+
+    MEASURED on `heavy` v0.1.2: the pool holds exactly one file per slot,
+    `slot-0`, `slot-1`, … — there is no second file next to it. `heavy` opens
+    the slot file itself read/write, flocks it, and writes the holder record
+    into that same file.
+
+    All of them have to exist before a participant may open the pool:
+    `heavy` creates the ones that are missing, and the pool directory is not
+    writable by anybody but root.
+    """
+    return [f"slot-{slot}" for slot in range(slots)]
+
+
+def read_budget(cfg: Config) -> int | None:
+    """The slot budget, or None when there is none to read.
+
+    A budget that is missing, unreadable or not a positive number is None
+    rather than a default: a default would be a number nobody agreed on, and
+    two identities that disagree about the size of the pool are worse than two
+    identities that know they do not have one.
+    """
+    try:
+        text = budget_path(cfg).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    try:
+        slots = int(text)
+    except ValueError:
+        return None
+    return slots if slots > 0 else None
+
+
+def budget_entry(cfg: Config) -> os.stat_result | None:
+    """The budget's own ENTRY, or None when it is genuinely not there.
+
+    The question is asked about the entry, with `lstat`, never about the
+    target: `Path.exists()` follows links, and a link to nothing is a link
+    that exists — so a DANGLING link at the budget's path used to read as "no
+    budget", and the operator's broken declaration was answered with four
+    slots of somebody else's choosing.
+
+    A link is not a budget either, for the same reason a link is not a slot:
+    the number has to live in the file itself, where both identities read it.
+    """
+    try:
+        entry = os.lstat(budget_path(cfg))
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise AgentAccountError(
+            f"cannot inspect the slot budget {budget_path(cfg)}: {error.strerror or error}. A budget "
+            "this reader cannot inspect is a budget the two identities would disagree about."
+        ) from None
+    if not stat.S_ISREG(entry.st_mode):
+        raise AgentAccountError(
+            f"the slot budget {budget_path(cfg)} is not a plain file — a link, a directory or a device "
+            "is not a budget, and the number has to live in the file both identities read. Remove it "
+            "and re-run apply, or put the slot count back into a plain file."
+        )
+    return entry
+
+
+def pool_entry_at(path: Path) -> os.stat_result | None:
+    """The pool directory's own ENTRY at PATH, or None when there is none.
+
+    The question is asked about the ENTRY, with `lstat`: `Path.is_dir()`
+    follows links AND answers False for every error it meets — so a pool
+    replaced by a regular file, a dangling link, or a directory this reader
+    may not look at all looked exactly like a host with no shared pool. The
+    launcher then fell back to the agent's private pool and the agent's build
+    ran with no slot, next to a developer's build that held one: the two ran
+    concurrently against a budget neither of them was counting.
+
+    So the three answers are told apart:
+
+    * the entry is NOT THERE — there is no shared pool, and the caller falls
+      back to a private one and says so;
+    * the entry IS there and is not a real directory — a REFUSAL, because a
+      pool's path that is a file or a link is a broken pool, and a broken pool
+      must not read as an absent one;
+    * the entry CANNOT BE INSPECTED — also a REFUSAL: "I could not look" is
+      not "it is not there".
+
+    The PATH is an argument and not the configuration, because the agent's
+    side of this question is asked from inside the transition, where the
+    configuration is not there: the path arrives as an argument, and the
+    answer is the same answer.
+    """
+    try:
+        entry = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise AgentAccountError(
+            f"cannot inspect the shared heavy pool {path}: {error.strerror or error}. A pool "
+            "this reader cannot inspect is not an absent pool, and an agent that counts against a "
+            "private pool while the developer counts against the shared one runs unaccounted."
+        ) from None
+    if not stat.S_ISDIR(entry.st_mode):
+        raise AgentAccountError(
+            f"the shared heavy pool {path} is not a real directory — a file, a link or a "
+            "device there is a broken pool, and a broken pool must not read as an absent one. Remove "
+            "it and re-run apply, or restore the directory."
+        )
+    return entry
+
+
+def pool_entry(cfg: Config) -> os.stat_result | None:
+    """The shared pool's own ENTRY, or None when there is genuinely no pool.
+
+    The question, asked at the pool's own path — see `pool_entry_at` for why
+    it is asked about the ENTRY and what the three answers are.
+    """
+    return pool_entry_at(pool_dir(cfg))
+
+
+def shared_environment(cfg: Config) -> dict[str, str] | None:
+    """The `heavy` environment both identities use, or None when there is no
+    shared pool to use.
+
+    None means "this host has no shared pool": the caller then falls back to a
+    private one and says so. It never means "a pool with an unknown size" —
+    that is a broken pool, and this refuses it: a budget nobody can read is a
+    budget the two identities would disagree about, and two identities that
+    disagree about the size of the pool oversubscribe it.
+    """
+    if pool_entry(cfg) is None:
+        return None
+    if budget_entry(cfg) is None:
+        raise AgentAccountError(
+            f"{budget_path(cfg)} does not carry a usable slot budget — the shared pool is broken. "
+            "Remove the pool and re-run apply, or put the slot count back into the file."
+        )
+    slots = read_budget(cfg)
+    if slots is None:
+        raise AgentAccountError(
+            f"{budget_path(cfg)} does not carry a usable slot budget — the shared pool is broken. "
+            "Remove the pool and re-run apply, or put the slot count back into the file."
+        )
+    return {
+        "HEAVY_DIR": str(base_dir(cfg)),
+        "HEAVY_POOL": DEFAULT_POOL,
+        "HEAVY_SLOTS": str(slots),
+    }
+
+
+def effective_slots(cfg: Config) -> int:
+    """The budget this host HAS, or the default when it has none.
+
+    An operator who edits the root-owned budget file keeps their number: `apply`
+    declares what is there, not what it would have chosen.
+
+    A file that is NOT THERE is the default: the pool simply has not been given
+    a budget yet, and `apply` is what gives it one.
+
+    A file that IS there and does not carry a usable number is a REFUSAL, not
+    a default. The two identities would disagree about the size of the pool —
+    the run-time side already refuses such a pool rather than counting against
+    an unknown budget — and silently REPLACING an operator's file with a number
+    nobody agreed on is worse than a command that never started. The way out is
+    the one `check` names: put the slot count back into the file, or remove it
+    and re-run `apply`.
+
+    The question is asked about the ENTRY, with `lstat`: only a file that is
+    genuinely NOT THERE is the default. A DANGLING LINK at the budget's path
+    used to look absent — `Path.exists()` follows links, and a link to
+    nothing is a link that exists — and the operator's broken declaration was
+    answered with four slots of somebody else's choosing. A link is not a
+    budget either, for the same reason a link is not a slot: the number has to
+    live in the file itself, where both identities read it.
+    """
+    if budget_entry(cfg) is None:
+        return DEFAULT_SLOTS
+    slots = read_budget(cfg)
+    if slots is None:
+        raise AgentAccountError(
+            f"{budget_path(cfg)} does not carry a usable slot budget — `apply` will not replace it "
+            "with a number of its own, because the developer and the agent would then count against "
+            "a budget neither of them chose. Put the slot count back into the file, or remove it and "
+            "re-run apply."
+        )
+    return slots
+
+
+def declared_dirs(cfg: Config) -> list[dict[str, str]]:
+    """The two directories, as the playbook declares them."""
+    return [
+        {
+            "path": str(base_dir(cfg)),
+            "mode": f"{BASE_MODE:04o}",
+            "owner": "root",
+            "group": cfg.agent_group,
+        },
+        {
+            "path": str(pool_dir(cfg)),
+            "mode": f"{POOL_MODE:04o}",
+            "owner": "root",
+            "group": cfg.agent_group,
+        },
+    ]
+
+
+def declared_slot_files(cfg: Config, slots: int = DEFAULT_SLOTS) -> list[dict[str, str]]:
+    """The slot files, as the playbook declares them.
+
+    They are EMPTY and root-owned, and that is measured rather than assumed:
+    `heavy` opens the slot file read/write, flocks it, and writes the holder
+    record into it — so it must be writable by the participant, and it must be
+    root-owned, because a participant must not be able to REPLACE the file. A
+    replaced slot file is a second inode, and two inodes are two locks, which
+    is exactly how a pool oversubscribes.
+    """
+    return [
+        {
+            "path": str(pool_dir(cfg) / name),
+            "mode": f"{SLOT_MODE:04o}",
+            "owner": "root",
+            "group": cfg.agent_group,
+        }
+        for name in slot_names(slots)
+    ]
+
+
+def declared_budget(cfg: Config, slots: int = DEFAULT_SLOTS) -> dict[str, str]:
+    """The budget file, as the playbook declares it.
+
+    Readable by everybody, writable by root only: both identities READ it, so
+    neither can raise the other's ceiling, and neither can disagree about how
+    many slots the pool has.
+    """
+    return {
+        "path": str(budget_path(cfg)),
+        "content": str(slots),
+        "mode": f"{BUDGET_MODE:04o}",
+        "owner": "root",
+        "group": cfg.agent_group,
+    }
+
+
+#: Where the agent's slot files live when this host has NO shared pool. It is the
+#: agent's own private directory, under its own home: a pool nobody else can
+#: reach, which is the honest fallback for a host that has not been provisioned
+#: for sharing. It is NOT the same thing as the shared pool, and the launcher
+#: says so when it falls back to it.
+PRIVATE_SUBDIR = ".cache/heavy-slots"
+
+
+def private_dir(agent_home: Path) -> Path:
+    """The agent's private pool directory, for a host with no shared pool."""
+    return agent_home / PRIVATE_SUBDIR
+
+
+def slot_entries(cfg: Config) -> list[Path]:
+    """Every entry in the pool whose NAME says it is a slot.
+
+    The name is only a name: `slot-3` is a slot file when it is a PLAIN file,
+    and something else entirely when it is a link, a directory or a device.
+    Which one it is, is asked of the entry itself and not of its name.
+    """
+    entries: list[Path] = []
+    for entry in pool_dir(cfg).glob("slot-*"):
+        if entry.name.removeprefix("slot-").isdigit():
+            entries.append(entry)
+    return entries
+
+
+def _is_a_plain_file(path: Path) -> bool:
+    """Is this entry a regular file, asked of the entry ITSELF?
+
+    `lstat`, not `stat`: a symlink is not a regular file, and that is the
+    whole answer here. `stat` follows the link and would call the TARGET a
+    plain file — which is the one thing a pool entry must not be, because
+    every operation on it (`chmod`, `open`) follows the link too.
+    """
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode)
+
+
+def existing_slots(cfg: Config) -> list[int]:
+    """The slot numbers whose slot file is actually there.
+
+    Only `slot-N` is a slot, and only when it is a PLAIN FILE. The count of
+    those files IS the budget the filesystem enforces — `heavy` creates the
+    ones it is missing, so a pool with fewer files than its budget would
+    quietly grow to it.
+
+    A `slot-N` that is a LINK or a directory is NOT a slot, and it is not
+    counted as one: `heavy` opens `slot-N`, and an entry that is a link would
+    have it open whatever the link points at — as the participant who is
+    allowed to open it, which is a hole in the pool, not a slot in it.
+    """
+    numbers: list[int] = []
+    for entry in slot_entries(cfg):
+        if not _is_a_plain_file(entry):
+            continue
+        numbers.append(int(entry.name.removeprefix("slot-")))
+    return sorted(numbers)
+
+
+def entries_that_are_not_slots(cfg: Config) -> list[Path]:
+    """The entries that are NAMED like a slot and are not slot files.
+
+    A symlink, a directory, a fifo — whatever answers to `slot-N` without
+    being a plain file. Such an entry cannot be a slot, and it cannot be
+    TOUCHED either: `chmod` and `open` both follow a symlink, so retiring
+    one would change the mode of, and open, whatever it points at — as root.
+
+    So the pool that holds one is named, and the operations that would touch
+    it refuse.
+    """
+    return [entry for entry in slot_entries(cfg) if not _is_a_plain_file(entry)]
+
+
+def surplus_slots(cfg: Config, slots: int) -> list[int]:
+    """The slot files a budget of `slots` no longer covers.
+
+    The pool's ceiling is the NUMBER OF SLOT FILES, so a budget that shrinks
+    has to take the surplus files with it: a pool of four slot files with a
+    budget of two can still hand out four slots, and the file the operator
+    edited would be a number nobody enforces.
+
+    So the surplus is not "the files that happen to be there" — it is exactly
+    the files the new budget no longer covers.
+    """
+    return [number for number in existing_slots(cfg) if number >= slots]
+
+
+#: Every exclusive `flock` the kernel knows about, as (pid, inode).
+def flock_holders() -> list[tuple[int, int]] | None:
+    """Every exclusive `flock` the kernel knows about: (pid, inode).
+
+    `/proc/locks` is the kernel's own answer to "who holds this file", so it is
+    the proof a claim in the environment cannot give.
+
+    None means the kernel COULD NOT BE ASKED — and that is not the same as
+    "there are none". A reader that cannot open `/proc/locks` (a hardened
+    kernel, a container without it, a namespace that hides it) knows nothing
+    about the locks, and a caller that treats "I could not ask" as "there are
+    none" concludes that a busy pool is free. The difference is the whole
+    point: an unanswerable question is a refusal, never a green light.
+
+    The inode is the one the kernel has for the file itself (`st_ino`), which
+    is what makes it comparable with `stat`. The device in that line is the
+    SUPERBLOCK's, not the file's — `st_dev` of a file on tmpfs or overlayfs is
+    a different number entirely — so it is not compared here.
+
+    The WAITERS are not in this list: a process that is blocked for a lock is
+    not holding one, and `flock_claims` is where they are.
+    """
+    claims = flock_claims()
+    if claims is None:
+        return None
+    return [(pid, inode) for pid, inode, waiting in claims if not waiting]
+
+
+def flock_is_held(path: Path) -> bool:
+    """Is PATH locked by the kernel RIGHT NOW?
+
+    The kernel's own answer, and the only one a reader may have when it may
+    not OPEN the file: a lock file that belongs to root is not readable by
+    the developer, and the developer is the one who has to ask.
+
+    The lock is an exclusive `flock`, and `/proc/locks` names every exclusive
+    flock with the inode it is on — the file's own inode, so the two can be
+    compared. MEASURED on this host: a file at `/var/tmp` with `st_ino`
+    27811269 shows up in `/proc/locks` as `00:24:27811269`, and `/proc/locks`
+    is world-readable (`0444`), so it answers for a reader of any uid.
+
+    A FILE THAT IS NOT THERE is not locked: nobody holds a lock on a path
+    that does not exist, and the lock file is created by the run that takes
+    it.
+
+    THE INODE ALONE IS NOT AN IDENTITY: inode numbers repeat across
+    filesystems, so a match may name a DIFFERENT file with the same number on
+    another filesystem. The consequence is a REFUSAL — the caller refuses to
+    go on — and a refusal the operator can retry is far better than going on
+    with a question that was answered wrongly.
+
+    A KERNEL THAT WILL NOT ANSWER is not an answer either: `/proc/locks` may
+    be hidden by a hardened kernel or a container, and "I could not ask" is
+    not "nobody holds it".
+    """
+    try:
+        inode = os.lstat(path).st_ino
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise AgentAccountError(
+            f"cannot look at {path}: {error.strerror or error}. Whether the host is being changed "
+            "right now must be answered before a launch may go on, and a question that cannot be "
+            "asked is not an answer that says yes."
+        ) from None
+    holders = flock_holders()
+    if holders is None:
+        raise AgentAccountError(
+            f"the kernel would not say who holds the locks on this host (/proc/locks is not "
+            f"readable), so whether {path} is held cannot be answered — and a host that cannot be "
+            "examined is not a host that may be changed."
+        )
+    return any(held == inode for _, held in holders)
+
+
+def flock_claims() -> list[tuple[int, int, bool]] | None:
+    """Every exclusive `flock` the kernel knows about: (pid, inode, waiting).
+
+    The WAITING flag is the `->` the kernel puts in front of a lock that is
+    blocked:
+
+        "137: FLOCK  ADVISORY  WRITE 2286544 00:24:148986341 0 EOF"
+        "137: -> FLOCK  ADVISORY  WRITE 2286551 00:24:148986341 0 EOF"
+
+    MEASURED on this host with `heavy` v0.1.2: a process that waits for a busy
+    pool does NOT block on the lock — it prints "all N slots are busy, waiting
+    for one" and polls — so it appears in neither list. A process that DOES
+    block on the lock appears here, waiting, and it holds the file open while
+    it waits.
+
+    None means the same thing it means everywhere else in this module: the
+    kernel could not be asked, so nothing is proven.
+    """
+    claims: list[tuple[int, int, bool]] = []
+    try:
+        lines = Path("/proc/locks").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        fields = line.split()
+        # The `->` marks a lock that is blocked for another one. It is a
+        # SEPARATE token in front of the type, so it is removed as a token:
+        # shifting the whole line would move the type out of the field this
+        # parser reads, and every waiter would be dropped as a line that is
+        # not a FLOCK at all — which is exactly the line this function exists
+        # to name.
+        waiting = len(fields) > 1 and fields[1] == "->"
+        if waiting:
+            del fields[1]
+        if len(fields) < 6 or fields[1] != "FLOCK":
+            continue
+        try:
+            pid = int(fields[4])
+            inode = int(fields[5].split(":")[-1])
+        except ValueError:
+            continue
+        claims.append((pid, inode, waiting))
+    return claims
+
+
+def _descriptor_identities(pid: int) -> set[tuple[int, int]] | None:
+    """The (device, inode) of every file `pid` has open, or None when the
+    kernel will not say.
+
+    None means "cannot be told": the process belongs to another user and the
+    reader may not look. A caller that has to be sure treats that as "it may
+    hold it".
+
+    A process that is GONE is not that: it holds nothing now, so the ordinary
+    races of a live machine (the process exited between the listing and the
+    read) are an empty set and not a refusal.
+
+    The IDENTITY is the (device, inode) pair, and not the PATH: a participant
+    that opened the slot through a symlinked parent, or through a hard link,
+    holds the very same file — and a comparison of path strings would call
+    that file free and let a second build into a slot that is taken. The inode
+    alone is not an identity either (inode numbers repeat across
+    filesystems), so the device comes with it. MEASURED on this host: the
+    retirement path has compared the pair for a while (see `open_holders`), and
+    the reservation path compared path strings — the same file, two answers.
+    """
+    try:
+        entries = os.listdir(f"/proc/{pid}/fd")
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ESRCH):
+            # Gone: it cannot be holding anything.
+            return set()
+        return None
+    identities: set[tuple[int, int]] = set()
+    for entry in entries:
+        try:
+            info = os.stat(f"/proc/{pid}/fd/{entry}")
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.ESRCH):
+                # The descriptor was closed while the list was read: it holds
+                # nothing now.
+                continue
+            # It could not be read: the answer is incomplete, and an
+            # incomplete answer is not an answer.
+            return None
+        identities.add((info.st_dev, info.st_ino))
+    return identities
+
+
+def holds_open(pid: int, path: Path) -> bool | None:
+    """Does `pid` hold an open descriptor on `path`?
+
+    The inode alone is not enough to identify a file — inode numbers repeat
+    across filesystems — so the holder of a lock is only believed when it also
+    holds the file open, and the file is identified by the (device, inode)
+    pair the kernel reports for the descriptor.
+
+    None when the answer CANNOT BE TOLD: the descriptors of that process could
+    not be read. A process whose descriptors cannot be read is NOT believed:
+    this answers "does it hold it", and only a proof counts as a yes — and the
+    absence of a proof is not a proof of absence.
+    """
+    identities = _descriptor_identities(pid)
+    if identities is None:
+        return None
+    try:
+        info = os.stat(path)
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ESRCH):
+            # The file is not there: nobody has it open.
+            return False
+        # This reader may not look at the file, so it cannot be proven that
+        # nobody has it open.
+        return None
+    return (info.st_dev, info.st_ino) in identities
+
+
+def _starttime(pid: int) -> str | None:
+    """The start time the kernel records for `pid`, or None.
+
+    `/proc/<pid>/stat` field 22 is the process's start time, in clock ticks
+    since the boot. It is the part of a process's identity that the kernel
+    does NOT hand out twice: a pid may be given to another process once the
+    first one is gone, but the start time of a process that is gone is never
+    given to another one. So two reads of it — one before a question is asked
+    and one after — tell whether the pid still names the SAME process.
+
+    None when the entry cannot be read, or when it is too short to hold the
+    field: the pid then names nothing that can be proved.
+    """
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    fields = text.rsplit(")", 1)[-1].split()
+    # The fields that follow the command name: the first of them is the
+    # process's state (field 3 of the line), so the start time (field 22) is
+    # the twentieth of them.
+    if len(fields) < 20:
+        return None
+    return fields[19]
+
+
+def ancestor_pids() -> set[int] | None:
+    """The pids this process descends from, itself included — or None.
+
+    None when the chain could not be walked: a parent whose `/proc` entry
+    cannot be read leaves a GAP in the chain, and a gap hides the very
+    ancestor the question is about. The chain is then not known, and "not
+    known" is not "nobody".
+
+    `/proc/<pid>/stat` puts the command name in brackets, and that name may
+    contain spaces and parentheses of its own, so the fields that count start
+    after the LAST bracket.
+    """
+    pids: set[int] = set()
+    pid = os.getpid()
+    for _ in range(64):
+        if pid <= 1 or pid in pids:
+            # The chain ended at the top: it is COMPLETE.
+            return pids
+        pids.add(pid)
+        parent = _parent_pid(pid)
+        if parent is None:
+            # The chain has a gap in it: it is not known.
+            return None
+        pid = parent
+    # A chain this long is not one this walk can vouch for.
+    return None
+
+
+def _parent_pid(pid: int) -> int | None:
+    """The parent of `pid`, read from the kernel — or None.
+
+    None when the entry cannot be read: the process may be gone, and then the
+    chain has a gap in it that this walk cannot see past.
+    """
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    fields = text.rsplit(")", 1)[-1].split()
+    if len(fields) < 2:
+        return None
+    try:
+        return int(fields[1])
+    except ValueError:
+        return None
+
+
+def reservation_outcome(cfg: Config) -> str:
+    """Does one of OUR ancestors really hold a slot of the shared pool?
+
+    `heavy` names the pool it holds in `HEAVY_HELD`, and a command that sees
+    its OWN pool named there runs at once WITHOUT taking a second slot: that
+    is how a nested command never deadlocks.
+
+    So `HEAVY_HELD` is a CLAIM, not a proof — an environment variable, and a
+    developer can set it by hand. The proof is in the kernel: the holder of a
+    slot holds an exclusive `flock` on the slot file, and `/proc/locks` names
+    that holder. When the holder is one of OUR ancestors, the reservation is
+    real and the command is covered by it; when it is not, the marker is a
+    bare claim and the command would run unaccounted.
+
+    THE ANSWER HAS THREE OUTCOMES, and the third is not the second:
+
+    * `RESERVATION_HELD` — the kernel named one of our ancestors as the
+      holder of the lock on one of the pool's slot files, and that ancestor
+      holds the file open;
+    * `RESERVATION_ABSENT` — the kernel was asked and named nobody of ours;
+    * `RESERVATION_UNKNOWN` — the kernel could not be asked (`/proc/locks` is
+      not readable), the ancestor chain could not be walked, or the holder
+      could not be confirmed because its descriptors are not readable.
+
+    `UNKNOWN` is not `ABSENT`. A caller that treats "I could not ask" as
+    "there is none" concludes that a busy pool is free — and a session that
+    is really covered by a slot would then take a second one, or deadlock
+    against the ancestor that holds the first.
+
+    AND A PID IS NOT A PROCESS. The kernel names a holder by its pid, and a
+    pid is given to another process once the first one is gone: the ancestor
+    this chain walked may be gone by the time the kernel's answer is read,
+    and the pid may since belong to somebody else who holds a lock of their
+    own. The start time — the part of the identity the kernel does not reuse
+    — is read on both sides of the question, and a claim that changed hands
+    is not a claim of ours.
+    """
+    ancestors = ancestor_pids()
+    if ancestors is None:
+        # The chain has a gap in it: the holder, if there is one, may be above
+        # the gap.
+        return RESERVATION_UNKNOWN
+    # The identity of every ancestor, read BEFORE the kernel is asked about
+    # the locks. A pid is reused: the process that held a slot may be gone by
+    # the time the kernel's answer is read, and the pid may since belong to
+    # somebody else — who holds a lock of their own. The start time is the
+    # part of the identity the kernel does not reuse, so it is read on both
+    # sides of the question.
+    started = {pid: _starttime(pid) for pid in ancestors}
+    locks = flock_holders()
+    if locks is None:
+        # The kernel could not be asked, so nothing is proven: the marker
+        # stays a bare claim, and a command that runs unaccounted is
+        # refused rather than allowed.
+        return RESERVATION_UNKNOWN
+    locks = set(locks)
+    if not locks:
+        return RESERVATION_ABSENT
+    unknown = False
+    for number in existing_slots(cfg):
+        slot = pool_dir(cfg) / f"slot-{number}"
+        try:
+            # `stat`, and not `lstat`: the kernel names the inode of the file
+            # that is LOCKED, and a lock follows the link to its target.
+            inode = os.stat(slot).st_ino
+        except OSError:
+            continue
+        for pid in ancestors:
+            if (pid, inode) not in locks:
+                continue
+            if _starttime(pid) != started[pid]:
+                # The pid names a DIFFERENT process than the one this chain
+                # walked: ours is gone and the pid has been given to somebody
+                # else, so the lock the kernel names is not ours. Our ancestor
+                # is gone, and a process that is gone holds nothing.
+                continue
+            opened = holds_open(pid, slot)
+            if opened is True:
+                return RESERVATION_HELD
+            if opened is None:
+                # The kernel says this pid holds a lock on this inode, but the
+                # inode is not an identity and the descriptor could not be
+                # read: the holder can be neither confirmed nor dismissed.
+                unknown = True
+    return RESERVATION_UNKNOWN if unknown else RESERVATION_ABSENT
+
+
+def slot_files(cfg: Config) -> list[Path]:
+    """The slot files of this pool — the files that carry the admission lock.
+
+    ONLY the slot files: the budget file next to them is read by both
+    identities and carries no lock, and a file that is merely being read is
+    not a participant. Taking the budget file away would refuse a rollback
+    because somebody read a number.
+
+    A pool that is not on the disk has no slot files, and that is not a
+    reason to refuse anything: the journal says this tool made the pool, and
+    the directory it made is gone.
+
+    The list comes from `existing_slots`, so it holds PLAIN FILES only: an
+    entry that is named like a slot and is not one is not a file anybody may
+    open, and it is named by `entries_that_are_not_slots` instead.
+    """
+    directory = pool_dir(cfg)
+    return [directory / f"slot-{number}" for number in existing_slots(cfg)]
+
+
+#: The errnos that mean "the thing I asked about is GONE" rather than "the
+#: kernel would not let me look".
+#:
+#: `ENOENT` is a process that exited between the listing and the `stat`, or a
+#: descriptor that was closed in that window. `ESRCH` is the same fact said by
+#: a different syscall. Both are the ordinary races of a live machine, and
+#: both mean the descriptor holds nothing NOW.
+#:
+#: Everything else — `EACCES`, `EPERM`, anything a hardened kernel or an LSM
+#: may throw at a reader — is not a race at all: it means this reader is not
+#: allowed to know what the descriptor points at. And the descriptor it hides
+#: may be exactly the one that holds the pool's slot.
+GONE_ERRNOS = frozenset({errno.ENOENT, errno.ESRCH})
+
+
+def _is_gone(error: OSError) -> bool:
+    """Is this error the DISAPPEARANCE of the thing we asked about?
+
+    The one question this answer is allowed to answer is "is it gone?" — and
+    only for the errnos that say exactly that. An error that says "you may not
+    look" is a different fact, and it must not be read as "it is not there".
+    """
+    return error.errno in GONE_ERRNOS
+
+
+def _holds_one_of(pid: int, targets: set[tuple[int, int]]) -> bool | None:
+    """Whether the process holds one of these files open — or None when the
+    kernel will not say.
+
+    The files are compared by DEVICE and INODE together: an inode number
+    repeats across filesystems, so the inode alone does not identify a file.
+
+    A DESCRIPTOR THAT CANNOT BE INSPECTED IS NOT A DESCRIPTOR THAT IS GONE.
+    `stat` on another user's descriptor may fail with `EPERM` on a hardened
+    host — and the descriptor it hides may be the very one that holds our
+    slot. So an inspection failure answers None ("cannot be told"), and the
+    caller BELIEVES the claim; only a descriptor that is provably gone is
+    skipped.
+    """
+    try:
+        entries = list(os.scandir(f"/proc/{pid}/fd"))
+    except OSError as error:
+        if _is_gone(error):
+            # The process is gone: it holds nothing, and the claim in the
+            # kernel's table is stale.
+            return False
+        return None
+    for entry in entries:
+        try:
+            info = os.stat(entry.path)
+        except OSError as error:
+            if _is_gone(error):
+                # The descriptor was closed, or the process exited: it holds
+                # nothing now.
+                continue
+            # The kernel would not let this reader look at THIS descriptor,
+            # so the claim cannot be dismissed: it stays believed, and a
+            # believed claim is a refusal.
+            return None
+        if (info.st_dev, info.st_ino) in targets:
+            return True
+    return False
+
+
+def prove_the_kernel_has_no_claim(paths: Sequence[Path], action: str) -> None:
+    """The kernel's lock table names no holder and no waiter for our files.
+
+    `/proc/locks` is world-readable, so this half of the proof works for
+    every user on the host — a participant of another uid is named by it
+    exactly like one of ours.
+
+    A WAITER is refused as firmly as a holder: it holds the file open and
+    takes the lock the moment it is released, so a pool that is taken away
+    under a waiter is a pool with a participant nobody counted.
+
+    THE INODE IS A FILTER, NOT AN IDENTIFICATION. The kernel's line names the
+    inode of the locked file and the SUPERBLOCK's device, not the file's own
+    `st_dev` — so the inode is matched first, and the match is then CONFIRMED
+    by the claimant's own open descriptor: a claim is believed only when the
+    process holds one of OUR files (device and inode) open. A claim on another
+    filesystem's file that happens to have the same inode number is not our
+    participant, and a claimant whose descriptors cannot be inspected is
+    believed — "I could not look" is not "it is somebody else's file".
+    """
+    claims = flock_claims()
+    if claims is None:
+        raise AgentAccountError(
+            "the kernel will not say which locks are held, so it cannot be proven that no "
+            "participant holds or waits for a slot of this pool. Run this on a host whose "
+            "/proc/locks can be read, and try again."
+        )
+    own = os.getpid()
+    inodes: set[int] = set()
+    targets: set[tuple[int, int]] = set()
+    for path in paths:
+        try:
+            info = os.stat(path)
+        except OSError as error:
+            if _is_gone(error):
+                # The file is not there: nobody can hold it.
+                continue
+            # A file this reader may not inspect cannot be proven free of a
+            # claim, and a claim that cannot be dismissed is a claim.
+            raise AgentAccountError(
+                f"the shared pool cannot {action} now: {path} cannot be inspected "
+                f"({error.strerror or error}), so it cannot be proven that no participant holds or "
+                "waits for it. Run this on a host whose pool files can be read, and try again."
+            ) from error
+        inodes.add(info.st_ino)
+        targets.add((info.st_dev, info.st_ino))
+    for pid, inode, waiting in claims:
+        if pid == own or inode not in inodes:
+            continue
+        if _holds_one_of(pid, targets) is False:
+            # Another filesystem's file that happens to share the inode
+            # number: it is not a participant of this pool.
+            continue
+        state = "waits for" if waiting else "holds"
+        raise AgentAccountError(
+            f"the shared pool cannot {action} now: pid {pid} {state} a lock on one of its "
+            "files. A participant that is waiting for the lock holds the file open and takes it "
+            "the moment it is released. Stop the builds that use the pool and try again."
+        )
+
+
+def prove_the_pool_is_free(paths: Sequence[Path], action: str = "be removed") -> None:
+    """Nobody holds one of these files, nobody waits for one, and nobody has
+    one of them open.
+
+    THE ONE OCCUPANCY PREDICATE of this module, and it is asked with TWO
+    INSTRUMENTS, because one instrument cannot see the whole picture:
+
+    * the kernel's lock table (`/proc/locks`) — it names every holder of an
+      exclusive `flock` and every process BLOCKED for one, for every user on
+      the host, and it is world-readable. A waiter is the case a lock does
+      not stop: it holds the file open and it takes the lock the moment it is
+      released;
+    * the open descriptors (`/proc/<pid>/fd`) — the holder of a `flock` holds
+      the file open, and so does a process that has opened it and is about to
+      take the lock. This is the only proof that covers that window, and it
+      is the reason the operations that take a slot away run as root: a
+      reader that may not look into another user's process cannot say that the
+      file is free.
+
+    A question that cannot be answered is a REFUSAL, never a green light:
+    "I could not look" and "nobody is in there" are different facts, and only
+    the second one may take a pool away.
+
+    This is the READ-ONLY half of a retirement: it asks the same two
+    questions a retirement asks, and it changes nothing. A dry run cannot
+    close the pool to new participants, so it asks this instead — with the
+    SAME predicate, so the preflight and the removal cannot disagree.
+    """
+    prove_the_kernel_has_no_claim(paths, action)
+    holders = open_holders(paths)
+    if holders is None:
+        raise AgentAccountError(
+            "the kernel will not say which processes have the pool's files open, so it cannot be "
+            "proven that no participant is inside them. Run this as root, or stop the agent "
+            "sessions and the developer builds that use the pool, and try again."
+        )
+    if holders:
+        listed = ", ".join(str(pid) for pid in sorted(set(holders)))
+        raise AgentAccountError(
+            f"the shared pool cannot {action} now: pid {listed} still has a pool file open, so "
+            "it may take the lock the moment it is released. Stop the builds that use the pool and "
+            "try again."
+        )
+
+
+#: The mode a slot file is put into while it is being retired: the owner may
+#: read and write it, nobody else may open it at all.
+#:
+#: The FILE is the admission point, not a lock on it: a participant opens the
+#: slot file to take the `flock`, so a slot file that only its owner may open
+#: is a slot no participant can enter. A lock is not enough — a participant
+#: that opens the file and waits for the lock is exactly the case a lock does
+#: not stop.
+RETIRED_MODE = 0o600
+
+
+def open_holders(paths: Sequence[Path]) -> list[int] | None:
+    """Every process that has one of these files OPEN, or None when the kernel
+    will not say.
+
+    A `flock` lives on an OPEN descriptor: a process that holds the lock
+    holds the file open, and a process that is WAITING for the lock is waiting
+    with the file open too. So the open descriptors are the whole story, and
+    they are what tells a retirement that no participant is inside the file
+    it is about to take away.
+
+    The inode is compared, not the path: a participant that opened the file
+    through another path still holds the same inode, and a path comparison
+    would call that file free.
+
+    None means the question could not be answered — a process whose
+    descriptors this reader may not look at (another user's, without root)
+    makes the file unprovable. An unprovable file is not a free file.
+
+    And a descriptor that CANNOT BE INSPECTED is not a descriptor that is
+    gone: `stat` on another user's descriptor may fail with `EPERM` on a
+    hardened host, and the descriptor it hides may be the one holding our
+    slot. Only a descriptor that is provably gone — `ENOENT`, `ESRCH`, the
+    ordinary races of a live machine — is skipped. Every other error makes
+    the whole answer None, and an unanswerable question is a refusal.
+    """
+    targets: set[tuple[int, int]] = set()
+    for path in paths:
+        try:
+            info = os.stat(path)
+        except OSError as error:
+            if _is_gone(error):
+                # The file is not there: nobody has it open.
+                continue
+            # This reader may not look at the file, so it cannot be proven
+            # that nobody has it open.
+            return None
+        targets.add((info.st_dev, info.st_ino))
+    if not targets:
+        return []
+    try:
+        entries = list(os.scandir("/proc"))
+    except OSError:
+        return None
+    holders: list[int] = []
+    own = os.getpid()
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == own:
+            continue
+        try:
+            descriptors = list(os.scandir(f"/proc/{pid}/fd"))
+        except OSError as error:
+            if _is_gone(error):
+                # The process is gone: it holds nothing.
+                continue
+            # This reader may not look into that process, so the file cannot
+            # be proven free.
+            return None
+        for descriptor in descriptors:
+            try:
+                info = os.stat(descriptor.path)
+            except OSError as error:
+                if _is_gone(error):
+                    # A descriptor that was closed, or a process that exited:
+                    # it is not our file.
+                    continue
+                # The kernel would not let this reader look at this
+                # descriptor, and it may be the one that holds our slot.
+                return None
+            if (info.st_dev, info.st_ino) in targets:
+                holders.append(pid)
+                break
+    return holders
+
+
+class Retirement:
+    """The admission lock the pool's own maintenance takes before it takes a
+    slot away.
+
+    THREE FACTS, and all three are needed:
+
+    * a `flock` proves that nobody holds the file NOW — and nothing more. A
+      participant that opens the file afterwards and waits for the lock is
+      not stopped by it, and when the lock is released it takes a lock on an
+      inode that is about to be unlinked. The next pool with a fresh file of
+      the same name is then a second lock for one logical slot, which is
+      exactly how a pool oversubscribes;
+    * closing the file to new participants stops that: the slot file becomes
+      owner-only, and a participant that has not opened it yet cannot;
+    * PROVING that nobody has it open any more closes the other half — the
+      participant that opened it before the file was closed, and is about to
+      flock it. The open descriptors are the proof, and a proof that cannot be
+      obtained is a refusal.
+
+    So the order is: close, lock, prove. And every refusal puts the modes
+    back, because a refusal must leave the host exactly as it found it.
+
+    AND ONLY ONE RETIREMENT AT A TIME. The pool directory is locked for as
+    long as the retirement lasts, so two of them cannot close each other's
+    files: the second one would find the mode the first one has already
+    closed, and would put back a mode that is not the file's own.
+
+    And the file is a PLAIN FILE, or nothing happens at all: `chmod` and
+    `open` follow a symlink, so a slot file that is a link would have its
+    TARGET changed and opened — as root. The file is therefore opened with
+    `O_NOFOLLOW` and everything is done through that descriptor.
+    """
+
+    def __init__(self, paths: Sequence[Path], action: str = "shrink"):
+        self.paths = list(paths)
+        #: What the maintenance is doing, in the words of the refusal: the pool
+        #: cannot "shrink", and it cannot "be removed". The same three facts,
+        #: said about the two operations that need them.
+        self.action = action
+        #: The files this retirement holds open, each with the mode it had
+        #: before it was closed. The mode is kept next to the DESCRIPTOR it
+        #: belongs to, so it goes back onto the file that was closed and never
+        #: onto whatever a path may point at by then.
+        self._files: list[tuple[IO[bytes], int]] = []
+        #: The descriptor of the POOL directory, locked for as long as this
+        #: retirement lasts. One retirement at a time per pool: two of them at
+        #: once would close each other's files and put the modes back in the
+        #: wrong order.
+        self._pool: int | None = None
+
+    def close(self) -> None:
+        """Close every slot to new participants, and prove nobody is inside."""
+        self._lock_the_pool()
+        try:
+            self._close_the_files()
+            self._lock_the_files()
+            self._prove_it_is_empty()
+        except BaseException:
+            self.release()
+            raise
+
+    def _lock_the_pool(self) -> None:
+        """Take the pool's own lock, so only ONE retirement runs at a time.
+
+        The pool directory is the thing every retirement of this pool has to
+        agree about, and it is the one thing they can all open: the lock is
+        taken on the DIRECTORY itself, not on a file inside it, so the pool
+        holds no lock file of its own and the directory keeps holding nothing
+        but the slots and the budget.
+
+        WHY IT MATTERS: two retirements at once would each record the mode
+        they found — the second one finds the mode the FIRST one has already
+        closed — and each would put back a mode that is not the file's own.
+        The pool would be left with a slot that no participant may open, or
+        with one that may be opened while a retirement is still proving that
+        nobody is inside it. Neither is a state a pool may be left in.
+
+        The lock is NOT waited for: one retirement at a time is what the
+        store's own lock already arranges for `apply` and `rollback`, so a
+        pool that is already being retired is a REFUSAL here as well — the
+        same way the store refuses a second apply.
+        """
+        if not self.paths:
+            return
+        directory = self.paths[0].parent
+        try:
+            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError as error:
+            raise AgentAccountError(
+                f"cannot lock the pool directory {directory} ({error.strerror or error}): one "
+                "retirement at a time is what keeps the slot files' modes true, so a pool that "
+                "cannot be locked cannot be retired"
+            ) from error
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            os.close(descriptor)
+            if error.errno in (errno.EACCES, errno.EAGAIN):
+                raise AgentAccountError(
+                    f"the shared pool is already being retired — the pool directory {directory} is "
+                    "locked by another retirement, and two retirements at once would put the slot "
+                    "files' modes back in the wrong order. Wait for the other one to finish and try "
+                    "again."
+                ) from error
+            raise AgentAccountError(
+                f"cannot lock the pool directory {directory} ({error.strerror or error}): one "
+                "retirement at a time is what keeps the slot files' modes true, so a pool that "
+                "cannot be locked cannot be retired"
+            ) from error
+        self._pool = descriptor
+
+    def _close_the_files(self) -> None:
+        """Make the files owner-only, so no participant can open them.
+
+        Every file is opened ONCE, with `O_NOFOLLOW`, and everything after
+        that happens through that descriptor:
+
+        * `chmod` and `open` both FOLLOW a symlink, so a slot file that is a
+          link would have its TARGET changed and opened — as root. The link
+          is refused instead, and `O_NOFOLLOW` makes the KERNEL refuse it
+          even when it appears between the check and the open;
+        * the mode is read from the descriptor and written back to it, so
+          there is no path left to re-resolve and no window between the
+          check and the change: the check and the change are the same file.
+
+        The descriptor is opened for READING, which is all the retirement
+        needs: `flock` is an advisory lock and does not care how the file was
+        opened, and the mode is changed through the descriptor. So a slot
+        file that is not writable — a mode an operator tightened — is still
+        retired, exactly as before.
+
+        AND A FAILURE ON THE SECOND FILE IS A FAILURE LIKE ANY OTHER. The
+        mode of every file is put back when the retirement is given up, so
+        the files that were closed before the failure are opened again — and
+        the file whose `fdopen` failed has its mode put back through the
+        descriptor it was closed on, BEFORE that descriptor goes away. A
+        retirement that gave up on the second file and left the first one
+        closed to new participants would take a slot out of the pool without
+        taking the pool apart.
+        """
+        for path in self.paths:
+            if not _is_a_plain_file(path):
+                self.release()
+                raise AgentAccountError(
+                    f"{path} is not a regular file — a slot file has to be a plain file, and this one "
+                    "cannot be retired: `chmod` and `open` follow a symlink, so the retirement would "
+                    "change the mode of, and open, whatever it points at"
+                )
+            try:
+                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except OSError as error:
+                self.release()
+                raise AgentAccountError(
+                    f"cannot close {path} to new participants ({error.strerror or error}): the file "
+                    "has to be closed before it can be taken away, or a participant may open it in the "
+                    "gap and wait for a lock nobody will ever give it"
+                ) from error
+            try:
+                info = os.fstat(descriptor)
+            except OSError as error:
+                os.close(descriptor)
+                self.release()
+                raise AgentAccountError(
+                    f"cannot look at {path} ({error.strerror or error}): the file has to be read "
+                    "before it can be closed to new participants"
+                ) from error
+            if not stat.S_ISREG(info.st_mode):
+                os.close(descriptor)
+                self.release()
+                raise AgentAccountError(
+                    f"{path} is not a regular file — a slot file has to be a plain file, or the "
+                    "pool cannot be retired safely"
+                )
+            original = info.st_mode & 0o7777
+            try:
+                os.fchmod(descriptor, RETIRED_MODE)
+            except OSError as error:
+                os.close(descriptor)
+                self.release()
+                raise AgentAccountError(
+                    f"cannot close {path} to new participants ({error.strerror or error}): the file "
+                    "has to be closed before it can be taken away, or a participant may open it in the "
+                    "gap and wait for a lock nobody will ever give it"
+                ) from error
+            try:
+                # Not a context manager: the file has to stay open (and
+                # locked) until the playbook has removed it.
+                handle = os.fdopen(descriptor, "rb")
+            except OSError as error:
+                # The mode is ALREADY changed on this descriptor: put it back
+                # through the descriptor, before the descriptor goes away — or
+                # the file stays closed to new participants for good, and the
+                # pool has lost a slot it never took.
+                with contextlib.suppress(OSError):
+                    os.fchmod(descriptor, original)
+                os.close(descriptor)
+                self.release()
+                raise AgentAccountError(
+                    f"cannot read {path} for the retirement ({error.strerror or error}): the file has "
+                    "to be held open until it is taken away, or a participant may open it in the gap "
+                    "and wait for a lock nobody will ever give it"
+                ) from error
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.fchmod(descriptor, original)
+                os.close(descriptor)
+                self.release()
+                raise
+            self._files.append((handle, original))
+
+    def _lock_the_files(self) -> None:
+        """Take the exclusive lock on every file: a held file is a refusal."""
+        for path, (handle, _) in zip(self.paths, self._files, strict=True):
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                raise AgentAccountError(
+                    f"the shared pool cannot {self.action} while {path.name} is in use — a participant "
+                    "holds it, and taking the file away now would leave that build counting against a "
+                    "slot nobody can see. Stop the builds that use the pool and try again."
+                ) from error
+
+    def _prove_it_is_empty(self) -> None:
+        """Nobody has any of the files open, and nobody is waiting for one.
+
+        The SAME predicate the read-only preflight asks — `prove_the_pool_is_free`
+        — so the question a rollback asks before it changes anything and the
+        question the removal asks are literally the same question.
+        """
+        prove_the_pool_is_free(self.paths, self.action)
+
+    def release(self) -> None:
+        """Let go of the files, and put their modes back.
+
+        The modes go back because a retirement that did not happen must not
+        leave a slot closed: the file is still there, and a closed file is a
+        slot no participant may take.
+
+        They go back BEFORE the lock is let go, so the file is openable
+        again while nobody can take it yet: a participant that was waiting
+        for the lock gets it the moment the lock is released, and not before
+        the file is the file it was.
+
+        AND A MODE IS PUT BACK ONLY WHILE THE FILE STILL CARRIES THE RETIRED
+        MODE. The retirement changed the mode, so the mode it finds at this
+        point is the one it set — and a file that carries any other mode was
+        changed by somebody else (or by another retirement, which the pool's
+        own lock keeps out), and overwriting that would put a mode on the
+        file that nobody asked for. The retired mode is the only one this
+        retirement may put back.
+        """
+        while self._files:
+            handle, mode = self._files.pop()
+            with contextlib.suppress(OSError, ValueError):
+                if stat.S_IMODE(os.fstat(handle.fileno()).st_mode) == RETIRED_MODE:
+                    os.fchmod(handle.fileno(), mode)
+            with contextlib.suppress(OSError, ValueError):
+                handle.close()
+        if self._pool is not None:
+            descriptor, self._pool = self._pool, None
+            with contextlib.suppress(OSError):
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(descriptor)

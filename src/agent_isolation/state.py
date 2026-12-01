@@ -28,6 +28,27 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 from .config import _absolute_utf8, require_storable
 from .errors import AgentAccountError, describe_validation_error
 
+#: The lock that keeps two applies from interleaving. It is also the ANSWER to
+#: "is this host being changed right now?", which the agent's launch has to
+#: ask before it falls back to a private pool.
+LOCK_NAME = "lock"
+
+
+def lock_path(directory: Path) -> Path:
+    """The state directory's lock file.
+
+    The lock is held by `apply` and `rollback` for the whole run, so it is
+    also the ANSWER to "is this host being changed right now?" — the question
+    the agent's launch has to ask before it falls back to a private pool.
+
+    The file itself is `0600` and root-owned, and it stays that way: it is a
+    lock, it carries nothing, and the answer it gives is read from the
+    KERNEL's lock table (`heavy.flock_is_held`), which needs the file's inode
+    and not the file's content.
+    """
+    return Path(directory) / LOCK_NAME
+
+
 # ---------------------------------------------------------------------------
 # state — what this script CREATED, as opposed to what it reconciled
 # ---------------------------------------------------------------------------
@@ -82,8 +103,11 @@ class GrantRecord(_Model):
 
 class State(_Model):
     version: Literal[1] = 1
-    # user | group | own-group | sudoers -> created | adopted
-    owned: dict[Literal["user", "group", "own-group", "sudoers"], Literal["created", "adopted"]] = {}
+    # user | group | own-group | sudoers | heavy-pool | heavy-base -> created | adopted
+    owned: dict[
+        Literal["user", "group", "own-group", "sudoers", "heavy-pool", "heavy-base"],
+        Literal["created", "adopted"],
+    ] = {}
     # "subject:group" -> was the subject a member BEFORE the first apply
     observed_members: dict[str, bool] = {}
     passwd: str | None = None  # `passwd -S` state before the first lock: P | L | NP
@@ -243,15 +267,20 @@ class StateStore:
             yield
             return
         self.directory.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.directory / "lock", os.O_WRONLY | os.O_CREAT, 0o600)
+        # 0755, and not the umask's idea of it: the state directory holds the
+        # SHARED POOL, and both identities read the pool's budget inside it —
+        # so it has to be traversable by the developer, and it is not writable
+        # by anybody but root.
+        os.chmod(self.directory, 0o755)
+        descriptor = os.open(lock_path(self.directory), os.O_WRONLY | os.O_CREAT, 0o600)
         try:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 raise AgentAccountError("another apply/rollback is running (lock held)") from None
             yield
         finally:
-            os.close(fd)
+            os.close(descriptor)
 
     def destroy(self) -> None:
         """Remove everything this store wrote. Nothing else in the directory."""

@@ -339,6 +339,188 @@ class AclReader:
             )
         return entries
 
+    def facts(self, path: str) -> ObjectFacts:
+        """The status and the ACLs of ONE path, read through ONE descriptor.
+
+        The mode, the owner and the ACL come from the same open file, so they
+        cannot describe two different objects: a path that is replaced while it
+        is read is either the object that was read or a REFUSAL, never a
+        mixture of two.
+
+        A symlink is resolved by the kernel in the one call that opens it, so
+        the facts are the TARGET's — what the kernel would decide about when it
+        opens the same path.
+        """
+        fd = _open_or_refuse(path, os.O_PATH)
+        try:
+            return ObjectFacts(os.fstat(fd), self._entries_of(fd, path))
+        finally:
+            os.close(fd)
+
+
+#: The permission bits the kernel's own rule is asked about: write is 2,
+#: read is 4, execute is 1.
+WRITE = 2
+READ = 4
+EXEC = 1
+
+#: The three permission characters the kernel's rule speaks in.
+_PERM_BITS = {"r": READ, "w": WRITE, "x": EXEC}
+
+
+def _bits(perms: str) -> int:
+    """The permission bits a permission string carries."""
+    bits = 0
+    for character, bit in _PERM_BITS.items():
+        if character in perms:
+            bits |= bit
+    return bits
+
+
+def _union(perms: Sequence[str]) -> str:
+    """The union of permission strings — the way the kernel unions a group class."""
+    return "".join(character for character in "rwx" if any(character in entry for entry in perms))
+
+
+def _entry(entries: Sequence[AclEntry], tag: str, qualifier: str) -> AclEntry | None:
+    """The one entry with this tag and qualifier, or None."""
+    for entry in entries:
+        if entry.tag == tag and entry.qualifier == qualifier:
+            return entry
+    return None
+
+
+def permissions_of(facts: ObjectFacts, uid: int, gids: frozenset[int]) -> str:
+    """The permission bits the KERNEL grants UID (with GIDS) on this object.
+
+    THE KERNEL'S OWN RULE, WITH THE ACL INCLUDED. The mode's owner, group and
+    other bits are only the WHOLE of it: a path that carries a POSIX ACL is
+    decided by the ACL's entries — a NAMED entry for the user, a named entry for
+    one of the groups, and the MASK that caps the group class — and the mode's
+    group bits are the MASK's projection, not the group entry's.
+
+    So the rule the kernel applies is: the OWNER's entry when the identity is
+    the owner (the mask does NOT cap it), the NAMED USER entry when there is
+    one (the mask caps it), the GROUP CLASS when one of the identity's groups
+    is in it (the union of the matching entries, capped by the mask), and OTHER
+    for everybody else.
+
+    WHY THIS LIVES HERE AND NOT IN `accounts`: the rule needs the kernel's ACL
+    entries, and the entries are read here — `accounts` sits BELOW this layer
+    and may not import it, so a rule that reads ACLs cannot live below the
+    reader. And it is the WHOLE of the rule: a rule that looked at the mode
+    bits alone would refuse a path the operator granted the agent with an ACL
+    entry (`setfacl -m u:agent:rw /dev/kvm`), which is one of the two ways
+    the operator can make a device usable.
+    """
+    status = facts.status
+    entries = [entry for entry in facts.entries if not entry.default]
+    user = system_user_name(uid)
+    if system_user_name(status.st_uid) == user:
+        own = _entry(entries, "user", "")
+        return own.perms if own is not None else ""
+    named = _entry(entries, "user", user)
+    if named is not None:
+        return named.effective_perms
+    groups = {system_group_name(gid) for gid in gids}
+    matched: list[AclEntry] = []
+    owning = _entry(entries, "group", "")
+    if owning is not None and status.st_gid in gids:
+        matched.append(owning)
+    matched.extend(
+        entry for entry in entries if entry.tag == "group" and entry.named and entry.qualifier in groups
+    )
+    if matched:
+        return _union([entry.effective_perms for entry in matched])
+    other = _entry(entries, "other", "")
+    return other.perms if other is not None else ""
+
+
+def permissions_for(path: Path, uid: int, gids: frozenset[int]) -> str:
+    """The permission bits the kernel grants UID (with GIDS) on PATH.
+
+    The path is read through ONE descriptor, so the mode, the owner and the ACL
+    that decide the answer belong to the same object.
+    """
+    return permissions_of(AclReader().facts(str(path)), uid, gids)
+
+
+def may_use(path: Path, uid: int, gids: frozenset[int], want: int) -> bool:
+    """May the identity (UID, GIDS) use PATH the way WANT says?
+
+    ONE implementation, because the answers have to agree: the admission step
+    asks it about the tool the agent has to run, and the device check asks it
+    about the node the plan promises the agent. Two copies of the kernel's rule
+    would drift, and a drift here is a boundary that holds on one side of the
+    tool and not on the other.
+
+    A path whose ACL cannot be read is a REFUSAL, not an empty ACL: the mode
+    bits do not say whether a named entry hands the agent write, and "not
+    read" is not "clean".
+    """
+    try:
+        perms = permissions_for(path, uid, gids)
+    except (OSError, AgentAccountError):
+        return False
+    return bool(_bits(perms) & want)
+
+
+def device_problem(device: Path, uid: int, gids: frozenset[int]) -> str:
+    """Why the identity CANNOT open DEVICE read/write on this host, or "" when it can.
+
+    THE NAMESPACE GRANTS NO ACCESS THE HOST DOES NOT. MEASURED on this host
+    with bubblewrap 0.12.0: the same process, outside the namespace and
+    inside it, got the SAME answers — `/dev/kvm` (root:kvm 0660) opened
+    read-write because the caller is in the `kvm` group, `/dev/loop0`
+    (root:disk 0660) was refused with EACCES because it was not, and
+    `/etc/shadow` (root, 0000) was refused inside the namespace as well. A
+    node bound with `--dev-bind` appears inside as `nobody:nobody` with the
+    host's mode bits, and the access decision is still the HOST's: the
+    kernel's own rule — the mode's bits AND the POSIX ACL entries — applied to
+    the identity's real uid and groups.
+
+    So a device the agent may not open on the host stays unopenable inside,
+    and a plan that names one promises a capability the agent does not have.
+
+    A DEVICE CAPABILITY MEANS THE NODE CAN BE OPENED READ/WRITE. A node the
+    agent may only read is a node it cannot use the way a device is used —
+    `/dev/kvm` opened read-only is not a hypervisor — and a plan that promises
+    it promises half a capability.
+
+    The node also has to BE a device: `--dev-bind` binds what the path
+    resolves to, so a path under /dev that resolves to an ordinary file
+    would put that file into the namespace.
+    """
+    try:
+        facts = AclReader().facts(str(device))
+    except FileNotFoundError:
+        return "this host has no such device"
+    except AgentAccountError as error:
+        # The reader refuses a path it cannot open, and it keeps the error it
+        # refused on as the cause: "there is no such node" and "I could not
+        # look" are different answers, and the caller is told which one it is.
+        cause = error.__cause__
+        if isinstance(cause, FileNotFoundError):
+            return "this host has no such device"
+        return f"it cannot be looked at ({cause.strerror if cause is not None else error})"
+    except OSError as error:
+        return f"it cannot be looked at ({error.strerror or error})"
+    status = facts.status
+    if not stat.S_ISCHR(status.st_mode) and not stat.S_ISBLK(status.st_mode):
+        return "it is not a device node"
+    granted = permissions_of(facts, uid, gids)
+    bits = _bits(granted)
+    if bits & READ and bits & WRITE:
+        return ""
+    owner = system_user_name(status.st_uid)
+    group = system_group_name(status.st_gid)
+    what = "read only" if bits & READ else ("write only" if bits & WRITE else "nothing")
+    return (
+        f"the agent may not open it read/write: it is {owner}:{group} "
+        f"{status.st_mode & 0o7777:04o}, and the agent's own uid and groups get {what} of it — "
+        "neither the mode bits nor a POSIX ACL entry gives the agent that"
+    )
+
 
 def home_read_grant(
     entries: Sequence[AclEntry],

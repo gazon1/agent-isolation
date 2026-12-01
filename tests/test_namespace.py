@@ -17,13 +17,22 @@ from pathlib import Path
 
 import pytest
 
+from agent_isolation import acl
+from agent_isolation.acl import AclEntry, system_user_name
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.git import Git
-from agent_isolation.namespace import BWRAP, MECHANISM, NAMESPACE_KNOBS, unavailable_reason
+from agent_isolation.namespace import (
+    BWRAP,
+    MECHANISM,
+    NAMESPACE_KNOBS,
+    RUNTIME_DIRECTORIES,
+    runtime_baseline,
+    unavailable_reason,
+)
 from agent_isolation.policy import ExecutionPlan, read_manifest
 from agent_isolation.runner import Runner
 from support.builders import build_launcher, declared_grants, make_context
-from support.fakes import AGENT
+from support.fakes import AGENT, FakeDeviceReader, device_facts
 
 
 def _namespace_works() -> bool:
@@ -33,10 +42,14 @@ def _namespace_works() -> bool:
     profile that refuses unprivileged namespaces, makes bubblewrap fail — and a
     test that assumes otherwise is a test that fails on somebody else's
     machine.
+
+    The probe is the namespace the launcher really builds — the runtime
+    baseline, not a read-only copy of the whole host — so a host that can hold
+    one can hold the other.
     """
     try:
         result = subprocess.run(
-            [BWRAP, "--unshare-user", "--ro-bind", "/", "/", "--dev", "/dev", "true"],
+            [BWRAP, "--unshare-user", "--die-with-parent", *runtime_baseline(), "--proc", "/proc", "--dev", "/dev", "true"],
             capture_output=True,
             timeout=60,
             check=False,
@@ -99,6 +112,25 @@ def plan_for(tree):
     return ExecutionPlan(read_write_paths=(tree.wt,))
 
 
+def _undeclared_host_directory(argv):
+    """A host directory that the namespace does NOT carry, or None.
+
+    Picked from the namespace's own argv rather than hard-coded: a directory
+    that happens to be an ANCESTOR of a declared path is created inside the
+    namespace — the mount point's parents are — so only a directory nothing
+    points into is really hidden.
+    """
+    destinations = [Path(destination) for _, _, destination in mounts(argv)]
+    for candidate in ('/var/lib', '/opt', '/srv', '/root', '/mnt', '/media'):
+        path = Path(candidate)
+        if not path.is_dir():
+            continue
+        if any(path == destination or path in destination.parents for destination in destinations):
+            continue
+        return candidate
+    return None
+
+
 def _git(cwd, *args):
     subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True)
 
@@ -147,6 +179,14 @@ def host_for(repository, roots=()):
     shared = repository.tmp / 'shared'
     for relative in ('Android/Sdk', 'mise', 'bin'):
         (shared / relative).mkdir(parents=True)
+    # The developer's home EXISTS: the namespace hides it behind a tmpfs, and
+    # `bwrap --tmpfs <path>` mounts over a path it can create — under the
+    # read-only host root it cannot. A home that was never made was a test
+    # that measured bubblewrap's refusal to create a mount point instead of
+    # the boundary under test. On a host where unprivileged namespaces work,
+    # that failure looked like a broken boundary; where they do not, the test
+    # was skipped and nobody saw it.
+    home.mkdir()
     agent_home.mkdir(mode=0o700)
     return make_context(
         dev_home=home,
@@ -208,6 +248,44 @@ class TestTheShapeOfTheNamespace:
         ctx = tree.context()
         build_launcher(ctx, execvp=lambda name, argv: None, plan=plan_for(tree)).run(('true',))
         assert MECHANISM in capsys.readouterr().err
+
+    def test_the_host_root_is_not_bound_and_the_runtime_baseline_is_named(self, tree):
+        """The whole host is not exposed; the system the agent runs on is.
+
+        A read-only binding of `/` would still SHOW the agent every file the
+        developer keeps, and visibility is what the boundary is about. So the
+        runtime baseline is a list of paths, and the host root is not among
+        them.
+        """
+        ctx = tree.context()
+        argv = namespace_of(build_launcher(ctx, plan=plan_for(tree)).command(('true',)))[0]
+        asked = mounts(argv)
+
+        assert ('--ro-bind', '/', '/') not in asked, asked
+        assert not any(source == '/' and destination == '/' for _, source, destination in asked), asked
+        destinations = {destination for _, _, destination in asked}
+        for directory in RUNTIME_DIRECTORIES:
+            if Path(directory).exists():
+                # Bound at its OWN path: the namespace keeps the conventional
+                # name, and the SOURCE is the host's own layout under it.
+                assert directory in destinations, asked
+        # And the process tree's own /proc: without it a program cannot find
+        # its own pid, its limits or its cgroup.
+        assert '--proc' in argv and argv[argv.index('--proc') + 1] == '/proc', argv
+
+    def test_the_runtime_baseline_names_only_paths_that_exist(self):
+        """A baseline entry that the host does not have is skipped, not bound.
+
+        The baseline is read from the host, so it carries the host's own
+        layout: a host that keeps its libraries somewhere else gets them from
+        there, and a host without `/etc/machine-id` does not get one.
+        """
+        baseline = runtime_baseline()
+
+        for option, source, destination in mounts([*baseline, "--", "true"]):
+            assert option == '--ro-bind', baseline
+            assert Path(source).exists(), baseline
+            assert Path(destination).exists(), baseline
 
 
 class TestTheWritableTrees:
@@ -609,13 +687,50 @@ class TestTheRealBoundary:
         assert 'No such file' in result.stdout, result.stdout
 
     @needs_bubblewrap
-    def test_the_host_outside_the_developers_home_is_visible_but_read_only(self, tree):
-        """Visibility is not an allowlist of paths.
+    def test_the_declared_paths_are_readable_and_the_undeclared_ones_are_not(self, tree):
+        """The namespace exposes the DECLARED paths, and nothing else.
 
-        The developer's home is hidden; the rest of the host stays where it is,
-        because the required runtime paths have to keep working. What it may not
-        do is CHANGE anything there: the host root is read-only, so the write
-        fails — a mount flag, not the DAC.
+        The issue asks for a view that exposes only the declared paths, so the
+        host root is not bound at all: the runtime baseline is named, path by
+        path, and a path nobody declared is simply not in the namespace.
+
+        Measured on this host, inside the namespace the launcher builds: the
+        declared runtime files are there to be read, and a host directory that
+        no declaration names is not there at all.
+        """
+        ctx = tree.context()
+        command = build_launcher(ctx, plan=plan_for(tree)).command(('true',))
+        argv = namespace_of(command)[0]
+        hidden = _undeclared_host_directory(argv)
+        if hidden is None:
+            pytest.skip('this host has no directory the namespace could hide')
+        result = inside(
+            command,
+            f"""
+            echo "passwd=$(cat /etc/passwd 2>&1 | head -1)"
+            echo "hidden=$(ls {hidden} 2>&1)"
+            echo "shadow=$(cat /etc/shadow 2>&1)"
+            """,
+        )
+        assert result.returncode == 0, result.stderr
+        printed = dict(
+            line.split("=", 1) for line in result.stdout.strip().splitlines() if "=" in line
+        )
+        # A declared runtime file is there, and it is readable.
+        assert printed['passwd'].strip(), printed
+        # An undeclared host path is not there at all — not hidden, ABSENT.
+        assert 'No such file' in printed['hidden'], printed
+        # And the password hashes are not among the declared files.
+        assert 'No such file' in printed['shadow'], printed
+
+    @needs_bubblewrap
+    def test_the_host_outside_the_developers_home_is_not_visible(self, tree):
+        """A path the operator never declared is not in the namespace.
+
+        The developer's home is hidden, and so is the rest of the host: the
+        boundary is a list of declared paths, not a read-only view of
+        everything the developer keeps. The write is refused as well, because
+        the path is not there to be written to.
         """
         home = Path.home()
         if str(home).startswith('/tmp'):
@@ -633,17 +748,15 @@ class TestTheRealBoundary:
                 f"""
                 echo "read=$(cat {probe} 2>&1)"
                 echo "write=$( (echo x >> {probe}) 2>&1 && echo ok)"
-                echo "host=$(cat /etc/passwd 2>&1)"
                 """,
             )
             assert result.returncode == 0, result.stderr
             printed = dict(
                 line.split("=", 1) for line in result.stdout.strip().splitlines() if "=" in line
             )
-            # Visible: the host's own files are still there to be read.
-            assert printed['read'].strip() == 'host', printed
-            assert printed['host'].strip(), printed
-            # Not changeable: the host root is bound read-only.
+            # Not visible: the file is not in the namespace at all.
+            assert 'No such file' in printed['read'], printed
+            # And not changeable, for the same reason.
             assert 'ok' not in printed['write'], printed
         finally:
             probe.unlink(missing_ok=True)
@@ -814,3 +927,80 @@ class TestTheGitWorkflow:
 def _git_out(cwd, *args):
     result = subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True)
     return result.stdout
+
+
+class TestTheDevices:
+    """The devices the plan names: a capability the agent has to HAVE.
+
+    `--dev-bind` makes a node VISIBLE inside the namespace and grants nothing:
+    measured on this host with bubblewrap 0.12.0: the same process, outside
+    the namespace and inside it, got the SAME answers — `/dev/kvm`
+    (root:kvm 0660) opened read-write because the caller was in the `kvm`
+    group, `/dev/loop0` (root:disk 0660) was refused with EACCES because it
+    was not, and `/etc/shadow` was refused inside as well. The access decision
+    is the HOST's, applied to the agent's real uid and groups.
+
+    So a plan that names a device the agent cannot open promises a capability
+    the agent does not have, and the launch is refused.
+
+    AND THE CAPABILITY IS READ/WRITE: a node the agent may only read is a node
+    it cannot use the way a device is used.
+
+    AND THE RULE SEES THE ACL: a POSIX ACL entry for the agent on that one
+    node is the operator's way out, and a rule that read the mode bits alone
+    would refuse exactly the grant the operator made.
+    """
+
+    def _reader(self, monkeypatch, facts):
+        monkeypatch.setattr(acl, 'AclReader', lambda *args, **kwargs: FakeDeviceReader(facts))
+
+    def test_a_plan_that_names_a_device_the_agent_cannot_open_is_refused(self, tree, monkeypatch):
+        self._reader(monkeypatch, device_facts(0o660))
+        ctx = tree.context()
+        plan = ExecutionPlan(read_write_paths=(tree.wt,), devices=('/dev/kvm',))
+        with pytest.raises(AgentAccountError) as caught:
+            build_launcher(ctx, plan=plan).command(('true',))
+        message = str(caught.value)
+        assert 'devices the agent cannot open' in message, message
+        assert '/dev/kvm' in message, message
+
+    def test_a_device_the_agent_may_only_read_is_refused(self, tree, monkeypatch):
+        """A device capability means the node can be OPENED read/write."""
+        self._reader(monkeypatch, device_facts(0o444))
+        ctx = tree.context()
+        plan = ExecutionPlan(read_write_paths=(tree.wt,), devices=('/dev/kvm',))
+        with pytest.raises(AgentAccountError) as caught:
+            build_launcher(ctx, plan=plan).command(('true',))
+        message = str(caught.value)
+        assert 'devices the agent cannot open' in message, message
+        assert 'read/write' in message, message
+
+    def test_a_device_the_agent_may_open_is_launched(self, tree, monkeypatch):
+        self._reader(monkeypatch, device_facts(0o666))
+        ctx = tree.context()
+        plan = ExecutionPlan(read_write_paths=(tree.wt,), devices=('/dev/null',))
+        command = build_launcher(ctx, plan=plan).command(('true',))
+        argv, _env = namespace_of(command)
+        assert '--dev-bind' in argv, argv
+
+    def test_an_acl_entry_hands_the_agent_the_device(self, tree, monkeypatch):
+        """THE OPERATOR'S WAY OUT: an ACL entry for the agent on that one node."""
+        entries = (
+            AclEntry('user', '', 'rw-'),
+            AclEntry('user', system_user_name(2001), 'rw-'),
+            AclEntry('group', '', '---'),
+            AclEntry('mask', '', 'rw-'),
+            AclEntry('other', '', '---'),
+        )
+        self._reader(monkeypatch, device_facts(0o660, entries=entries))
+        ctx = tree.context()
+        plan = ExecutionPlan(read_write_paths=(tree.wt,), devices=('/dev/kvm',))
+        command = build_launcher(ctx, plan=plan).command(('true',))
+        argv, _env = namespace_of(command)
+        assert '--dev-bind' in argv, argv
+
+    def test_a_plan_without_devices_is_not_about_devices(self, tree):
+        ctx = tree.context()
+        command = build_launcher(ctx, plan=ExecutionPlan(read_write_paths=(tree.wt,))).command(('true',))
+        argv, _env = namespace_of(command)
+        assert '--dev-bind' not in argv, argv

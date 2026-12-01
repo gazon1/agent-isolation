@@ -13,6 +13,7 @@ $ agent-account apply --dry-run ~/work/wt1     # the plan; needs no root
 $ sudo agent-account apply ~/work/wt1          # one password prompt; creates it
 $ agent-account check ~/work/wt1               # PASS/FAIL on every invariant
 $ agent-account run -- git status              # a command AS the agent
+$ agent-account heavy -- ./gradlew build       # a command in the shared heavy pool
 $ sudo agent-account rollback                  # undo what apply wrote
 ```
 
@@ -24,6 +25,7 @@ $ sudo agent-account rollback                  # undo what apply wrote
 | group `agent-dev` | narrow: the developer **and** `agent` — both are required, and `check` fails when either is missing. The collaboration seam for authorized worktrees |
 | ACLs | **nothing** on the developer home — no traverse bit, no read bit; `rX` + default `rX` on the shared SDK and the shared toolchains; `--x` on the explicitly approved directories on the way to them; `rwX` + default `rwX` on authorized worktree roots and the shared Git directory |
 | sudoers | one rule, and it is the **developer's**: re-execute `/usr/bin/env` AS `agent`. The agent holds no sudo right at all |
+| the shared `heavy` pool | one directory the developer and the agent both lock in, and a slot budget both of them count against — see [The shared `heavy` pool](#the-shared-heavy-pool) |
 
 The sudoers file and the **claim** the journal makes about it are one operation. The file
 is installed first, and the claim — whether this tool **created** the file or only
@@ -504,8 +506,8 @@ resources:
 | Field | Meaning |
 |---|---|
 | `capabilities.<name>.executables` | absolute paths of the commands the agent may **find on its `PATH`** — not an execution allowlist, see below |
-| `capabilities.<name>.devices` | absolute device nodes under `/dev` the agent may open |
-| `capabilities.<name>.settings` | environment variables the host fixes for the agent (a name and a literal, never an expansion) |
+| `capabilities.<name>.devices` | absolute **device nodes** under `/dev` the agent may open — and the agent has to be able to open it, see [the devices](#the-devices-a-capability-the-agent-has-to-have) |
+| `capabilities.<name>.settings` | environment variables the host fixes for the agent (a name and a literal, never an expansion). The pool's own variables — `HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`, `HEAVY_HELD` — may not be set here: they are the launcher's, and a policy that set one would move the agent off the shared budget |
 | `resources.<name>.paths[].path` | an absolute path, or one relative to the project (`..` is refused, and the resolved path must still be inside the project). The path must exist and be a directory: the plan may not promise a grant that `apply` will not write. Every directory of the path must be one only the host can change: owned by root, by the owner of the host policy, or by the owner of the project tree (inside the project tree only), and not writable by group or other — a group-writable directory is refused everywhere, inside the project tree as well, because the agent is in the group of the developer. The one exception to the write rule is a **sticky** directory: there only the owner of an entry may replace that entry, so the entry below it must be one the host owns |
 | `resources.<name>.paths[].mode` | `read-only` or `read-write` |
 | `resources.<name>.git_common_dir` | `read-write` — a **declaration** that this profile covers the project tree and the shared Git directory that serves it. The ACL layer grants that directory for every authorized root anyway, so the field records the boundary; it does not control the grant |
@@ -528,6 +530,14 @@ fails the check is refused before it is read; it is never parsed and then obeyed
 The unprivileged half does not demand this: it grants nothing and only shapes the
 agent's own environment.
 
+**A policy this reader cannot INSPECT is not an absent policy.** The question "is there a
+policy here?" is asked with `lstat`, and only a file that is genuinely **not there** is the
+no-limits default. Every other error means "I could not look", and the answer to "what do
+the host limits say?" is then "I cannot be told" — which is a **refusal**, never a green
+light: a policy under a directory the developer may not traverse used to look exactly like a
+host that declares no limits, and the agent ran **uncapped**. A cap that cannot be read is a
+cap that cannot be applied, and the agent is not launched without one.
+
 ### What the resolved plan does
 
 `agent-account plan --project DIR` prints the plan the two documents resolve to, and
@@ -538,14 +548,59 @@ that plan is what both halves of the tool use:
 | read-only paths | granted like an SDK: `rX` on the tree, probed by the kernel in `check` for read and traverse — not for an executable, a data resource has nothing to run |
 | the project tree | the only path the manifest may have written; the write itself comes from the operator's own roots, see below |
 | executables | the agent's `PATH` becomes the directories of the approved executables (plus the operator's own toolchain directories), and the system directories are gone |
-| settings | appended **last** to the environment, so the root-owned policy wins over what the tool would have chosen on its own |
-| devices | recorded in the plan; the ACL layer does not enforce them — device access is host-enforced, and the plan documents it rather than pretending to grant it |
+| settings | appended **last** to the environment, so the root-owned policy wins over what the tool would have chosen on its own — except the pool's own variables, which the policy may not set at all (see [the agent's side](#the-agents-side-and-what-it-refuses)) |
+| devices | recorded in the plan and bound into the namespace with `--dev-bind`; the ACL layer does not enforce them — device access is host-enforced, and the plan documents it rather than pretending to grant it. A device the agent cannot open is a **refusal**, not a note: see [the devices](#the-devices-a-capability-the-agent-has-to-have) |
 
 **`PATH` is not an execution boundary.** The approved executables narrow what the agent
 *finds*; the filesystem ACL is what decides what it may *run*, and a command the agent
 knows the path of is still reachable if the ACL allows it. An empty executable list is
 not a deny-all either: it means the resolved plan carries no executables — the manifest
 named no capability that has any — and the system `PATH` stays as it was.
+
+### The devices: a capability the agent has to have
+
+`--dev-bind` makes a node **visible** inside the namespace; it grants **nothing**. The
+access decision is the host's, applied to the agent's real uid and groups — measured on
+this host with bubblewrap 0.12.0: the same process, outside the namespace and inside it,
+got the same answers. `/dev/kvm` (`root:kvm 0660`) opened read-write because the caller
+was in the `kvm` group, `/dev/loop0` (`root:disk 0660`) was refused with `EACCES`
+because it was not, and `/etc/shadow` was refused inside the namespace too. The namespace
+grants no access the host does not, and takes none away.
+
+So a device the agent may not open on the host stays unopenable inside, and a plan that
+names one promises a capability the agent does not have. The agent is deliberately kept
+out of the privileged device groups (`kvm`, `disk`, … — see `PRIVILEGED_GROUPS`), so a
+device only a member of one of those may open is one the agent cannot have.
+
+**The rule is the kernel's own, and the ACL is part of it.** The mode's owner/group/other
+bits are only the *whole* of it: a path that carries a POSIX ACL is decided by the ACL's
+entries — a **named** entry for the user, a named entry for one of the groups, and the
+**mask** that caps the group class (the owner's own entry is not capped by it). So the
+answer is read from the mode **and** from `system.posix_acl_access`, through one
+descriptor, so the two cannot describe two different objects.
+
+**A device capability means the node can be opened read/write.** A node the agent may
+only read is a node it cannot use the way a device is used — `/dev/kvm` opened read-only
+is not a hypervisor — so a plan that promises it promises half a capability. `run` and
+`check` ask the same question, and ask it the same way.
+
+Two refusals, and both are refusals rather than notes:
+
+- `run` refuses the launch when the plan names a device the agent cannot open
+  read/write — the kernel's own rule, applied to the agent's uid and groups;
+- `check` asks the kernel, **as the agent**, with `test -r` **and** `test -w`, and
+  **fails** — or reports **UNVERIFIED** when the transition does not work — the same
+  question, measured rather than predicted.
+
+The two ways out are the operator's: drop the device from the root-owned host policy, or
+make the node openable **read/write** by the agent on this host — with the mode bits, or
+with a POSIX ACL entry for the agent on that one node (`setfacl -m u:agent:rw <node>`).
+The tool does not put the agent into a device group to make a plan work: a group
+membership is exactly what the boundary refuses.
+
+A path under `/dev` that is not a **device node** is refused as well: `--dev-bind` binds
+what the path resolves to, so a path that points at an ordinary file would put that file
+into the namespace.
 
 **The ACL layer never follows a symlink.** The grant is applied by pathname, so the
 question is what could change that path between the resolution and the write. Two
@@ -620,6 +675,7 @@ Every refusal is exit code `2`, and every one of them says why:
 | an entry below a sticky directory that the host does not own | the sticky bit stops anybody from replacing an entry that is not theirs, but the owner of an entry may replace it — so the grant would land on another directory |
 | a project tree inside an authorized root | the agent may write there, so it can rename the project tree and let the grant land elsewhere |
 | a host policy that is a symlink, is writable by others, or is not root's own | the trust anchor is checked, not assumed |
+| a host policy this reader cannot inspect (a path it may not look at) | "I could not look" is not "it is not there" — an unreadable policy is a refusal, and the agent is not launched uncapped |
 | write access to anything but the project tree | a writable host path is a grant this tool has no mechanism for |
 | a read-only path that overlaps an authorized root | a named-user `rX` wins over the group `rwX`, so the plan would silently take the operator's write grant away |
 | two capabilities that say different things about one setting | the order the manifest lists them in is not a precedence rule |
@@ -673,8 +729,10 @@ A descendant cannot climb out of that either: the agent holds no sudo rule at al
 |---|---|
 | start | one `exec`, no daemonizing and no background helper: the tool's process *becomes* the transition |
 | failure before the hand-over | `exec` failed (`sudo` missing, not executable, denied) — a refusal with exit code `2`, and **nothing** is left running |
+| the admission step | between the environment and the namespace, the launch is re-checked **as the agent** — a refusal here (exit code `2`) happens before the sandbox exists, so nothing of the session is left behind: see [The commitment is made INSIDE the transition](#the-commitment-is-made-inside-the-transition) |
 | failure after the hand-over | `sudo` is running, so its own message and exit code are the honest answer; the tool does not translate them |
 | termination | `SIGINT`/`SIGTERM` reach the foreground process group, so the agent's own processes die with it; `sudo` exits when the command exits |
+| the process tree as a unit | the whole session is one systemd scope (`agent-session-<pid>.scope`) in the **agent's own** user manager, so `sudo --user=<agent> -- /usr/bin/env -i XDG_RUNTIME_DIR=/run/user/<uid> systemctl --user stop agent-session-<pid>.scope` terminates the tree as a unit. A host that cannot hold a scope is refused, limits or not — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
 | cleanup | nothing to clean up: no state file, no lock, no daemon. `run` holds no lock and writes nothing |
 | restart | the **caller** owns the restart. The tool never respawns anything: a supervisor that wants a restart policy runs `agent-account run` again |
 
@@ -690,7 +748,8 @@ is an empty tmpfs, and nothing of it comes back — the approved resources live 
 
 | What the agent sees | How |
 |---|---|
-| the whole host filesystem, **read-only** | `--ro-bind / /` |
+| the **runtime baseline** — the executables, the libraries, and the named host files | `--ro-bind` of every path in the baseline, resolved through its symlinks |
+| a **fresh procfs mount** — the files are the sandbox's own, the process list is still the host's | `--proc /proc` (a new procfs **mount**, *not* a PID namespace — every host process stays visible) |
 | a private `/tmp` | `--tmpfs /tmp` |
 | the developer's home, **empty** | `--tmpfs <dev home>` |
 | the SDK and the toolchains, **read-only** | `--ro-bind` of every approved read-only path |
@@ -699,16 +758,24 @@ is an empty tmpfs, and nothing of it comes back — the approved resources live 
 | `objects`, `refs`, `logs`, `worktrees` | `--bind` — the four directories git genuinely writes |
 | `config` and `hooks` | `--ro-bind` — writing `config` picks `core.hooksPath` |
 | the agent's own home, **read-write** | `--bind` |
-| `/dev`, and the devices the plan names | `--dev /dev`, `--dev-bind` |
+| `/dev`, and the devices the plan names | `--dev /dev`, `--dev-bind` — a device is only *visible* there; the host's own rule (the mode's bits **and** the POSIX ACL entries) decides whether the agent may open it read/write, and a plan that names one the agent cannot open is refused |
 
-Outside the developer's home the host filesystem stays **visible, read-only**: this is a
-filesystem *view*, not an allowlist of paths. The issue asks for the developer's home to be
-hidden and for the approved resources and the **required runtime paths** — the toolchain, the
-libraries, `/etc` — to keep working, so the host's own directories stay where they are and
-lose only the right to be changed. What the agent may *change* there is still the ACL
-layer's business: a read-only mount is a mount flag, not a grant, and the kernel refuses a
-write the ACLs do not cover (measured: the agent could not write in a tree the ACL layer
-never covered).
+Outside the developer's home the host filesystem is **not** visible: the namespace is the
+**system** the agent runs on, and nothing more. The runtime baseline is a list of named
+paths — the executables and the libraries they are linked against, the loader's cache and
+configuration, the name service's two databases and its configuration, the resolver's and the
+hosts' configuration, the time zone, the machine's identity, the certificate store, and the
+service and protocol names — and a path that is not named is not in the namespace at all.
+`/etc/shadow` is deliberately **not** among them: it holds the password hashes, and no
+program the agent runs needs them.
+
+A read-only `/` would have been the simpler thing to build, and it would have shown the
+agent everything the developer keeps: the issue asks for filesystem profiles that expose
+**only the declared paths**, and a read-only host root exposes every one of them. So the
+baseline is named, and the host's own directories are not bound into the namespace. What the
+agent may *change* in the paths that are bound is still the ACL layer's business: a
+read-only mount is a mount flag, not a grant, and the kernel refuses a write the ACLs do
+not cover (measured: the agent could not write in a tree the ACL layer never covered).
 
 ### What this issue changed in the namespace, and what it did not
 
@@ -831,7 +898,7 @@ already performs.
 | Mechanism | Verdict | Why |
 |---|---|---|
 | **Bubblewrap** | **GO** | no root, no setuid, no new privileged surface: it builds a user namespace and a mount namespace of its own. The sudoers rule stays the one it is (`/usr/bin/env`, any arguments), so there is no new root-owned helper and no new sudo rule |
-| systemd `ProtectHome=` / `InaccessiblePaths=` / `BindReadOnlyPaths=` / `ReadWritePaths=` | NO-GO | the contract fits well, but these are **unit properties**: reaching them means a transient unit in the **system** manager, which means root, which means a new root-owned helper and a new sudo rule for the developer. The agent has no login session, so there is no user manager to ask either |
+| systemd `ProtectHome=` / `InaccessiblePaths=` / `BindReadOnlyPaths=` / `ReadWritePaths=` | NO-GO **for the filesystem view** | the contract fits well, but these are **unit properties**: reaching them means a transient unit in the **system** manager, which means root, which means a new root-owned helper and a new sudo rule for the developer. The agent has no login session, so there is no user manager to ask either. systemd IS used — for the **cgroup limits and the process tree**, in the **agent's own** **user** manager, unprivileged — but not for the filesystem: that half stays entirely with Bubblewrap. See [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
 | Anthropic `sandbox-runtime` (SRT) | NO-GO | it is a **policy owner of its own** — allow/deny lists plus an HTTP proxy for the network — on a pinned Node runtime: the host would have to install and maintain it, and it would duplicate the plan this tool already resolves. Its network proxy is a *feature* for an Anthropic-hosted agent and a **dependency** for anything else: an application that does not speak the proxy is not filtered by it |
 
 The NO-GO for SRT is a **measurement**, not a judgement. Both mechanisms were exercised
@@ -854,9 +921,10 @@ same probe script inside each of them. The answers were the same on every probe 
 | **egress to the network** | **allowed** | **denied** |
 
 The unauthorized worktree in these probes sits **inside the developer's home**, and that is
-what the namespace hides. Outside the home the host filesystem stays visible and read-only,
-and the kernel's DAC decides what the agent may read: a world-readable file there is still
-readable, and only the write is taken away.
+what the namespace hides. Outside the home the namespace is the **system** the agent runs on:
+the named runtime baseline, the approved resources and the project's own trees — nothing
+else of the host. Where a path is bound, the kernel's DAC still decides what the agent may
+read: a world-readable file there is still readable, and only the write is taken away.
 
 The one difference is the network, and it is exactly the difference between a filesystem
 mechanism and a policy owner of its own: SRT filters traffic through its HTTP proxy, so
@@ -903,8 +971,503 @@ agent-account: filesystem isolation: bubblewrap (mount namespace: the developer'
 | **the agent uid is shared** | the namespace is per *launch*, so two agents are two namespaces — but the ACL layer does **not** isolate two processes of the agent uid **from each other**. A second process of that uid can read what the first wrote wherever the ACLs allow it. The dedicated uid is the isolation from the *developer*; it was never isolation between agents |
 | **Unix sockets and inherited descriptors** | a mount namespace touches neither. A socket inside an approved tree is still reachable, and a descriptor the developer held open is still open — `sudo` closes what it does not need (everything above stderr), but a socket passed *in* by the caller is not closed by the namespace |
 | **the network is not isolated** | this is a filesystem view. Nothing here filters traffic, and an application that expects to be filtered by a proxy is not filtered by it |
-| **`/proc` is the host's** | the developer's process list is visible, exactly as it was before. The namespace hides *files*, not processes |
+| **`/proc` is a fresh mount, not a private process list** | `--proc /proc` mounts a procfs of the sandbox's own, but the PID namespace is **not** unshared (deliberately: the `heavy` slot holder record names a pid, and a pid that only means something inside the sandbox is a pid the operator cannot use). The developer's process list is visible, exactly as it was before. The namespace hides *files*, not processes |
 | **it is a visibility mechanism, not a privilege boundary** | inside the namespace the agent is exactly as powerful as its uid allows. The ACL layer remains the authority on what it may *access*; the namespace only removes what it may *see* |
+
+## The shared `heavy` pool
+
+[`heavy`](https://github.com/mokevnin/heavy) is a **cooperative counting semaphore**: a
+command holds an exclusive `flock` on a slot file while it runs, and the kernel gives the
+slot back when the holder dies. One pool, shared by the developer and the agent, means the
+two take turns on a busy machine instead of doubling the load.
+
+`apply` provisions the pool, `run` points the agent at it, and the developer's own side is
+one verb:
+
+```console
+$ agent-account heavy -- ./gradlew build     # the developer counts against the budget
+$ agent-account run -- ./gradlew build       # the agent's session; its BUILDS count
+```
+
+**The environment NAMES the pool; the UNIT decides who takes a slot.** The environment
+(`HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`) configures the commands that RUN `heavy` — and
+whether the agent's own command is one of them is the unit the host declares (see [What the
+pool counts](#what-the-pool-counts-the-command-or-the-builds)).
+
+Under the unit `command`, `run` hands the agent's command to the real `heavy` binary itself,
+inside the sandbox, against the shared pool:
+
+```
+heavy --dir <base> --pool default --slots N --no-skip-ci -- <the agent's command>
+```
+
+`--no-skip-ci` is not optional there: `heavy` skips the slot when `CI` is set to a non-empty
+value, so without it the agent's own unattended build would be the one command nobody counts.
+
+Under the unit `build` — **the default** — the agent's command is **not** wrapped: the session
+takes no slot of its own, and every heavy build the agent runs takes a slot of its own. So the
+agent runs its builds THROUGH `heavy`, exactly as the developer does:
+
+```console
+$ heavy -- ./gradlew build                   # inside the agent's session
+```
+
+`run` **refuses** a host that counts builds and has no `heavy` the agent can run on its
+`PATH` — neither one that is not there, nor one the agent cannot execute (the file and the
+directories on the way to it are asked of the kernel about the **agent's** uid and groups,
+not the developer's) — because without one none of the agent's builds could ever take a slot,
+and the budget would count nothing at all. It refuses a host whose policy sets a **non-empty
+`CI`** for the agent as well: `heavy` would then skip the slot of every build the agent runs.
+And it refuses a session launched **under a slot an ancestor holds** — the marker that would
+cover the agent's builds exempts every one of them, so one ancestor's slot would cover an
+unlimited number of concurrent agent builds.
+
+The pool's **BASE** directory is bound read-write into the namespace — `heavy` looks for the
+pool at `$HEAVY_DIR/$HEAVY_POOL`, so the directory that HOLDS the pool has to be the one
+inside the namespace — and the pool directory's own mode keeps the budget the filesystem
+enforces.
+
+| Path | Owner | Mode | Why it is what it is |
+|---|---|---|---|
+| `<state_dir>/heavy/` | root:agent-dev | 2750 | the BASE: not group-writable, so neither identity can put a pool of its own beside the shared one |
+| `<state_dir>/heavy/default/` | root:agent-dev | 2750 | the POOL: not group-writable, so no participant can add or remove a slot file |
+| `…/default/slot-N` | root:agent-dev | 0660 | the slot: both identities open it read/write and take the `flock`. Root owns it, so neither can replace it |
+| `…/default/slots` | root:agent-dev | 0644 | the BUDGET: the slot count, read by both sides, writable by root only |
+
+There is no separate holder file: `heavy` v0.1.2 writes the holder record — the pid, the
+timestamp and the command — **into the slot file it has just locked**, and truncates it again
+when it releases the slot. That is why the slot files are group-writable: the participant has to
+be able to write into the file it holds the lock on.
+
+The budget is enforced by the **filesystem**, not by the promise of the two participants:
+
+* the number of slot files **is** the budget — `heavy` opens `slot-0 … slot-N-1` and creates
+  the ones that are missing, and it cannot create one in a directory the group may not write,
+  so a participant that asks for more slots than the pool has is refused with `EACCES` rather
+  than given extra slots;
+* a root-owned slot file cannot be replaced — a replaced slot file is a **second inode**, and
+  two inodes are two locks, which is exactly how a pool oversubscribes;
+* the budget file is read by **both** sides, so the two identities cannot disagree about how
+  many slots the pool has.
+
+The budget file is **root-owned and the operator's**: `apply` declares the number that is
+already in it, so an operator's own edit survives a re-`apply`. A file that is **not there**
+gets the default (four slots) — that is a pool that has not been given a budget yet. A file
+that **is there and does not carry a usable number** is a **refusal**: `apply` will not
+replace it with a number of its own, because the developer and the agent would then count
+against a budget neither of them chose. Put the slot count back into it, or remove it and
+re-run `apply`.
+
+**"Not there" is asked about the ENTRY, never about the target.** The budget's path is
+inspected with `lstat`, so a **dangling symlink** at it is not an absent budget: a link to
+nothing is a link that exists, and answering "four slots" to a broken declaration is a number
+nobody chose. A link is not a budget either — the number has to live in the file both
+identities read — so a budget that is a link, a directory or a device is a **refusal**, as is
+a budget this reader may not **inspect** at all: "I could not look" is not "it is not there",
+and a cap that cannot be read is a cap that cannot be applied.
+
+**A budget that shrinks retires the slot files it no longer covers.** The ceiling is the
+number of slot *files*, so a pool of four slot files with a budget of two can still hand out
+four slots — and the number the operator edited would be a number nobody enforces. `apply`
+therefore removes the surplus files, and it does so **before** it writes the new budget: a
+pool that cannot shrink keeps the budget it had, so the operator's number and the pool's
+capacity still agree. A surplus slot that **a participant holds** is a **refusal** (exit
+code `2`), and the host is left untouched: removing a file somebody holds does not take the
+lock away from them, their build would keep running against an inode nobody else can open,
+and the next pool with a fresh file of the same name would be a second lock for one logical
+slot.
+
+**The retirement is a preflight, and it runs before the journal is written.** A retirement
+can be refused — a participant holds the slot, a descriptor is still open, the file cannot be
+inspected — and a refusal that leaves an ownership record behind is not a refusal of a
+host that was left untouched: the journal would claim a possession the run never
+established, and `rollback` would then undo something `apply` never did. So everything
+that can refuse comes first: the retirement of the surplus slots, and the check that the
+collaboration seam group holds nobody but the developer and the agent. Only then are the
+ownership records written, and only then does the playbook run.
+
+**A lock is not an admission mechanism, so the file is.** A participant that opens the slot
+file and *waits* for the lock is not stopped by a lock: when the lock is released it takes
+one on an inode that is about to be unlinked, and the fresh file of the same name is then a
+second lock for one logical slot. So the retirement takes the slot away in three steps, and
+in this order:
+
+1. **close** the file to new participants — the slot file becomes owner-only (`0600`), and a
+   participant that has not opened it yet cannot;
+2. **lock** it — a file somebody holds is a refusal, and the refusal puts the modes back;
+3. **prove** it is empty — the kernel's own lock table (`/proc/locks`, which names every
+   holder *and* every process blocked for the lock) and the open descriptors of every
+   process on the host (`/proc/<pid>/fd`, compared by **inode**, so a participant that
+   opened the file through another path is still found).
+
+The slot stays closed to participants until the playbook has removed it, and a proof that
+cannot be obtained is a **refusal**: "I could not look" is not "nobody is in there". The
+descriptor scan needs a reader that may look into every process, so `apply` and `rollback`
+ask for it as root — which they already are.
+
+**A slot file is a plain file, and an entry that is not one stops the pool.** `heavy` opens
+`slot-N`, so an entry named `slot-N` that is a *symlink* is not a slot — it is a file the
+pool opens instead of a slot, as the participant that may open the pool. `chmod` and `open`
+follow a symlink as well, so retiring such an entry would change the mode of, and open,
+whatever it points at — as root. Such a pool is not operated on at all: `apply` refuses it
+before the first write, `check` names the entry, and the retirement itself opens the file
+with `O_NOFOLLOW` and refuses a link whatever the caller did.
+
+**The pool's own path has to be a real directory.** Ansible *resolves* the path it is given —
+measured with ansible-core 2.21.5: a symlink at the pool's path is followed, and the owner,
+the group and the mode are then set on whatever it points at, while the pool itself is never
+made. So `apply` refuses a pool path that is a symlink or anything but a directory, before the
+journal is written and before the playbook runs, and the playbook itself is told not to follow
+a link (`follow: false`) for the case where one appears in between. `check` names such a path
+as a failure, and "created" and "adopted" are asked about the *entry* (`lstat`), so a link is
+never adopted as ours.
+
+**A descriptor that cannot be inspected is not a descriptor that is gone.** The proof that a
+pool is free reads `/proc/<pid>/fd`, and on a hardened host `stat` on another user's
+descriptor can fail with `EPERM` — and the descriptor it hides may be the very one that holds
+our slot. So the two failures are told apart: `ENOENT` and `ESRCH` are the ordinary races of
+a live machine (the descriptor was closed, the process exited) and the descriptor holds
+nothing *now*; **every other error means "I could not look"**, and the answer to "is the pool
+free" is then "I cannot be told" — which is a refusal, never a green light. The same rule
+covers the pool's own files: a slot file this reader may not inspect cannot be proven free
+either.
+
+`rollback` treats the two directories as **separate ownership units**: a base directory that
+predated `apply` is the host's own and stays, while a pool this tool created inside it goes.
+And the pool is taken away **before** anything else is changed — the retirement *is* the
+preflight, so there is no separate "is the pool busy?" question whose answer could drift
+away from the question the removal asks. A pool that is **in use** is not removed at all: the
+three steps above run first, and a refusal there happens before a single ACL is restored and
+before the account is touched. The pool stays closed and locked until the playbook has
+removed it, and a rollback that failed puts the modes back — a pool that was not removed is
+a pool that still works. A **dry run** changes nothing, so it cannot close the pool; it asks
+the same question read-only (the kernel's lock table and the open descriptors) and refuses
+the same pools.
+
+`check` verifies all of it: the ownership, the modes, the slot numbering, the budget, and —
+with the kernel rather than with the modes — that the agent can really open a slot read/write
+and really **read the budget**: the budget is the file both identities count against, and a
+budget one of them cannot read is a budget they can disagree about.
+A host with **no pool at all** is a NOTE, not a failure: the
+agent then counts against its own private pool under its own home, and the launch says so on
+the way out. A pool that is *there* and is not what it has to be **is** a failure — that is a
+broken budget.
+
+### What the pool is NOT
+
+| Limit | What it means |
+|---|---|
+| **it is not a resource boundary** | `heavy` counts; it does not cap. A process that ignores it, or one whose wrapper dies while its child keeps working, is not counted at all. The enforceable cap is a cgroup — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
+| **the wrapper's death is not the work's death** | `heavy` holds the lock in the wrapper. If the wrapper is killed and its child keeps running, the slot is given back while the work still runs — a participant that frees the pool early is a participant that broke the budget for everybody else |
+| **`CI` disables it** | `heavy` takes no slot when `CI` is set to a **non-empty** value in the environment, so an unattended build runs unaccounted. An empty `CI=` still takes a slot. The agent's side does not leave that to chance: under the unit `command` `run` passes `--no-skip-ci`, so the agent's command is counted whatever `CI` says, and under the unit `build` — where the agent runs `heavy` itself — `run` **refuses** a host whose policy sets a non-empty `CI` for the agent |
+| **`--on-timeout run` runs without a slot** | and a command already inside one (`HEAVY_HELD`) takes no second slot |
+
+### The developer's side, and what it refuses
+
+`agent-account heavy -- CMD` runs the command under `heavy` against the shared pool. It
+**refuses** (exit code `2`) rather than running the command unaccounted — a command that
+silently does not count is worse than a command that never started:
+
+| Refusal | Why |
+|---|---|
+| no pool on this host | there is nothing to share, and the developer's own private pool would be a pool the agent cannot see |
+| the session does not carry `agent-dev` | the slot files belong to that group. A group added after the last login is in NSS and **not** in the running session: log out and in again, or run under `sg agent-dev` |
+| `CI` is set to a non-empty value | `heavy` would not take a slot. An empty `CI=` still takes one, so it is not refused |
+| `HEAVY_HELD` names the shared pool, but no ancestor really holds a slot of it | `heavy` would run the command without taking a second slot. The marker is a claim in the environment; it is believed only when the kernel shows one of our ancestors holding the `flock` on a slot of that pool |
+| `HEAVY_HELD` names the shared pool, and the kernel **cannot say** whether an ancestor holds a slot | "I could not ask" is not "no". `/proc/locks` unreadable, the ancestor chain unwalkable, or the holder's descriptors unreadable — the claim can neither be confirmed nor dismissed, and `heavy` would still run the command **without** taking a slot. A claim that cannot be checked is not a claim that is disproved, and a command that would not count is not a command this tool runs |
+| no `heavy` on the `PATH` | there is nothing to hand the command to |
+
+The membership is worth stating because it is easy to get wrong: measured on this host, the
+developer was in `agent-dev` in NSS and **not** in the running session.
+
+### The agent's side, and what it refuses
+
+`agent-account run -- CMD` counts the command against the same pool, inside the sandbox.
+**What it does with the pool is the unit's business**: under the unit `command` it hands the
+command to `heavy` itself, and under the unit `build` — the default — the session takes no
+slot and the agent's own builds take a slot each (see [What the pool
+counts](#what-the-pool-counts-the-command-or-the-builds)). It **refuses** (exit code `2`) in
+the same cases the developer's side does, and for the same reason — a command that silently
+does not count is worse than a command that never started:
+
+| Refusal | Why |
+|---|---|
+| the host has a shared pool, but no `heavy` the AGENT can run | the agent's command would run uncounted. The **agent's** `PATH` is the question, not the developer's: the developer's home is closed to the agent, and a *shim* is not a binary — measured on this host, the mise shim answered "heavy is not a valid shim" for the agent, so a shim on the `PATH` is skipped and the real install tree is used instead |
+| `HEAVY_HELD` names the shared pool, but no ancestor really holds a slot of it | the marker is a claim in the environment, and a developer can set it by hand. It is believed only when the kernel shows one of our ancestors holding the `flock` on a slot of that pool — the same proof the developer's verb demands |
+| `HEAVY_HELD` names the shared pool, and the kernel **cannot say** whether an ancestor holds a slot | the proof is the kernel's, and the kernel has **three** answers: it names one of our ancestors, it names nobody of ours, or it will not answer at all. The third is not the second: `/proc/locks` unreadable, the ancestor chain unwalkable, or the holder's descriptors unreadable. A session that may really be covered by an ancestor's slot would then have every build it runs **exempt** from the budget (the marker exempts every `heavy` the session runs), or would **wait** for the slot its own ancestor holds. Neither is a launch this tool can vouch for, so the launch is refused — with the two ways out named: launch the agent **outside** the `heavy` run that holds the slot, or declare the unit `command` |
+| an ancestor really holds a slot of the shared pool, and the unit is `build` | the marker exempts **every** heavy build the agent runs, so one ancestor's slot would cover an unlimited number of concurrent agent builds. The session may not be launched under a held slot in this unit: launch the agent **outside** the `heavy` run that holds the slot, or declare the unit `command`, where the session is the workload the ancestor's slot covers |
+| the shared pool's path is a file, a link or a device | it is a **broken** pool, not an absent one. `Path.is_dir()` follows links and answers False for every error it meets, so a broken pool used to look exactly like a host with no shared pool — and the agent then counted against a private pool while the developer counted against the shared one, which is the budget neither of them was counting |
+| the shared pool cannot be inspected | "I could not look" is not "it is not there". The question is asked about the pool's **entry** with `lstat`, and an entry this reader may not inspect is a refusal — the developer's own verb asks the same question the same way |
+| the host policy sets one of the **pool's own variables** — `HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`, `HEAVY_HELD` | the policy's settings are appended to the agent's environment **last**, so they win — measured on this host: `/usr/bin/env -i A=first A=second` keeps `A=second`. A policy that set one of these would move the agent off the shared budget: to a pool of its own, to a pool that does not exist, to a bigger budget than the pool has, or — with `HEAVY_HELD` — to **no budget at all**, because a command that sees its own pool named in `HEAVY_HELD` takes no slot. The pool is the tool's to configure; the policy declares what the agent may do, not which pool it counts against |
+| the agent cannot run the **admission step** | the step is what commits the launch, and it runs as the agent — so a tool the agent cannot reach cannot admit anything. The launcher refuses with the reason, instead of handing the agent a step that would die inside `sudo` with a permission error |
+| the **admission step** finds the host changed | the launch was admitted against "shared" and the pool is gone, or it was admitted against "private" and the pool has appeared — or `apply` holds the lock right now. The step refuses (exit code `2`) and the launch does not happen: see [The commitment is made INSIDE the transition](#the-commitment-is-made-inside-the-transition) |
+
+A host with **no shared pool** is not a refusal: there is no budget to keep, the agent counts
+against its own private pool under its own home, and the launch says so on the way out.
+
+A command that is already **covered** — `agent-account heavy -- agent-account run -- CMD`,
+where the outer `heavy` holds a slot of the shared pool — takes no second one: a second wait
+for a pool that is already ours is how a nested command deadlocks. The proof is the kernel's,
+and `HEAVY_HELD` is carried into the sandbox so that a command inside it that knows about
+`heavy` does not take a second slot either.
+
+**That is the unit `command`, and only there.** Under the unit `build` — the default — the
+same nesting is a **refusal**, because the marker exempts *every* build the agent runs, not
+one of them: see [What the pool counts](#what-the-pool-counts-the-command-or-the-builds).
+
+### What the pool counts: the command, or the builds
+
+The unit is a decision about the **machine** — how many heavy builds this host runs at once —
+so it is declared by the root-owned host policy (`limits.heavy_accounting`), and the two
+units are exclusive:
+
+| Unit | What the shared budget counts | What it is for |
+|---|---|---|
+| `build` (the default) | every heavy **build** the agent runs is a workload of its own: the session takes **no** slot, so two builds the agent runs at the same time count as two — and nothing exempts them, so a session may not be launched under a slot an ancestor holds | the budget is about builds: a long-running coding agent, whose session is not one build |
+| `command` | the agent's **command** is one heavy workload: it holds a slot of the shared pool for as long as it runs, and a `heavy` inside it is the same workload, so it takes no second slot | `run -- ./gradlew build`: one build, one slot — and every build that session runs counts as that ONE workload |
+
+The default is `build`, and the default is the right one: it is the unit that counts what the
+budget is **about**. Issue #14 asks that "concurrent developer and agent builds cannot exceed
+the configured cooperative slot budget", and under the unit `command` a session that runs four
+builds at once holds **one** slot — so those four builds run on top of the developer's while
+every participant believes it is counted. That is the budget exceeded from the inside, by the
+tool that was supposed to keep it.
+
+The cost of `build` is that **participation is the agent's**, exactly as it is the developer's:
+the pool is a cooperative semaphore, so a build counts only when it is run *through* `heavy`.
+The launcher hands the agent the pool's name (`HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`), so
+participation is one command away, and it **refuses** when no `heavy` the agent can run is on
+its `PATH` — neither one that is not there, nor one the agent cannot execute — otherwise none
+of the agent's builds could ever take a slot, and the budget would count nothing at all.
+
+"Can run" means what the **kernel** says about the **agent**: the binary needs the execute
+bit for the agent's uid and groups, and every directory on the way to it needs the traverse
+bit for them. A binary the *developer* can execute is not a binary the agent can — the
+developer's home is closed to the agent (issue #9), and `run` drops the developer's
+environment on purpose. The directories above the shared resource are the operator's grant
+(the provisioning side writes the traverse entries for them); the tree from the shared
+resource down to the binary is the launcher's to check.
+
+And under this unit the launcher **refuses** a host whose policy sets a non-empty `CI` for
+the agent: `heavy` takes no slot when `CI` is set to a non-empty value (measured on v0.1.2),
+and here there is no `--no-skip-ci` the launcher could add, because the one running `heavy`
+is the agent. A policy that sets `CI` would silently un-count every heavy build the agent
+runs — the oversubscription the pool exists to prevent, arranged by the policy itself.
+
+For the same reason the pool's **own** variables are not the policy's to set. The policy's
+settings are appended to the agent's environment last, so they win over what the launcher
+chose — measured on this host: `/usr/bin/env -i A=first A=second` keeps `A=second`. That is
+right for the settings the policy exists to fix, and a hole for `HEAVY_DIR`, `HEAVY_POOL`,
+`HEAVY_SLOTS` and `HEAVY_HELD`: a policy that set one of them would move the agent off the
+shared budget — to a pool of its own (the agent's builds uncounted against the budget the
+developer counts), to a pool that does not exist (the agent's builds fail), to a bigger budget
+than the pool has, or, with `HEAVY_HELD`, to **no budget at all**, because a command that sees
+its own pool named in `HEAVY_HELD` takes no slot. So a policy that sets one of them is
+**refused**, and the refusal names the way out: remove it — the pool is the tool's to
+configure, and the policy declares what the agent may do, not which pool it counts against.
+
+**The unit decides whether the SESSION takes a slot; the KERNEL decides whether the
+marker is passed on — and in the unit `build` it never is.** Measured on `heavy` v0.1.2: a
+command that sees its own pool named in `HEAVY_HELD` runs at once, **without** taking a slot —
+and the exemption is for **every** `heavy` that command runs, not for one of them.
+
+So in the unit `build` a session may not be launched under a slot an ancestor holds: with the
+marker, one ancestor's slot would cover an unlimited number of concurrent agent builds, and
+the developer's own build would be counted against a budget of one — the pool would keep the
+number while the number stopped meaning anything. Without the marker, the agent's own
+`heavy` builds would **wait** for a slot the ancestor is holding, while the ancestor waits for
+the agent: a deadlock, on a pool with one slot and a developer who launched the agent inside
+their own `heavy` run. `run` therefore **refuses** that launch and names the two ways out:
+launch the agent **outside** the `heavy` run that holds the slot — every build the agent runs
+then takes a slot of its own — or declare the unit `command`, where the session **is** the
+workload and the ancestor's slot covers it, which is what that unit says and what it costs.
+
+In the unit `command` the marker goes in exactly when the kernel proves that an ancestor holds
+a slot of the shared pool: the session is that one workload, and a `heavy` inside it is the
+same workload, so it takes no second slot.
+
+**"The kernel cannot say" is a third answer, and it is not "no".** The proof rests on
+`/proc/locks`, on the ancestor chain, and on the holder's own descriptors; when one of them
+cannot be read, the question is unanswered — not answered "no". Under the unit `build` a
+session whose inherited marker names the shared pool is then **refused**, because an
+ancestor's slot may really be there, and the session's builds would either run exempt from
+the budget or wait for that slot. A **proven** absence is not a refusal: the launch goes on
+as usual.
+
+What no unit can count: a build the agent runs **without** `heavy`. The pool is a
+cooperative semaphore, and issue #14 forbids writing a scheduler of its own — so a build
+that never says `heavy` is invisible to the budget, whichever unit the host declares. That
+is a property of the tool, not a gap in it, and it is the same hole the developer's side has:
+a developer's build counts only when it says `heavy` too (`agent-account heavy -- CMD`). A
+host that would rather have the launcher hold one slot for the whole agent session — every
+build the session runs counted as that one workload — declares the unit `command`.
+
+### The commitment is made INSIDE the transition
+
+A host with no shared pool gives the agent its own private one. That fallback is only
+honest while **nobody is provisioning** the shared pool — and the two sides now enforce
+that between them:
+
+| Who | What it refuses | Why |
+|---|---|---|
+| `agent-account run` | a launch that would fall back to a private pool **while `apply` or `rollback` holds the state directory's lock** | `apply` creates the shared pool while the launcher may commit to the private one, and the agent's build then runs against a pool nobody else can see — next to the developer's build, which counts against the shared budget that is being created. The agent's build was uncounted, and the whole point of the pool is that the two identities can trust the number |
+| the **admission step**, inside the launch | a launch whose decision no longer matches the host | the launcher decided "private" a moment ago, and the pool has appeared since — or `apply` is holding the lock right now. Either way the launch would run against a budget that is not the one it was admitted for |
+| `sudo agent-account apply` | provisioning while the **agent's account has live processes** | a session that was started when the pool did not exist keeps running against the private pool, so the developer's builds count against the shared budget that has just appeared and the agent's build counts against nothing. So the pool is provisioned with the agent's workloads **stopped** |
+| `sudo agent-account rollback` | removing the shared pool while the **agent's account has live processes** | the same precondition, the other way round: the session keeps counting against a budget that is being taken away, and the developer's builds then count against a budget that no longer exists |
+| `sudo agent-account apply` / `rollback` | provisioning while the agent's processes **cannot be listed** | the scan that answers "is the agent idle?" is answered by the **kernel**, through `/proc`. A scan that could not be made — `/proc` not enumerable, a process that cannot be inspected — is **not** the answer "there are none". An empty list is the answer that lets the shared pool be changed, so an unanswerable scan is a **refusal**: "I could not look" is not "there are none" |
+
+**What "the agent's account has live processes" means, exactly.** The answer comes from
+the kernel: `/proc` is enumerated, and every process whose owner is the agent's uid is
+counted. There are two ways to fail that scan, and they are **not** the same thing. A
+process that **disappears** while the list is read (`ENOENT`, `ESRCH`) is skipped — it is
+gone, and a process that is gone cannot be holding anything. A process that **cannot be
+inspected** (any other error, or a `/proc` that cannot be enumerated at all) is a
+**refusal**: it may still be holding the pool, and the shared pool must not be changed
+under a session that may still be running. Reading "I could not look" as "there are
+none" is the one failure this rule exists to prevent.
+
+**Where the commitment is made.** The launcher *decides*; the launch *commits*. Those are
+not the same moment, and the gap between them is exactly where the two sides could each be
+right and still oversubscribe the machine. So the decision is **re-checked inside the
+transition**, by a step that runs **as the agent**:
+
+```console
+sudo --non-interactive --user=agent -- /usr/bin/env -i <the environment> \
+  <the tool's own python> -I -m agent_isolation.session \
+  --lock <state_dir>/lock --pool <state_dir>/heavy/default --decision shared|private \
+  -- /usr/bin/bwrap <the namespace> -- <the agent's command>
+```
+
+That step is a process of the agent's uid for the **whole session**: it `exec`s
+`bubblewrap` in place, so the pid it was born as is the pid of the sandboxed agent. Two
+things follow, and they are the two halves of one argument:
+
+* the step checks the host **after its own process exists**. If `apply` or `rollback` is
+  holding the state lock, or the pool has appeared where there was none (or vanished
+  where there was one), the step **refuses** — exit code `2`, with the reason — and the
+  launch does not happen;
+* the provisioning side looks for **the agent's own processes** while it holds the state
+  lock, and the step is one of them. So `apply` and `rollback` see the launch and refuse.
+
+Whichever side moves first, the other finds the other's evidence. The residual window
+ends in a **loud refusal**, never in a silent split.
+
+The step runs the **tool's own installed interpreter and package** — the same idiom the
+bootstrap uses to re-exec itself — because the agent has to be able to run it at all: a
+step the agent cannot run would die inside `sudo` with a permission error that says
+nothing about the real cause. So the tool has to be installed where the agent can reach
+it; a checkout under the developer's home is **refused** by the launcher with that
+reason, because the home is closed to the agent (issue #9).
+
+The lock is read from the **kernel's own lock table** (`/proc/locks`), not from the lock
+file: the lock belongs to root and is not readable by the developer, and the developer is
+the one who has to ask. A kernel that will not answer is a **refusal**, not a green light.
+
+The probe is taken as late as it can be, and the step re-checks it once more inside the
+transition: a launch that starts in the middle of a provisioning run is told to wait for
+it to finish and run again, and a provisioning run that starts under a live launch is
+told the same.
+
+
+## Resource limits: systemd, cgroups and the scope
+
+`heavy` coordinates; **cgroups cap**. Those are different things, and only one of them is
+enforceable, so the enforceable one is the kernel's.
+
+The limits live in the **root-owned host policy** — never in a project manifest, because a
+limit in a checked-in file is a request from an untrusted document, and a request is not a
+policy:
+
+```yaml
+# /etc/agent-isolation/policy.yaml
+version: 1
+limits:
+  cpu_quota: "50%"       # a share of ONE cpu (200% is two); 1% is the floor
+  memory_high: "512M"    # soft: above it the cgroup is throttled and reclaimed
+  memory_max: "1G"       # hard: above it the kernel kills a process
+  tasks_max: 64          # how many tasks (processes AND threads) the session may have
+  heavy_accounting: build   # what the shared pool counts: every heavy build, or the command
+```
+
+A `cpu_quota` below **1%** is refused at the policy. MEASURED on this host
+(systemd 259): the kernel's smallest quota is 1ms over systemd's 100ms period,
+and below that systemd lengthens the *period* instead of the quota —
+`CPUQuota=0.1%` reads `cpu.max` = `1000 1000000`, not `100 100000` — so the
+limit that would be enforced is not the one that was declared.
+
+A memory limit is a size in **systemd's** syntax, and systemd's suffixes are
+**UPPERCASE**: `512M`, `1G`, `192.192T`. MEASURED on this host (systemd 259):
+`MemoryMax=192.192T` parses, and `MemoryMax=192.192t` is "Failed to parse
+MemoryMax= value '192.192t': Invalid argument". A lowercase suffix is refused
+at the policy — where the answer can still be a clear one — rather than read
+as the uppercase one it looks like: a policy that accepted it would promise a
+limit that systemd never applies.
+
+`run` puts the whole session — the `sudo` transition, the namespace, the agent — into **one
+systemd scope** in the **agent's own** user manager:
+
+```console
+$ agent-account run --project ~/work/wt1 -- ./gradlew build
+agent-account: filesystem isolation: bubblewrap (mount namespace: the developer's home is hidden, the approved trees are bound)
+agent-account: systemd scope: agent-session-12345.scope (the agent's process tree is one unit, in agent's own user manager; stop it with `sudo --user=agent -- /usr/bin/env -i XDG_RUNTIME_DIR=/run/user/1001 systemctl --user stop agent-session-12345.scope`) — limits: CPUQuota=50%, MemoryHigh=512M, MemoryMax=1G, TasksMax=64
+```
+
+**Why the AGENT's manager and not the developer's.** A manager belongs to ONE user and answers
+that user and nobody else, so a scope created in the developer's manager does not hold the
+agent's tree. MEASURED on this host: such a scope is **gone** the moment the uid changes —
+`LoadState=not-found`, `ControlGroup=` empty — and the agent's process ends up in the session
+scope systemd gives a process that changed its uid
+(`/user.slice/user-1001.slice/session-<id>.scope`), where `memory.max` and `pids.max` are
+`max`: **the declared limits were not applied to the agent at all**.
+
+So the scope is created **by the agent**, inside the very `sudo` transition the launch already
+performs, with the agent's runtime directory (`/run/user/<uid>`) in the environment. Then the
+scope's cgroup is `…/user@1001.service/app.slice/agent-session-<pid>.scope`, and the kernel
+holds `memory.max=536870912` and `pids.max=64` for the agent's tree — the limits are on the
+tree the agent really runs in.
+
+**Why the runtime directory is in the transition and not in the sandbox.** `systemd-run --user`
+without `XDG_RUNTIME_DIR` answers "Failed to connect to user scope bus via local transport:
+$DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined" (MEASURED), so the transition
+carries it. Inside the Bubblewrap namespace `/run` does not exist (MEASURED), so the variable
+is **removed** from the agent's environment (`bwrap --unsetenv XDG_RUNTIME_DIR`) and
+`/run/user/<uid>` is **not bound** into the namespace: an agent that could reach its own user
+manager could create scopes of its own and step out of the cgroup limits the launch promised.
+
+**Why the user manager and not the system manager.** The agent has no login session, so there
+is no system unit for it, and a system unit would mean root and a new sudo rule. The user
+manager needs neither: it is the developer's own manager, it accepts a transient scope from
+anybody who may talk to that bus, and on a host with the **unified (cgroup v2)** hierarchy it
+applies the cgroup controllers the user's `user@.service` delegates (measured on this host:
+`memory.max`, `cpu.max` and `pids.max` are all set on the scope's cgroup). Bubblewrap decides
+what the agent may **see**; systemd decides what it may **consume**. The two do not overlap.
+The unified hierarchy is not a detail: a user manager is an unprivileged service, and systemd
+grants the controllers to unprivileged services on the unified hierarchy only — on the legacy
+one the limits would be declared and never applied, so `run` refuses a host that declares them
+there.
+
+| Question | Answer |
+|---|---|
+| A limit that was declared but cannot be applied — a note? | **No, a refusal.** An account with no user manager cannot hold a scope, and a cap that was promised and cannot be applied is not a cap |
+| No limits in the policy? | The session still runs **in a scope** — the scope is what tracks the process tree as a unit — and it is simply uncapped. `check` says in a NOTE that no ceiling is declared, and it still **creates a real scope** to prove the unit can be held: a host whose `run` refuses must not pass `check`. Nothing is promised that cannot be delivered |
+| No user manager at all? | **A refusal, limits or not.** The scope is not only the cap; it is the unit that owns the agent's process tree. A tree that nothing owns outlives the session, and that is the lifecycle management the launch promises. There is no flag that turns the scope off. The manager that is asked for is the **agent's**: the developer's manager cannot hold the agent's tree, and a scope it did hold would apply no limit to it |
+| How does `check` know the limits are **enforced**? | It creates a scope with the SAME properties and reads `memory.max`, `memory.high`, `pids.max` and `cpu.max` back from **inside** it. The declaration is a request; the cgroup file is the answer. A scope cannot be told to stay after its command exits (`--remain-after-exit` is refused in scope mode), so it is gone before `systemctl show` could ask it anything. The scope is created **as the agent**, through the same `sudo` transition the launch uses — so the answer is about the manager the launch will really reach |
+| What if the host does not run the **unified** hierarchy? | **UNVERIFIED in `check`, and a REFUSAL in `run`.** The probe reads `/proc/self/cgroup` first and reports the hierarchy it ran in: `unified` (cgroup v2 only), `hybrid` (both), or `legacy` (cgroup v1 only). `memory.max` and `cpu.max` are **v2** files — a v1 host has no such files, and reporting "the file is not there" as "the limit is not enforced" would be a claim about a limit this tool cannot see. So on a non-unified host `check` says **UNVERIFIED** and exits `3`: the limits are **DECLARED** to systemd, and this tool does not read the v1 path back. And `run` **refuses** a launch that declares limits there, because the manager that would hold the scope is an *unprivileged* service and systemd does not grant the controllers to one on the legacy hierarchy — `systemd.resource-control(5)`: "controller delegation to less privileged code is only safe on the unified control group hierarchy. Accordingly, access to the specified controllers will not be granted to unprivileged services on the legacy hierarchy, even when requested." The limits would be declared and **never applied**, and a cap that is not applied is not a cap. A host that declares **no** limits still launches: the scope tracks and terminates the agent's process tree as a unit, and that needs no controller at all. The two ways out are named in the refusal: drop the limits (a lifecycle-only scope), or run on a unified (cgroup v2) host |
+| Is the number in the cgroup file the number that was declared? | **Not exactly, and both differences are measured on this host.** systemd parses a size in **exact decimal** — `192.192T` is 211317338765524, where a binary float says ...525 — and the kernel then holds the limit **floored to whole pages**, so `1.234G` (1324997410) is held as 1324994560. The floor is always DOWN, so the kernel never enforces more than was declared. `check` compares the declaration with what the kernel can hold: a float, or an unfloored number, would report a mismatch that does not exist — and would miss a real one |
+| Whose manager does the check ask? | The **agent's**, and **exactly one** of them. A user manager only answers the user it belongs to, so the check creates the scope *as the agent* — the same transition the launch performs — and the answer is about the manager the launch will really reach. The agent's manager listens at the conventional `/run/user/<uid>`: the agent is a system account without a login session, so that is where systemd starts its manager, and the developer may not read the agent's process environments, so the directory cannot be asked for — it is where that manager listens |
+| What if the agent's manager is not there? | **A refusal in `run`, and UNVERIFIED in `check`.** The launch asks the agent's manager directly — the socket it listens on, or the `user@.service` template systemd would start it from — and if there is none, the launch refuses: a tree that nothing owns is a tree whose processes outlive the session. `check` cannot ask a manager that is not there, so it answers **UNVERIFIED** and exits `3`: the boundary was not examined, and that is not a pass and not a failure |
+| A mark is not a proof — what if the socket is **stale**? | The manager is **asked**, and its answer is what counts. A socket left behind by a manager that is gone looks exactly like a live one, so the mark proves nothing and is not consulted: `check` creates a scope in the manager it addressed, reads the cgroup back, and the scope is gone. Asking is free of side effects — the scope is created, the cgroup is read, the scope is gone — and it is the same question the launcher asks |
+| Is there a fallback to another manager? | **No.** A check that answered about a manager the launch will never reach certifies a launch that cannot start: the launch reaches the **agent's** manager, and if that one is gone the launch refuses. There is exactly one manager the launch will reach, and it is the only one the check may ask |
+| How is the scope stopped? | **As the agent.** The developer's own `systemctl --user` cannot stop it — a manager answers one user. The command is the transition the launch itself uses, so it needs no rule of its own: `sudo --user=<agent> -- /usr/bin/env -i XDG_RUNTIME_DIR=/run/user/<uid> systemctl --user stop agent-session-<pid>.scope`. MEASURED on this host: stopping it takes the whole tree with it, descendants included |
+| Is the check's question the launcher's question? | **Yes, and it is the same predicate.** Both ask for the tool that creates the scope — at the absolute path `/usr/bin/systemd-run`, never whatever a `PATH` would resolve to — **and** the manager that would hold it. A socket on its own is not enough: a host that has the manager but no `systemd-run` cannot hold a scope, and `check` must not certify a host whose `run` refuses. The scope the check creates is created **the way the launch creates it** — as the agent, in the agent's manager, with the agent's runtime directory — and only the command inside it differs: a reader instead of the agent's work |
+
+### The limits are not a boundary between agents
+
+| Limit | What it means |
+|---|---|
+| **the agent uid is shared** | two agent sessions are two scopes, but they are the **same uid**: the cgroup bounds each session, while the filesystem cannot tell the two apart. A second session of that uid reads what the first one wrote wherever the ACLs allow it — and the same holds for the files either of them creates. The dedicated uid is the isolation from the *developer*; it was never isolation between agents |
+| **the scope is not a sandbox** | it bounds resources and tracks the process tree; it grants no permission of its own. What the agent may *reach* is still the ACL layer's business, and what it may *see* is still Bubblewrap's |
+| **the developer's own work is not capped** | the scope covers the agent's session. The developer's own builds are bounded by the **pool**, not by a cgroup |
 
 ## Install
 
@@ -1112,7 +1675,9 @@ $ sudo agent-account rollback
 Rollback removes only what `apply` **created**, from the journal it left in
 `/var/lib/agent-account`. An `agent` account or group that predated this tool is
 **adopted**, not deleted. ACLs are restored from the `getfacl` dump taken before each
-write, so a hand-edited entry comes back byte for byte.
+write, so a hand-edited entry comes back byte for byte. The shared `heavy` pool follows the
+same rule: it is removed only when the journal says this tool created it — a pool that
+predated `apply` is somebody else's and is left exactly as it is.
 
 ## Supported interface
 
@@ -1123,6 +1688,7 @@ agent-account [OPTIONS] apply    [ROOTS...]
 agent-account [OPTIONS] check    [ROOTS...]
 agent-account [OPTIONS] plan --project DIR
 agent-account [OPTIONS] run -- COMMAND [ARGS...]
+agent-account [OPTIONS] heavy -- COMMAND [ARGS...]
 agent-account [OPTIONS] rollback [ROOTS...]
 ```
 

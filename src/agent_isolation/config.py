@@ -7,6 +7,7 @@ this module has to ask whether a root is absolute or a name is a system name.
 from __future__ import annotations
 
 import os
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated
 
@@ -99,6 +100,94 @@ def require_storable(path: str) -> None:
         _require_utf8(path)
     except ValueError as error:
         raise AgentAccountError(str(error)) from None
+
+
+#: systemd's size suffixes, and what each one multiplies. They are BINARY:
+#: `1G` is 1024**3, not 1000**3 — measured, not assumed: a scope with
+#: `MemoryMax=1G` reads `memory.max` = 1073741824.
+#:
+#: The keys are UPPERCASE, because systemd's suffixes are: MEASURED on this
+#: host (systemd 259), `MemoryMax=192.192T` parses, and `MemoryMax=192.192t`
+#: is "Failed to parse MemoryMax= value '192.192t': Invalid argument". A
+#: lowercase suffix is not a smaller spelling of the same size — it is not a
+#: size at all, and a table that accepted both would hide that.
+SYSTEMD_UNITS = {"K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
+
+
+def systemd_size_bytes(value: str) -> int:
+    """A systemd size in bytes.
+
+    ONE implementation, in the module every layer below the workflows shares:
+    `policy.py` compares two sizes with each other and `systemd.py` compares a
+    size with what the kernel wrote, and the two may not disagree about what
+    `1G` means.
+
+    THE SIZE IS CONVERTED IN DECIMAL, NOT IN BINARY FLOATING POINT — for the
+    same reason the CPU quota is (see `systemd.py`): a binary float cannot
+    hold every decimal fraction exactly, so the product rounds and the
+    truncation to an integer lands one byte off.
+
+    MEASURED on this host (systemd 259), eighteen sizes declared to systemd
+    and read back from the scope it created: systemd parses a memory size in
+    EXACT DECIMAL and truncates the fraction — `1.234G` is 1324997410, which
+    is `int(Decimal('1.234') * 1024**3)`. In all eighteen the decimal value
+    is the value systemd holds, and the float value is a different one in
+    three: `192.192T` is 211317338765524 in decimal and ...525 in a float;
+    `9007199254740993` is exact in decimal and ...992 in a float; and
+    `10000000000000001` is exact in decimal and ...000 in a float. A check
+    that compares the declaration with the cgroup would then report a
+    mismatch that does not exist — and would miss a real one.
+
+    (systemd takes UPPERCASE suffixes: `192.192T` parses, and `192.192t` is
+    "Failed to parse MemoryMax= value '192.192t': Invalid argument". The size
+    compared here is the one systemd was given, so it is written the way
+    systemd writes it — and a lowercase suffix is REFUSED here rather than
+    quietly read as the uppercase one it looks like.)
+
+    WHAT THIS ANSWERS IS WHAT THE DECLARATION MEANT — it is exact, and it is
+    what the policy compares two limits with. The value the kernel can
+    actually hold is a further step, floored to a whole page, and that step
+    belongs where the kernel's own answer is compared (see
+    `systemd.expected_value`).
+    """
+    text = value.strip()
+    if not text:
+        raise AgentAccountError(f"{value!r} is not a size: systemd wants bytes, or a number with K, M, G or T")
+    suffix = text[-1:]
+    if suffix in SYSTEMD_UNITS:
+        return int(Decimal(text[:-1]) * SYSTEMD_UNITS[suffix])
+    if suffix != suffix.upper() and suffix.upper() in SYSTEMD_UNITS:
+        raise AgentAccountError(
+            f"{value!r} is not a systemd size: systemd takes UPPERCASE suffixes, and "
+            f"{text[:-1]}{suffix.upper()} is the same size systemd will accept. The lowercase "
+            "spelling is refused here rather than read as the uppercase one, because systemd "
+            "refuses it at the launch and a policy that accepted it would promise a limit that "
+            "is never applied."
+        )
+    try:
+        return int(Decimal(text))
+    except InvalidOperation:
+        raise AgentAccountError(
+            f"{value!r} is not a size: systemd wants bytes, or a number with K, M, G or T"
+        ) from None
+
+
+#: systemd's default CPU quota period, in microseconds. A quota is a share of
+#: ONE period, and `cpu.max` holds both numbers — MEASURED on this host
+#: (systemd 259): a scope with `CPUQuota=50%` reads `cpu.max` = "50000 100000".
+QUOTA_PERIOD_US = 100_000
+
+#: The smallest CPU quota that survives systemd's own arithmetic, in percent.
+#:
+#: MEASURED on this host: the kernel's smallest quota is 1ms, and systemd
+#: enforces it over a 100ms period — so 1% is the smallest share of one cpu
+#: that is expressed as declared. Below that, systemd RESCALES the period
+#: instead of the quota: `CPUQuota=0.1%` reads `cpu.max` = "1000 1000000"
+#: (the period grew to a second), and `CPUQuota=0.05%` reads the same. The
+#: limit that is then enforced is NOT the one that was declared, so a quota
+#: below this floor is refused at the policy rather than quietly applied as
+#: something else.
+MINIMUM_CPU_QUOTA_PERCENT = 1.0
 
 
 SystemName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")]

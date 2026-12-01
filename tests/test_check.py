@@ -1,8 +1,11 @@
 """What `check` may certify, and what it must refuse to certify."""
 
+import errno
 import os
 import shutil
 import subprocess
+import sys
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -17,7 +20,9 @@ from agent_isolation.check import Report, SharedSample, sample_shared_files
 from agent_isolation.cli import cli
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.git import Git, validate_roots
+from agent_isolation.policy import ExecutionPlan
 from agent_isolation.runner import Result, Runner
+from agent_isolation.systemd import SYSTEMD_RUN
 from support.builders import AGENT, DEV, SEAM, build_checker, declared_grants, module_source
 from support.fakes import FakeRunner
 
@@ -1420,6 +1425,290 @@ class TestSharedGitStore:
         assert 'no write grant' in out, out
 
 
+class TestTheSharedPool:
+    """The verdicts about the pool the developer and the agent share.
+
+    The pool's files are ROOT's, so a test that runs as the developer cannot
+    make a compliant pool — the ownership verdict is therefore asserted in the
+    container suite (as root), and everything else is asserted here.
+    """
+
+    def _pool(self, ctx, slots=4):
+        """A pool tree with the declared modes."""
+        from agent_isolation import heavy
+
+        pool = heavy.pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        pool.chmod(heavy.POOL_MODE)
+        for name in heavy.slot_names(slots):
+            (pool / name).touch()
+            (pool / name).chmod(heavy.SLOT_MODE)
+        heavy.budget_path(ctx.cfg).write_text(str(slots), encoding='utf-8')
+        heavy.budget_path(ctx.cfg).chmod(heavy.BUDGET_MODE)
+        return pool
+
+    def test_a_host_without_a_pool_is_a_note_not_a_failure(self, tree, quiet):
+        """The launcher falls back to the agent's own private pool and says so,
+        so nothing is silently shared and nothing is silently broken."""
+        ctx = tree.context()
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'NOTE' in out, out
+        assert 'FAIL' not in out, out
+        assert 'do NOT share a budget' in out, out
+
+    def test_a_pool_path_that_is_a_symlink_is_a_failure(self, tree, quiet):
+        """A link at the pool's path is not the pool: `apply` refuses it, and
+        the playbook would resolve it as a directory to change — so the check
+        says so too."""
+        from agent_isolation import heavy
+
+        ctx = tree.context()
+        elsewhere = tree.tmp / 'elsewhere'
+        elsewhere.mkdir()
+        pool = heavy.pool_dir(ctx.cfg)
+        pool.parent.mkdir(parents=True)
+        pool.symlink_to(elsewhere)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'is a symlink' in out, out
+        assert 'FAIL' in out, out
+
+    def test_a_pool_path_that_is_a_dangling_symlink_is_a_failure(self, tree, quiet):
+        """`Path.is_dir()` follows the link, so a link with nothing behind it
+        would be reported as "not provisioned" — a NOTE. It is there, and it
+        is not a directory."""
+        from agent_isolation import heavy
+
+        ctx = tree.context()
+        pool = heavy.pool_dir(ctx.cfg)
+        pool.parent.mkdir(parents=True)
+        pool.symlink_to(tree.tmp / 'nothing-here')
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'is a symlink' in out, out
+        assert 'FAIL' in out, out
+
+    def test_a_pool_that_is_a_file_is_a_failure_not_a_note(self, tree, quiet):
+        """A pool that is THERE and is not a directory is a broken pool, and a
+        broken pool must not read as an absent one.
+
+        The old code asked the question with `Path.is_dir()`, which answers
+        False for a file — so a pool that had been replaced by a regular file
+        was reported as an ordinary unprovisioned host, a NOTE, and the
+        launcher quietly fell back to the agent's private pool while the
+        developer still counted against the shared one.
+        """
+        from agent_isolation import heavy
+
+        ctx = tree.context()
+        pool = heavy.pool_dir(ctx.cfg)
+        pool.parent.mkdir(parents=True)
+        pool.write_text('not a pool', encoding='utf-8')
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'not a real directory' in out, out
+        assert 'FAIL' in out, out
+        assert 'NOTE' not in out, out
+        # and the VERDICT is a failure, not a clean exit: a broken pool used
+        # to be reported as an ordinary unprovisioned host, which is exit 0.
+        rc, out, _ = quiet(checker._verdict)
+        assert rc == 1, (rc, out)
+
+    def test_a_pool_this_reader_cannot_inspect_is_unverified_not_a_note(self, tree, quiet, monkeypatch):
+        """"I could not look" is not "it is not there".
+
+        The old handler caught every `OSError` and carried on, so an
+        uninspectable pool fell through to the "not provisioned" NOTE — and a
+        NOTE is not a failure, so `check` exited 0 and the broken pool was
+        reported as an ordinary unprovisioned host.
+        """
+        from agent_isolation import heavy
+
+        ctx = tree.context()
+        self._pool(ctx)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        real_lstat = os.lstat
+
+        def refusing_lstat(path, *args, **kwargs):
+            if os.fspath(path) == os.fspath(heavy.pool_dir(ctx.cfg)):
+                raise PermissionError(errno.EACCES, 'Permission denied', os.fspath(path))
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'lstat', refusing_lstat)
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'UNVERIFIED' in out, out
+        assert 'NOTE' not in out, out
+        # and the VERDICT is 3 — "the boundary was not examined" — and never 0,
+        # which automation would read as a certified host.
+        rc, out, _ = quiet(checker._verdict)
+        assert rc == 3, (rc, out)
+
+    def test_a_pool_that_is_not_root_owned_is_a_failure(self, tree, quiet):
+        """A pool either identity can REPLACE is a pool the budget is not
+        written in: a replaced slot file is a second inode, and two inodes are
+        two locks."""
+        ctx = tree.context()
+        self._pool(ctx)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'not by root' in out, out
+
+    def test_a_world_writable_pool_is_a_failure(self, tree, quiet):
+        """The one thing this pool may never become."""
+        ctx = tree.context()
+        pool = self._pool(ctx)
+        pool.chmod(0o2777)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'world writable' in out, out
+
+    def test_a_group_writable_pool_directory_is_a_failure(self, tree, quiet):
+        """A participant that may write the directory can put a slot file of its
+        own into it — and the budget is the number of slot files."""
+        ctx = tree.context()
+        pool = self._pool(ctx)
+        pool.chmod(0o2770)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'is group writable' in out, out
+
+    def test_a_slot_file_neither_identity_may_write_is_a_failure(self, tree, quiet):
+        """Both identities open the slot file and take the `flock`."""
+        ctx = tree.context()
+        pool = self._pool(ctx)
+        (pool / 'slot-0').chmod(0o440)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'not group writable' in out, out
+
+    def test_a_budget_file_the_group_may_write_is_a_failure(self, tree, quiet):
+        """Both identities READ the budget, so neither may raise the other's
+        ceiling."""
+        ctx = tree.context()
+        pool = self._pool(ctx)
+        (pool / 'slots').chmod(0o664)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'is group writable' in out, out
+
+    def test_a_slot_entry_that_is_not_a_plain_file_is_a_failure(self, tree, quiet):
+        """`heavy` opens `slot-N`, so an entry that is a link is a file the pool
+        opens instead of a slot — and the count of slot files would say
+        "the budget agrees" about a pool that is not one."""
+        ctx = tree.context()
+        pool = self._pool(ctx)
+        (pool / 'slot-1').unlink()
+        (pool / 'slot-1').symlink_to('/etc/passwd')
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'is not a regular file' in out, out
+
+    def test_a_budget_that_disagrees_with_the_slot_files_is_a_failure(self, tree, quiet):
+        """`heavy` creates the slot files that are missing, and it cannot create
+        them here — so a participant would wait for a slot that never arrives."""
+        ctx = tree.context()
+        pool = self._pool(ctx, slots=4)
+        (pool / 'slot-3').unlink()
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'the slot files must be slot-0' in out, out
+
+    def test_a_budget_that_cannot_be_read_is_a_failure(self, tree, quiet):
+        """Two identities that cannot read the budget would disagree about the
+        size of the pool."""
+        ctx = tree.context()
+        pool = self._pool(ctx)
+        (pool / 'slots').write_text('lots', encoding='utf-8')
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'usable slot budget' in out, out
+
+    def test_the_kernel_is_asked_whether_the_agent_may_open_a_slot(self, tree, quiet):
+        """The modes say so; the kernel decides. A pool that is right on paper
+        and closed in the kernel is still a closed pool."""
+        ctx = tree.context()
+        self._pool(ctx)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        checker.transition_ok = True
+        asked = []
+
+        def agent_can(path, bits):
+            asked.append((str(path), bits))
+            return True
+
+        checker.agent_can = agent_can
+        _, out, _ = quiet(checker._shared_pool)
+        assert ('slot-0', 'rw') in [(Path(p).name, b) for p, b in asked], asked
+        assert 'kernel, not modes' in out, out
+
+    def test_every_slot_is_probed_against_the_kernel(self, tree, quiet):
+        """Not just the first one: a slot the modes call group read/write can
+        still be unreachable while its neighbours are not.
+
+        The BUDGET is probed too, and it is the file both identities count
+        against: a slot the agent can open but a budget it cannot read is a
+        pool the two identities disagree about.
+        """
+        ctx = tree.context()
+        self._pool(ctx, slots=3)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        checker.transition_ok = True
+        asked = []
+
+        def agent_can(path, bits):
+            asked.append(Path(path).name)
+            return True
+
+        checker.agent_can = agent_can
+        _, out, _ = quiet(checker._shared_pool)
+        assert asked == ['slot-0', 'slot-1', 'slot-2', 'slots'], asked
+        assert 'every one of the 3 slot(s)' in out, out
+        assert 'can read' in out, out
+
+    def test_a_slot_the_kernel_refuses_is_a_failure_named_by_its_path(self, tree, quiet):
+        """The kernel is the fact; a slot it will not open is a closed slot."""
+        ctx = tree.context()
+        pool = self._pool(ctx, slots=2)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        checker.transition_ok = True
+
+        def agent_can(path, bits):
+            return Path(path).name != 'slot-1'
+
+        checker.agent_can = agent_can
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'FAIL' in out, out
+        assert str(pool / 'slot-1') in out, out
+
+    def test_a_slot_the_group_may_write_but_not_read_is_a_failure(self, tree, quiet):
+        """MEASURED: `heavy` opens a slot file read/write, so a slot the group
+        may write but not read is a slot `heavy` cannot open at all."""
+        ctx = tree.context()
+        pool = self._pool(ctx)
+        (pool / 'slot-0').chmod(0o620)
+        checker = build_checker(ctx)
+        checker.report = Report()
+        _, out, _ = quiet(checker._shared_pool)
+        assert 'not group readable' in out, out
+
+
 class TestClosedHome:
     """Issue #9: the developer's home is closed, and the toolchain is shared.
 
@@ -1768,6 +2057,7 @@ class TestStaleGrants:
         assert 'FAIL' not in out, out
         assert 'UNVERIFIED' not in out, out
 
+
     def test_a_root_whose_acl_cannot_be_read_is_unverified_not_a_crash(self, tree, quiet):
         """The declaration is a calculation over the facts this check read.
 
@@ -1800,3 +2090,192 @@ class TestStaleGrants:
         checker = build_checker(ctx)
         _, out, _ = quiet(checker._stale_grants)
         assert 'UNVERIFIED' not in out, out
+
+
+class TestTheScopeProbe:
+    """The probe has to ask the manager the LAUNCH will ask.
+
+    The agent's scope is created in the AGENT's own user manager — a manager
+    belongs to ONE user and answers that user and nobody else — and the probe
+    reaches it the way the launcher reaches it: from inside the `sudo`
+    transition, with the agent's own runtime directory in the environment.
+    """
+
+    def test_the_probe_addresses_the_agents_own_manager(self, tree, monkeypatch):
+        """The scope is created AS the agent, in the agent's own manager.
+
+        MEASURED on this host: a scope created in the developer's manager was
+        gone (`LoadState=not-found`) after the uid transition, the agent's
+        process sat in the session scope systemd gives a process that changed
+        its uid, and the declared limits were not applied to it
+        (`memory.max` = `max`).
+        """
+        ctx = tree.context()
+        checker = build_checker(ctx)
+        asked = []
+
+        class Recorder:
+            def capture(self, *argv, **kwargs):
+                asked.append(argv)
+                return Result(rc=0, out='', err='')
+
+        checker.runner = Recorder()
+        monkeypatch.setattr(os, 'geteuid', lambda: 1000)
+        checker._scope_probe(())
+        assert asked, 'the probe asked nobody'
+        assert list(asked[0][:3]) == ['sudo', '--non-interactive', '--user=agent'], asked[0]
+        assert any('XDG_RUNTIME_DIR=/run/user/2001' in part for part in asked[0]), asked[0]
+
+    def test_the_probe_as_the_agent_asks_its_own_manager_directly(self, tree, monkeypatch):
+        """Already the agent: there is no transition to make, and the manager
+        is right there."""
+        ctx = tree.context()
+        checker = build_checker(ctx)
+        asked = []
+
+        class Recorder:
+            def capture(self, *argv, **kwargs):
+                asked.append(argv)
+                return Result(rc=0, out='', err='')
+
+        checker.runner = Recorder()
+        monkeypatch.setattr(os, 'geteuid', lambda: 2001)
+        checker._scope_probe(())
+        assert asked, 'the probe asked nobody'
+        assert asked[0][0] == '/usr/bin/env', asked[0]
+        assert any('XDG_RUNTIME_DIR=/run/user/2001' in part for part in asked[0]), asked[0]
+
+    def test_a_probe_that_could_not_be_examined_is_unverified(self, tree, quiet, monkeypatch):
+        """"I COULD NOT BE TOLD" IS NEITHER A YES NOR A NO.
+
+        The probe is the boundary, and a boundary that was not examined is not
+        a pass and not a failure: the answer is UNVERIFIED.
+        """
+        ctx = tree.context()
+        ctx.runner.responses = (
+            (('sudo',), Result(3, '', 'the manager could not be reached')),
+        )
+        checker = build_checker(ctx)
+        monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
+        monkeypatch.setattr(check_module, 'scope_reachable', lambda uid: True)
+        _, out, _ = quiet(checker._resource_limits)
+        assert 'UNVERIFIED' in out, out
+        assert 'FAIL' not in out, out
+
+    def test_the_probe_runs_the_production_path(self, tree, monkeypatch):
+        """The probe IS the launch: the same scope, in the same manager, with
+        the same runtime directory — only the command inside the scope is a
+        reader instead of the agent's work."""
+        ctx = tree.context()
+        checker = build_checker(ctx)
+        asked = []
+
+        class Recorder:
+            def capture(self, *argv, **kwargs):
+                asked.append(argv)
+                return Result(rc=0, out='', err='')
+
+        checker.runner = Recorder()
+        monkeypatch.setattr(os, 'geteuid', lambda: 1000)
+        checker._scope_probe((('MemoryMax', '1G'),))
+        scope = list(asked[0][asked[0].index(SYSTEMD_RUN):])
+        assert '--scope' in scope, scope
+        assert '--property=MemoryMax=1G' in scope, scope
+        # The FIRST `--` belongs to the sudo transition; the one that ends the
+        # systemd-run ARGUMENTS is the LAST one, and only that one separates
+        # the scope's options from the command inside it.
+        last = len(scope) - 1 - scope[::-1].index('--')
+        assert scope[last + 1:last + 2] == [sys.executable], scope
+
+
+class TestTheDevices:
+    """The devices the plan names: a promise the host has to KEEP.
+
+    `--dev-bind` makes a node visible inside the namespace and grants nothing:
+    measured on this host, the same process got the same answers inside and
+    outside, so the access decision is the HOST's, applied to the agent's real
+    uid and groups. A plan that names a device the agent cannot open promises
+    a capability the agent does not have — and `run` refuses such a launch, so
+    the check has to say so too.
+
+    THE CAPABILITY IS READ/WRITE, the same as `run` asks for: the kernel is
+    asked with `test -r` AND `test -w`, and a node the agent may only read is
+    a node it cannot use the way a device is used.
+
+    AND THE NODE HAS TO BE A DEVICE: `--dev-bind` binds what the path resolves
+    to, so a path under /dev that resolves to an ordinary file would put that
+    file into the namespace.
+    """
+
+    def _checker(self, ctx, plan):
+        checker = build_checker(ctx, plan)
+        checker.report = Report()
+        return checker
+
+    def test_a_device_the_agent_cannot_open_is_a_failure(self, tree, quiet):
+        ctx = tree.context()
+        plan = ExecutionPlan(devices=('/dev/null',))
+        checker = self._checker(ctx, plan)
+        checker.transition_ok = True
+        checker.agent_can = lambda path, bits: False
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'CANNOT open /dev/null' in out, out
+
+    def test_the_device_is_asked_for_read_and_write(self, tree, quiet):
+        """THE CAPABILITY IS READ/WRITE — and the kernel is asked for both bits,
+        so a node the agent may only read is a node the check refuses too."""
+        ctx = tree.context()
+        plan = ExecutionPlan(devices=('/dev/null',))
+        checker = self._checker(ctx, plan)
+        checker.transition_ok = True
+        asked = []
+
+        def can(path, bits):
+            asked.append(bits)
+            return False
+
+        checker.agent_can = can
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'rw' in asked, asked
+        assert 'CANNOT open /dev/null read/write' in out, out
+
+    def test_a_device_the_agent_can_open_passes(self, tree, quiet):
+        ctx = tree.context()
+        plan = ExecutionPlan(devices=('/dev/null',))
+        checker = self._checker(ctx, plan)
+        checker.transition_ok = True
+        checker.agent_can = lambda path, bits: path == Path('/dev/null')
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'can open /dev/null read/write' in out, out
+        assert 'CANNOT open /dev/null' not in out, out
+
+    def test_a_path_that_is_not_a_device_is_a_failure(self, tree, quiet, tmp_path):
+        """`--dev-bind` binds what the path RESOLVES to, so a path under /dev
+        that points at an ordinary file would put that file in the namespace."""
+        path = tmp_path / 'not-a-device'
+        path.write_text('x')
+        ctx = tree.context()
+        plan = ExecutionPlan(devices=(str(path),))
+        checker = self._checker(ctx, plan)
+        checker.transition_ok = True
+        checker.agent_can = lambda path, bits: True
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'not a device node' in out, out
+
+    def test_a_device_this_host_does_not_have_is_a_failure(self, tree, quiet):
+        ctx = tree.context()
+        plan = ExecutionPlan(devices=('/dev/agent-isolation-has-no-such-device',))
+        checker = self._checker(ctx, plan)
+        checker.transition_ok = True
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'this host does not have' in out, out
+
+    def test_the_devices_are_unverified_without_a_transition(self, tree, quiet):
+        """A device the agent cannot be asked about is a device that was NOT
+        examined — and a plan that names one has to be reported as such."""
+        ctx = tree.context()
+        plan = ExecutionPlan(devices=('/dev/null',))
+        checker = self._checker(ctx, plan)
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'UNVERIFIED' in out, out
+        assert 'devices the plan names' in out, out

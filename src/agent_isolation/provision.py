@@ -30,6 +30,7 @@ from .accounts import (
     in_group,
     parse_password_status,
     parse_sudo_rules,
+    require_no_running_agent,
     require_own_home,
 )
 from .acl import (
@@ -55,6 +56,17 @@ from .ansible import Ansible
 from .config import SUDO_COMMAND, Config, is_absent, is_inside_home, require_storable
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
+from .heavy import (
+    Retirement,
+    base_dir,
+    declared_budget,
+    declared_dirs,
+    declared_slot_files,
+    effective_slots,
+    entries_that_are_not_slots,
+    pool_dir,
+    surplus_slots,
+)
 from .runner import Runner
 from .state import GrantRecord, Journal, RemovedGroup, StateStore
 
@@ -145,6 +157,26 @@ class AccountPlan(NamedTuple):
     removed: tuple[RemovedGroup, ...]
 
 
+def _entry_is_absent(path: Path) -> bool:
+    """Is this path ABSENT as an ENTRY?
+
+    `lstat`, not `stat` and not `Path.exists()`: a symlink is an entry that
+    IS THERE — it is only its target that is somewhere else — and
+    `Path.exists()` follows the link, so a link with no target behind it
+    would be reported as absent and then adopted as ours.
+
+    An entry that cannot be inspected is NOT absent: it is there, and
+    something about it is not for us to decide.
+    """
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 class SnapshotTarget(NamedTuple):
     """One path `apply` snapshots before it writes, and how deeply.
 
@@ -177,6 +209,9 @@ class Provisioner:
         self.store = store
         self.state = store.load()
         self.journal = Journal(store, self.state)
+        #: The admission lock the pool's own maintenance takes while the
+        #: playbook retires the slot files the budget no longer covers.
+        self._retirement: Retirement | None = None
         # The grants are computed once and kept: the removals are the difference
         # between what the last apply wrote and what this one writes, and the
         # journal is updated with the result.
@@ -211,6 +246,19 @@ class Provisioner:
         )
 
     def apply(self) -> None:
+        """Run `apply`, and let go of the pool's admission lock whatever
+        happens.
+
+        The lock is held across the whole run — the slot files stay closed to
+        new participants until the playbook has removed them — so it has to be
+        released on every path out of here, including the ones that raise.
+        """
+        try:
+            self._apply()
+        finally:
+            self._release_surplus_slots()
+
+    def _apply(self) -> None:
         cfg = self.cfg
         agent_home_dir = agent_home(self.cfg, self.accounts)
         # Asked before the first write: `apply` chmods this path and installs the
@@ -291,7 +339,56 @@ class Provisioner:
         # host is still untouched, instead of after the account, the groups and
         # the private directories are already in place. The same immutable
         # declaration is what both playbook phases are given.
+        #
+        # It is computed before the POOL preflight below too: the retirement
+        # there closes the slot files, and a declaration computed after a
+        # mutation would be a declaration about a host this run has already
+        # changed.
         self._grants()
+        # The pool's own path has to be a real directory before anything is
+        # written: the playbook resolves it, and a symlink there would have
+        # the ownership and the mode of whatever it points at changed.
+        self._refuse_a_pool_path_that_is_not_a_directory()
+        # An entry in the shared pool that is named like a slot and is not a
+        # plain file is a file `heavy` would open instead of a slot — and the
+        # maintenance that shrinks the pool would follow it, as root. Refused
+        # here too, before the first write.
+        self._refuse_a_pool_that_holds_something_else()
+        # The agent's workloads must be STOPPED before the pool is provisioned:
+        # a session that is running now keeps running against the pool it
+        # started with — the agent's PRIVATE one — while the developer counts
+        # against the shared one that has just appeared. The two would
+        # oversubscribe the machine, and both sides would report success.
+        #
+        # It is asked HERE, in the preflight, and not only before the
+        # playbook: every other refusal in this block happens before the
+        # first write, and this one was asked after the journal had already
+        # recorded the account, the pool and the memberships — so a refused
+        # host was NOT untouched. The second check below the preflight is
+        # kept, because the preflight and the playbook are minutes apart.
+        require_no_running_agent(cfg, self.accounts)
+        # The pool may have to SHRINK, and a slot file that a participant holds
+        # must not be retired under them. The slot files are CLOSED to new
+        # participants here — and proved to be empty — and they stay closed
+        # until the playbook has removed them.
+        #
+        # THE RETIREMENT IS A PREFLIGHT, AND IT COMES BEFORE THE JOURNAL IS
+        # WRITTEN. A retirement can be REFUSED: a participant may hold the
+        # slot, a descriptor may still be open, or the file may not be
+        # inspectable at all. It used to run AFTER the ownership records had
+        # already been persisted, so a refused apply left a journal that
+        # claimed an ownership the run never established — and "a refused host
+        # is untouched" was not true of it. The order is the fix: everything
+        # that can refuse comes first, and the journal is written afterwards.
+        self._retire_surplus_slots()
+        # The seam is the collaboration group, and it is documented as the
+        # developer and the agent ONLY: a third member would receive the same
+        # recursive write access to every authorized worktree. That is asked
+        # here too, before the first record — a refusal after the records is a
+        # refusal that left something behind. The plan asked it as well, when
+        # the memberships were computed: one predicate, one message, two
+        # places to ask it.
+        self._refuse_foreign_members()
         # Sudo preflight before provisioning: adopted accounts are checked before
         # any write. Newly created accounts are checked after identity/group setup
         # but before granting worktree access.
@@ -310,6 +407,10 @@ class Provisioner:
         # would delete an account somebody else made, because the claim is
         # STICKY.
         self._persist_plan(plan, members)
+        # The POOL's ownership is recorded separately, and at the same moment:
+        # the base directory and the pool directory have independent lifetimes,
+        # and both are recorded before the playbook creates them.
+        self._record_heavy_pool()
         self._install_sudoers(sudoers_ownership)
         group_exists = self.accounts.group(cfg.agent_group) is not None
         if cfg.dry_run and not group_exists:
@@ -352,6 +453,11 @@ class Provisioner:
             return
 
         # Phase 1: identity/group/home/private dirs/memberships, no worktree ACL grants.
+        # The SECOND check of the same precondition: the preflight above ran
+        # before the journal was written, and this is the last moment before
+        # the host is changed. A session that started in between is stopped
+        # here, not after the pool appeared under it.
+        require_no_running_agent(cfg, self.accounts)
         self.ansible.run(
             self._variables(agent_home_dir, account, updates, include_acl_grants=False),
             check=False,
@@ -755,6 +861,74 @@ class Provisioner:
             f"the developer's home must not be traversable by {cfg.agent_user}: {cfg.dev_home} {reason}. "
             "The agent may walk into the home and open every world-readable file under it, so close the "
             "home (0700, or 0750 with a group the agent is not in) before applying"
+        )
+
+    def _refuse_a_pool_path_that_is_not_a_directory(self) -> None:
+        """A pool path that is not a real directory stops the whole apply,
+        before the first write.
+
+        The playbook makes the base and the pool with `state=directory` and
+        then declares their owner, their group and their mode. Ansible
+        RESOLVES the path it was given: a symlink at that path is followed,
+        and the mode and the owner are then set on whatever it points at. So a
+        link planted where the pool belongs would change the ownership and the
+        mode of a directory the host never asked to change — and the pool
+        itself would never exist, because the playbook thought it was there.
+
+        `lstat`, not `stat`: the question is about the ENTRY. `stat` follows
+        the link and would report the TARGET — a perfectly good directory
+        somewhere else — as the pool.
+
+        So a path that is there and is not a real directory is refused, HERE:
+        before the journal writes and before the playbook runs, so a refused
+        host is untouched.
+        """
+        for path in (base_dir(self.cfg), pool_dir(self.cfg)):
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                raise AgentAccountError(
+                    f"the shared pool's directory cannot be inspected: {path} "
+                    f"({error.strerror or error}) — and a path that cannot be inspected cannot be "
+                    "provisioned safely, because the playbook would resolve it as a directory to "
+                    "change. Take the entry away, or fix its permissions, and try again."
+                ) from error
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            kind = "a symlink" if stat.S_ISLNK(info.st_mode) else "not a directory"
+            raise AgentAccountError(
+                f"the shared pool's path is {kind}: {path} — the base and the pool have to be real "
+                "directories. Ansible resolves the path it is given and then sets the owner and the "
+                "mode on what it finds, so a symlink here would change the ownership and the mode of "
+                "whatever it points at, and the pool itself would never be made. Take the entry away, "
+                "or point the pool at a real directory, and try again."
+            )
+
+    def _refuse_a_pool_that_holds_something_else(self) -> None:
+        """An entry that is NAMED like a slot and is not a plain file stops the
+        whole apply, before the first write.
+
+        `heavy` opens `slot-N`, so a link there is not a slot: it is a file the
+        pool opens INSTEAD of a slot — as the participant that may open the
+        pool. And the maintenance that shrinks the pool would `chmod` and
+        `open` it, and both of those FOLLOW a link: the retirement would
+        change the mode of, and open, whatever it points at, as root.
+
+        So such a pool is not operated on at all. The way out is the one the
+        refusal names: take the entry away, or take the whole pool away, and
+        let `apply` make it again.
+        """
+        rogue = entries_that_are_not_slots(self.cfg)
+        if not rogue:
+            return
+        raise AgentAccountError(
+            f"the shared pool holds entries that are not slot files: "
+            f"{', '.join(str(path) for path in rogue)} — a slot file has to be a plain file. "
+            "`chmod` and `open` follow a symlink, so the maintenance that shrinks the pool would "
+            "change the mode of, and open, whatever such an entry points at; `heavy` would open it "
+            "as well. Remove those entries, or take the whole pool away, and try again."
         )
 
     def _refuse_writable_shared(self) -> None:
@@ -1247,22 +1421,107 @@ class Provisioner:
             removed.append(RemovedGroup(group=group, gid=entry.gid if entry else None, primary=held_as_primary))
         return AccountPlan(tuple(ownership), passwd_code, tuple(removed))
 
+    def _retire_surplus_slots(self) -> None:
+        """Take the slot files the budget no longer covers away from the pool.
+
+        The pool's ceiling is the NUMBER OF SLOT FILES, so a budget that
+        shrinks has to take the surplus files with it — a pool of four slot
+        files with a budget of two can still hand out four slots, and the
+        number the operator edited would be a number nobody enforces.
+
+        Removing a file somebody holds does not take the lock away from them:
+        their build would keep running against an inode nobody else can open,
+        and the next pool with a fresh file of the same name would be a second
+        lock for one logical slot — which is exactly how a pool oversubscribes.
+
+        And taking the lock is not enough on its own: a participant that opens
+        the file and WAITS for the lock is not stopped by a lock, and when the
+        lock is released it takes one on an inode that is about to be unlinked.
+        So the file is CLOSED to new participants (owner-only), LOCKED, and
+        PROVED to have no open descriptor anywhere on the host — and it stays
+        closed until the playbook has removed it. A pool that cannot be
+        retired this way is a REFUSAL, and the host is left untouched.
+
+        And an entry that is NAMED like a slot but is not a plain file stops
+        the whole thing before it starts: `chmod` and `open` follow a symlink,
+        so retiring one would change the mode of, and open, whatever it points
+        at — as root. `heavy` would open it too, as the participant that may
+        open the pool. Such a pool is not operated on at all — and the
+        retirement refuses such a file on its own, whatever the caller did.
+        """
+        cfg = self.cfg
+        surplus = surplus_slots(cfg, effective_slots(cfg))
+        if not surplus:
+            return
+        paths = [pool_dir(cfg) / f"slot-{number}" for number in surplus]
+        if cfg.dry_run:
+            # A plan changes nothing, so it holds nothing: a participant must
+            # not be kept out of the pool by a plan.
+            for path in paths:
+                print(f"rm {path} (the budget no longer covers it)")
+            return
+        self._retirement = Retirement(paths)
+        self._retirement.close()
+
+    def _release_surplus_slots(self) -> None:
+        """Let go of the slot files this run retired."""
+        if self._retirement is None:
+            return
+        self._retirement.release()
+        self._retirement = None
+
+    def _record_heavy_pool(self) -> None:
+        """Whether the shared `heavy` pool, and the base that holds it, are ours.
+
+        Recorded BEFORE the playbook creates them, and recorded SEPARATELY: the
+        two directories have independent lifetimes. A base directory that
+        predated `apply` may hold a pool this tool created — and then rollback
+        has to remove that pool and LEAVE the base exactly as it found it. One
+        ownership unit for the whole tree cannot say that, and would either
+        leave a pool of ours behind or delete a base that was not ours.
+
+        "Created" and "adopted" are asked about the ENTRY, with `lstat`:
+        `Path.exists()` follows a symlink, so a link at the pool's path would
+        be reported as "there" and adopted — and the playbook would then
+        resolve that link as the directory it owns. A path that is not there
+        AT ALL is the only thing this tool may claim it made; everything else
+        is adopted, and a symlink is refused before it gets that far.
+        """
+        cfg = self.cfg
+        self.journal.owned("heavy-base", "created" if _entry_is_absent(base_dir(cfg)) else "adopted")
+        self.journal.owned("heavy-pool", "created" if _entry_is_absent(pool_dir(cfg)) else "adopted")
+
+    def _refuse_foreign_members(self) -> None:
+        """The seam group is the developer's and the agent's — nobody else.
+
+        The group is the collaboration seam: both identities, NOBODY ELSE. A
+        pre-existing member would silently receive the same recursive write
+        access to every authorized worktree. Reported, not removed: it may be
+        somebody's deliberate configuration.
+
+        Asked in the PREFLIGHT, before the journal is written: a refusal that
+        comes after the records is a refusal that left something behind.
+        """
+        foreign = foreign_members(self.cfg, self.accounts)
+        if not foreign:
+            return
+        raise AgentAccountError(
+            f"{self.cfg.agent_group} already holds {', '.join(foreign)} — "
+            f"it is documented as {self.cfg.dev_name} and {self.cfg.agent_user} only"
+        )
+
     def _plan_memberships(
         self, account: PasswdEntry | None, passwd_code: str | None
     ) -> tuple[list[dict[str, object]], tuple[tuple[str, str, bool], ...]]:
         """The `user` facets the playbook applies, computed here because the DECISION
         (which group may stay, what it was before) is the journal's, not Ansible's."""
         cfg = self.cfg
-        # The group is the collaboration seam: both identities, NOBODY ELSE. A
-        # pre-existing member would silently receive the same recursive write access
-        # to every authorized worktree. Reported, not removed: it may be somebody's
-        # deliberate configuration.
-        foreign = foreign_members(self.cfg, self.accounts)
-        if foreign:
-            raise AgentAccountError(
-                f"{cfg.agent_group} already holds {', '.join(foreign)} — "
-                f"it is documented as {cfg.dev_name} and {cfg.agent_user} only"
-            )
+        # The seam is the collaboration group: both identities, NOBODY ELSE. The
+        # preflight asks it too, before the journal is written — and it is
+        # asked AGAIN here, so that no path can record a membership for a
+        # group that holds a stranger. One predicate, one message, two
+        # places to ask it.
+        self._refuse_foreign_members()
         subjects = (cfg.dev_name, cfg.agent_user)
         # The membership BASELINE: what was true before this apply changed it. A
         # rollback that deleted a membership this script did not add would remove
@@ -2446,6 +2705,24 @@ class Provisioner:
             # depend on the host's own account-creation policy.
             "agent_create_own_group": self._needs_own_group(created, updates),
             "agent_own_group_exists": self.accounts.group(cfg.agent_user) is not None,
+            # The shared `heavy` pool. The slot budget is the one this host
+            # already has, so an operator's own number survives a re-apply.
+            "agent_heavy_base": str(base_dir(cfg)),
+            "agent_heavy_pool": str(pool_dir(cfg)),
+            "agent_heavy_dirs": declared_dirs(cfg),
+            "agent_heavy_slot_files": declared_slot_files(cfg, effective_slots(cfg)),
+            # The slot files the budget no longer covers. The pool's ceiling is
+            # the NUMBER of slot files, so a budget that shrinks has to take
+            # the surplus with it: a pool of four files with a budget of two
+            # can still hand out four slots. They are removed before the new
+            # budget is written, so a pool that cannot be shrunk keeps the
+            # budget it had.
+            "agent_heavy_surplus_slots": [
+                str(pool_dir(cfg) / f"slot-{number}") for number in surplus_slots(cfg, effective_slots(cfg))
+            ],
+            "agent_heavy_budget": declared_budget(cfg, effective_slots(cfg)),
+            "agent_heavy_remove_pool": False,
+            "agent_heavy_remove_base": False,
         }
         if variables["agent_create_own_group"]:
             # The gid the private group is CREATED with. It is reserved here for

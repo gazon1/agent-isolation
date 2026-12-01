@@ -8,7 +8,7 @@ production modules, not here.
 import os
 import stat
 
-from agent_isolation.acl import ObjectFacts, parse_getfacl
+from agent_isolation.acl import AclEntry, ObjectFacts, parse_getfacl
 from agent_isolation.ansible import Ansible
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.runner import Result, Runner
@@ -29,6 +29,10 @@ class FakeAccounts:
     def __init__(self, users=None, groups=None):
         self.users = users or {}
         self.groups = groups or {}
+        #: The pids that run as each uid, as the kernel would answer. A test
+        #: that wants a busy host says so here: `accounts.running[uid] = [pid]`.
+        #: Empty by default — a fake host with nothing running on it.
+        self.running: dict[int, list[int]] = {}
 
     def passwd(self, name):
         return self.users.get(name)
@@ -69,6 +73,15 @@ class FakeAccounts:
 
     def current_user(self):
         return DEV
+
+    def processes_of(self, uid):
+        """The pids that run as `uid` — the fake host's answer to "is this
+        identity busy right now?".
+
+        The production reader asks the kernel, one `stat` per process in
+        `/proc`; the fake answers with what the test declared.
+        """
+        return list(self.running.get(uid, ()))
 
 
 class FakeRunner(Runner):
@@ -120,6 +133,74 @@ class RecordingAnsible(Ansible):
     @property
     def variables(self):
         return self.calls[-1]['variables']
+
+
+class FakeStat:
+    """`os.stat` that answers with one crafted entry.
+
+    The rules that are about the MODE BITS — the kernel's owner/group/other
+    decision, and the device check that follows it — need a node the test
+    cannot build: a device node needs root, and the host's own /dev is not
+    the host under test. So the stat answer is crafted, and everything else
+    about the identity stays real.
+    """
+
+    def __init__(self, entry=None, error=None):
+        self.entry = entry
+        self.error = error
+        self.paths = []
+
+    def stat(self, path, *args, **kwargs):
+        self.paths.append(path)
+        if self.error is not None:
+            raise self.error
+        return self.entry
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+
+def device_entry(mode=0o660, uid=0, gid=0):
+    """A `stat` answer for a character device, with the mode the test needs."""
+    return os.stat_result((stat.S_IFCHR | mode, 0, 0, 1, uid, gid, 0, 0, 0, 0))
+
+
+def _perms(bits):
+    """The three permission bits, the way `getfacl` prints them."""
+    return ''.join(bit if bits & mask else '-' for bit, mask in (('r', 0o4), ('w', 0o2), ('x', 0o1)))
+
+
+def device_facts(mode=0o660, uid=0, gid=0, entries=None):
+    """The facts of a device node, as the ACL reader would report them.
+
+    A device node needs root to make, and the host's own /dev is not the host
+    under test — so the facts are crafted: the mode, the owner and the ACL
+    entries the kernel would have reported for it.
+    """
+    if entries is None:
+        entries = (
+            AclEntry('user', '', _perms((mode >> 6) & 0o7)),
+            AclEntry('group', '', _perms((mode >> 3) & 0o7)),
+            AclEntry('other', '', _perms(mode & 0o7)),
+        )
+    return ObjectFacts(device_entry(mode, uid, gid), tuple(entries))
+
+
+class FakeDeviceReader:
+    """An ACL reader that answers with the facts it was given.
+
+    The device rule asks the reader for the facts of ONE path; a test that
+    wants a device node this host does not have hands the reader the facts it
+    wants instead.
+    """
+
+    def __init__(self, facts):
+        self._facts = facts
+
+    def facts(self, path):
+        if isinstance(self._facts, Exception):
+            raise self._facts
+        return self._facts
 
 
 class FakeDeps:

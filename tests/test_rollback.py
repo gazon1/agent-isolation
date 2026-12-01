@@ -1,19 +1,80 @@
 """Rollback removes only what the journal says this run created."""
 
+import fcntl
+import os
 import pathlib
+import stat
+import subprocess
+import sys
+import time
 
+import pytest
 from click.testing import CliRunner
 
-from agent_isolation import bootstrap
+from agent_isolation import bootstrap, heavy
 from agent_isolation.accounts import GroupEntry
 from agent_isolation.bootstrap import BuiltConfig, Deps
 from agent_isolation.cli import cli
+from agent_isolation.errors import AgentAccountError
+from agent_isolation.heavy import base_dir, pool_dir
 from agent_isolation.rollback import Rollback
 from agent_isolation.runner import Result
 from agent_isolation.state import State, StateStore, TargetRecord
 from support.builders import AGENT, SEAM, build_rollback
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+#: A participant that has OPENED a slot file and is waiting for the lock.
+#: MEASURED on the real `heavy`: it opens the slot file to take the `flock`, so
+#: a participant that has opened it and not yet locked it is exactly the case a
+#: held lock does not stop.
+HOLDS_IT_OPEN = """
+import sys, time
+handle = open(sys.argv[1], 'r+')
+time.sleep(60)
+"""
+
+
+def _only_this_process(monkeypatch, *pids):
+    """Narrow the kernel's process list to the pids this test names.
+
+    The open-descriptor scan reads `/proc` for EVERY process, and a reader
+    that is not root may not look into another user's process — so on an
+    ordinary host the scan answers "I could not look" for every unprivileged
+    reader, and the tool refuses on it. The tests that measure what the scan
+    FINDS need a process list it is allowed to read, so they name the
+    processes they care about.
+    """
+    real_scandir = os.scandir
+    wanted = {str(pid) for pid in pids}
+
+    def scandir(path):
+        entries = list(real_scandir(path))
+        if str(path) == '/proc':
+            entries = [entry for entry in entries if entry.name in wanted]
+        return _Entries(entries)
+
+    monkeypatch.setattr(os, 'scandir', scandir)
+
+
+class _Entries:
+    """What `os.scandir` returns: an iterator, and a context manager.
+
+    `glob` — which the pool's slot names are found with — uses `scandir` as a
+    context manager, so a plain iterator is not enough.
+    """
+
+    def __init__(self, entries):
+        self._entries = list(entries)
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    def __enter__(self):
+        return iter(self._entries)
+
+    def __exit__(self, *exc):
+        return False
 
 
 class TestRollback:
@@ -256,6 +317,321 @@ class TestRollback:
         rollback = build_rollback(ctx, store)
         # tolerate=True means a non-zero rc does not abort the rollback.
         quiet(rollback._scrub, str(tree.wt), TargetRecord(kind='tree', dump=name))
+
+
+class TestTheSharedPool:
+    """The shared `heavy` pool goes only when the JOURNAL says this tool made it.
+
+    A pool that predates `apply` belongs to the host: an administrator who set
+    up the budget for both identities must find it untouched by a rollback of
+    the account.
+    """
+
+    def test_a_pool_this_tool_created_is_removed(self, tree, quiet, the_kernel_sees_every_process):
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        rollback = build_rollback(ctx, store)
+        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
+        assert ctx.ansible.variables['agent_heavy_remove_base'] is True
+        assert ctx.ansible.variables['agent_heavy_pool'] == str(pool_dir(ctx.cfg))
+        assert ctx.ansible.variables['agent_heavy_base'] == str(base_dir(ctx.cfg))
+
+    def test_a_pool_that_predates_apply_is_kept(self, tree, quiet, the_kernel_sees_every_process):
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'adopted', 'heavy-base': 'adopted'}))
+        rollback = build_rollback(ctx, store)
+        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        assert ctx.ansible.variables['agent_heavy_remove_pool'] is False
+        assert ctx.ansible.variables['agent_heavy_remove_base'] is False
+        assert ctx.ansible.variables['agent_heavy_base'] == str(base_dir(ctx.cfg)), 'the path is still named: the removal is what is refused'
+
+    def test_a_pool_of_ours_under_a_base_that_is_not_ours_is_removed_alone(self, tree, quiet, the_kernel_sees_every_process):
+        """The two directories have separate lifetimes, so they have separate
+        ownership records: the base predated `apply`, the pool did not. The pool
+        goes; the base stays exactly as it was found."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'adopted'}))
+        rollback = build_rollback(ctx, store)
+        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
+        assert ctx.ansible.variables['agent_heavy_remove_base'] is False, 'the base is the host\'s own'
+
+    def test_the_pool_alone_is_enough_to_roll_back(self, tree, quiet, the_kernel_sees_every_process):
+        """The account is gone and nothing else was recorded — but the pool is
+        still this tool's, so the rollback must not answer 'nothing to roll back'."""
+        ctx = tree.context()
+        ctx.accounts.users.pop(AGENT)
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created'}))
+        rollback = build_rollback(ctx, store)
+        _, out, _ = quiet(rollback.run)
+        assert 'nothing to roll back' not in out, out
+        assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
+
+    def test_the_pool_is_removed_before_the_record_is_destroyed(self, tree, quiet, the_kernel_sees_every_process):
+        """The record is the last thing to go: a failed removal must leave the
+        journal behind, or the next rollback finds nothing to remove."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        # The password baseline is journaled, so the rollback is COMPLETE: a
+        # rollback that could not restore the password state keeps the journal
+        # on purpose, and this test is about the ORDER of the pool's removal
+        # and the record's destruction.
+        store.save(State(owned={'heavy-pool': 'created'}, passwd='L'))
+        rollback = build_rollback(ctx, store)
+        seen = []
+        inner = ctx.ansible.run
+
+        def watched(variables, check=False):
+            seen.append(store.exists())
+            inner(variables, check=check)
+
+        ctx.ansible.run = watched
+        quiet(rollback.run)
+        assert seen == [True], 'the record must still be there when the playbook is asked to remove the pool'
+        assert not store.exists(), 'and it is gone afterwards'
+
+    def test_a_pool_that_is_in_use_is_not_removed(self, tree, quiet, the_kernel_sees_every_process):
+        """Removing a slot file somebody holds does not take the lock away from
+        them: their build keeps running against an inode nobody else can open,
+        and the next pool with a fresh file of the same name is a second lock
+        for one logical slot — which is exactly how a pool oversubscribes.
+
+        So the pool goes only when the KERNEL says no participant holds a slot
+        of it, and the answer is read before anything is changed.
+        """
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        slot = pool / 'slot-0'
+        slot.touch()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        handle = open(slot, 'r+')  # noqa: SIM115
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            rollback = build_rollback(ctx, store)
+            with pytest.raises(AgentAccountError) as caught:
+                quiet(rollback.run)
+            assert 'in use' in str(caught.value), str(caught.value)
+            assert not ctx.ansible.calls, 'nothing was played: the host is untouched'
+        finally:
+            handle.close()
+
+    def test_a_quiescent_pool_is_removed(self, tree, quiet, the_kernel_sees_every_process):
+        """The refusal is about a pool that is IN USE: a pool nobody holds is
+        removed as before, and its slot files are locked while the playbook
+        removes them, so a participant cannot arrive in the gap."""
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        (pool / 'slot-0').touch()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        rollback = build_rollback(ctx, store)
+        quiet(rollback.run)
+        assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
+
+    def test_the_pool_is_closed_to_new_participants_while_the_playbook_removes_it(
+        self, tree, quiet, the_kernel_sees_every_process
+    ):
+        """The FILE is the admission point, and the removal is one of the two
+        operations that need it: a slot only its owner may open is a slot no
+        participant can enter, so nobody can open a slot in the gap between
+        the check and the removal.
+
+        A lock alone does not do this: a participant that opens the file and
+        waits for the lock is exactly the case a lock does not stop.
+        """
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        (pool / 'slot-0').touch()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        seen = {}
+        inner = ctx.ansible.run
+
+        def watched(variables, check=False):
+            seen['mode'] = stat.S_IMODE((pool / 'slot-0').stat().st_mode)
+            inner(variables, check=check)
+
+        ctx.ansible.run = watched
+        rollback = build_rollback(ctx, store)
+        quiet(rollback.run)
+        assert seen.get('mode') == 0o600, seen
+
+    def test_a_pool_that_cannot_be_proven_free_is_not_removed(
+        self, tree, quiet, the_kernel_cannot_see_every_process
+    ):
+        """A file that cannot be proven free is not a free file, and a pool
+        that cannot be proven free is not removed."""
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        (pool / 'slot-0').touch()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        rollback = build_rollback(ctx, store)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(rollback.run)
+        assert 'cannot be proven' in str(caught.value), str(caught.value)
+        assert not ctx.ansible.calls, 'nothing was played: the host is untouched'
+
+    def test_a_participant_that_has_opened_a_slot_is_refused_before_anything_changes(
+        self, tree, quiet, monkeypatch
+    ):
+        """A participant that has OPENED a slot and is waiting for the lock is
+        not stopped by a lock that is held — so the preflight has to look at
+        the open descriptors and not only at the kernel's lock table.
+
+        And the refusal comes BEFORE the first change: the rollback that would
+        have removed the pool under that participant is the rollback that must
+        not restore a single ACL.
+        """
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        slot = pool / 'slot-0'
+        slot.touch()
+        holder = subprocess.Popen([sys.executable, '-c', HOLDS_IT_OPEN, str(slot)])
+        try:
+            for _ in range(50):
+                if heavy.open_holders([slot]):
+                    break
+                time.sleep(0.1)
+            _only_this_process(monkeypatch, holder.pid)
+            store = StateStore(tree.tmp / 'state')
+            store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+            rollback = build_rollback(ctx, store)
+            with pytest.raises(AgentAccountError) as caught:
+                quiet(rollback.run)
+            assert 'still has a pool file open' in str(caught.value), str(caught.value)
+            assert not ctx.ansible.calls, 'nothing was played: the host is untouched'
+            assert not ctx.runner.executed, 'and nothing was changed either'
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_a_dry_run_asks_the_same_question_and_changes_nothing(
+        self, tree, quiet, monkeypatch
+    ):
+        """A dry run cannot close the pool to new participants — that would
+        change the host it is only reporting about — so it asks the SAME
+        question read-only, and it refuses the same pools."""
+        ctx = tree.context(dry_run=True)
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        slot = pool / 'slot-0'
+        slot.touch()
+        holder = subprocess.Popen([sys.executable, '-c', HOLDS_IT_OPEN, str(slot)])
+        try:
+            for _ in range(50):
+                if heavy.open_holders([slot]):
+                    break
+                time.sleep(0.1)
+            _only_this_process(monkeypatch, holder.pid)
+            store = StateStore(tree.tmp / 'state')
+            store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+            rollback = build_rollback(ctx, store)
+            with pytest.raises(AgentAccountError) as caught:
+                quiet(rollback.run)
+            assert 'still has a pool file open' in str(caught.value), str(caught.value)
+            assert not ctx.ansible.calls, 'nothing was played'
+            assert stat.S_IMODE(slot.stat().st_mode) != 0o600, 'and no mode was changed'
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_the_pool_is_closed_before_the_first_acl_is_restored(self, tree, quiet, the_kernel_sees_every_process):
+        """The preflight IS the retirement, and it happens FIRST: the pool is
+        closed to participants before the rollback restores anything, so no
+        participant can slip in between the check and the removal."""
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        (pool / 'slot-0').touch()
+        store = StateStore(tree.tmp / 'state')
+        state = State(owned={'heavy-pool': 'created', 'heavy-base': 'created'})
+        target = tree.tmp / 'worktree'
+        target.mkdir()
+        state.targets[str(target)] = TargetRecord(kind='tree', dump=None)
+        store.save(state)
+        seen = {}
+        inner = ctx.runner.run
+
+        def watched(*argv, **kwargs):
+            seen.setdefault('mode', stat.S_IMODE((pool / 'slot-0').stat().st_mode))
+            inner(*argv, **kwargs)
+
+        ctx.runner.run = watched
+        rollback = build_rollback(ctx, store)
+        quiet(rollback.run)
+        assert seen.get('mode') == 0o600, seen
+
+
+class TestTheRunningAgent:
+    """The shared pool must not be taken away under a running agent session.
+
+    A session that was started when the pool existed keeps counting against
+    it — and a rollback that removes the pool takes that budget away while the
+    session is still running. The developer's builds then count against a
+    budget that no longer exists, and the agent's session counts against a
+    pool that is gone. Neither side is told.
+
+    So the rollback refuses while the agent's account has running processes,
+    with the SAME predicate and the SAME message the provisioning side uses:
+    one question ("is this identity busy right now?"), one owner, both sides
+    refusing.
+    """
+
+    def test_rollback_refuses_while_the_agent_has_running_processes(self, tree):
+        ctx = tree.context()
+        ctx.accounts.running[2001] = [4321, 4322]
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created'}))
+        with pytest.raises(AgentAccountError) as caught:
+            build_rollback(ctx, store).run()
+        message = str(caught.value)
+        assert 'running processes' in message, message
+        assert '4321' in message, 'the message names what is running'
+
+    def test_a_refused_rollback_changes_nothing(self, tree):
+        """The refusal happens BEFORE the pool is taken away, so the pool is
+        still there, still open, and the journal is still there to roll back
+        with."""
+        ctx = tree.context()
+        ctx.accounts.running[2001] = [4321]
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        (pool / 'slot-0').touch()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created'}))
+        with pytest.raises(AgentAccountError):
+            build_rollback(ctx, store).run()
+        assert pool.is_dir(), 'the pool must still be there'
+        assert (pool / 'slot-0').exists(), 'and its slots must not have been retired'
+        assert store.exists(), 'the journal must survive a refused rollback'
+        assert not ctx.ansible.calls, 'the playbook must not run for a host that is refused'
+        mutations = [
+            command
+            for command in ctx.runner.commands()
+            if command.split(' ')[0] in {'setfacl', 'chown', 'chmod', 'userdel', 'groupdel', 'useradd', 'usermod'}
+        ]
+        assert not mutations, mutations
+
+    def test_rollback_proceeds_when_the_agent_has_nothing_running(self, tree, quiet):
+        """A quiet agent is the normal case: the rollback of an account that
+        nobody is using."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created'}))
+        quiet(build_rollback(ctx, store).run)
+        assert ctx.ansible.calls, 'the playbook ran'
 
 
 class TestPasswordRollback:

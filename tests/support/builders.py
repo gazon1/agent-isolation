@@ -238,8 +238,8 @@ def build_provisioner(host, store):
     return provisioner
 
 
-def build_checker(host):
-    checker = Checker(host.cfg, host.runner, host.accounts, host.git)
+def build_checker(host, plan=None):
+    checker = Checker(host.cfg, host.runner, host.accounts, host.git, plan)
     checker.acls = FakeAclReader(host.runner)
     return checker
 
@@ -248,7 +248,7 @@ def build_rollback(host, store):
     return Rollback(host.cfg, host.runner, host.accounts, host.ansible, store)
 
 
-def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, git=None):
+def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, git=None, scope=None, limits=None, admission=None):
     kwargs = {}
     if execvp is not None:
         kwargs['execvp'] = execvp
@@ -262,6 +262,18 @@ def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, g
     # about something else need a host that HAS bubblewrap, so the refusal is
     # answered here; the tests that are about the refusal pass the real check.
     kwargs['isolation'] = isolation if isolation is not None else (lambda: '')
+    # The systemd scope: the launcher refuses a launch it cannot track as a
+    # unit, so the default here is a host that CAN hold one. The tests that
+    # are about the refusal pass `scope=lambda: False`.
+    kwargs['scope'] = scope if scope is not None else (lambda: True)
+    # The admission step: the launcher refuses a launch whose agent cannot run
+    # the step. The tests run from a CHECKOUT — under the developer's home,
+    # which is closed to the agent — so the default here is a host whose
+    # tool the agent can reach; the tests that are about the refusal pass the
+    # real answer.
+    kwargs['admission'] = admission if admission is not None else (lambda: '')
+    if limits is not None:
+        kwargs['limits'] = limits
     return Launcher(host.cfg, host.accounts, environ or {}, **kwargs)
 
 

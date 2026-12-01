@@ -31,8 +31,9 @@ report a success it did not deliver.
 
 WHAT THE NAMESPACE CONTAINS
 
-* the whole host filesystem, READ-ONLY — so the system directories, the
-  toolchain and everything else the host owns stays usable;
+* the SYSTEM the agent runs on, and nothing more: the executables, the
+  libraries they are linked against, and the handful of host files a program
+  needs before it can start at all;
 * a private `/tmp`;
 * the developer's home as an empty tmpfs — nothing of it comes back, because
   the ACL layer grants nothing inside it (issue #9);
@@ -43,12 +44,23 @@ WHAT THE NAMESPACE CONTAINS
   names none, the tree the launch is for: the project when one was named, and
   the tree the launch starts in when none was;
 * the agent's own home, read-write;
+* the shared `heavy` pool's BASE directory, read-write, when this host has one —
+  `heavy` looks for the pool at `$HEAVY_DIR/$HEAVY_POOL`, so the directory that
+  HOLDS the pool is the one that has to be there; a participant has to open a
+  slot file and write its holder record into it, and the pool directory's own
+  mode keeps the budget the filesystem enforces;
 * the Git metadata boundary of every project tree: the common directory is
   read-only — the same `r-x` the ACL layer grants it — its four writable
   subdirectories (`objects`, `refs`, `logs`, `worktrees`) are read-write, and
   `config` and `hooks` are read-only, so the two layers cannot disagree about
   where git may write;
 * `/dev`, and the devices the plan names.
+
+Everything else of the host is NOT there. The whole filesystem is not bound
+read-only: a read-only binding of `/` would still SHOW the agent every file
+the developer keeps, and the issue asks for a view that exposes only the
+declared paths — so the runtime baseline is named, path by path, and a path
+nobody declared is simply not in the namespace.
 
 Everything here comes from the RESOLVED plan and the operator's own
 configuration. A project manifest cannot reach this module: it may only name
@@ -90,6 +102,51 @@ NAMESPACE_KNOBS = (
     "/proc/sys/kernel/unprivileged_userns_clone",
 )
 
+#: The SYSTEM a launch needs, whatever the plan declares: the executables and
+#: the libraries they are linked against.
+#:
+#: This is the RUNTIME BASELINE, and it is a list of paths rather than a
+#: binding of `/`. A read-only `/` would keep every file the developer keeps
+#: VISIBLE, and visibility is what the boundary is about: the agent may read
+#: what it was given, and nothing else. `/usr` carries the toolchain, the
+#: shared libraries and the locale data; the other four are the conventional
+#: names for it, and on a modern host they are symlinks into it.
+RUNTIME_DIRECTORIES = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64")
+
+#: The host files a program needs before it can start at all. Each one is a
+#: NARROWLY DEFINED RUNTIME EXCEPTION, and each one is named:
+#:
+#: * the loader's cache and its configuration — without them the dynamic
+#:   linker searches the default directories for every library;
+#: * the name service's configuration and the two databases it reads — the
+#:   agent is somebody, and a program that cannot look up a uid is a program
+#:   that cannot report who it is;
+#: * the resolver's and the hosts' configuration — a network tool needs them;
+#: * the time zone and the machine's identity;
+#: * the certificate store — an HTTPS client without it trusts nothing;
+#: * the service and protocol names.
+#:
+#: `/etc/shadow` is NOT among them: it holds the password hashes, and no
+#: program the agent runs needs them.
+RUNTIME_FILES = (
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/nsswitch.conf",
+    "/etc/hosts",
+    "/etc/hostname",
+    "/etc/resolv.conf",
+    "/etc/localtime",
+    "/etc/timezone",
+    "/etc/machine-id",
+    "/etc/services",
+    "/etc/protocols",
+    "/etc/ssl",
+    "/etc/pki",
+)
+
 
 def _knob(path: str) -> str | None:
     """What a kernel knob says, or None when this kernel has no such knob."""
@@ -97,6 +154,50 @@ def _knob(path: str) -> str | None:
         return Path(path).read_text(encoding="utf-8").strip()
     except OSError:
         return None
+
+
+def _source_of(path: Path) -> Path | None:
+    """The file or directory to bind for PATH, or None when there is none.
+
+    A SYMLINK is bound by its TARGET: `/etc/localtime` is a link into the
+    zoneinfo database and `/etc/resolv.conf` is often a link into the
+    resolver's run directory — and a link whose target is not in the namespace
+    is a dangling link inside it. The target is read from the host, so the
+    namespace gets the FILE, not the link.
+
+    None when the path is not there: a host without `/etc/machine-id` is a
+    host whose namespace does not carry one.
+    """
+    try:
+        resolved = Path(os.path.realpath(path))
+    except OSError:
+        return None
+    return resolved if resolved.exists() else None
+
+
+def runtime_baseline() -> list[str]:
+    """The bubblewrap arguments that make the SYSTEM usable — and nothing else.
+
+    The runtime baseline is what the agent needs to RUN: the executables, the
+    libraries they are linked against, and the handful of host files a
+    program reads before it does anything. Every one of them is named, and a
+    path that is not named is not in the namespace.
+
+    A host that keeps its libraries somewhere else gets them from its own
+    layout: each path is bound where it lives, resolved through its symlinks.
+    """
+    argv: list[str] = []
+    for directory in RUNTIME_DIRECTORIES:
+        source = _source_of(Path(directory))
+        if source is None:
+            continue
+        argv += ["--ro-bind", str(source), str(directory)]
+    for name in RUNTIME_FILES:
+        source = _source_of(Path(name))
+        if source is None:
+            continue
+        argv += ["--ro-bind", str(source), str(name)]
+    return argv
 
 
 def unavailable_reason() -> str:
@@ -284,6 +385,7 @@ def namespace_argv(
     agent_home: Path,
     common_dirs: Mapping[Path, Path],
     cwd: Path | None = None,
+    shared_base: Path | None = None,
 ) -> list[str]:
     """The bubblewrap arguments that build the agent's view of the filesystem.
 
@@ -306,11 +408,25 @@ def namespace_argv(
         "--unshare-user",
         # The agent dies with the launcher that started it.
         "--die-with-parent",
-        # The host filesystem, read-only. This is the "nothing outside the
-        # approved set is writable" half of the contract.
-        "--ro-bind",
-        "/",
-        "/",
+        # The SYSTEM, and only the system: the runtime baseline is a list of
+        # paths, so a file the operator never declared is not in the
+        # namespace at all — the host root is NOT bound read-only, because a
+        # read-only `/` would still SHOW the agent everything the developer
+        # keeps.
+        *runtime_baseline(),
+        # A FRESH procfs MOUNT — not a PID namespace. Without the host root
+        # there is no `/proc` to inherit, and a program that cannot read
+        # `/proc` cannot find its own pid, its limits or its cgroup — which is
+        # what the systemd scope is read back through.
+        #
+        # MEASURED on this host: the mount is the sandbox's own, but the
+        # PROCESS LIST is the host's — without `--unshare-pid` every process on
+        # the host stays visible, and `/proc/sys` is not separately mounted.
+        # The PID namespace is deliberately NOT unshared: the `heavy` slot
+        # holder record names a pid, and a pid that only means something inside
+        # the namespace is a pid the operator cannot use.
+        "--proc",
+        "/proc",
         # A private /tmp: the host's temporary files are nobody else's
         # business, and the agent's are not the developer's.
         "--tmpfs",
@@ -333,6 +449,25 @@ def namespace_argv(
             argv += ["--ro-bind", str(path), str(path)]
     for path in writable:
         argv += ["--bind", str(path), str(path)]
+    if shared_base is not None and shared_base.is_dir():
+        # The shared `heavy` pool's BASE directory, read-write, because a
+        # participant has to OPEN the slot file and WRITE its holder record
+        # into it — and a read-only bind would answer `EROFS` on the slot
+        # instead of taking it.
+        #
+        # The BASE, and not the pool directory: `heavy` looks for the pool at
+        # `$HEAVY_DIR/$HEAVY_POOL`, so the directory that HOLDS the pool has
+        # to be the one inside the namespace — a pool bound on its own would
+        # leave `heavy` unable to find the slot files under it.
+        #
+        # The mount is writable; the PERMISSIONS are not. The pool directory is
+        # not writable by the group, so the agent can open the slot files it
+        # was given and cannot create one of its own: the budget the
+        # filesystem enforces is the same one the pool directory's mode
+        # enforces. Measured on this host: the agent opened a root-owned
+        # 0660 slot file inside the namespace through the group, and could not
+        # create a file in the pool directory at all.
+        argv += ["--bind", str(shared_base), str(shared_base)]
     for path in approved:
         if any(path == tree or path.is_relative_to(tree) for tree in writable):
             # A read-only resource INSIDE a writable tree: the tree's bind

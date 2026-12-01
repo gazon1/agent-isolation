@@ -1,16 +1,19 @@
 """What `apply` writes, in the order it writes it."""
 
+import fcntl
 import os
 import pathlib
 import shutil
+import stat
 import tempfile
 
 import pytest
 
-from agent_isolation import provision
+from agent_isolation import heavy, provision
 from agent_isolation.accounts import GroupEntry, PasswdEntry, parse_sudo_rules
 from agent_isolation.check import Report
 from agent_isolation.errors import AgentAccountError
+from agent_isolation.heavy import base_dir, budget_path, pool_dir
 from agent_isolation.provision import Provisioner
 from agent_isolation.runner import Result
 from agent_isolation.state import State, StateStore
@@ -1444,7 +1447,7 @@ class TestInterruptedApply:
         assert saved.targets[str(tree.wt)].dump is not None
         assert store.dump_exists(saved.targets[str(tree.wt)].dump), 'the dump file is missing, so rollback cannot restore it'
 
-    def test_rollback_after_a_failed_apply_restores_what_was_snapshotted(self, tree, quiet):
+    def test_rollback_after_a_failed_apply_restores_what_was_snapshotted(self, tree, quiet, the_kernel_sees_every_process):
         """End to end: apply fails in the ACL phase, rollback runs and puts the
         recorded targets back rather than removing entries blind."""
         ctx = tree.context(roots=(tree.wt,))
@@ -1574,6 +1577,446 @@ class TestPlaybookVariables:
         assert len(ctx.ansible.calls) == 2
         assert ctx.ansible.calls[0]['variables']['agent_acl_grants'] == []
         assert ctx.ansible.calls[1]['variables']['agent_acl_grants']
+
+
+class TestTheProvisioningAdmission:
+    """The shared pool must not be created under a running agent session.
+
+    A session that was started when the pool did not exist keeps running
+    against the agent's PRIVATE pool — a pool nobody else can see. The
+    developer's builds then count against the shared budget that has just
+    appeared, and the agent's build counts against nothing at all. That is
+    exactly the oversubscription the pool exists to prevent, and it was
+    invisible: both sides reported success.
+
+    So the pool is provisioned with the agent's workloads STOPPED, and that
+    precondition is enforced here.
+    """
+
+    def test_apply_refuses_while_the_agent_has_running_processes(self, tree):
+        ctx = tree.context()
+        ctx.accounts.running[2001] = [4321, 4322]
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store).apply()
+        message = str(caught.value)
+        assert 'running processes' in message, message
+        assert '4321' in message, 'the message names what is running'
+
+    def test_apply_proceeds_when_the_agent_has_nothing_running(self, tree, quiet):
+        """A quiet agent is the normal case: the first apply has no session to
+        stop, and the ones after it have none running."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        assert ctx.ansible.calls, 'the playbook ran'
+
+    def test_the_first_apply_has_nothing_to_stop(self, tree, quiet):
+        """An account that does not exist yet cannot have processes: that is
+        the first apply, and there is nothing to stop."""
+        ctx = tree.context(agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        assert ctx.ansible.calls, 'the playbook ran'
+
+    def test_a_refused_apply_leaves_the_host_untouched(self, tree):
+        """The refusal belongs to the PREFLIGHT, so a refused host is a host
+        that was not changed at all.
+
+        It used to be asked later — after the journal had already recorded the
+        account, the pool and the memberships, and after the snapshot and the
+        sudoers rule were written. So a refused `apply` left a half-provisioned
+        host behind: a journal that says the pool is ours, a sudoers rule that
+        grants the agent, and a snapshot of an ACL nobody restored. The next
+        `rollback` would then undo a host the operator had never finished
+        provisioning.
+
+        A refusal is not a warning: it happens before the FIRST write, so
+        there is nothing to undo afterwards.
+        """
+        ctx = tree.context()
+        ctx.accounts.running[2001] = [4321]
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+        assert not store.exists(), 'the journal must not record a host that was never provisioned'
+        assert not store.acl_dir.exists(), 'no snapshot of an ACL that was never changed'
+        assert not ctx.ansible.calls, 'the playbook must not run for a host that is refused'
+        mutations = [
+            command
+            for command in ctx.runner.commands()
+            if command.split(' ')[0] in {'setfacl', 'chown', 'chmod', 'useradd', 'usermod', 'groupadd', 'userdel', 'tee'}
+        ]
+        assert not mutations, mutations
+
+    def test_the_sudoers_rule_is_not_written_for_a_refused_host(self, tree):
+        """The sudoers rule is what lets the agent run things as the
+        developer. A host that is refused must not carry one."""
+        ctx = tree.context()
+        ctx.accounts.running[2001] = [4321]
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+        assert not (tree.tmp / 'sudoers').exists(), 'the sudoers file must not be written'
+
+
+class TestTheSharedPool:
+    """What `apply` declares for the shared `heavy` pool, and what it records.
+
+    The pool is the one thing the developer and the agent share, so its
+    declaration IS the budget. Neither directory is group-writable and the
+    slot files are root-owned: the FILESYSTEM — not the promise of the two
+    participants — is what enforces the number of slots, because a participant
+    that asks for more slots than the pool has is refused with `EACCES`
+    instead of getting them.
+    """
+
+    def _apply(self, tree, quiet, **kwargs):
+        ctx = tree.context(**kwargs)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        return ctx, store
+
+    @staticmethod
+    def _pool(tree):
+        """The pool on the test's own disk: `<state_dir>/heavy/default`."""
+        return tree.tmp / 'state' / 'heavy' / 'default'
+
+    def test_the_two_directories_are_declared_root_owned_and_not_group_writable(self, tree, quiet):
+        ctx, _ = self._apply(tree, quiet)
+        directories = {entry['path']: entry for entry in ctx.ansible.variables['agent_heavy_dirs']}
+        assert set(directories) == {str(base_dir(ctx.cfg)), str(pool_dir(ctx.cfg))}
+        for entry in directories.values():
+            assert entry['owner'] == 'root', entry
+            assert entry['group'] == SEAM, entry
+            assert entry['mode'] == '2750', 'group-traversable, NOT group-writable: ' + str(entry)
+
+    def test_the_slot_files_are_declared_empty_root_owned_and_group_writable(self, tree, quiet):
+        ctx, _ = self._apply(tree, quiet)
+        files = ctx.ansible.variables['agent_heavy_slot_files']
+        names = sorted(entry['path'].rsplit('/', 1)[-1] for entry in files)
+        assert names == sorted([f'slot-{n}' for n in range(4)]), names
+        for entry in files:
+            assert entry['owner'] == 'root', entry
+            assert entry['group'] == SEAM, entry
+            assert entry['mode'] == '0660', entry
+
+    def test_the_budget_is_declared_as_a_root_owned_readable_file(self, tree, quiet):
+        ctx, _ = self._apply(tree, quiet)
+        budget = ctx.ansible.variables['agent_heavy_budget']
+        assert budget['path'] == str(budget_path(ctx.cfg))
+        assert budget['content'] == '4', 'four slots: the number both identities count against'
+        assert budget['owner'] == 'root', 'neither identity may raise the other\'s ceiling'
+        assert budget['mode'] == '0644', budget
+
+    def test_apply_never_asks_the_playbook_to_remove_the_pool(self, tree, quiet):
+        ctx, _ = self._apply(tree, quiet)
+        for call in ctx.ansible.calls:
+            assert call['variables']['agent_heavy_remove_pool'] is False, 'apply creates the pool; only rollback removes it'
+            assert call['variables']['agent_heavy_remove_base'] is False, call['variables']
+
+    def test_a_pool_this_tool_created_is_recorded_as_created(self, tree, quiet):
+        _, store = self._apply(tree, quiet)
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned['heavy-pool'] == 'created'
+        assert saved.owned['heavy-base'] == 'created'
+
+    def test_a_pool_that_predates_apply_is_recorded_as_adopted(self, tree, quiet):
+        """A pool an administrator set up belongs to the host: rollback must leave
+        it exactly as it found it."""
+        self._pool(tree).mkdir(parents=True)
+        _, store = self._apply(tree, quiet)
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned['heavy-pool'] == 'adopted'
+        assert saved.owned['heavy-base'] == 'adopted'
+
+    def test_a_base_that_predates_apply_is_recorded_as_adopted(self, tree, quiet):
+        """The base and the pool have separate lifetimes, so they have separate
+        ownership records: a base the host already had is not ours to delete,
+        even when the pool inside it is."""
+        self._pool(tree).parent.mkdir(parents=True)
+        _, store = self._apply(tree, quiet)
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned['heavy-base'] == 'adopted', 'the base predated apply'
+        assert saved.owned['heavy-pool'] == 'created', 'the pool inside it did not'
+
+    def test_an_operators_own_budget_survives_a_re_apply(self, tree, quiet):
+        """`apply` declares what the host HAS, not what it would have chosen."""
+        pool = self._pool(tree)
+        pool.mkdir(parents=True)
+        (pool / 'slots').write_text('2\n', encoding='utf-8')
+        ctx, _ = self._apply(tree, quiet)
+        assert ctx.ansible.variables['agent_heavy_budget']['content'] == '2'
+        names = sorted(entry['path'].rsplit('/', 1)[-1] for entry in ctx.ansible.variables['agent_heavy_slot_files'])
+        assert names == ['slot-0', 'slot-1'], names
+
+    def test_a_broken_budget_is_refused_and_not_replaced(self, tree, quiet):
+        """A budget nobody can read is a budget the two identities would disagree
+        about — so `apply` refuses rather than replacing it with a number of its
+        own. The two would then count against a budget neither of them chose."""
+        pool = self._pool(tree)
+        pool.mkdir(parents=True)
+        (pool / 'slots').write_text('not a number\n', encoding='utf-8')
+        with pytest.raises(AgentAccountError) as caught:
+            self._apply(tree, quiet)
+        assert 'does not carry a usable slot budget' in str(caught.value), str(caught.value)
+
+    def test_a_budget_that_is_not_there_yet_gets_the_default(self, tree, quiet):
+        """A pool with no budget file has simply not been given one: that is the
+        default, not a broken pool."""
+        self._pool(tree).mkdir(parents=True)
+        ctx, _ = self._apply(tree, quiet)
+        assert ctx.ansible.variables['agent_heavy_budget']['content'] == '4'
+
+    def test_a_pool_path_that_is_a_symlink_is_refused(self, tree, quiet):
+        """Ansible RESOLVES the path it is given: MEASURED with ansible-core
+        2.21.5, a symlink at the pool's path is followed and the owner, the
+        group and the mode are then set on whatever it points at — so the pool
+        itself would never be made, and a directory the host never named would
+        have its ownership changed.
+
+        So the pool's path has to be a real directory, and a link there is
+        refused before the first write."""
+        elsewhere = tree.tmp / 'elsewhere'
+        elsewhere.mkdir()
+        elsewhere.chmod(0o755)
+        pool = self._pool(tree)
+        pool.parent.mkdir(parents=True)
+        pool.symlink_to(elsewhere)
+        with pytest.raises(AgentAccountError) as caught:
+            self._apply(tree, quiet)
+        message = str(caught.value)
+        assert 'symlink' in message, message
+        assert str(pool) in message, message
+        assert stat.S_IMODE(elsewhere.stat().st_mode) == 0o755, 'the target must be as it was'
+        assert pool.is_symlink(), 'the link must be as it was'
+
+    def test_a_base_path_that_is_a_symlink_is_refused(self, tree, quiet):
+        """The base holds the pool, and the playbook declares it too — so a link
+        there is the same hole, one level up."""
+        elsewhere = tree.tmp / 'elsewhere'
+        elsewhere.mkdir()
+        elsewhere.chmod(0o755)
+        base = self._pool(tree).parent
+        base.parent.mkdir(parents=True, exist_ok=True)
+        base.symlink_to(elsewhere)
+        with pytest.raises(AgentAccountError) as caught:
+            self._apply(tree, quiet)
+        message = str(caught.value)
+        assert 'symlink' in message, message
+        assert str(base) in message, message
+        assert stat.S_IMODE(elsewhere.stat().st_mode) == 0o755, 'the target must be as it was'
+
+    def test_a_pool_path_that_is_not_a_directory_is_refused(self, tree, quiet):
+        """A regular file where the pool belongs is a malformed host, and the
+        playbook would fail on it — so it is refused here, with a name, before
+        anything is written."""
+        pool = self._pool(tree)
+        pool.parent.mkdir(parents=True)
+        pool.write_text('not a directory', encoding='utf-8')
+        with pytest.raises(AgentAccountError) as caught:
+            self._apply(tree, quiet)
+        message = str(caught.value)
+        assert 'not a directory' in message, message
+        assert str(pool) in message, message
+
+    def test_a_refused_pool_path_leaves_the_journal_untouched(self, tree, quiet):
+        """A refused host is untouched: nothing is recorded, and the playbook is
+        never asked to change anything."""
+        elsewhere = tree.tmp / 'elsewhere'
+        elsewhere.mkdir()
+        pool = self._pool(tree)
+        pool.parent.mkdir(parents=True)
+        pool.symlink_to(elsewhere)
+        ctx, store = tree.context(), StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError):
+            quiet(build_provisioner(ctx, store).apply)
+        assert not store.path.exists(), 'a refused host was recorded'
+        assert ctx.ansible.calls == [], 'a refused host was provisioned'
+
+
+class TestAShrinkingPool:
+    """A budget that SHRINKS has to take the surplus slot files with it.
+
+    The pool's ceiling is the NUMBER OF SLOT FILES: `heavy` creates the ones
+    that are missing and the pool directory is not writable, so a pool of four
+    slot files with a budget of two still hands out four slots and the number
+    the operator edited is a number nobody enforces.
+
+    So the surplus files are retired — and a slot a participant holds is a
+    REFUSAL, because removing a file somebody holds does not take the lock away
+    from them: their build keeps running against an inode nobody else can open,
+    and the next pool with a fresh file of the same name is a second lock for
+    one logical slot.
+    """
+
+    @staticmethod
+    def _pool(tree):
+        return tree.tmp / 'state' / 'heavy' / 'default'
+
+    def _apply(self, tree, quiet, **kwargs):
+        ctx = tree.context(**kwargs)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        return ctx, store
+
+    def _pool_of_four_with_a_budget_of_two(self, tree):
+        pool = self._pool(tree)
+        pool.mkdir(parents=True)
+        for number in range(4):
+            (pool / f'slot-{number}').touch()
+        (pool / 'slots').write_text('2\n', encoding='utf-8')
+        return pool
+
+    def test_a_pool_that_holds_something_that_is_not_a_slot_file_is_refused(
+        self, tree, quiet, the_kernel_sees_every_process
+    ):
+        """`chmod` and `open` follow a symlink, so the maintenance that shrinks
+        the pool would change the mode of, and open, whatever such an entry
+        points at — as root. `heavy` would open it as well.
+
+        So the pool is not operated on at all, and the host is untouched.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        (pool / 'slot-3').unlink()
+        (pool / 'slot-3').symlink_to('/etc/passwd')
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        assert 'not slot files' in str(caught.value), str(caught.value)
+        assert ctx.ansible.calls == [], 'nothing was played: the host is untouched'
+
+    def test_a_retirement_refuses_a_link_and_leaves_its_target_alone(self, tree, quiet):
+        """The refusal above is the early one; the retirement itself refuses
+        such a file too, whatever the caller did."""
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        target = tree.tmp / 'target'
+        target.write_text('keep me', encoding='utf-8')
+        target.chmod(0o644)
+        (pool / 'slot-3').unlink()
+        (pool / 'slot-3').symlink_to(target)
+        with pytest.raises(AgentAccountError) as caught:
+            heavy.Retirement([pool / 'slot-3']).close()
+        assert 'not a regular file' in str(caught.value), str(caught.value)
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644, 'the target must be as it was'
+
+    def test_the_slot_files_the_budget_no_longer_covers_are_retired(self, tree, quiet, the_kernel_sees_every_process):
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        ctx, _ = self._apply(tree, quiet)
+        assert ctx.ansible.variables['agent_heavy_surplus_slots'] == [
+            str(pool / 'slot-2'),
+            str(pool / 'slot-3'),
+        ]
+
+    def test_the_retirement_happens_before_the_budget_is_written(self, tree, quiet, the_kernel_sees_every_process):
+        """A pool that cannot shrink keeps the budget it had: the operator's
+        number and the pool's capacity then still agree."""
+        self._pool_of_four_with_a_budget_of_two(tree)
+        ctx, _ = self._apply(tree, quiet)
+        assert ctx.ansible.variables['agent_heavy_budget']['content'] == '2'
+        names = sorted(entry['path'].rsplit('/', 1)[-1] for entry in ctx.ansible.variables['agent_heavy_slot_files'])
+        assert names == ['slot-0', 'slot-1'], names
+
+    def test_a_pool_that_cannot_shrink_is_refused_and_nothing_is_played(self, tree, quiet, the_kernel_sees_every_process):
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        handle = open(pool / 'slot-2', 'r+')  # noqa: SIM115
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            ctx = tree.context()
+            store = StateStore(tree.tmp / 'state')
+            with pytest.raises(AgentAccountError) as caught:
+                quiet(build_provisioner(ctx, store).apply)
+            assert 'cannot shrink' in str(caught.value), str(caught.value)
+            assert ctx.ansible.calls == [], 'nothing was played: the host is untouched'
+        finally:
+            handle.close()
+
+    def test_a_refused_retirement_leaves_no_journal_behind(self, tree, quiet, the_kernel_sees_every_process):
+        """THE RETIREMENT IS A PREFLIGHT, and it comes before the journal is written.
+
+        A retirement can legitimately fail: a participant holds the slot, a
+        descriptor is still open, or the file cannot be inspected at all. It
+        used to run after `_record_account()` and `_record_heavy_pool()` had
+        already persisted the ownership records — so a refused apply left a
+        journal that claimed an ownership the run never established, and "a
+        refused host is untouched" was not true of it.
+
+        The refusal is the same refusal; what changed is that the host now
+        keeps nothing either.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        handle = open(pool / 'slot-2', 'r+')  # noqa: SIM115
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            ctx = tree.context()
+            store = StateStore(tree.tmp / 'state')
+            with pytest.raises(AgentAccountError) as caught:
+                quiet(build_provisioner(ctx, store).apply)
+            assert 'cannot shrink' in str(caught.value), str(caught.value)
+            assert not store.exists(), 'a refused host was left with a journal'
+        finally:
+            handle.close()
+
+    def test_a_foreign_member_is_refused_before_the_journal_is_written(self, tree, quiet):
+        """The seam is the developer's and the agent's: a third member would
+        silently receive the same recursive write access to every authorized
+        worktree. It is asked in the preflight, so the refusal leaves nothing
+        behind."""
+        ctx = tree.context(seam_members=(DEV, AGENT, 'somebody-else'))
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        assert 'already holds' in str(caught.value), str(caught.value)
+        assert not store.exists(), 'a refused host was left with a journal'
+
+    def test_the_surplus_slots_are_closed_to_new_participants_while_they_are_retired(
+        self, tree, quiet, the_kernel_sees_every_process
+    ):
+        """The FILE is the admission point: a slot only its owner may open is a
+        slot no participant can enter.
+
+        A lock is not enough — a participant that opens the file and waits for
+        the lock is exactly the case a lock does not stop — so the retirement
+        closes the slot to everybody else and holds it that way until the
+        playbook has removed it.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        seen = {}
+        inner = ctx.ansible.run
+
+        def watched(variables, check=False):
+            seen['mode'] = stat.S_IMODE((pool / 'slot-2').stat().st_mode)
+            inner(variables, check=check)
+
+        ctx.ansible.run = watched
+        quiet(build_provisioner(ctx, store).apply)
+        assert seen.get('mode') == 0o600, seen
+
+    def test_a_shrinking_pool_that_cannot_be_proven_free_is_refused(
+        self, tree, quiet, the_kernel_cannot_see_every_process
+    ):
+        """A file that cannot be proven free is not a free file, and the
+        retirement that cannot prove it leaves the pool as it was."""
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        assert 'cannot be proven' in str(caught.value), str(caught.value)
+        assert ctx.ansible.calls == [], 'nothing was played: the host is untouched'
+        assert stat.S_IMODE((pool / 'slot-2').stat().st_mode) == 0o644, 'the slot must be as it was'
+
+    def test_a_plan_only_says_what_it_would_retire_and_holds_nothing(self, tree, quiet, the_kernel_sees_every_process):
+        """A plan changes nothing, so it must not keep a participant out of the
+        pool either."""
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        ctx = tree.context(dry_run=True)
+        store = StateStore(tree.tmp / 'state')
+        _, out, _ = quiet(build_provisioner(ctx, store).apply)
+        assert f'rm {pool / "slot-2"}' in out, out
 
 
 class TestSharedRoot:

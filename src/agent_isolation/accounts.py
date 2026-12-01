@@ -8,6 +8,7 @@ disagreeing. None of them changes anything.
 
 from __future__ import annotations
 
+import errno
 import grp
 import os
 import pwd
@@ -79,6 +80,56 @@ class SystemAccounts:
     def all_passwd(self) -> list[PasswdEntry]:
         return [self._pw(p) for p in pwd.getpwall()]
 
+    def processes_of(self, uid: int) -> list[int]:
+        """Every process that runs as UID, as the kernel says.
+
+        The question the preconditions ask: is this identity busy right now?
+        A process directory in `/proc` belongs to the process's REAL user, so
+        the answer is one `stat` per process — and it is the answer for the
+        whole host, not only for the processes this reader may look at.
+
+        TWO OUTCOMES, and only one of them is a list.
+
+        A process that DISAPPEARS while the list is being read is not there
+        any more: it is skipped, because a process that is gone cannot be
+        holding anything.
+
+        A process this reader CANNOT INSPECT is not a process that is gone.
+        "I could not look" is not "there are none": an empty list is the
+        answer "this identity is idle", and the precondition that depends on
+        it is the one that keeps the shared pool from being changed under a
+        live session. So every error that is NOT a disappearance is a
+        REFUSAL — the enumeration of `/proc` itself included.
+        """
+        pids: list[int] = []
+        try:
+            entries = list(os.scandir("/proc"))
+        except OSError as error:
+            raise AgentAccountError(
+                f"cannot enumerate the processes of this host: {error.strerror or error}. "
+                "\"I could not look\" is not \"there are none\": an identity whose processes cannot "
+                "be listed cannot be declared idle, and the shared pool must not be changed under "
+                "a session that may still be running."
+            ) from None
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                owner = entry.stat().st_uid
+            except OSError as error:
+                if error.errno in (errno.ENOENT, errno.ESRCH):
+                    continue
+                raise AgentAccountError(
+                    f"cannot inspect the process {entry.name}: {error.strerror or error}. "
+                    "\"I could not look\" is not \"it is gone\": a process this reader cannot "
+                    "inspect may still be holding the pool, and the shared pool must not be changed "
+                    "under a session that may still be running."
+                ) from None
+            if owner != uid:
+                continue
+            pids.append(int(entry.name))
+        return pids
+
     def all_groups(self) -> list[GroupEntry]:
         """Every group of the host — the gids that are TAKEN.
 
@@ -120,8 +171,6 @@ class SystemAccounts:
 
     def current_user(self) -> str:
         return pwd.getpwuid(os.geteuid()).pw_name
-
-
 
 
 def parse_password_status(result: Result, name: str) -> str:
@@ -312,6 +361,46 @@ def require_own_home(cfg: Config, accounts: SystemAccounts, home: str) -> None:
     problem = home_problem(cfg, accounts, home)
     if problem:
         raise AgentAccountError(f"{cfg.agent_user}'s home: {problem}")
+
+
+def require_no_running_agent(cfg: Config, accounts: SystemAccounts) -> None:
+    """The agent's account must have NO running processes.
+
+    A session that is running now keeps running against the pool that existed
+    when it started. So the shared pool must not be created or removed under
+    one: the developer's builds then count against a budget the agent's build
+    does not count against, and the two oversubscribe the machine — which is
+    exactly what the pool exists to prevent. It was invisible: both sides
+    reported success.
+
+    The precondition lives HERE, in the module that owns the question ("is
+    this identity busy right now?"), so the provisioning side and the
+    rollback side cannot drift apart on it: one predicate, one message, and
+    both of them refuse.
+
+    An account that does not exist yet cannot have processes — that is the
+    first apply, and there is nothing to stop.
+
+    The answer comes from the KERNEL, and a scan that could not be made is a
+    REFUSAL: `processes_of` raises when `/proc` cannot be enumerated or a
+    process cannot be inspected, because "I could not look" is not "this
+    identity is idle" — and an idle identity is the answer that lets the pool
+    be changed.
+    """
+    entry = accounts.passwd(cfg.agent_user)
+    if entry is None:
+        return
+    pids = accounts.processes_of(entry.uid)
+    if not pids:
+        return
+    listed = ", ".join(str(pid) for pid in sorted(pids)[:8])
+    raise AgentAccountError(
+        f"the agent's account ({cfg.agent_user}) has running processes (pid {listed}) — the shared "
+        "heavy pool must not be changed under a session that would not count against it: that "
+        "session would keep running against the pool it started with while the developer counts "
+        "against the shared one, and the two would oversubscribe the machine. Stop the agent's "
+        "sessions and run again."
+    )
 
 
 def require_unprivileged_uid(cfg: Config, accounts: SystemAccounts) -> None:

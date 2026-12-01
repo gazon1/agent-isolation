@@ -29,7 +29,8 @@ from .config import DEFAULT_HOST_POLICY_PATH, DEFAULT_STATE_DIR, DEFAULT_SUDOERS
 from .errors import AgentAccountError, describe_validation_error
 from .git import Git
 from .launcher import Launcher
-from .policy import ExecutionPlan, resolve_project
+from .policy import ExecutionPlan, read_host_limits, resolve_project
+from .pool import Pool
 from .provision import Provisioner
 from .rollback import Rollback
 from .runner import Runner
@@ -287,8 +288,14 @@ def provisioner(deps: Deps, cfg: Config, runner: Runner, store: StateStore) -> P
     return Provisioner(cfg, runner, deps.accounts, git(deps, cfg, runner), deps.ansible_factory(cfg, runner), store)
 
 
-def checker(deps: Deps, cfg: Config, runner: Runner) -> Checker:
-    return Checker(cfg, runner, deps.accounts, git(deps, cfg, runner))
+def checker(deps: Deps, cfg: Config, runner: Runner, plan: ExecutionPlan | None = None) -> Checker:
+    """The checker, with the plan it has to certify.
+
+    The plan names the devices the agent is promised, and the check asks the
+    kernel whether the agent can really open them: a plan that promises a
+    device the agent cannot open is a promise the host does not keep.
+    """
+    return Checker(cfg, runner, deps.accounts, git(deps, cfg, runner), plan)
 
 
 def launcher(
@@ -303,7 +310,17 @@ def launcher(
     The namespace mirrors the Git boundary the ACL layer granted, so it has to
     ask the same question the same way: `Git.common_dir`, never a path the
     caller supplied.
+
+    The resource limits come from the ROOT-OWNED host policy and from nowhere
+    else: a limit the project names is a request, and a request from an
+    untrusted document is not a policy. A policy that cannot be trusted is
+    refused here rather than obeyed — a limit an unprivileged user can rewrite
+    is a limit that user can raise.
     """
+    try:
+        limits = read_host_limits(deps.host_policy_path)
+    except AgentAccountError as error:
+        raise AgentAccountError(f"the host policy's resource limits cannot be trusted: {error}") from None
     return Launcher(
         cfg,
         deps.accounts,
@@ -311,7 +328,13 @@ def launcher(
         deps.execvp,
         plan,
         git(deps, cfg, runner if runner is not None else deps.runner_factory(cfg.dry_run)),
+        limits=limits,
     )
+
+
+def pool(deps: Deps, cfg: Config, environ: Mapping[str, str]) -> Pool:
+    """The shared `heavy` pool, from the developer's side."""
+    return Pool(cfg, deps.accounts, environ, deps.execvp)
 
 
 def rollback(deps: Deps, cfg: Config, runner: Runner, store: StateStore) -> Rollback:

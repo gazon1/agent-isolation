@@ -29,6 +29,7 @@ from __future__ import annotations
 import collections.abc
 import json
 import os
+import re
 import stat
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -46,7 +47,7 @@ from pydantic import (
     model_validator,
 )
 
-from .config import DEFAULT_HOST_POLICY_PATH
+from .config import DEFAULT_HOST_POLICY_PATH, MINIMUM_CPU_QUOTA_PERCENT, systemd_size_bytes
 from .errors import AgentAccountError, describe_validation_error
 
 #: The manifest's name inside a project. It is the project's own file, so it is
@@ -60,11 +61,13 @@ __all__ = [
     "AccessMode",
     "ExecutionPlan",
     "HostCapability",
+    "HostLimits",
     "HostPolicy",
     "HostResource",
     "HostResourcePath",
     "ProjectManifest",
     "assert_trusted_host_policy",
+    "read_host_limits",
     "read_host_policy",
     "read_manifest",
     "resolve",
@@ -134,6 +137,14 @@ class HostCapability(BaseModel):
     The commands are PATHS, not command lines: there is no shell, so there is
     nothing to quote and nothing to inject. The settings are bounded values the
     host fixes for the agent — a name and a literal, never an expansion.
+
+    The pool's own variables (`HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`,
+    `HEAVY_HELD`) are NOT the host's to set here: they say which pool the
+    agent counts against, and the policy's settings are appended to the
+    agent's environment last — so a setting here would win and move the
+    agent off the shared budget. The launcher refuses such a policy (see
+    `launcher.RESERVED_SETTINGS`); the refusal happens at the launch, not
+    at the parse, because the plan is also read by the developer-side verbs.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -219,6 +230,177 @@ class HostResource(BaseModel):
         return self
 
 
+class HostLimits(BaseModel):
+    """The resource limits an agent session runs under.
+
+    These live in the ROOT-OWNED host policy and nowhere else. A project
+    manifest may not carry them (`extra="forbid"`), because a limit the project
+    chooses is a limit the project raises: `limits` in a checked-in file is a
+    request, and a request from an untrusted document is not a policy.
+
+    The four are the cgroup controls systemd actually enforces, and they are
+    not all the same kind of limit — three are hard caps and one is a
+    threshold:
+
+    * `cpu_quota` — a share of ONE cpu, written as systemd's `CPUQuota`
+      (`50%` is half a cpu, `200%` is two). A weight (`CPUWeight`) would be a
+      relative share and would be a different thing; it is not accepted here,
+      because a relative share must not be mistaken for a cap.
+    * `memory_high` — the SOFT threshold: above it the cgroup is throttled and
+      reclaimed. Not a cap, and a policy that declares only this one does not
+      declare a ceiling.
+    * `memory_max` — the hard cap: above it the kernel kills a process.
+    * `tasks_max` — how many TASKS the session may have: processes AND threads,
+      because that is what the kernel's pids controller counts. This is what
+      stops a fork bomb from being one agent.
+
+    The values are systemd's own syntax, because they are handed to systemd
+    unchanged; each one is checked here so that a typo is a refusal at the
+    policy rather than a limit that silently does not apply.
+
+    ONE MORE FIELD, and it is not a cgroup control: `heavy_accounting` says
+    WHAT the shared budget counts — every heavy build the agent runs, or the
+    agent's command. It belongs here because it is a decision about the
+    MACHINE (how many heavy builds this host runs at once), and the machine's
+    policy is the root-owned one.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    cpu_quota: str | None = None
+    memory_high: str | None = None
+    memory_max: str | None = None
+    tasks_max: int | None = None
+    #: What the shared `heavy` budget counts. Two units, and the difference is
+    #: the whole question of whether one agent session may run several heavy
+    #: builds at once:
+    #:
+    #: * `build` (the default) — every heavy BUILD the agent runs is a workload
+    #:   of its own, and each takes a slot of the shared pool. The session
+    #:   itself takes none, so two builds the agent runs at the same time count
+    #:   as two — and nothing may exempt them, so a session may not be launched
+    #:   under a slot an ancestor holds.
+    #: * `command` — the agent's COMMAND is one heavy workload: it holds a slot
+    #:   of the shared pool for as long as it runs, and a `heavy` inside it is
+    #:   the same workload, so it takes no second slot. This is the right unit
+    #:   for `run -- ./gradlew build`: one build, one slot.
+    #:
+    #: THE DEFAULT IS `build`, AND THE DEFAULT IS THE RIGHT ONE: it is the unit
+    #: that counts what the budget is ABOUT. Issue #14 asks that "concurrent
+    #: developer and agent builds cannot exceed the configured cooperative slot
+    #: budget", and under the unit `command` a session that runs four builds at
+    #: once holds ONE slot — so those four builds run on top of the developer's
+    #: while every participant believes it is counted. That is the budget
+    #: exceeded from the inside, by the tool that was supposed to keep it.
+    #:
+    #: THE COST OF `build` IS THAT PARTICIPATION IS THE AGENT'S. The pool is a
+    #: cooperative semaphore, so a build counts only when it is run THROUGH
+    #: `heavy` — for the agent exactly as for the developer, who also has to say
+    #: `heavy` (through `agent-account heavy -- CMD`) for a build to count. A
+    #: host that would rather have the launcher hold one slot for the whole
+    #: session — counting every build the session runs as ONE workload — declares
+    #: `command`, and accepts that four builds in one session count as one.
+    heavy_accounting: Literal["command", "build"] = "build"
+
+    @field_validator("cpu_quota")
+    @classmethod
+    def _the_quota_is_a_share_of_one_cpu(cls, value: str | None) -> str | None:
+        """`50%`, `200%` — a percentage of one cpu, and nothing else.
+
+        AND NOT SMALLER THAN THE KERNEL CAN EXPRESS. MEASURED on this host
+        (systemd 259): the kernel's smallest quota is 1ms, and systemd enforces
+        it over its 100ms period, so 1% is the smallest share of one cpu that
+        is applied as declared. Below that systemd lengthens the PERIOD
+        instead of the quota — `CPUQuota=0.1%` reads `cpu.max` = "1000
+        1000000", not "100 100000" — and the limit that is then enforced is
+        not the one that was declared. A policy that asks for a quota the
+        kernel cannot express is a refusal, not a limit that silently means
+        something else.
+
+        AND NO MORE PRECISE THAN SYSTEMD CAN PARSE. MEASURED on this host
+        (systemd 259): systemd parses a percentage with at most TWO decimals —
+        `CPUQuota=1.01%` is accepted and reads `cpu.max` = "1010 100000", but
+        `CPUQuota=1.234%` is refused outright ("Failed to parse CPUQuota=
+        value '1.234%': Invalid argument"). A policy that declared three
+        decimals would pass here and then fail at the launch, so the
+        precision systemd cannot parse is refused with the policy.
+        """
+        if value is None:
+            return None
+        if not re.fullmatch(r"\d+(\.\d{1,2})?%", value):
+            raise ValueError(
+                f"a CPU quota is a percentage of one cpu, like '50%' or '200%', with at most two "
+                f"decimals — systemd parses no more — not {value!r}"
+            )
+        percent = float(value.removesuffix("%"))
+        if percent <= 0:
+            raise ValueError("a CPU quota of zero would stop the session dead")
+        if percent < MINIMUM_CPU_QUOTA_PERCENT:
+            raise ValueError(
+                f"a CPU quota of {value} is smaller than the {MINIMUM_CPU_QUOTA_PERCENT:g}% the kernel "
+                "can express: the smallest quota is 1ms, and systemd would lengthen its period instead "
+                "of the quota, so the limit that is enforced would not be the one declared here"
+            )
+        return value
+
+    @field_validator("memory_high", "memory_max")
+    @classmethod
+    def _the_memory_is_a_size(cls, value: str | None) -> str | None:
+        """A size in systemd's syntax: bytes, or a number with K/M/G/T.
+
+        UPPERCASE suffixes only, because systemd's are: MEASURED on this host
+        (systemd 259), `MemoryMax=192.192T` parses, and `MemoryMax=192.192t`
+        is "Failed to parse MemoryMax= value '192.192t': Invalid argument". A
+        lowercase suffix used to pass this validator and was then normalised to
+        the uppercase one — which CONCEALED the invalid input: the policy said
+        yes, and the launch failed at systemd's parser instead. It is refused
+        here, where the answer can still be a clear one.
+        """
+        if value is None:
+            return None
+        if not re.fullmatch(r"\d+(\.\d+)?[KMGT]?", value):
+            raise ValueError(
+                f"a memory limit is a size like '512M' or '1G', with an UPPERCASE suffix — systemd "
+                f"takes no lowercase ones — not {value!r}"
+            )
+        return value
+
+    @field_validator("tasks_max")
+    @classmethod
+    def _the_task_limit_is_positive(cls, value: int | None) -> int | None:
+        if value is None:
+            return None
+        if value <= 0:
+            raise ValueError("a task limit of zero would stop the session dead")
+        return value
+
+    @model_validator(mode="after")
+    def _the_soft_limit_is_below_the_hard_one(self) -> HostLimits:
+        """`memory_high` above `memory_max` is a contradiction, not a policy."""
+        if self.memory_high is None or self.memory_max is None:
+            return self
+        if systemd_size_bytes(self.memory_high) > systemd_size_bytes(self.memory_max):
+            raise ValueError(
+                f"memory_high ({self.memory_high}) is above memory_max ({self.memory_max})"
+            )
+        return self
+
+    def systemd_properties(self) -> tuple[tuple[str, str], ...]:
+        """The systemd properties this declares, in a stable order.
+
+        The names are systemd's, and the mapping is one-to-one: a cgroup
+        control the kernel enforces has a systemd property that sets it. A
+        property that is not here would be a limit nobody can check.
+        """
+        pairs = [
+            ("CPUQuota", self.cpu_quota),
+            ("MemoryHigh", self.memory_high),
+            ("MemoryMax", self.memory_max),
+            ("TasksMax", None if self.tasks_max is None else str(self.tasks_max)),
+        ]
+        return tuple((name, value) for name, value in pairs if value is not None)
+
+
 class HostPolicy(BaseModel):
     """The root-owned document. The sole authority for what a name means."""
 
@@ -227,6 +409,10 @@ class HostPolicy(BaseModel):
     version: Literal[1]
     capabilities: dict[PolicyName, HostCapability] = {}
     resources: dict[PolicyName, HostResource] = {}
+    #: The resource limits every agent session on this host runs under. There
+    #: are no per-project limits: the limit belongs to the MACHINE, and the
+    #: machine's policy is the root-owned one.
+    limits: HostLimits | None = None
 
 
 class ProjectManifest(BaseModel):
@@ -383,6 +569,52 @@ def read_host_policy(path: Path) -> HostPolicy:
     return _validate(HostPolicy, _load(path), path)
 
 
+def read_host_limits(path: Path, owner_uid: int = 0) -> HostLimits | None:
+    """The limits the host policy declares, or None when it declares none.
+
+    A host with no policy file has no limits: the tool then behaves exactly as
+    it did before limits existed. A policy that IS there is checked for trust
+    BEFORE anything in it is read, because a limit is a promise about what the
+    host may consume — a policy an unprivileged user can rewrite is a promise
+    the user can raise, and the launcher has to refuse that rather than obey
+    it.
+
+    The trust is demanded of the FILE, not of its contents: a policy that
+    declares NO limits is refused just as a policy that declares them is,
+    because "this file is not the operator's" is not the same thing as "the
+    operator declared no ceiling". A file that is not a regular file — a
+    symlink, a directory — is not an absent policy either; only a policy that
+    is genuinely NOT THERE produces the no-limits default.
+
+    And a policy this reader cannot INSPECT is not an absent policy: the
+    question is asked with `lstat`, and every error but "it is not there" is
+    a refusal. A policy nobody may read is a limit that cannot be applied,
+    and an agent that runs without one is an agent that runs uncapped.
+    """
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        # NOT THERE: a host with no policy has no limits, and that is the
+        # tool's behaviour from before limits existed.
+        return None
+    except OSError as error:
+        # "I COULD NOT LOOK" is not "it is not there". `os.path.lexists`
+        # answers False for every error but ENOENT, so an unreadable path —
+        # a policy under a directory the developer may not traverse — used to
+        # look like a host that declares no limits, and the agent ran
+        # uncapped. A cap that cannot be read is a cap that cannot be
+        # applied, and the agent is not launched without one.
+        raise AgentAccountError(
+            f"cannot inspect the host policy {path}: {error.strerror or error}. A policy that cannot "
+            "be read is a policy that cannot be obeyed — fix its permissions, or move it aside."
+        ) from None
+    assert_trusted_host_policy(path, owner_uid)
+    policy = read_host_policy(path)
+    if policy.limits is None:
+        return None
+    return policy.limits
+
+
 def _canonical(path: Path) -> Path:
     """The canonical form of a path, or a refusal.
 
@@ -394,9 +626,16 @@ def _canonical(path: Path) -> Path:
     other: exit code 2, never a traceback.
     """
     try:
-        if os.path.lexists(path):
-            return Path(os.path.realpath(path, strict=True))
+        os.lstat(path)
+    except FileNotFoundError:
         return Path(os.path.realpath(path))
+    except OSError as error:
+        # "I could not look" is not "it is not there": `os.path.lexists`
+        # swallows every error but ENOENT, and a path this reader may not
+        # inspect used to be resolved as if it did not exist.
+        raise AgentAccountError(f"cannot inspect the path {path}: {error.strerror or error}") from None
+    try:
+        return Path(os.path.realpath(path, strict=True))
     except (OSError, RuntimeError) as error:
         raise AgentAccountError(f"cannot resolve the path {path}: {error}") from None
 
