@@ -848,25 +848,43 @@ one verb:
 
 ```console
 $ agent-account heavy -- ./gradlew build     # the developer counts against the budget
-$ agent-account run -- ./gradlew build       # the agent counts against the SAME budget
+$ agent-account run -- ./gradlew build       # the agent's session; its BUILDS count
 ```
 
-**The agent's command runs UNDER `heavy`, and that is the point.** The environment
-(`HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`) only configures the commands that RUN `heavy` — and
-the agent's command is `./gradlew build`, not `heavy ./gradlew build`. With the environment
-alone the agent's build takes **no slot** and runs on top of the developer's, which is exactly
-the oversubscription the pool exists to prevent. So `run` hands the command to the real `heavy`
-binary, inside the sandbox, against the shared pool:
+**The environment NAMES the pool; the UNIT decides who takes a slot.** The environment
+(`HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`) configures the commands that RUN `heavy` — and
+whether the agent's own command is one of them is the unit the host declares (see [What the
+pool counts](#what-the-pool-counts-the-command-or-the-builds)).
+
+Under the unit `command`, `run` hands the agent's command to the real `heavy` binary itself,
+inside the sandbox, against the shared pool:
 
 ```
 heavy --dir <base> --pool default --slots N --no-skip-ci -- <the agent's command>
 ```
 
-`--no-skip-ci` is not optional: `heavy` skips the slot when `CI` is set to a non-empty value,
-so without it the agent's own unattended build would be the one command nobody counts. The
-pool's **BASE** directory is bound read-write into the namespace — `heavy` looks for the pool
-at `$HEAVY_DIR/$HEAVY_POOL`, so the directory that HOLDS the pool has to be the one inside the
-namespace — and the pool directory's own mode keeps the budget the filesystem enforces.
+`--no-skip-ci` is not optional there: `heavy` skips the slot when `CI` is set to a non-empty
+value, so without it the agent's own unattended build would be the one command nobody counts.
+
+Under the unit `build` — **the default** — the agent's command is **not** wrapped: the session
+takes no slot of its own, and every heavy build the agent runs takes a slot of its own. So the
+agent runs its builds THROUGH `heavy`, exactly as the developer does:
+
+```console
+$ heavy -- ./gradlew build                   # inside the agent's session
+```
+
+`run` **refuses** a host that counts builds and has no `heavy` the agent can run on its
+`PATH` — neither one that is not there, nor one the agent cannot execute (the file and the
+directories on the way to it are asked of the kernel about the **agent's** uid and groups,
+not the developer's) — because without one none of the agent's builds could ever take a slot,
+and the budget would count nothing at all. It refuses a host whose policy sets a **non-empty
+`CI`** for the agent as well: `heavy` would then skip the slot of every build the agent runs.
+
+The pool's **BASE** directory is bound read-write into the namespace — `heavy` looks for the
+pool at `$HEAVY_DIR/$HEAVY_POOL`, so the directory that HOLDS the pool has to be the one
+inside the namespace — and the pool directory's own mode keeps the budget the filesystem
+enforces.
 
 | Path | Owner | Mode | Why it is what it is |
 |---|---|---|---|
@@ -991,7 +1009,7 @@ broken budget.
 |---|---|
 | **it is not a resource boundary** | `heavy` counts; it does not cap. A process that ignores it, or one whose wrapper dies while its child keeps working, is not counted at all. The enforceable cap is a cgroup — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
 | **the wrapper's death is not the work's death** | `heavy` holds the lock in the wrapper. If the wrapper is killed and its child keeps running, the slot is given back while the work still runs — a participant that frees the pool early is a participant that broke the budget for everybody else |
-| **`CI` disables it** | `heavy` takes no slot when `CI` is set to a **non-empty** value in the environment, so an unattended build runs unaccounted. An empty `CI=` still takes a slot. The agent's side does not leave that to chance: `run` passes `--no-skip-ci`, so the agent's build is counted whatever `CI` says |
+| **`CI` disables it** | `heavy` takes no slot when `CI` is set to a **non-empty** value in the environment, so an unattended build runs unaccounted. An empty `CI=` still takes a slot. The agent's side does not leave that to chance: under the unit `command` `run` passes `--no-skip-ci`, so the agent's command is counted whatever `CI` says, and under the unit `build` — where the agent runs `heavy` itself — `run` **refuses** a host whose policy sets a non-empty `CI` for the agent |
 | **`--on-timeout run` runs without a slot** | and a command already inside one (`HEAVY_HELD`) takes no second slot |
 
 ### The developer's side, and what it refuses
@@ -1058,8 +1076,22 @@ The cost of `build` is that **participation is the agent's**, exactly as it is t
 the pool is a cooperative semaphore, so a build counts only when it is run *through* `heavy`.
 The launcher hands the agent the pool's name (`HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`), so
 participation is one command away, and it **refuses** when no `heavy` the agent can run is on
-its `PATH` — otherwise none of the agent's builds could ever take a slot, and the budget would
-count nothing at all.
+its `PATH` — neither one that is not there, nor one the agent cannot execute — otherwise none
+of the agent's builds could ever take a slot, and the budget would count nothing at all.
+
+"Can run" means what the **kernel** says about the **agent**: the binary needs the execute
+bit for the agent's uid and groups, and every directory on the way to it needs the traverse
+bit for them. A binary the *developer* can execute is not a binary the agent can — the
+developer's home is closed to the agent (issue #9), and `run` drops the developer's
+environment on purpose. The directories above the shared resource are the operator's grant
+(the provisioning side writes the traverse entries for them); the tree from the shared
+resource down to the binary is the launcher's to check.
+
+And under this unit the launcher **refuses** a host whose policy sets a non-empty `CI` for
+the agent: `heavy` takes no slot when `CI` is set to a non-empty value (measured on v0.1.2),
+and here there is no `--no-skip-ci` the launcher could add, because the one running `heavy`
+is the agent. A policy that sets `CI` would silently un-count every heavy build the agent
+runs — the oversubscription the pool exists to prevent, arranged by the policy itself.
 
 **The unit decides whether the SESSION takes a slot; the KERNEL decides whether the
 marker is passed on.** In the unit `build` the session is not a workload, so it takes no

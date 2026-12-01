@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import heavy, session, systemd
 from .accounts import SystemAccounts, agent_home
-from .acl import device_problem
+from .acl import EXEC, device_problem, may_use
 from .config import SUDO_COMMAND, Config
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
@@ -146,18 +146,14 @@ class Launcher:
         devices = self.plan.devices if self.plan else ()
         if not devices:
             return ""
-        agent = self.accounts.passwd(self.cfg.agent_user)
-        if agent is None:
+        identity = self._agent_identity()
+        if identity is None:
             return ""
-        gids = frozenset(
-            entry.gid
-            for entry in (self.accounts.group(name) for name in self.accounts.groups_of(self.cfg.agent_user))
-            if entry is not None
-        )
+        uid, gids = identity
         problems = [
             f"{device}: {problem}"
             for device in devices
-            if (problem := device_problem(Path(device), agent.uid, gids))
+            if (problem := device_problem(Path(device), uid, gids))
         ]
         if not problems:
             return ""
@@ -170,6 +166,28 @@ class Launcher:
             "openable read/write by the agent on this host — with the mode bits, or with a POSIX "
             "ACL entry for the agent (`setfacl -m u:agent:rw <node>`)."
         )
+
+    def _agent_identity(self) -> tuple[int, frozenset[int]] | None:
+        """The AGENT's uid and gids, or None when the account is not there.
+
+        The identity `sudo --user` gives the agent — its own uid and its own
+        groups — because that is who the KERNEL decides for. The launcher runs
+        as the developer, and the developer's rights are not the agent's: a
+        check made as the developer answers a question about the developer.
+
+        The primary group counts, and so does every supplementary group: the
+        agent reaches a path through either of them, and the group class of a
+        POSIX ACL is the union of the matching entries.
+        """
+        account = self.accounts.passwd(self.cfg.agent_user)
+        if account is None:
+            return None
+        gids = {account.gid}
+        for name in self.accounts.groups_of(self.cfg.agent_user):
+            group = self.accounts.group(name)
+            if group is not None:
+                gids.add(group.gid)
+        return account.uid, frozenset(gids)
 
     def _common_dirs(self) -> dict[Path, Path]:
         """The Git common directory of every tree this launch may write.
@@ -245,30 +263,157 @@ class Launcher:
         self.shared = shared
         return [f"{name}={value}" for name, value in shared.items()]
 
-    def _heavy_binary(self) -> str | None:
-        """The REAL `heavy` the agent can run, or None when there is none.
+    def _heavy_candidates(self) -> list[Path]:
+        """Every `heavy` on the AGENT's PATH, in PATH order.
+
+        Not a SHIM: MEASURED on this host, the mise shim answered "heavy is
+        not a valid shim" for the agent, because a shim is a launcher that
+        needs the developer's mise environment, and `run` drops the environment
+        on purpose. The real install tree comes FIRST in the agent's PATH, so
+        a shim is only reached when there is no real binary to find — and then
+        there is nothing to run.
 
         The AGENT's PATH, not the developer's: the developer's `heavy` may
         live in a directory the agent cannot reach — the developer's home is
         closed to the agent (issue #9) — and a binary the agent cannot open is
         not a binary the agent can run.
-
-        And not a SHIM: MEASURED on this host, the mise shim answered "heavy
-        is not a valid shim" for the agent, because a shim is a launcher that
-        needs the developer's mise environment, and `run` drops the environment
-        on purpose. The real install tree comes FIRST in the agent's PATH, so
-        a shim is only reached when there is no real binary to find — and then
-        there is nothing to run.
         """
+        candidates: list[Path] = []
         for directory in self._path().split(":"):
             if not directory:
                 continue
             candidate = Path(directory) / "heavy"
             if candidate.parent.name == "shims":
                 continue
-            if candidate.is_file() and os.access(candidate, os.X_OK):
+            if candidate.is_file():
+                candidates.append(candidate)
+        return candidates
+
+    def _the_way_to(self, candidate: Path) -> list[Path]:
+        """The directories on the way to CANDIDATE, from the boundary down.
+
+        The boundary is the SHARED RESOURCE the candidate is under, when it is
+        under one: the directories ABOVE it are the operator's grant, and the
+        provisioning side writes the traverse entries for them
+        (`Config.toolchain_parents` — the chain from the root down to every
+        resource the operator named). So the chain above a shared resource is
+        the operator's business, and this tool does not re-grant it.
+
+        A candidate outside every shared resource — `/usr/local/bin/heavy`, say
+        — has nobody else vouching for it, so the whole chain up to the root
+        is checked.
+        """
+        boundary = Path("/")
+        for resource in self.cfg.shared_dirs:
+            if candidate.is_relative_to(resource) and len(resource.parts) > len(boundary.parts):
+                boundary = resource
+        directories = []
+        for directory in [candidate.parent, *candidate.parent.parents]:
+            directories.append(directory)
+            if directory == boundary:
+                break
+        return directories
+
+    def _why_the_agent_cannot_execute(self, candidate: Path) -> str:
+        """Why the AGENT cannot execute CANDIDATE, or "" when it can.
+
+        THE KERNEL'S RULE, ASKED ABOUT THE AGENT: the file needs the execute
+        bit, and every directory on the way to it needs the traverse bit. A
+        binary the DEVELOPER can execute is not a binary the agent can: the
+        launcher runs as the developer, and the developer's rights are not the
+        agent's — the developer's home is closed to the agent (issue #9), and a
+        directory the agent cannot walk hides the binary from it entirely.
+
+        So the question is asked with the agent's own uid and groups, and a
+        path whose ACL cannot be read is a REFUSAL, not a clean one: the mode
+        bits do not say whether a named entry hands the agent the execute bit,
+        and "not read" is not "no".
+        """
+        identity = self._agent_identity()
+        if identity is None:
+            return f"the {self.cfg.agent_user} account does not exist, so nothing runs as it"
+        uid, gids = identity
+        problems = [
+            f"{directory} cannot be walked by uid {uid}"
+            for directory in self._the_way_to(candidate)
+            if not may_use(directory, uid, gids, EXEC)
+        ]
+        if not may_use(candidate, uid, gids, EXEC):
+            problems.append(f"{candidate} cannot be executed by uid {uid}")
+        return "; ".join(problems)
+
+    def _heavy_binary(self) -> str | None:
+        """The REAL `heavy` the AGENT can run, or None when there is none.
+
+        A binary that is on the agent's PATH but that the agent cannot EXECUTE
+        is not one the agent can run: the file needs the execute bit for the
+        agent, and every directory on the way to it needs the traverse bit for
+        the agent. `os.access` would answer that question as the DEVELOPER,
+        which is a different identity — so the kernel's rule is asked about the
+        agent's own uid and groups instead (see `_why_the_agent_cannot_execute`).
+        """
+        for candidate in self._heavy_candidates():
+            if not self._why_the_agent_cannot_execute(candidate):
                 return str(candidate)
         return None
+
+    def _heavy_refusal(self) -> str:
+        """Why no `heavy` the agent can run is available, in the words of the unit.
+
+        TWO ANSWERS, because they are two different faults: a PATH with no
+        `heavy` at all (nothing is installed where the agent can reach it), and
+        a `heavy` the agent cannot execute (it is there, and the permissions on
+        the way to it are not the agent's). The second one is the one a
+        developer's own `ls -l` cannot see: the file may be perfectly
+        executable — by the developer.
+        """
+        candidates = self._heavy_candidates()
+        if not candidates:
+            return "there is no `heavy` on the agent's PATH at all"
+        problems = [
+            f"{candidate}: {problem}"
+            for candidate in candidates
+            if (problem := self._why_the_agent_cannot_execute(candidate))
+        ]
+        if not problems:
+            return "there is a `heavy` the agent can run"
+        return "the `heavy` on the agent's PATH cannot be run BY THE AGENT: " + "; ".join(problems)
+
+    def _ci_refusal(self, env: Sequence[str]) -> str:
+        """Why this launch would let the agent's builds run UNCOUNTED, or "".
+
+        `heavy` takes NO slot when `CI` is set to a non-empty value. MEASURED
+        on `heavy` v0.1.2: `CI=1`, `CI=true`, `CI=0` and `CI=false` all make it
+        run the command unaccounted; an EMPTY `CI=` still takes a slot.
+
+        UNDER THE UNIT `build` — THE DEFAULT — THE AGENT RUNS `heavy` ITSELF,
+        so there is no `--no-skip-ci` the launcher could add: the flag belongs to
+        the caller, and the caller is the agent. A host policy that sets a
+        non-empty `CI` for the agent therefore turns every heavy build the agent
+        runs into an uncounted one — the oversubscription the pool exists to
+        prevent, arranged by the policy itself.
+
+        So it is a REFUSAL, and the two ways out are named: drop `CI` from the
+        policy's settings for the agent, or declare the unit `command`, where
+        the launcher holds the slot itself and passes `--no-skip-ci`.
+
+        The DEVELOPER's own environment is not this launch's business: the
+        environment handed to the agent is built from scratch here, and the
+        developer's `CI` is not carried into it.
+        """
+        if self.pool is None or self._unit() != "build":
+            return ""
+        for entry in env:
+            name, _, value = entry.partition("=")
+            if name == "CI" and value:
+                return (
+                    f"the host policy sets CI={value!r} for the agent, and `heavy` takes NO slot when "
+                    "CI is set to a non-empty value (measured on heavy v0.1.2) — so every heavy build "
+                    "the agent runs would be uncounted, which is the oversubscription the shared pool "
+                    "exists to prevent. Drop CI from the policy's settings, or declare the unit "
+                    "`command`, where the launcher holds the slot itself and passes --no-skip-ci."
+                )
+        return ""
 
     def _unit(self) -> str:
         """What the shared budget counts on this host: the command, or the build.
@@ -396,12 +541,13 @@ class Launcher:
             # covers them all (see `_counted`).
             #
             # And the mode is only honest when the agent CAN run `heavy`: with
-            # no `heavy` on the agent's PATH, no build of its could ever take
-            # a slot, and the budget would count nothing at all.
+            # no `heavy` the agent can run — none on its PATH at all, or one it
+            # cannot execute — no build of its could ever take a slot, and the
+            # budget would count nothing at all.
             if self._heavy_binary() is None:
                 raise AgentAccountError(
                     f"this host counts every heavy BUILD the agent runs against the shared pool at "
-                    f"{self.pool}, but no `heavy` the agent can run is on its PATH — none of the "
+                    f"{self.pool}, but {self._heavy_refusal()} — none of the "
                     "agent's builds could take a slot, so the budget would count nothing. Install "
                     "`heavy` in one of the shared toolchains, or declare the unit `command` in the "
                     "host policy."
@@ -412,8 +558,8 @@ class Launcher:
         binary = self._heavy_binary()
         if binary is None:
             raise AgentAccountError(
-                f"this host has a shared heavy pool at {self.pool}, but no `heavy` the agent can run "
-                "is on its PATH — the agent's command would not count against the shared budget, and "
+                f"this host has a shared heavy pool at {self.pool}, but {self._heavy_refusal()} — "
+                "the agent's command would not count against the shared budget, and "
                 "a command that does not count is worse than a command that never started. Install "
                 "`heavy` in one of the shared toolchains, or remove the pool."
             )
@@ -569,6 +715,13 @@ class Launcher:
         # policy fixes wins over what this tool would have chosen on its own.
         if self.plan:
             env += [f"{setting.name}={setting.value}" for setting in self.plan.settings]
+        # The settings come last, so the refusal has to be asked AFTER they are
+        # in: a policy that sets `CI` for the agent is a policy that turns every
+        # heavy build the agent runs into an uncounted one under the unit
+        # `build` (see `_ci_refusal`).
+        reason = self._ci_refusal(env)
+        if reason:
+            raise AgentAccountError(reason)
         # Git's ownership guard, for the agent's own git calls. See
         # `_safe_directories`.
         safe = self._safe_directories(common_dirs)

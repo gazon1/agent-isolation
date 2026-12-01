@@ -23,7 +23,7 @@ import pytest
 
 from agent_isolation import heavy
 from agent_isolation.errors import AgentAccountError
-from agent_isolation.policy import HostLimits
+from agent_isolation.policy import ExecutionPlan, HostLimits
 from agent_isolation.pool import Pool
 from support.builders import SEAM, build_launcher
 
@@ -512,6 +512,59 @@ class TestTheAgentsSide:
         assert pool.is_relative_to(heavy.base_dir(ctx.cfg)), pool
 
 
+class TestTheAgentCanRunHeavy:
+    """The `heavy` the launcher counts on has to be one the AGENT can run.
+
+    `os.access` answers as the DEVELOPER, and the launcher runs as the
+    developer: a binary the developer can execute is not a binary the agent
+    can. The kernel's rule, asked about the agent's own uid and groups, is
+    the only answer that counts — under the unit `build` the agent's builds
+    count only when they run through a `heavy` the agent can really start.
+    """
+
+    def test_a_heavy_the_agent_cannot_walk_to_is_refused(self, tree):
+        """The file may be perfectly executable — by the DEVELOPER. The
+        directory on the way to it is closed to the agent, so the agent cannot
+        start it, and a build that cannot be counted through `heavy` is a
+        build the budget does not see."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        binary = heavy_for_the_agent(tree)
+        closed = binary.parent.parent
+        closed.chmod(0o700)
+        with pytest.raises(AgentAccountError) as error:
+            build_launcher(ctx).command(('make',))
+        assert 'cannot be run BY THE AGENT' in str(error.value), error.value
+        assert str(closed) in str(error.value), error.value
+
+    def test_a_shared_resource_the_agent_cannot_enter_is_refused(self, tree):
+        """The boundary of the check: the shared resource itself, and every
+        directory from it down to the binary.
+
+        The directories ABOVE the shared resource are the operator's grant —
+        the provisioning side writes the traverse entries for them — so the
+        launcher checks the tree it hands over, and not the chain above it.
+        """
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        heavy_for_the_agent(tree)
+        closed = tree.shared / 'mise'
+        closed.chmod(0o700)
+        with pytest.raises(AgentAccountError) as error:
+            build_launcher(ctx).command(('make',))
+        assert 'cannot be run BY THE AGENT' in str(error.value), error.value
+        assert str(closed) in str(error.value), error.value
+
+    def test_a_heavy_the_agent_can_run_is_accepted(self, tree):
+        """The other side of the same rule: the agent can walk the tree and
+        execute the file, so the launch goes on."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        heavy_for_the_agent(tree)
+        command = build_launcher(ctx).command(('make',))
+        assert command, command
+
+
 class TestTheAgentsSlot:
     """The agent's command takes a slot of the shared pool — in the unit
     `command`.
@@ -583,7 +636,7 @@ class TestTheAgentsSlot:
         the developer believes is shared."""
         ctx = tree.context()
         make_pool(ctx.cfg, slots=2)
-        with pytest.raises(AgentAccountError, match='no `heavy` the agent can run'):
+        with pytest.raises(AgentAccountError, match="no `heavy` on the agent's PATH at all"):
             build_launcher(ctx).command(('make',))
 
     def test_a_shim_is_not_a_heavy_the_agent_can_run(self, tree):
@@ -596,7 +649,7 @@ class TestTheAgentsSlot:
         shim.parent.mkdir(parents=True, exist_ok=True)
         shim.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
         shim.chmod(0o755)
-        with pytest.raises(AgentAccountError, match='no `heavy` the agent can run'):
+        with pytest.raises(AgentAccountError, match="no `heavy` on the agent's PATH at all"):
             build_launcher(ctx).command(('make',))
 
     def test_a_command_covered_by_a_slot_we_hold_takes_no_second_one(self, tree):
@@ -888,7 +941,7 @@ class TestTheAccountingUnit:
         ctx = tree.context()
         make_pool(ctx.cfg, slots=2)
         limits = HostLimits(heavy_accounting='build')
-        with pytest.raises(AgentAccountError, match='no `heavy` the agent can run'):
+        with pytest.raises(AgentAccountError, match="no `heavy` on the agent's PATH at all"):
             build_launcher(ctx, limits=limits).command(('make',))
 
     def test_a_build_the_agent_runs_takes_a_slot_under_the_default_unit(self, tree):
@@ -944,8 +997,64 @@ class TestTheAccountingUnit:
         counts nothing is not a budget."""
         ctx = tree.context()
         make_pool(ctx.cfg, slots=2)
-        with pytest.raises(AgentAccountError, match='no `heavy` the agent can run'):
+        with pytest.raises(AgentAccountError, match="no `heavy` on the agent's PATH at all"):
             build_launcher(ctx).command(('make',))
+
+
+class TestTheCiInTheAgentsEnvironment:
+    """`CI` under the unit `build` is a silent disable of the accounting.
+
+    MEASURED on `heavy` v0.1.2: `CI` set to a non-empty value makes it run
+    the command WITHOUT taking a slot — `CI=1`, `CI=true`, `CI=0` and
+    `CI=false` all do it, and an EMPTY `CI=` still takes a slot.
+
+    The developer's side refuses that (see `pool.Pool`), and the agent's side
+    used to have no equivalent: under the unit `build` the AGENT runs `heavy`
+    itself, so there is no `--no-skip-ci` the launcher could add, and a policy
+    that sets `CI` for the agent turned every heavy build the agent ran into an
+    uncounted one.
+    """
+
+    def test_a_policy_ci_is_refused_under_the_build_unit(self, tree):
+        """The refusal names the cause and the two ways out."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        heavy_for_the_agent(tree)
+        plan = ExecutionPlan(settings=(('CI', '1'),))
+        with pytest.raises(AgentAccountError, match='takes NO slot when CI is set'):
+            build_launcher(ctx, plan=plan).command(('make',))
+
+    def test_a_policy_ci_is_allowed_under_the_command_unit(self, tree):
+        """Under the unit `command` the launcher holds the slot ITSELF and
+        passes `--no-skip-ci`, so the policy's `CI` cannot un-count the
+        agent's command."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        heavy_for_the_agent(tree)
+        plan = ExecutionPlan(settings=(('CI', '1'),))
+        limits = HostLimits(heavy_accounting='command')
+        command = build_launcher(ctx, plan=plan, limits=limits).command(('make',))
+        assert '--no-skip-ci' in command, command
+
+    def test_an_empty_ci_is_allowed(self, tree):
+        """MEASURED on `heavy` v0.1.2: an EMPTY `CI=` still takes a slot, so an
+        empty value is not a disable — and must not be refused."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        heavy_for_the_agent(tree)
+        plan = ExecutionPlan(settings=(('CI', ''),))
+        command = build_launcher(ctx, plan=plan).command(('make',))
+        assert 'CI=' in command, command
+
+    def test_the_developers_ci_is_not_carried_into_the_agents_environment(self, tree):
+        """The environment handed to the agent is built from scratch, so the
+        developer's own `CI` — a shell that happens to run in a CI job — does
+        not silently un-count the agent's builds."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        heavy_for_the_agent(tree)
+        command = build_launcher(ctx, environ={'CI': '1'}).command(('make',))
+        assert not [entry for entry in command if entry.startswith('CI=')], command
 
 
 class TestTheProvisioningAdmission:
