@@ -35,16 +35,21 @@ exactly this rule, is **not** this tool's to remove: it stays, and the next `app
 records it as adopted, which is what `rollback` does with an adopted file anyway. Either
 way there is never an installed file the journal knows nothing about.
 
-The take-back moves the file **aside** first — an atomic rename to a name of its own, with
-a dot in it, so sudo ignores it in an include directory — and looks at *that* entry. What
-is removed is not "a file with the right bytes" but **the file this apply installed**:
-the tool remembers the device and the inode of the file it wrote, and the entry it moved
-aside is removed only when it is that very file. A look-alike is not ours to remove, so
-a file that was replaced — even by one holding exactly the same rule, even by a symlink
-whose target holds the rule — is put back where it was and never deleted. If the
-directory itself cannot be synced afterwards, the removal is **not** guaranteed to
-survive a crash, and the error says so: the operator is told to look at the file rather
-than left with a claim that reads "the host is what it was" when the host may not be.
+The take-back moves the file **aside** first — into a **private directory of its own**, mode
+`0700`, whose name carries a dot, so sudo ignores it in an include directory — and looks at
+*that* entry. Nothing outside that directory is ever read or removed: the move, the opening,
+the check and the removal all go through that directory's own descriptor, and nobody but its
+owner can put anything in it. What is removed is not "a file with the right bytes" but **the
+file this apply installed**: the tool keeps the descriptor it wrote the rule through, and the
+identity of the file — its device and its inode — is read from *that* descriptor, so no name
+can point the answer at another file. A look-alike is not ours to remove, so a file that was
+replaced — even by one holding exactly the same rule, even by a symlink whose target holds
+the rule — is put back where it was and never deleted. The name is looked at once more right
+before the removal, and the removal is *proven* afterwards by the link count of the
+descriptor, so a file that was swapped in between the read and the removal is put back rather
+than deleted. If the directory itself cannot be synced afterwards, the removal is **not**
+guaranteed to survive a crash, and the error says so: the operator is told to look at the file
+rather than left with a claim that reads "the host is what it was" when the host may not be.
 
 The agent cannot write Git config or hooks: `.git/config` and `.git/hooks` are explicitly
 denied, and the grant is on the common Git directory (which a linked worktree does not
@@ -968,16 +973,19 @@ After manual recovery, re-run `agent-account --help` or `agent-account check` as
 appropriate, then retry the install from a trusted checkout.
 
 An `apply` that cannot journal the sudoers file leaves the host in a state a human has
-to finish: the file is moved aside to `<sudoers-path>.taken-back.<random>.tmp`, and the
-error names that path. Look at it before doing anything — it is either this tool's rule
-(the install did not take, and the file can go) or somebody else's file (move it back by
-hand). The removal of such a file is not durable across a crash unless the directory
-could be synced, and the error says whether it was; when it could not be, re-check the
-path after a reboot rather than trusting the message alone.
+to finish: the file is moved aside into a **private directory of its own** —
+`<sudoers-dir>/.agent-isolation-taken-back.<random>/entry`, a directory of mode `0700` whose
+name carries a dot, so sudo ignores it in an include directory — and the error names that
+path. Look at it before doing anything — it is either this tool's rule (the install did not
+take, and the file can go) or somebody else's file (move it back by hand). The removal of
+such a file is not durable across a crash unless the directory could be synced, and the error
+says whether it was; when it could not be, re-check the path after a reboot rather than
+trusting the message alone.
 
 A file that was **replaced** while the install was in flight is never removed, even
 when it holds exactly the same rule: the tool removes the file it wrote — the same
-device and the same inode — and puts anything else back where it was.
+device and the same inode, read from the descriptor it wrote the rule through — and puts
+anything else back where it was.
 
 ### Rollback of the install (not the account)
 

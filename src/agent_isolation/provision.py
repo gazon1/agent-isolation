@@ -1435,19 +1435,38 @@ class Provisioner:
         fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
         tmp = Path(tmp_name)
         renamed = False
+        # A copy of the descriptor is kept open from the very beginning, so the
+        # identity of the file this apply created is always readable — even
+        # when the write itself fails — and no name can point the answer at
+        # another file. It is closed in the `finally` below.
+        keep = os.dup(fd)
         try:
             os.fchmod(fd, 0o440)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(rule + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-            # The IDENTITY of the file this apply is about to install: the device
-            # and the inode. The rename below keeps the very same inode, so this
-            # pair is what the installed file IS, and not merely what it looks
-            # like. A later take-back compares the entry it moved aside against
-            # this pair, so it removes the file this apply created and never a
-            # look-alike that carries the same bytes.
-            identity = self._identity_of(tmp)
+            # The identity of the file this apply wrote, read from the DESCRIPTOR
+            # it wrote it through: the device and the inode of that very object.
+            # A name can be pointed at another file at any moment, a descriptor
+            # cannot, so this pair is what the file this apply is about to
+            # install IS — and what a later take-back measures it against.
+            written = self._identity_of_fd(keep)
+            if written is None:
+                raise AgentAccountError(
+                    f"the file {tmp} was written to could not be identified — run this again"
+                )
+            # The NAME of that file could have been taken by somebody else
+            # while it was being written. Only a file that IS the one this
+            # apply wrote is allowed to land where sudo reads it, so the name
+            # is checked against the descriptor before the file is moved into
+            # place.
+            if self._identity_of_entry(tmp) != written:
+                raise AgentAccountError(
+                    f"{tmp} is not the file this apply wrote — it was taken over "
+                    "while it was being written; the file was not installed, "
+                    "look at it before running this again"
+                )
             # Nothing about the EXISTING file has been touched until here: the rule
             # was validated by `_check_sudoers`, so the replacement cannot leave sudo
             # without a working rule.
@@ -1458,7 +1477,7 @@ class Provisioner:
             # between the two leaves the file and the claim consistent, and no
             # installed file that the journal does not know about.
             if ownership is not None:
-                self._claim_the_installed_file(path, rule, ownership, identity)
+                self._claim_the_installed_file(path, rule, ownership, keep)
             # The rename is durable only once the DIRECTORY entry is, too.
             directory = os.open(path.parent, os.O_RDONLY)
             try:
@@ -1468,27 +1487,54 @@ class Provisioner:
         except BaseException:
             # Only the file this call created; never a path we merely guessed.
             # After the rename there is no temporary file left to remove: the
-            # file is installed, and the journal says so.
+            # file is installed, and the journal says so. And the name is only
+            # removed when it still holds the file this apply created: a name
+            # that was taken over is somebody else's file. The identity comes
+            # from the descriptor, so this holds even when the write itself is
+            # what failed.
             if not renamed:
-                with contextlib.suppress(OSError):
-                    tmp.unlink()
+                ours = self._identity_of_fd(keep)
+                if ours is not None and self._identity_of_entry(tmp) == ours:
+                    with contextlib.suppress(OSError):
+                        tmp.unlink()
             raise
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(keep)
 
-    def _identity_of(self, path: Path) -> tuple[int, int] | None:
-        """The device and the inode of an entry — or None if it cannot be read.
+    def _identity_of_fd(self, fd: int) -> tuple[int, int] | None:
+        """The device and the inode an open descriptor refers to.
 
         The pair says WHICH file this is, not what it looks like: two files can
         hold the same bytes and still be two different files, and only the
-        first one is ours to remove.
+        first one is ours to remove. It is read from the descriptor, so no name
+        can point the answer at another file.
         """
         try:
-            status = os.lstat(path)
+            status = os.fstat(fd)
+        except OSError:
+            return None
+        return (status.st_dev, status.st_ino)
+
+    def _identity_of_entry(self, path: Path) -> tuple[int, int] | None:
+        """The device and the inode a NAME points at — or None.
+
+        The name is looked at WITHOUT following a symlink: a link is inspected
+        as itself, never as whatever it points at. This is what a NAME is worth
+        — a hint, checked against a descriptor before anything is acted on.
+        """
+        try:
+            status = os.stat(path, follow_symlinks=False)
         except OSError:
             return None
         return (status.st_dev, status.st_ino)
 
     def _claim_the_installed_file(
-        self, path: Path, rule: str, ownership: str, identity: tuple[int, int] | None
+        self,
+        path: Path,
+        rule: str,
+        ownership: str,
+        keep: int,
     ) -> None:
         """The claim of a file that IS installed — or the installation is undone.
 
@@ -1511,15 +1557,16 @@ class Provisioner:
         Either way there is never an installed file the journal knows nothing
         about.
 
-        `identity` is the device and inode of the file this apply installed.
-        The take-back removes THAT file and not a look-alike: content can be
-        the same and the file still be somebody else's.
+        `keep` is the descriptor this apply wrote the rule through. It is what
+        the take-back measures the file against: a descriptor cannot be
+        pointed at another file, so the answer to "is this still our file?"
+        does not depend on a name.
         """
         try:
             self.journal.owned("sudoers", ownership)
         except BaseException as error:
             if ownership == "created":
-                removed, problem = self._take_the_installed_file_back(path, rule, identity)
+                removed, problem = self._take_the_installed_file_back(path, rule, keep)
                 if not removed or problem:
                     raise AgentAccountError(
                         f"the sudoers rule was installed at {path} but its ownership "
@@ -1529,144 +1576,254 @@ class Provisioner:
             raise
 
     def _take_the_installed_file_back(
-        self, path: Path, rule: str, identity: tuple[int, int] | None
+        self, path: Path, rule: str, keep: int
     ) -> tuple[bool, str]:
-        """Move the installed file aside, check THAT it is ours, and only then remove it.
+        """Move the installed file somewhere private, check THAT it is ours, and only then remove it.
 
-        The check and the removal must not be two acts on a pathname: between
-        them the file can be REPLACED, and a replacement is not this script's
-        to delete. So the entry is MOVED to a name of our own first — an atomic
-        rename — and the entry that was actually moved is what is inspected and
-        what is removed.
+        WHAT this apply installed is decided by the DESCRIPTOR it wrote the
+        rule through (`keep`), not by any name: the device and the inode are
+        read from that descriptor, so nothing that happens to the name of the
+        file can change the answer.
 
-        Ownership is decided by IDENTITY, not by content: the entry that was
-        moved must be the very inode this apply installed (the same device and
-        the same inode number). A file that merely holds the same rule is
-        somebody else's file and is put back where it was, under a link of its
-        own name, so it cannot overwrite a file that appeared there in the
-        meantime. The moved entry is also inspected WITHOUT following a
-        symlink: a link that points at a file with the expected rule is still
-        not the file this apply installed.
+        The file is moved into a PRIVATE directory — mode 0700, a name of its
+        own, in the directory the rule lives in, so the move stays on one
+        filesystem — and everything that happens to the file afterwards happens
+        THROUGH that directory's descriptor: the move, the opening, the check
+        and the removal. Whoever can only write in the directory the rule
+        lives in cannot substitute anything in the private place.
 
-        The name of the moved file carries a dot, so sudo ignores it in an
-        include directory: a file that is only moved aside is never read as a
-        rule.
+        What is checked is the object that was OPENED: it is identified by
+        the descriptor it was opened with, not by a separate look at its name,
+        so there is no window between "looking at the name" and "opening the
+        name". The content is read from that same descriptor.
+
+        Before the removal the name is checked once more: the file is removed
+        only while the name still points at the very object that was opened
+        and read. If it does not, the file is left alone and the operator is
+        told. After the removal the removal is PROVEN, by the link count of
+        the descriptor that was read: the file this apply installed has no
+        name left.
+
+        A file that is not this apply's is put back where it was, under a link
+        of its own name, so it cannot overwrite a file that appeared there in
+        the meantime.
 
         Returns whether the file this apply installed is gone, and what is
         left of it in words.
         """
-        try:
-            fd, quarantine_name = tempfile.mkstemp(
-                prefix=path.name + ".taken-back.", suffix=".tmp", dir=str(path.parent)
+        installed = self._identity_of_fd(keep)
+        if installed is None:
+            return False, (
+                f"the identity of the file this apply installed could not be read "
+                f"— remove {path} by hand"
             )
-            os.close(fd)
-        except OSError as error:
-            return False, f"no name to move {path} aside could be made ({error}) — remove it by hand"
-        quarantine = Path(quarantine_name)
         try:
-            os.rename(path, quarantine)
+            # A private place of our own: nobody but the owner of this
+            # directory can put anything in it. Its name carries a dot, so
+            # sudo ignores it in an include directory.
+            quarantine = Path(
+                tempfile.mkdtemp(prefix=".agent-isolation-taken-back.", dir=str(path.parent))
+            )
+        except OSError as error:
+            return False, f"no private place to move {path} aside could be made ({error}) — remove it by hand"
+        directory = None
+        try:
+            try:
+                directory = os.open(quarantine, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError as error:
+                return False, (
+                    f"the private place for {path} cannot be opened ({error}) — remove it by hand"
+                )
+            removed, problem = self._take_the_file_out_of_the_private_place(
+                path, rule, directory, quarantine, installed
+            )
+        finally:
+            if directory is not None:
+                with contextlib.suppress(OSError):
+                    os.close(directory)
+            with contextlib.suppress(OSError):
+                quarantine.rmdir()
+        # The move, the removal and the removal of the private place all change
+        # the directory the rule lives in, so that directory is synced.
+        sync = self._sync_the_directory(path.parent)
+        if sync:
+            problem = f"{problem}; {sync}" if problem else sync
+        return removed, problem
+
+    def _take_the_file_out_of_the_private_place(
+        self,
+        path: Path,
+        rule: str,
+        directory: int,
+        quarantine: Path,
+        installed: tuple[int, int],
+    ) -> tuple[bool, str]:
+        """The move, the check and the removal — all through the private directory.
+
+        Every step names the file INSIDE the private place, with the private
+        place's own descriptor, so no name outside it is ever acted on.
+        """
+        try:
+            os.rename(path, "entry", dst_dir_fd=directory)
         except FileNotFoundError:
             # Already gone: there is nothing to take back.
-            with contextlib.suppress(OSError):
-                quarantine.unlink()
             return True, ""
         except OSError as error:
-            with contextlib.suppress(OSError):
-                quarantine.unlink()
             return False, f"{path} cannot be moved aside ({error}) — remove it by hand"
         try:
-            # lstat, NOT stat: a symlink is inspected as itself, never as
-            # whatever it points at.
-            status = os.lstat(quarantine)
+            opened = os.open("entry", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
         except OSError as error:
-            return False, (
-                f"the file this apply installed is at {quarantine} and cannot be "
-                f"inspected ({error}) — remove it by hand"
-            )
-        moved = (status.st_dev, status.st_ino)
-        if identity is None or moved != identity:
-            # Not the file this apply installed: it goes back where it was,
-            # under a link of its own name, so it cannot overwrite a file that
-            # appeared there in the meantime.
+            # A link cannot even be opened without following it, and a file
+            # this apply installed is a plain file.
             return self._put_the_unexpected_entry_back(
                 path,
+                directory,
                 quarantine,
-                f"it is another file (device {moved[0]}, inode {moved[1]}), not the one this apply installed",
+                f"it cannot be opened as the file this apply installed ({error})",
             )
         try:
-            # The content is a second check on OUR file, and it is read
-            # without following a symlink.
-            current = self._read_without_following(quarantine)
-        except OSError as error:
-            return False, (
-                f"the file this apply installed is at {quarantine} and cannot be read "
-                f"({error}) — remove it by hand"
-            )
-        if current.strip() != rule:
-            # Our own inode, but the bytes are not ours: it was changed under
-            # us. It is not removed either — the tool does not know what the
-            # file is now.
-            return self._put_the_unexpected_entry_back(
-                path, quarantine, "its content is not the rule this apply wrote"
-            )
-        try:
-            quarantine.unlink()
-        except OSError as error:
-            return False, (
-                f"the file this apply installed is at {quarantine} and cannot be removed "
-                f"({error}) — remove it by hand"
-            )
-        problem = self._sync_the_directory(path.parent)
-        if problem:
-            return True, f"the file was removed, but {problem}"
+            moved = self._identity_of_fd(opened)
+            if moved is None:
+                return self._put_the_unexpected_entry_back(
+                    path, directory, quarantine, "it cannot be identified"
+                )
+            if moved != installed:
+                # Not the file this apply installed: it goes back where it was,
+                # under a link of its own name, so it cannot overwrite a file
+                # that appeared there in the meantime.
+                return self._put_the_unexpected_entry_back(
+                    path,
+                    directory,
+                    quarantine,
+                    f"it is another file (device {moved[0]}, inode {moved[1]}), not the one this apply installed",
+                )
+            content = self._read_from_descriptor(opened)
+            if content.strip() != rule:
+                # Our own inode, but the bytes are not ours: it was changed
+                # under us. It is not removed either — the tool does not know
+                # what the file is now.
+                return self._put_the_unexpected_entry_back(
+                    path, directory, quarantine, "its content is not the rule this apply wrote"
+                )
+            # The last look at the NAME: the file is removed only while the
+            # name still points at the very object that was opened and read.
+            # This is the check that closes the window between the read and
+            # the removal: whatever happened to the name in between, the
+            # name is looked at AGAIN, and only a name that still holds the
+            # file this apply wrote is removed.
+            try:
+                current = os.stat("entry", dir_fd=directory, follow_symlinks=False)
+            except OSError as error:
+                return False, (
+                    f"the file this apply installed is at {quarantine / 'entry'} and cannot be "
+                    f"checked ({error}) — remove it by hand"
+                )
+            if (current.st_dev, current.st_ino) != installed:
+                return self._put_the_unexpected_entry_back(
+                    path,
+                    directory,
+                    quarantine,
+                    "it was replaced while it was being checked",
+                )
+            # The DESCRIPTOR says how many names the file that was read has.
+            # The name was just checked, so it has at least this one; more than
+            # one means it also has a name somewhere else, and then the entry
+            # in this private place is not provably the only name of the file
+            # that was read, so it is not removed. It stays HERE, where sudo
+            # does not read it, and the operator is told where it is.
+            try:
+                links = os.fstat(opened).st_nlink
+            except OSError as error:
+                return False, (
+                    f"the file this apply installed is at {quarantine / 'entry'} and cannot be "
+                    f"checked ({error}) — remove it by hand"
+                )
+            if links > 1:
+                # It has a name somewhere else: the entry in this private
+                # place is not provably the only name of the file that was
+                # read, so it is not removed. It stays HERE, where sudo does
+                # not read it, and the operator is told where it is.
+                return False, (
+                    f"the file this apply installed is at {quarantine / 'entry'} and has "
+                    f"{links} names, so it cannot be told apart from another copy of it — "
+                    "remove it by hand"
+                )
+            try:
+                os.unlink("entry", dir_fd=directory)
+            except OSError as error:
+                return False, (
+                    f"the file this apply installed is at {quarantine / 'entry'} and cannot be removed "
+                    f"({error}) — remove it by hand"
+                )
+            # The removal is PROVEN, not assumed: the descriptor that was
+            # read has no name left, and it had exactly one before. If it
+            # still has a name, the name that was removed was not its own.
+            # What could still be substituted here is the name INSIDE this
+            # private place — and the place is a directory of mode 0700 that
+            # this apply made, so nobody but its owner can write in it.
+            try:
+                left = os.fstat(opened).st_nlink
+            except OSError as error:
+                return False, (
+                    f"the entry that was removed in {quarantine} cannot be checked ({error}) — "
+                    "look at it before running this again"
+                )
+            if left != 0:
+                return False, (
+                    f"the entry that was removed in {quarantine} was not the file this apply "
+                    f"installed — the file this apply installed is not at "
+                    f"{quarantine / 'entry'} any more — look at it before running this again"
+                )
+            with contextlib.suppress(OSError):
+                os.fsync(directory)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(opened)
         return True, ""
 
     def _put_the_unexpected_entry_back(
-        self, path: Path, quarantine: Path, why: str
+        self, path: Path, directory: int, quarantine: Path, why: str
     ) -> tuple[bool, str]:
         """An entry that is not this apply's goes back where it was — or is kept.
 
         The link is made WITHOUT following a symlink, so a link that was
         substituted is put back as a link, not as the file it points at. A
         path that was taken in the meantime is never overwritten: the entry
-        stays at the quarantine path and the operator is told where it is.
+        stays in the private place and the operator is told where it is.
         """
         try:
-            os.link(quarantine, path, follow_symlinks=False)
+            os.link("entry", path, src_dir_fd=directory, follow_symlinks=False)
         except FileExistsError:
             return False, (
                 f"the file at {path} is not this script's ({why}), and {path} was taken by "
-                f"somebody else while it was moved aside; the file is at {quarantine} "
+                f"somebody else while it was moved aside; the file is at {quarantine / 'entry'} "
                 "— move it back by hand"
             )
         except (OSError, NotImplementedError) as error:
             return False, (
                 f"the file at {path} is not this script's ({why}) and cannot be put back "
-                f"({error}); it is at {quarantine} — move it back by hand"
+                f"({error}); it is at {quarantine / 'entry'} — move it back by hand"
             )
         with contextlib.suppress(OSError):
-            quarantine.unlink()
-        problem = self._sync_the_directory(path.parent)
+            os.unlink("entry", dir_fd=directory)
         return False, (
             f"the file at {path} is not this script's ({why}); it was put back where it was "
-            f"— look at it before running this again{'' if not problem else ' (' + problem + ')'}"
+            "— look at it before running this again"
         )
 
-    def _read_without_following(self, path: Path) -> str:
-        """Read a file without following a symlink at the last component.
+    def _read_from_descriptor(self, fd: int) -> str:
+        """Read a file through the descriptor that was opened for it.
 
-        A link is never read as the file it points at: the tool decides what
-        it does with a file by looking at the file itself.
+        The content comes from the object the descriptor refers to, so it is
+        the content of that object and of nothing else.
         """
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        try:
-            with os.fdopen(fd, "r", encoding="utf-8") as handle:
-                return handle.read()
-        except BaseException:
-            # fdopen took the descriptor over; it may already be closed.
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            raise
+        blocks = []
+        while True:
+            block = os.read(fd, 65536)
+            if not block:
+                break
+            blocks.append(block)
+        return b"".join(blocks).decode("utf-8", errors="replace")
 
     def _sync_the_directory(self, directory: Path) -> str:
         """Make a directory entry durable — or say that it could not be.

@@ -2593,6 +2593,10 @@ class TestTheSudoersIsRecoverable:
         kwargs.setdefault('roots', (tree.wt,))
         return tree.context(**kwargs)
 
+    def _private_places(self, ctx):
+        """The private directories a take-back may have left behind."""
+        return list(ctx.cfg.sudoers_path.parent.glob('.agent-isolation-taken-back.*'))
+
     def _claim_that_cannot_be_recorded(self, provisioner, monkeypatch):
         """The claim of the sudoers file fails; the other claims still land."""
         original = provisioner.journal.owned
@@ -2682,8 +2686,7 @@ class TestTheSudoersIsRecoverable:
         assert 'not this script' in str(caught.value), str(caught.value)
         assert ctx.cfg.sudoers_path.exists(), 'the file of somebody else was deleted'
         assert ctx.cfg.sudoers_path.read_text(encoding='utf-8') == 'somebody else\n'
-        leftovers = list(ctx.cfg.sudoers_path.parent.glob(ctx.cfg.sudoers_path.name + '.taken-back.*'))
-        assert leftovers == [], leftovers
+        assert self._private_places(ctx) == [], self._private_places(ctx)
 
     def test_a_file_with_the_same_rule_and_another_inode_is_not_deleted(self, tree, quiet, monkeypatch):
         """Somebody else puts a DIFFERENT file there that holds the same rule.
@@ -2715,8 +2718,7 @@ class TestTheSudoersIsRecoverable:
         assert installed['other'].st_ino != installed['status'].st_ino, 'the test did not replace the file'
         assert ctx.cfg.sudoers_path.exists(), 'the file of somebody else was deleted'
         assert ctx.cfg.sudoers_path.read_text(encoding='utf-8').strip() == ctx.cfg.sudoers_rule
-        leftovers = list(ctx.cfg.sudoers_path.parent.glob(ctx.cfg.sudoers_path.name + '.taken-back.*'))
-        assert leftovers == [], leftovers
+        assert self._private_places(ctx) == [], self._private_places(ctx)
 
     def test_a_symlink_to_the_rule_is_not_deleted(self, tree, quiet, monkeypatch):
         """Somebody else puts a LINK there whose target holds the rule.
@@ -2746,8 +2748,7 @@ class TestTheSudoersIsRecoverable:
         assert ctx.cfg.sudoers_path.is_symlink(), 'the link of somebody else was deleted'
         assert os.readlink(ctx.cfg.sudoers_path) == str(target)
         assert target.exists(), 'the file the link pointed at was deleted'
-        leftovers = list(ctx.cfg.sudoers_path.parent.glob(ctx.cfg.sudoers_path.name + '.taken-back.*'))
-        assert leftovers == [], leftovers
+        assert self._private_places(ctx) == [], self._private_places(ctx)
 
     def test_a_replacement_before_the_move_is_not_deleted(self, tree, quiet, monkeypatch):
         """The path is taken by somebody else BEFORE the file is moved aside.
@@ -2776,13 +2777,13 @@ class TestTheSudoersIsRecoverable:
         assert 'not this script' in str(caught.value), str(caught.value)
         assert ctx.cfg.sudoers_path.exists(), 'the file of somebody else was deleted'
         assert ctx.cfg.sudoers_path.read_text(encoding='utf-8') == 'somebody else\n'
-        leftovers = list(ctx.cfg.sudoers_path.parent.glob(ctx.cfg.sudoers_path.name + '.taken-back.*'))
-        assert leftovers == [], leftovers
+        assert self._private_places(ctx) == [], self._private_places(ctx)
 
     def test_a_file_that_appeared_after_the_move_is_not_removed(self, tree, quiet, monkeypatch):
         """The path is taken while the file of this apply is moved aside.
 
-        The file that is moved aside is removed; the path itself is never
+        The file of this apply is moved into a place of its OWN — a private
+        directory — and only there it is removed. The path itself is never
         touched, so a file that appeared there is not this script's to delete.
         """
         ctx = self._host(tree)
@@ -2794,10 +2795,7 @@ class TestTheSudoersIsRecoverable:
 
         def replacing_open(path, flags, *args, **kwargs):
             name = os.path.basename(os.fspath(path))
-            fresh = bool(flags & os.O_EXCL)
-            if not taken['done'] and not fresh and name.startswith(
-                ctx.cfg.sudoers_path.name + '.taken-back.'
-            ):
+            if not taken['done'] and name == 'entry' and 'dir_fd' in kwargs:
                 taken['done'] = True
                 # Somebody else takes the path while the file of this apply is
                 # moved aside and read.
@@ -2807,11 +2805,174 @@ class TestTheSudoersIsRecoverable:
         monkeypatch.setattr(os, 'open', replacing_open)
         with pytest.raises(OSError):
             quiet(provisioner.apply)
-        assert taken['done'], 'the file of this apply was never read'
+        assert taken['done'], 'the file of this apply was never moved aside'
         assert ctx.cfg.sudoers_path.exists(), 'the file of somebody else was deleted'
         assert ctx.cfg.sudoers_path.read_text(encoding='utf-8') == 'somebody else\n'
-        leftovers = list(ctx.cfg.sudoers_path.parent.glob(ctx.cfg.sudoers_path.name + '.taken-back.*'))
-        assert leftovers == [], leftovers
+        assert self._private_places(ctx) == [], self._private_places(ctx)
+
+    def test_the_file_that_took_the_name_of_ours_is_not_installed(self, tree, quiet, monkeypatch):
+        """Somebody else takes the name of the file this apply wrote.
+
+        The file this apply installs is the file it WROTE, and it knows that
+        one by its DESCRIPTOR: the device and the inode of that very object.
+        A name can be taken over at any moment, so a name that no longer
+        holds that object is refused — and the file that took the name over
+        is not this script's to remove.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        real_fsync = os.fsync
+        taken = {'done': False, 'path': None}
+
+        def taking_fsync(fd):
+            # The file this apply is about to install is the one it is writing
+            # right now: its name is the name of the temporary file.
+            if not taken['done']:
+                try:
+                    name = os.readlink(f'/proc/self/fd/{fd}')
+                except OSError:
+                    name = ''
+                candidate = pathlib.Path(name) if name else None
+                if candidate is not None and candidate.parent == ctx.cfg.sudoers_path.parent \
+                        and candidate.name.startswith(ctx.cfg.sudoers_path.name + '.'):
+                    taken['done'] = True
+                    taken['path'] = candidate
+                    # Somebody else takes the name of the file this apply
+                    # wrote, before that file is installed.
+                    candidate.unlink()
+                    candidate.write_text('somebody else\n', encoding='utf-8')
+            return real_fsync(fd)
+
+        monkeypatch.setattr(os, 'fsync', taking_fsync)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'is not the file this apply wrote' in str(caught.value), str(caught.value)
+        assert taken['done'], 'the name of the file was not taken over'
+        assert not ctx.cfg.sudoers_path.exists(), 'the file of somebody else was installed'
+        assert taken['path'].exists(), 'the file of somebody else was deleted'
+        saved = State.from_json(store.path.read_text())
+        assert 'sudoers' not in saved.owned, saved.owned
+
+    def test_the_file_that_replaced_ours_in_the_private_place_is_not_deleted(
+        self, tree, quiet, monkeypatch
+    ):
+        """The file is replaced in the private place BEFORE it is opened.
+
+        What is opened is what is inspected: the identity is read from the
+        descriptor the file was opened with, so a file that is not this
+        apply's is put back — never deleted.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
+        real_rename = os.rename
+        swapped = {'done': False}
+
+        def swapping_rename(source, destination, *args, **kwargs):
+            result = real_rename(source, destination, *args, **kwargs)
+            directory = kwargs.get('dst_dir_fd')
+            if not swapped['done'] and directory is not None and destination == 'entry':
+                swapped['done'] = True
+                # Somebody else replaces the file in the private place, before
+                # it is opened.
+                os.unlink('entry', dir_fd=directory)
+                other = os.open('entry', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o440, dir_fd=directory)
+                try:
+                    os.write(other, b'somebody else\n')
+                finally:
+                    os.close(other)
+            return result
+
+        monkeypatch.setattr(os, 'rename', swapping_rename)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'not this script' in str(caught.value), str(caught.value)
+        assert swapped['done'], 'the file was never moved aside'
+        assert ctx.cfg.sudoers_path.exists(), 'the file of somebody else was deleted'
+        assert ctx.cfg.sudoers_path.read_text(encoding='utf-8') == 'somebody else\n'
+        assert self._private_places(ctx) == [], self._private_places(ctx)
+
+    def test_the_file_that_replaced_ours_after_the_read_is_not_deleted(
+        self, tree, quiet, monkeypatch
+    ):
+        """The file is replaced in the private place AFTER it was read.
+
+        The name is looked at once more right before the removal, so the file
+        that took the place is put back and never deleted.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
+        real_open = os.open
+        real_read = os.read
+        seen = {'directory': None, 'done': False}
+
+        def remembering_open(path, flags, *args, **kwargs):
+            if os.path.basename(os.fspath(path)) == 'entry' and 'dir_fd' in kwargs:
+                seen['directory'] = kwargs['dir_fd']
+            return real_open(path, flags, *args, **kwargs)
+
+        def replacing_read(fd, size):
+            block = real_read(fd, size)
+            if not seen['done'] and seen['directory'] is not None:
+                seen['done'] = True
+                directory = seen['directory']
+                # Somebody else replaces the file in the private place after it
+                # was read, before it is removed.
+                os.unlink('entry', dir_fd=directory)
+                other = os.open('entry', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o440, dir_fd=directory)
+                try:
+                    os.write(other, b'somebody else\n')
+                finally:
+                    os.close(other)
+            return block
+
+        monkeypatch.setattr(os, 'open', remembering_open)
+        monkeypatch.setattr(os, 'read', replacing_read)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'not this script' in str(caught.value), str(caught.value)
+        assert seen['done'], 'the file of this apply was never read'
+        assert 'replaced while it was being checked' in str(caught.value), str(caught.value)
+        assert ctx.cfg.sudoers_path.exists(), 'the file of somebody else was deleted'
+        assert ctx.cfg.sudoers_path.read_text(encoding='utf-8') == 'somebody else\n'
+        assert self._private_places(ctx) == [], self._private_places(ctx)
+
+    def test_the_take_back_happens_in_a_place_of_its_own(self, tree, quiet, monkeypatch):
+        """The file is taken back into a private directory of this apply's making.
+
+        The place is a directory of mode 0700, so nobody but its owner can put
+        anything in it, and its name carries a dot, so sudo ignores it in an
+        include directory. Every step after the move happens through THAT
+        directory's descriptor: no name outside it is ever read or removed.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
+        real_rename = os.rename
+        seen = {}
+
+        def remembering_rename(source, destination, *args, **kwargs):
+            result = real_rename(source, destination, *args, **kwargs)
+            directory = kwargs.get('dst_dir_fd')
+            if directory is not None and destination == 'entry':
+                seen['place'] = pathlib.Path(os.readlink(f'/proc/self/fd/{directory}'))
+                seen['mode'] = os.stat(seen['place']).st_mode & 0o777
+            return result
+
+        monkeypatch.setattr(os, 'rename', remembering_rename)
+        with pytest.raises(OSError):
+            quiet(provisioner.apply)
+        assert seen.get('place') is not None, 'the file was not moved into a place of its own'
+        assert seen['place'].parent == ctx.cfg.sudoers_path.parent, seen['place']
+        assert seen['place'].name.startswith('.agent-isolation-taken-back.'), seen['place']
+        assert seen['mode'] == 0o700, oct(seen['mode'])
+        assert not ctx.cfg.sudoers_path.exists(), 'the file of this apply was not taken back'
+        assert self._private_places(ctx) == [], self._private_places(ctx)
 
 
 class TestTheVanishedScopeIsSkipped:
