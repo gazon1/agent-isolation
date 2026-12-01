@@ -51,11 +51,23 @@ class SudoersAction:
     rule: str
 
 
+def _freeze_value(value: object) -> object:
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_value(v) for v in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze_value(v) for v in value)
+    if isinstance(value, set):
+        return frozenset(_freeze_value(v) for v in value)
+    return value
+
+
 def _freeze_mapping(mapping: Mapping[str, object]) -> Mapping[str, object]:
-    """Return a read-only view; the plan/facts value must not be mutated by callers."""
+    """Return a read-only deep-frozen view."""
     if isinstance(mapping, MappingProxyType):
-        return mapping
-    return MappingProxyType(dict(mapping))
+        return MappingProxyType({k: _freeze_value(v) for k, v in mapping.items()})
+    return MappingProxyType({k: _freeze_value(v) for k, v in dict(mapping).items()})
 
 
 def _freeze_updates(
@@ -233,7 +245,7 @@ def _plan_account(
         returned_primary: str | None = None
         for removed in state.removed_groups:
             if removed.primary:
-                if removed.gid is None or facts.group_gid.get(removed.group) is None:
+                if removed.gid is None or facts.group_gid.get(removed.group) != removed.gid:
                     continue
                 returned_primary = removed.group
             else:
@@ -601,14 +613,20 @@ class Rollback:
         if not action.owned:
             eprint(f"kept {path}: this script adopted it rather than created it")
             return
-        if action.content is None:
+        try:
+            current = path.read_text(encoding="utf-8").strip()
+        except PermissionError:
             # Root-owned sudoers file may be unreadable in dry-run. Keep it.
             if self.cfg.dry_run:
-                eprint(f"[dry-run] kept {path}: cannot read the sudoers rule without root, so it could not be verified")
+                eprint(
+                    f"[dry-run] kept {path}: cannot read the sudoers rule without root, so it could not be verified"
+                )
                 return
-            current = path.read_text(encoding="utf-8").strip()
-        else:
             current = action.content
+            if current is None:
+                raise
+        except FileNotFoundError:
+            return
         if current == action.rule:
             self.runner.do(f"rm --force {path}", lambda: path.unlink(missing_ok=True))
         else:

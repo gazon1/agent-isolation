@@ -247,7 +247,7 @@ def record_removed_group(state: State, group: str, gid: int | None, primary: boo
     return _next_state(state, removed_groups=groups)
 
 
-def record_target(state: State, path: str, kind: str, dump: str) -> State:
+def record_target(state: State, path: str, kind: str, dump: str | None) -> State:
     """Record the snapshot taken for a target before apply writes it."""
     targets = _copy_targets(state.targets)
     targets[path] = TargetRecord(kind=kind, dump=dump)
