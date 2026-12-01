@@ -274,10 +274,14 @@ def _runtime_dirs_of_the_processes(uid: int) -> list[str] | None:
         try:
             if entry.stat().st_uid != uid:
                 continue
-        except OSError:
-            # The process went away between the listing and the stat: it is
-            # gone, and it was not one of UID's processes to ask.
-            continue
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.ESRCH):
+                # The process went away between the listing and the stat: it is
+                # gone, and it was not one of UID's processes to ask.
+                continue
+            # It could not be looked at: the answer is incomplete, and an
+            # incomplete answer is not an answer.
+            return None
         try:
             with open(f"/proc/{entry.name}/environ", encoding="utf-8", errors="replace") as handle:
                 for line in handle.read().split("\0"):

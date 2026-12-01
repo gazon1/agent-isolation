@@ -13,6 +13,7 @@ reads 1073741824, `MemoryHigh=512M` reads 536870912 and `TasksMax=64` reads
 "64".
 """
 
+import errno
 import json
 import os
 import socket
@@ -614,3 +615,51 @@ class TestTheManager:
         (runtime / 'systemd' / 'private').touch()
         assert systemd.user_manager_available()
         assert systemd.scope_creatable(os.getuid())
+
+class TestTheProcessScan:
+    """The scan of the user's own processes, and what it may not swallow.
+
+    "I could not look" is not "it is gone": only ENOENT and ESRCH mean the
+    process disappeared between the listing and the stat. Every other error
+    means the answer is INCOMPLETE — and an incomplete answer is not an answer,
+    because a scan that skipped a process could name the wrong single
+    directory, and the check would then certify a manager the launch will
+    never reach.
+    """
+
+    class _Entry:
+        """One `/proc` entry, as the scan sees it."""
+
+        def __init__(self, name, error=None, uid=1000):
+            self.name = name
+            self._error = error
+            self._uid = uid
+
+        def stat(self):
+            if self._error is not None:
+                raise self._error
+            return os.stat_result((0, 0, 0, 1, self._uid, 0, 0, 0, 0, 0))
+
+    class _Proc:
+        """`os` with one seam: the listing of `/proc`."""
+
+        def __init__(self, entries):
+            self.entries = entries
+
+        def scandir(self, path):
+            return list(self.entries)
+
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+    def test_a_process_that_cannot_be_looked_at_leaves_the_manager_unknown(self, monkeypatch):
+        entry = self._Entry('4242', error=PermissionError(errno.EACCES, 'Permission denied'))
+        monkeypatch.setattr(systemd, 'os', self._Proc([entry]))
+        assert systemd._runtime_dirs_of_the_processes(1000) is None
+
+    def test_a_process_that_went_away_is_skipped(self, monkeypatch):
+        """ENOENT and ESRCH mean the process is gone, and a process that is
+        gone cannot be holding an answer."""
+        gone = self._Entry('4242', error=FileNotFoundError(errno.ENOENT, 'No such file or directory'))
+        monkeypatch.setattr(systemd, 'os', self._Proc([gone]))
+        assert systemd._runtime_dirs_of_the_processes(1000) == []
