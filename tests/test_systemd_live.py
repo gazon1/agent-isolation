@@ -39,11 +39,13 @@ the namespace, and it is covered by the launcher suite. This is about the
 scope and the cgroup, on their own.
 """
 
+import contextlib
 import json
 import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -51,6 +53,12 @@ from agent_isolation import systemd
 from agent_isolation.systemd import CONTROL_FILES, expected_value, probe_command, scope_argv
 
 OPT_IN = 'AGENT_ISOLATION_SYSTEMD_TEST'
+
+#: The account the agent runs as. The suite needs a real one: the whole point
+#: of the production path is the transition INTO another uid, and a fake uid
+#: has no user manager and no cgroup of its own.
+AGENT_USER = os.environ.get('AGENT_ISOLATION_LIVE_AGENT', 'agent')
+
 
 #: The properties this suite declares, and the values the kernel must report
 #: for them. These are the same spellings the host policy uses.
@@ -62,14 +70,29 @@ PROPERTIES = (
 )
 
 
+def _agent_account():
+    """The agent's account on this host, or None."""
+    try:
+        import pwd
+    except ImportError:  # pragma: no cover - posix only
+        return None
+    try:
+        return pwd.getpwnam(AGENT_USER)
+    except KeyError:
+        return None
+
+
 def _skip_reason() -> str:
     """Why this suite should skip, or "" when it was asked for and can run."""
     if os.environ.get(OPT_IN) not in ('1', 'true', 'yes'):
         return f'set {OPT_IN}=1 to run the live systemd suite (needs a user manager)'
     if not systemd.systemd_run_available():
         return 'systemd-run is not installed'
-    if not systemd.user_manager_available():
-        return 'this session has no systemd user manager'
+    account = _agent_account()
+    if account is None:
+        return f'this host has no {AGENT_USER} account to transition into'
+    if not systemd.scope_reachable(account.pw_uid):
+        return f"the {AGENT_USER} account has no systemd user manager to hold the scope in"
     return ''
 
 
@@ -277,3 +300,155 @@ class TestARealScope:
         assert result.returncode == 0, f'{result.stdout}{result.stderr}'
         answer = _run(['/usr/bin/systemctl', '--user', 'show', systemd.scope_name(unit)])
         assert answer.returncode != 0 or 'LoadState=not-found' in answer.stdout, answer.stdout
+
+
+#: A python the AGENT can run. The suite's own interpreter lives under the
+#: developer's home, which the agent cannot even traverse, so the command
+#: inside the scope asks for the system's one.
+SYSTEM_PYTHON = '/usr/bin/python3'
+
+#: What the command inside the scope reports: the cgroup it is IN, and the
+#: limits that cgroup HOLDS.
+REPORTS_ITS_OWN_CGROUP = """
+import json
+path = ''
+for line in open('/proc/self/cgroup').read().splitlines():
+    if line.startswith('0::'):
+        path = line.split(':', 2)[2]
+root = '/sys/fs/cgroup' + path
+limits = {}
+for name in ('memory.max', 'pids.max', 'cpu.max'):
+    try:
+        limits[name] = open(root + '/' + name).read().strip()
+    except OSError:
+        limits[name] = None
+print(json.dumps(dict(limits, cgroup=path)))
+"""
+
+#: A command that starts a DESCENDANT, writes its pid where the developer can
+#: read it, and waits. The descendant is what the scope has to take with it
+#: when the scope is stopped.
+SPAWNS_A_DESCENDANT = """
+import os, subprocess, sys, time
+marker = sys.argv[1]
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])
+with open(marker, 'w') as held:
+    held.write(str(child.pid))
+time.sleep(300)
+"""
+
+
+def _agent_scope_argv(unit, properties, command):
+    """The scope, created the way the LAUNCH creates it.
+
+    The transition is the launch's own: `sudo` into the agent's account, the
+    agent's runtime directory in the environment, and the scope created in the
+    manager that account owns.
+    """
+    account = _agent_account()
+    directory = systemd.agent_runtime_dir(account.pw_uid)
+    scope = systemd.scope_argv(unit, properties, command)
+    return [
+        'sudo', '--non-interactive', f'--user={AGENT_USER}', '--',
+        '/usr/bin/env', '-i', f'XDG_RUNTIME_DIR={directory}', *scope,
+    ]
+
+
+class TestTheProductionPath:
+    """THE LAUNCH PATH ITSELF: the transition, the agent's own manager, the
+    limits on the agent's TREE, and the descendants dying with the scope.
+
+    The other half of this suite creates a scope in the DEVELOPER's manager,
+    which proves that the arguments are right and that the kernel holds what
+    they declare. It cannot prove the thing the launch actually depends on:
+    that the agent's process tree — the tree the launch hands to the agent —
+    is a unit the limits apply to, and that stopping that unit stops the
+    whole tree.
+
+    So this class does the transition the launch does, and asks the kernel
+    from INSIDE the scope.
+    """
+
+    @staticmethod
+    def _skip_reason():
+        if _agent_account() is None:
+            return f'this host has no {AGENT_USER} account to transition into'
+        probe = _run(['sudo', '-n', '--non-interactive', f'--user={AGENT_USER}', '--', '/usr/bin/env', 'true'])
+        if probe.returncode != 0:
+            return f'this host does not let the developer become {AGENT_USER} without a password'
+        return ''
+
+    def test_the_limits_are_on_the_agents_own_tree(self):
+        """MEASURED on this host: a scope created in the DEVELOPER's manager
+        was gone (`LoadState=not-found`) the moment the uid changed, the
+        agent's process sat in the session scope systemd gives a process that
+        changed its uid, and `memory.max` was `max` — the declared limits were
+        not applied to the agent at all.
+
+        The scope has to be created in the AGENT'S OWN manager, and then the
+        kernel's own control files hold the declared limits for the agent's
+        tree.
+        """
+        reason = self._skip_reason()
+        if reason:
+            pytest.skip(reason)
+        account = _agent_account()
+        unit = f'agent-live-prod-{os.getpid()}'
+        properties = (('MemoryMax', '512M'), ('TasksMax', '64'))
+        argv = _agent_scope_argv(unit, properties, [SYSTEM_PYTHON, '-c', REPORTS_ITS_OWN_CGROUP])
+        result = _run(argv)
+        assert result.returncode == 0, f'{result.stdout}{result.stderr}'
+        observed = json.loads(result.stdout.strip().splitlines()[-1])
+        cgroup = observed.get('cgroup', '')
+        assert cgroup, observed
+        # The tree belongs to the AGENT's manager: `user@<uid>.service` is the
+        # manager of the account the transition produced.
+        assert f'user@{account.pw_uid}.service' in cgroup, cgroup
+        assert observed.get('memory.max') == expected_value('MemoryMax', '512M'), observed
+        assert observed.get('pids.max') == expected_value('TasksMax', '64'), observed
+
+    def test_stopping_the_scope_takes_the_descendants_with_it(self):
+        """The scope is the unit that TRACKS and TERMINATES the agent's tree,
+        so a descendant that outlived the scope would be a process nobody
+        counts and nobody can stop.
+
+        The descendant is started inside the scope, and the scope is stopped
+        the way the launch tells the operator to stop it — as the agent, in the
+        agent's own manager.
+        """
+        reason = self._skip_reason()
+        if reason:
+            pytest.skip(reason)
+        account = _agent_account()
+        unit = f'agent-live-tree-{os.getpid()}'
+        marker = f'/tmp/agent-live-descendant-{os.getpid()}.txt'
+        argv = _agent_scope_argv(unit, (), [SYSTEM_PYTHON, '-c', SPAWNS_A_DESCENDANT, marker])
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        descendant = None
+        try:
+            for _ in range(100):
+                try:
+                    with open(marker) as held:
+                        descendant = int(held.read().strip())
+                    break
+                except (OSError, ValueError):
+                    time.sleep(0.1)
+            assert descendant, f'the scope never started its descendant: {marker}'
+            # The descendant is ALIVE inside the scope.
+            assert Path(f'/proc/{descendant}').exists(), 'the descendant is not running'
+            stopped = _run([
+                'sudo', '--non-interactive', f'--user={AGENT_USER}', '--',
+                '/usr/bin/env', '-i', f'XDG_RUNTIME_DIR={systemd.agent_runtime_dir(account.pw_uid)}',
+                '/usr/bin/systemctl', '--user', 'stop', systemd.scope_name(unit),
+            ])
+            assert stopped.returncode == 0, f'{stopped.stdout}{stopped.stderr}'
+            for _ in range(100):
+                if not Path(f'/proc/{descendant}').exists():
+                    break
+                time.sleep(0.1)
+            assert not Path(f'/proc/{descendant}').exists(), 'the descendant outlived the scope'
+        finally:
+            process.terminate()
+            process.wait(timeout=30)
+            with contextlib.suppress(OSError):
+                os.unlink(marker)

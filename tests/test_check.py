@@ -4,6 +4,7 @@ import errno
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -21,6 +22,7 @@ from agent_isolation.errors import AgentAccountError
 from agent_isolation.git import Git, validate_roots
 from agent_isolation.policy import ExecutionPlan
 from agent_isolation.runner import Result, Runner
+from agent_isolation.systemd import SYSTEMD_RUN
 from support.builders import AGENT, DEV, SEAM, build_checker, declared_grants, module_source
 from support.fakes import FakeRunner
 
@@ -2093,14 +2095,21 @@ class TestStaleGrants:
 class TestTheScopeProbe:
     """The probe has to ask the manager the LAUNCH will ask.
 
-    The agent's scope is created in the DEVELOPER's user manager, so a probe
-    that asks a different manager is a verdict about a different host. The
-    manager of a session lives where that session says it lives — not always
-    at the conventional `/run/user/<uid>` — so the probe addresses it the way
-    the launcher addresses it.
+    The agent's scope is created in the AGENT's own user manager — a manager
+    belongs to ONE user and answers that user and nobody else — and the probe
+    reaches it the way the launcher reaches it: from inside the `sudo`
+    transition, with the agent's own runtime directory in the environment.
     """
 
-    def test_the_probe_addresses_the_developers_own_manager(self, tree, monkeypatch):
+    def test_the_probe_addresses_the_agents_own_manager(self, tree, monkeypatch):
+        """The scope is created AS the agent, in the agent's own manager.
+
+        MEASURED on this host: a scope created in the developer's manager was
+        gone (`LoadState=not-found`) after the uid transition, the agent's
+        process sat in the session scope systemd gives a process that changed
+        its uid, and the declared limits were not applied to it
+        (`memory.max` = `max`).
+        """
         ctx = tree.context()
         checker = build_checker(ctx)
         asked = []
@@ -2111,22 +2120,15 @@ class TestTheScopeProbe:
                 return Result(rc=0, out='', err='')
 
         checker.runner = Recorder()
-        monkeypatch.setattr('agent_isolation.check.runtime_dir_for', lambda uid: Path('/run/wherever'))
+        monkeypatch.setattr(os, 'geteuid', lambda: 1000)
         checker._scope_probe(())
         assert asked, 'the probe asked nobody'
-        assert any('XDG_RUNTIME_DIR=/run/wherever' in part for part in asked[0]), asked[0]
-        assert any('/run/user/' in part for part in asked[0]) is False, asked[0]
+        assert list(asked[0][:3]) == ['sudo', '--non-interactive', '--user=agent'], asked[0]
+        assert any('XDG_RUNTIME_DIR=/run/user/2001' in part for part in asked[0]), asked[0]
 
-    def test_the_root_probe_asks_the_developers_session_manager_and_does_not_fall_back(
-        self, tree, monkeypatch
-    ):
-        """The launcher reaches the manager of the session the launch happens
-        in, so the check must ask THAT manager — and when it cannot hold a
-        scope, the answer is that the launch will refuse.
-
-        There is no fallback to another manager: a check that answered about
-        somebody else's manager would certify a launch that cannot start.
-        """
+    def test_the_probe_as_the_agent_asks_its_own_manager_directly(self, tree, monkeypatch):
+        """Already the agent: there is no transition to make, and the manager
+        is right there."""
         ctx = tree.context()
         checker = build_checker(ctx)
         asked = []
@@ -2134,27 +2136,36 @@ class TestTheScopeProbe:
         class Recorder:
             def capture(self, *argv, **kwargs):
                 asked.append(argv)
-                return Result(rc=1, out='', err='no manager here')
+                return Result(rc=0, out='', err='')
 
         checker.runner = Recorder()
-        monkeypatch.setattr(os, 'geteuid', lambda: 0)
-        monkeypatch.setattr(
-            'agent_isolation.check.session_runtime_dir',
-            lambda uid: Path('/run/session'),
+        monkeypatch.setattr(os, 'geteuid', lambda: 2001)
+        checker._scope_probe(())
+        assert asked, 'the probe asked nobody'
+        assert asked[0][0] == '/usr/bin/env', asked[0]
+        assert any('XDG_RUNTIME_DIR=/run/user/2001' in part for part in asked[0]), asked[0]
+
+    def test_a_probe_that_could_not_be_examined_is_unverified(self, tree, quiet, monkeypatch):
+        """"I COULD NOT BE TOLD" IS NEITHER A YES NOR A NO.
+
+        The probe is the boundary, and a boundary that was not examined is not
+        a pass and not a failure: the answer is UNVERIFIED.
+        """
+        ctx = tree.context()
+        ctx.runner.responses = (
+            (('sudo',), Result(3, '', 'the manager could not be reached')),
         )
-        result = checker._scope_probe(())
-        assert result.rc == 1, result
-        assert len(asked) == 1, asked
-        assert any('XDG_RUNTIME_DIR=/run/session' in part for part in asked[0]), asked[0]
+        checker = build_checker(ctx)
+        monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
+        monkeypatch.setattr(check_module, 'scope_reachable', lambda uid: True)
+        _, out, _ = quiet(checker._resource_limits)
+        assert 'UNVERIFIED' in out, out
+        assert 'FAIL' not in out, out
 
-    def test_several_sessions_leave_the_manager_unverified(self, tree, monkeypatch):
-        """The developer's sessions do not agree on one runtime directory, so
-        the manager the launch will reach is not known here: the boundary was
-        not examined.
-
-        UNVERIFIED, not a pass: a check that answers about another session's
-        manager certifies a launch that cannot start.
-        """
+    def test_the_probe_runs_the_production_path(self, tree, monkeypatch):
+        """The probe IS the launch: the same scope, in the same manager, with
+        the same runtime directory — only the command inside the scope is a
+        reader instead of the agent's work."""
         ctx = tree.context()
         checker = build_checker(ctx)
         asked = []
@@ -2165,58 +2176,16 @@ class TestTheScopeProbe:
                 return Result(rc=0, out='', err='')
 
         checker.runner = Recorder()
-        monkeypatch.setattr(os, 'geteuid', lambda: 0)
-        monkeypatch.setattr('agent_isolation.check.session_runtime_dir', lambda uid: None)
-        result = checker._scope_probe(())
-        assert result.rc == 3, result
-        assert asked == [], asked
-
-    def test_a_session_asks_only_the_manager_the_launcher_will_reach(self, tree, monkeypatch):
-        """The developer's own session may NOT fall back to another manager: the
-        launcher reaches the session's own manager, so a check that certified a
-        different one would certify a host whose `run` refuses.
-        """
-        ctx = tree.context()
-        checker = build_checker(ctx)
-        asked = []
-
-        class Recorder:
-            def capture(self, *argv, **kwargs):
-                asked.append(argv)
-                return Result(rc=1, out='', err='no manager here')
-
-        checker.runner = Recorder()
-        monkeypatch.setattr(os, 'geteuid', lambda: os.getuid())
-        monkeypatch.setattr('agent_isolation.check.runtime_dir_for', lambda uid: Path('/run/wherever'))
-        result = checker._scope_probe(())
-        assert result.rc == 1, result
-        assert len(asked) == 1, asked
-        assert any('XDG_RUNTIME_DIR=/run/wherever' in part for part in asked[0]), asked[0]
-
-    def test_a_manager_whose_directory_is_unknown_is_unverified(self, tree, monkeypatch):
-        """"I COULD NOT LOOK" IS NOT "THE CONVENTIONAL PATH IS THE ONLY ONE".
-
-        The scan of the developer's processes could not be completed, so the
-        directory their manager listens in is not known here. The probe does
-        not fall back to the conventional path — that path is a CANDIDATE, not
-        the answer by default — and it does not probe a manager the launch will
-        never reach. So the answer is UNVERIFIED (rc 3), and nobody is asked.
-        """
-        ctx = tree.context()
-        checker = build_checker(ctx)
-        asked = []
-
-        class Recorder:
-            def capture(self, *argv, **kwargs):
-                asked.append(argv)
-                return Result(rc=0, out='', err='')
-
-        checker.runner = Recorder()
-        monkeypatch.setattr(os, 'geteuid', lambda: os.getuid())
-        monkeypatch.setattr('agent_isolation.check.runtime_dir_for', lambda uid: None)
-        result = checker._scope_probe(())
-        assert result.rc == 3, result
-        assert asked == [], asked
+        monkeypatch.setattr(os, 'geteuid', lambda: 1000)
+        checker._scope_probe((('MemoryMax', '1G'),))
+        scope = list(asked[0][asked[0].index(SYSTEMD_RUN):])
+        assert '--scope' in scope, scope
+        assert '--property=MemoryMax=1G' in scope, scope
+        # The FIRST `--` belongs to the sudo transition; the one that ends the
+        # systemd-run ARGUMENTS is the LAST one, and only that one separates
+        # the scope's options from the command inside it.
+        last = len(scope) - 1 - scope[::-1].index('--')
+        assert scope[last + 1:last + 2] == [sys.executable], scope
 
 
 class TestTheDevices:

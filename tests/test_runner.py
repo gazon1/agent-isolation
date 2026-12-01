@@ -18,14 +18,21 @@ from agent_isolation.systemd import SYSTEMD_RUN
 from support.builders import AGENT, DEV, build_launcher
 
 
-def handover(command):
-    """The command INSIDE the scope: everything after `systemd-run`'s `--`.
+def scope_of(command):
+    """The `systemd-run` part of the launch: the scope's own argv."""
+    return command[command.index(SYSTEMD_RUN):]
 
-    The launch is now two layers: `systemd-run --scope` owns the unit, and the
-    `sudo` transition runs inside it. The tests below are about the second
-    layer, so they name it instead of the whole chain.
+
+def handover(command):
+    """The command INSIDE the scope: everything after the scope's `--`.
+
+    The launch is now two layers: the `sudo` transition, and the
+    `systemd-run --scope` INSIDE it — the scope belongs to the agent's own
+    user manager, and a manager answers one user. The tests below are about
+    the second layer, so they name it instead of the whole chain.
     """
-    return command[command.index('--') + 1:]
+    scope = scope_of(command)
+    return scope[scope.index('--') + 1:]
 
 
 class TestRun:
@@ -34,13 +41,15 @@ class TestRun:
         launcher = build_launcher(ctx, {'TERM': 'xterm', 'AGENT_TEST_SECRET': 'do-not-leak'})
         command = launcher.command(('id', '-un'))
 
-        assert command[0] == SYSTEMD_RUN, command
-        inner = handover(command)
-        assert inner[0] == 'sudo', inner
-        assert f'--user={AGENT}' in inner, inner
-        assert '--' in inner, inner
-        assert '/usr/bin/env' in inner, inner
-        assert 'id' in inner, inner
+        assert command[0] == 'sudo', command
+        assert f'--user={AGENT}' in command, command
+        assert '/usr/bin/env' in command, command
+        # The scope is created INSIDE the transition: the agent's own user
+        # manager is the one that holds the unit, and a manager answers one
+        # user only.
+        assert command.index(SYSTEMD_RUN) > command.index('sudo'), command
+        assert '--scope' in scope_of(command), command
+        assert 'id' in handover(command), command
         joined = ' '.join(command)
         assert 'do-not-leak' not in joined, "the caller's environment must not reach the agent"
 
@@ -59,10 +68,10 @@ class TestRun:
         calls = []
         launcher = build_launcher(ctx, execvp=lambda name, argv: calls.append((name, argv)))
         launcher.run(('id',))
-        # The exec is the scope, not a shell: the tree is one unit from the
-        # first process on.
-        assert calls[0][0] == SYSTEMD_RUN
-        assert handover(calls[0][1])[0] == 'sudo'
+        # The exec is the transition, not a shell: the tree is one unit from
+        # the first process on, and the unit is created inside it.
+        assert calls[0][0] == 'sudo'
+        assert SYSTEMD_RUN in calls[0][1]
 
     def test_an_empty_command_is_refused(self, tree):
         ctx = tree.context()
@@ -135,12 +144,11 @@ class TestRun:
             launcher.run(('id', '-un'))
         assert len(calls) == 1
         name, argv = calls[0]
-        assert name == SYSTEMD_RUN
+        assert name == 'sudo'
         assert argv == launcher.command(('id', '-un'))
         # SystemExit is NOT translated: only OSError is the failed-hand-over surface.
-        inner = handover(argv)
-        assert inner[0] == 'sudo', inner
-        assert f'--user={AGENT}' in inner, inner
+        assert f'--user={AGENT}' in argv, argv
+        assert SYSTEMD_RUN in argv, argv
 
 
 class TestAndroidHome:
@@ -684,11 +692,11 @@ class TestTheIdentityOfDescendants:
     def test_the_hand_over_is_one_exec_with_no_shell_in_the_middle(self, tree):
         ctx = tree.context()
         argv = build_launcher(ctx).command(('gradle', 'build'))
-        # The scope wraps the hand-over; INSIDE it the shape is unchanged: one
-        # exec, no shell, the environment built explicitly.
-        inner = handover(argv)
-        assert inner[:5] == ['sudo', '--non-interactive', f'--user={AGENT}', '--', '/usr/bin/env'], inner
-        assert inner[5] == '-i', inner
+        # The transition comes FIRST now — the scope is created inside it, by
+        # the agent's own user manager — and the shape is unchanged: one
+        # chain of execs, no shell, the environment built explicitly.
+        assert argv[:5] == ['sudo', '--non-interactive', f'--user={AGENT}', '--', '/usr/bin/env'], argv
+        assert argv[5] == '-i', argv
         assert '/bin/sh' not in argv and '/bin/bash' not in argv, argv
         assert argv[-2:] == ['gradle', 'build'], argv
 

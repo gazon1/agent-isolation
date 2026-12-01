@@ -579,8 +579,9 @@ def flock_claims() -> list[tuple[int, int, bool]] | None:
     return claims
 
 
-def _descriptor_paths(pid: int) -> list[str] | None:
-    """The paths `pid` has open, or None when the kernel will not say.
+def _descriptor_identities(pid: int) -> set[tuple[int, int]] | None:
+    """The (device, inode) of every file `pid` has open, or None when the
+    kernel will not say.
 
     None means "cannot be told": the process belongs to another user and the
     reader may not look. A caller that has to be sure treats that as "it may
@@ -588,19 +589,28 @@ def _descriptor_paths(pid: int) -> list[str] | None:
 
     A process that is GONE is not that: it holds nothing now, so the ordinary
     races of a live machine (the process exited between the listing and the
-    read) are an empty list and not a refusal.
+    read) are an empty set and not a refusal.
+
+    The IDENTITY is the (device, inode) pair, and not the PATH: a participant
+    that opened the slot through a symlinked parent, or through a hard link,
+    holds the very same file — and a comparison of path strings would call
+    that file free and let a second build into a slot that is taken. The inode
+    alone is not an identity either (inode numbers repeat across
+    filesystems), so the device comes with it. MEASURED on this host: the
+    retirement path has compared the pair for a while (see `open_holders`), and
+    the reservation path compared path strings — the same file, two answers.
     """
     try:
         entries = os.listdir(f"/proc/{pid}/fd")
     except OSError as error:
         if error.errno in (errno.ENOENT, errno.ESRCH):
             # Gone: it cannot be holding anything.
-            return []
+            return set()
         return None
-    paths: list[str] = []
+    identities: set[tuple[int, int]] = set()
     for entry in entries:
         try:
-            paths.append(os.readlink(f"/proc/{pid}/fd/{entry}"))
+            info = os.stat(f"/proc/{pid}/fd/{entry}")
         except OSError as error:
             if error.errno in (errno.ENOENT, errno.ESRCH):
                 # The descriptor was closed while the list was read: it holds
@@ -609,7 +619,8 @@ def _descriptor_paths(pid: int) -> list[str] | None:
             # It could not be read: the answer is incomplete, and an
             # incomplete answer is not an answer.
             return None
-    return paths
+        identities.add((info.st_dev, info.st_ino))
+    return identities
 
 
 def holds_open(pid: int, path: Path) -> bool | None:
@@ -617,18 +628,53 @@ def holds_open(pid: int, path: Path) -> bool | None:
 
     The inode alone is not enough to identify a file — inode numbers repeat
     across filesystems — so the holder of a lock is only believed when it also
-    holds the file open, and the kernel's own path for that descriptor is the
-    path of the slot.
+    holds the file open, and the file is identified by the (device, inode)
+    pair the kernel reports for the descriptor.
 
     None when the answer CANNOT BE TOLD: the descriptors of that process could
     not be read. A process whose descriptors cannot be read is NOT believed:
     this answers "does it hold it", and only a proof counts as a yes — and the
     absence of a proof is not a proof of absence.
     """
-    paths = _descriptor_paths(pid)
-    if paths is None:
+    identities = _descriptor_identities(pid)
+    if identities is None:
         return None
-    return str(path) in paths
+    try:
+        info = os.stat(path)
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ESRCH):
+            # The file is not there: nobody has it open.
+            return False
+        # This reader may not look at the file, so it cannot be proven that
+        # nobody has it open.
+        return None
+    return (info.st_dev, info.st_ino) in identities
+
+
+def _starttime(pid: int) -> str | None:
+    """The start time the kernel records for `pid`, or None.
+
+    `/proc/<pid>/stat` field 22 is the process's start time, in clock ticks
+    since the boot. It is the part of a process's identity that the kernel
+    does NOT hand out twice: a pid may be given to another process once the
+    first one is gone, but the start time of a process that is gone is never
+    given to another one. So two reads of it — one before a question is asked
+    and one after — tell whether the pid still names the SAME process.
+
+    None when the entry cannot be read, or when it is too short to hold the
+    field: the pid then names nothing that can be proved.
+    """
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    fields = text.rsplit(")", 1)[-1].split()
+    # The fields that follow the command name: the first of them is the
+    # process's state (field 3 of the line), so the start time (field 22) is
+    # the twentieth of them.
+    if len(fields) < 20:
+        return None
+    return fields[19]
 
 
 def ancestor_pids() -> set[int] | None:
@@ -706,12 +752,27 @@ def reservation_outcome(cfg: Config) -> str:
     "there is none" concludes that a busy pool is free — and a session that
     is really covered by a slot would then take a second one, or deadlock
     against the ancestor that holds the first.
+
+    AND A PID IS NOT A PROCESS. The kernel names a holder by its pid, and a
+    pid is given to another process once the first one is gone: the ancestor
+    this chain walked may be gone by the time the kernel's answer is read,
+    and the pid may since belong to somebody else who holds a lock of their
+    own. The start time — the part of the identity the kernel does not reuse
+    — is read on both sides of the question, and a claim that changed hands
+    is not a claim of ours.
     """
     ancestors = ancestor_pids()
     if ancestors is None:
         # The chain has a gap in it: the holder, if there is one, may be above
         # the gap.
         return RESERVATION_UNKNOWN
+    # The identity of every ancestor, read BEFORE the kernel is asked about
+    # the locks. A pid is reused: the process that held a slot may be gone by
+    # the time the kernel's answer is read, and the pid may since belong to
+    # somebody else — who holds a lock of their own. The start time is the
+    # part of the identity the kernel does not reuse, so it is read on both
+    # sides of the question.
+    started = {pid: _starttime(pid) for pid in ancestors}
     locks = flock_holders()
     if locks is None:
         # The kernel could not be asked, so nothing is proven: the marker
@@ -725,11 +786,19 @@ def reservation_outcome(cfg: Config) -> str:
     for number in existing_slots(cfg):
         slot = pool_dir(cfg) / f"slot-{number}"
         try:
-            inode = os.lstat(slot).st_ino
+            # `stat`, and not `lstat`: the kernel names the inode of the file
+            # that is LOCKED, and a lock follows the link to its target.
+            inode = os.stat(slot).st_ino
         except OSError:
             continue
         for pid in ancestors:
             if (pid, inode) not in locks:
+                continue
+            if _starttime(pid) != started[pid]:
+                # The pid names a DIFFERENT process than the one this chain
+                # walked: ours is gone and the pid has been given to somebody
+                # else, so the lock the kernel names is not ours. Our ancestor
+                # is gone, and a process that is gone holds nothing.
                 continue
             opened = holds_open(pid, slot)
             if opened is True:
@@ -1042,6 +1111,11 @@ class Retirement:
     So the order is: close, lock, prove. And every refusal puts the modes
     back, because a refusal must leave the host exactly as it found it.
 
+    AND ONLY ONE RETIREMENT AT A TIME. The pool directory is locked for as
+    long as the retirement lasts, so two of them cannot close each other's
+    files: the second one would find the mode the first one has already
+    closed, and would put back a mode that is not the file's own.
+
     And the file is a PLAIN FILE, or nothing happens at all: `chmod` and
     `open` follow a symlink, so a slot file that is a link would have its
     TARGET changed and opened — as root. The file is therefore opened with
@@ -1059,16 +1133,72 @@ class Retirement:
         #: belongs to, so it goes back onto the file that was closed and never
         #: onto whatever a path may point at by then.
         self._files: list[tuple[IO[bytes], int]] = []
+        #: The descriptor of the POOL directory, locked for as long as this
+        #: retirement lasts. One retirement at a time per pool: two of them at
+        #: once would close each other's files and put the modes back in the
+        #: wrong order.
+        self._pool: int | None = None
 
     def close(self) -> None:
         """Close every slot to new participants, and prove nobody is inside."""
-        self._close_the_files()
+        self._lock_the_pool()
         try:
+            self._close_the_files()
             self._lock_the_files()
             self._prove_it_is_empty()
         except BaseException:
             self.release()
             raise
+
+    def _lock_the_pool(self) -> None:
+        """Take the pool's own lock, so only ONE retirement runs at a time.
+
+        The pool directory is the thing every retirement of this pool has to
+        agree about, and it is the one thing they can all open: the lock is
+        taken on the DIRECTORY itself, not on a file inside it, so the pool
+        holds no lock file of its own and the directory keeps holding nothing
+        but the slots and the budget.
+
+        WHY IT MATTERS: two retirements at once would each record the mode
+        they found — the second one finds the mode the FIRST one has already
+        closed — and each would put back a mode that is not the file's own.
+        The pool would be left with a slot that no participant may open, or
+        with one that may be opened while a retirement is still proving that
+        nobody is inside it. Neither is a state a pool may be left in.
+
+        The lock is NOT waited for: one retirement at a time is what the
+        store's own lock already arranges for `apply` and `rollback`, so a
+        pool that is already being retired is a REFUSAL here as well — the
+        same way the store refuses a second apply.
+        """
+        if not self.paths:
+            return
+        directory = self.paths[0].parent
+        try:
+            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError as error:
+            raise AgentAccountError(
+                f"cannot lock the pool directory {directory} ({error.strerror or error}): one "
+                "retirement at a time is what keeps the slot files' modes true, so a pool that "
+                "cannot be locked cannot be retired"
+            ) from error
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            os.close(descriptor)
+            if error.errno in (errno.EACCES, errno.EAGAIN):
+                raise AgentAccountError(
+                    f"the shared pool is already being retired — the pool directory {directory} is "
+                    "locked by another retirement, and two retirements at once would put the slot "
+                    "files' modes back in the wrong order. Wait for the other one to finish and try "
+                    "again."
+                ) from error
+            raise AgentAccountError(
+                f"cannot lock the pool directory {directory} ({error.strerror or error}): one "
+                "retirement at a time is what keeps the slot files' modes true, so a pool that "
+                "cannot be locked cannot be retired"
+            ) from error
+        self._pool = descriptor
 
     def _close_the_files(self) -> None:
         """Make the files owner-only, so no participant can open them.
@@ -1089,6 +1219,15 @@ class Retirement:
         opened, and the mode is changed through the descriptor. So a slot
         file that is not writable — a mode an operator tightened — is still
         retired, exactly as before.
+
+        AND A FAILURE ON THE SECOND FILE IS A FAILURE LIKE ANY OTHER. The
+        mode of every file is put back when the retirement is given up, so
+        the files that were closed before the failure are opened again — and
+        the file whose `fdopen` failed has its mode put back through the
+        descriptor it was closed on, BEFORE that descriptor goes away. A
+        retirement that gave up on the second file and left the first one
+        closed to new participants would take a slot out of the pool without
+        taking the pool apart.
         """
         for path in self.paths:
             if not _is_a_plain_file(path):
@@ -1109,20 +1248,56 @@ class Retirement:
                 ) from error
             try:
                 info = os.fstat(descriptor)
-                if not stat.S_ISREG(info.st_mode):
-                    raise AgentAccountError(
-                        f"{path} is not a regular file — a slot file has to be a plain file, or the "
-                        "pool cannot be retired safely"
-                    )
+            except OSError as error:
+                os.close(descriptor)
+                self.release()
+                raise AgentAccountError(
+                    f"cannot look at {path} ({error.strerror or error}): the file has to be read "
+                    "before it can be closed to new participants"
+                ) from error
+            if not stat.S_ISREG(info.st_mode):
+                os.close(descriptor)
+                self.release()
+                raise AgentAccountError(
+                    f"{path} is not a regular file — a slot file has to be a plain file, or the "
+                    "pool cannot be retired safely"
+                )
+            original = info.st_mode & 0o7777
+            try:
                 os.fchmod(descriptor, RETIRED_MODE)
+            except OSError as error:
+                os.close(descriptor)
+                self.release()
+                raise AgentAccountError(
+                    f"cannot close {path} to new participants ({error.strerror or error}): the file "
+                    "has to be closed before it can be taken away, or a participant may open it in the "
+                    "gap and wait for a lock nobody will ever give it"
+                ) from error
+            try:
                 # Not a context manager: the file has to stay open (and
                 # locked) until the playbook has removed it.
                 handle = os.fdopen(descriptor, "rb")
+            except OSError as error:
+                # The mode is ALREADY changed on this descriptor: put it back
+                # through the descriptor, before the descriptor goes away — or
+                # the file stays closed to new participants for good, and the
+                # pool has lost a slot it never took.
+                with contextlib.suppress(OSError):
+                    os.fchmod(descriptor, original)
+                os.close(descriptor)
+                self.release()
+                raise AgentAccountError(
+                    f"cannot read {path} for the retirement ({error.strerror or error}): the file has "
+                    "to be held open until it is taken away, or a participant may open it in the gap "
+                    "and wait for a lock nobody will ever give it"
+                ) from error
             except BaseException:
+                with contextlib.suppress(OSError):
+                    os.fchmod(descriptor, original)
                 os.close(descriptor)
                 self.release()
                 raise
-            self._files.append((handle, info.st_mode & 0o7777))
+            self._files.append((handle, original))
 
     def _lock_the_files(self) -> None:
         """Take the exclusive lock on every file: a held file is a refusal."""
@@ -1156,10 +1331,25 @@ class Retirement:
         again while nobody can take it yet: a participant that was waiting
         for the lock gets it the moment the lock is released, and not before
         the file is the file it was.
+
+        AND A MODE IS PUT BACK ONLY WHILE THE FILE STILL CARRIES THE RETIRED
+        MODE. The retirement changed the mode, so the mode it finds at this
+        point is the one it set — and a file that carries any other mode was
+        changed by somebody else (or by another retirement, which the pool's
+        own lock keeps out), and overwriting that would put a mode on the
+        file that nobody asked for. The retired mode is the only one this
+        retirement may put back.
         """
         while self._files:
             handle, mode = self._files.pop()
             with contextlib.suppress(OSError, ValueError):
-                os.fchmod(handle.fileno(), mode)
+                if stat.S_IMODE(os.fstat(handle.fileno()).st_mode) == RETIRED_MODE:
+                    os.fchmod(handle.fileno(), mode)
             with contextlib.suppress(OSError, ValueError):
                 handle.close()
+        if self._pool is not None:
+            descriptor, self._pool = self._pool, None
+            with contextlib.suppress(OSError):
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(descriptor)

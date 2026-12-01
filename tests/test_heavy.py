@@ -1921,3 +1921,287 @@ class TestWhatCannotBeInspected:
         with pytest.raises(AgentAccountError) as caught:
             heavy.prove_the_kernel_has_no_claim([slot], 'be removed')
         assert 'cannot be inspected' in str(caught.value), str(caught.value)
+
+
+#: A child that opens a file, says so, and keeps it open WITHOUT locking it.
+#: It is the participant that opened the slot in the window between the
+#: retirement's closing of the file and its proof.
+OPENS_AND_SAYS_SO = """
+import os, sys, time
+handle = open(sys.argv[1], 'r+')
+with open(sys.argv[2], 'w') as marker:
+    marker.write(str(os.getpid()))
+time.sleep(60)
+"""
+
+
+class TestTheRetirementThatIsGivenUp:
+    """A retirement that does not happen must leave the pool exactly as it
+    found it — at EVERY stage, and after the SECOND file as well as the first.
+
+    The stages are: the file is opened, looked at, closed to new participants,
+    read into the retirement's own descriptor, locked, and finally proved to
+    be empty. A failure at any of them ends the retirement, and the refusal
+    puts the modes back — including the mode of the files that were already
+    closed, which is the part that is easy to lose.
+
+    AND ONLY ONE RETIREMENT AT A TIME. Two of them would each record the mode
+    they found — the second one finds the mode the first one has already
+    closed — and each would put back a mode that is not the file's own.
+    """
+
+    @staticmethod
+    def _slots(tmp_path, count=2, mode=0o660):
+        """Slot files with the modes the playbook declares."""
+        paths = []
+        for number in range(count):
+            path = tmp_path / f'slot-{number}'
+            path.write_text('', encoding='utf-8')
+            path.chmod(mode)
+            paths.append(path)
+        return paths
+
+    @staticmethod
+    def _fail_on(monkeypatch, name, error, only_the_second):
+        """Make one call of one os primitive fail — on the second file only.
+
+        The retirement walks the files one after another, so "the second
+        file" is "the second call of this primitive". The pool's own lock is
+        taken on the DIRECTORY, and the directory is not one of the files, so
+        the lock is not affected.
+        """
+        real = getattr(os, name)
+        seen = []
+
+        def failing(*args, **kwargs):
+            seen.append(args[0] if args else None)
+            if only_the_second and len(seen) == 2:
+                raise error(errno.EACCES, 'the second file')
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(os, name, failing)
+
+    def test_a_failure_on_the_second_slot_puts_the_first_one_back(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """The retirement gave up on the SECOND file: the first one was
+        already closed to new participants, and it has to be opened again —
+        a pool that lost a slot it never took is a pool nobody can use."""
+        slots = self._slots(tmp_path, count=2)
+        self._fail_on(monkeypatch, 'fchmod', OSError, only_the_second=True)
+        with pytest.raises(AgentAccountError) as caught:
+            heavy.Retirement(slots).close()
+        assert 'cannot close' in str(caught.value), str(caught.value)
+        for slot in slots:
+            assert stat.S_IMODE(slot.stat().st_mode) == 0o660, f'{slot} must be as it was'
+
+    @pytest.mark.parametrize('stage', ['open', 'fstat', 'fchmod', 'fdopen'])
+    def test_every_stage_puts_every_mode_back(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process, stage
+    ):
+        """A failure at ANY stage of the closing of the files leaves every
+        file's mode as it was.
+
+        The stage that fails on the SECOND file is the interesting one: the
+        first file was already closed, and the mode that was put back has to
+        be the first file's OWN mode.
+        """
+        slots = self._slots(tmp_path, count=2)
+        self._fail_on(monkeypatch, stage, OSError, only_the_second=True)
+        with pytest.raises(AgentAccountError):
+            heavy.Retirement(slots).close()
+        for slot in slots:
+            assert stat.S_IMODE(slot.stat().st_mode) == 0o660, f'{slot} must be as it was'
+
+    def test_a_failure_at_the_proof_puts_every_mode_back(
+        self, tmp_path, monkeypatch
+    ):
+        """The closing succeeded and the PROOF did not: a participant is
+        inside the file. The refusal still leaves the pool as it was."""
+        slots = self._slots(tmp_path, count=2)
+        monkeypatch.setattr(heavy, 'open_holders', lambda paths: [4242])
+        with pytest.raises(AgentAccountError) as caught:
+            heavy.Retirement(slots).close()
+        assert 'still has a pool file open' in str(caught.value), str(caught.value)
+        for slot in slots:
+            assert stat.S_IMODE(slot.stat().st_mode) == 0o660, f'{slot} must be as it was'
+
+    def test_two_retirements_of_one_pool_cannot_run_at_once(
+        self, tmp_path, the_kernel_sees_every_process
+    ):
+        """ONE RETIREMENT AT A TIME, per pool.
+
+        The second one finds the mode the first one has already closed, and
+        would put back a mode that is not the file's own. So it is refused —
+        the same way the store refuses a second apply while one is running.
+        """
+        slots = self._slots(tmp_path, count=2)
+        first = heavy.Retirement(slots)
+        first.close()
+        try:
+            with pytest.raises(AgentAccountError) as caught:
+                heavy.Retirement(slots).close()
+            assert 'already being retired' in str(caught.value), str(caught.value)
+        finally:
+            first.release()
+        # And once the first one is over, the next one may retire the pool.
+        second = heavy.Retirement(slots)
+        second.close()
+        second.release()
+
+    def test_a_participant_that_opens_the_slot_during_the_retirement_is_refused(
+        self, tmp_path, monkeypatch
+    ):
+        """THE WINDOW THE LOCK DOES NOT STOP: a participant opens the slot
+        after the retirement closed it and waits for the lock.
+
+        The retirement's own lock is taken, and the participant takes no lock
+        at all — so the kernel's lock table says nothing, and only the OPEN
+        DESCRIPTORS tell that somebody is inside the file. The retirement
+        refuses, and puts the modes back.
+        """
+        slots = self._slots(tmp_path, count=1)
+        marker = tmp_path / 'opened'
+        participant = subprocess.Popen([sys.executable, '-c', OPENS_AND_SAYS_SO, str(slots[0]), str(marker)])
+        try:
+            for _ in range(100):
+                if marker.exists():
+                    break
+                time.sleep(0.05)
+            assert marker.exists(), 'the participant never opened the slot'
+            TestTheAdmission._only_these_pids(monkeypatch, os.getpid(), participant.pid)
+            with pytest.raises(AgentAccountError) as caught:
+                heavy.Retirement(slots).close()
+            assert 'still has a pool file open' in str(caught.value), str(caught.value)
+            assert stat.S_IMODE(slots[0].stat().st_mode) == 0o660, 'the slot must be as it was'
+        finally:
+            participant.kill()
+            participant.wait()
+
+
+class TestTheProcRaces:
+    """THE THREE RACES OF THE /proc INSPECTION, and what each of them answers.
+
+    * a pid is REUSED — the process that held a slot is gone and the pid
+      belongs to somebody else now, so the kernel's answer is about a
+      different process;
+    * a process EXITS while its descriptors are being read — it holds nothing
+      NOW, and that is a race, not a refusal;
+    * an INODE NUMBER REPEATS — across filesystems, so the inode alone does
+      not identify a file, and a holder is only believed when it holds the
+      file itself open.
+    """
+
+    def test_a_pid_that_changed_hands_is_not_our_reservation(self, tmp_path, monkeypatch):
+        """THE PID-REUSE RACE: the kernel names a holder by its pid, and a pid
+        is given to another process once the first one is gone.
+
+        The start time is the part of the identity the kernel does not reuse,
+        so it is read on BOTH sides of the question — and a claim that
+        changed hands is not a claim of ours. The answer is then a proven
+        absence: our ancestor is gone, and a process that is gone holds
+        nothing.
+        """
+        cfg = _cfg(tmp_path)
+        pool = make_pool(cfg, slots=1)
+        inode = os.lstat(pool / 'slot-0').st_ino
+        pid = os.getpid()
+        monkeypatch.setattr(heavy, 'flock_holders', lambda: [(pid, inode)])
+        monkeypatch.setattr(heavy, 'holds_open', lambda pid, path: True)
+        calls = {}
+
+        def changing_starttime(number):
+            calls[number] = calls.get(number, 0) + 1
+            return f'{number}-{calls[number]}'
+
+        monkeypatch.setattr(heavy, '_starttime', changing_starttime)
+        assert heavy.reservation_outcome(cfg) == heavy.RESERVATION_ABSENT
+
+    def test_a_pid_that_stayed_is_our_reservation(self, tmp_path, monkeypatch):
+        """The other side of the same race: the start time did not change, so
+        the pid still names the process the chain walked, and the claim is
+        proven."""
+        cfg = _cfg(tmp_path)
+        pool = make_pool(cfg, slots=1)
+        inode = os.lstat(pool / 'slot-0').st_ino
+        pid = os.getpid()
+        monkeypatch.setattr(heavy, 'flock_holders', lambda: [(pid, inode)])
+        monkeypatch.setattr(heavy, 'holds_open', lambda pid, path: True)
+        monkeypatch.setattr(heavy, '_starttime', lambda number: f'{number}-1')
+        assert heavy.reservation_outcome(cfg) == heavy.RESERVATION_HELD
+
+    def test_a_process_that_exits_during_the_inspection_holds_nothing(self, tmp_path, monkeypatch):
+        """THE EXIT RACE: the descriptor was listed and the process exited
+        before it was looked at.
+
+        That is a race of a live machine, not an unanswerable question: the
+        process holds nothing NOW. So the answer is "no", not "I cannot tell"
+        — and a refusal here would refuse every pool on a busy host.
+        """
+        slot = tmp_path / 'slot-0'
+        slot.write_text('', encoding='utf-8')
+        real_stat = os.stat
+        real_listdir = os.listdir
+
+        def listdir(path):
+            if str(path) == '/proc/424242/fd':
+                return ['3']
+            return real_listdir(path)
+
+        def stat(path, *args, **kwargs):
+            if str(path) == '/proc/424242/fd/3':
+                raise FileNotFoundError(errno.ENOENT, str(path))
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'listdir', listdir)
+        monkeypatch.setattr(os, 'stat', stat)
+        assert heavy.holds_open(424242, slot) is False
+
+    def test_a_descriptor_that_cannot_be_inspected_is_not_a_free_file(self, tmp_path, monkeypatch):
+        """The other side of the same race: the descriptor cannot be LOOKED
+        at. It may be the one that holds our slot, so the answer is "I cannot
+        tell" — and the caller believes the claim."""
+        slot = tmp_path / 'slot-0'
+        slot.write_text('', encoding='utf-8')
+        real_stat = os.stat
+        real_listdir = os.listdir
+
+        def listdir(path):
+            if str(path) == '/proc/424242/fd':
+                return ['3']
+            return real_listdir(path)
+
+        def stat(path, *args, **kwargs):
+            if str(path) == '/proc/424242/fd/3':
+                raise PermissionError(errno.EACCES, str(path))
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'listdir', listdir)
+        monkeypatch.setattr(os, 'stat', stat)
+        assert heavy.holds_open(424242, slot) is None
+
+    def test_the_inode_alone_does_not_identify_the_file(self, tmp_path, monkeypatch):
+        """THE INODE-REUSE RACE: an inode number repeats across filesystems,
+        so the inode is a FILTER and the (device, inode) pair is the
+        identification.
+
+        A holder that holds a file with the same inode number on ANOTHER
+        device is not the holder of this file, and it is not believed.
+        """
+        slot = tmp_path / 'slot-0'
+        slot.write_text('', encoding='utf-8')
+        handle = open(slot, 'r+')  # noqa: SIM115
+        try:
+            assert heavy.holds_open(os.getpid(), slot) is True
+            real_stat = os.stat
+
+            def elsewhere(path, *args, **kwargs):
+                if str(path) == str(slot):
+                    info = real_stat(path, *args, **kwargs)
+                    return os.stat_result(tuple(info)[:2] + (info.st_dev + 1,) + tuple(info)[3:])
+                return real_stat(path, *args, **kwargs)
+
+            monkeypatch.setattr(os, 'stat', elsewhere)
+            assert heavy.holds_open(os.getpid(), slot) is False
+        finally:
+            handle.close()

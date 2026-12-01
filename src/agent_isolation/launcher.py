@@ -95,10 +95,11 @@ class Launcher:
         #: The limits the root-owned host policy declares. They are the
         #: ENFORCEABLE cap; `heavy` only coordinates.
         self.limits = limits
-        #: Whether this session can put the launch in a systemd scope. A seam,
-        #: like `execvp` and `isolation`: the answer belongs to the host, and a
-        #: test needs a host with a user manager to exercise anything else.
-        self.scope = scope if scope is not None else systemd.user_manager_available
+        #: Whether the AGENT's own user manager can hold this session's scope.
+        #: A seam, like `execvp` and `isolation`: the answer belongs to the
+        #: host, and a test needs a host with a user manager to exercise
+        #: anything else.
+        self.scope = scope if scope is not None else self._scope_reachable
         #: Why the AGENT cannot run the transition's admission step, or ""
         #: when it can. A seam, like `execvp` and `isolation`: the answer
         #: belongs to the host's installation, and a test needs a host whose
@@ -929,14 +930,16 @@ class Launcher:
         reason = self.admission()
         if reason:
             raise AgentAccountError(reason)
-        command = [
-            "sudo",
-            "--non-interactive",
-            f"--user={cfg.agent_user}",
-            "--",
-            SUDO_COMMAND,
-            "-i",
-            *env,
+        # The scope is created INSIDE the transition, by the agent's own user
+        # manager: a manager belongs to ONE user and answers that user and
+        # nobody else, so a scope created in the developer's manager does not
+        # hold the agent's tree — MEASURED on this host: the unit was gone
+        # (`LoadState=not-found`) and the agent's process sat in the session
+        # scope systemd gives a process that changed its uid, with
+        # `memory.max` = `max`. The scope the agent's own manager creates holds
+        # the tree and the limits (`memory.max` = `536870912`, `pids.max` =
+        # `64`).
+        inner = [
             # The admission step, as the agent: it re-checks the launcher's own
             # decision against the host, from inside the transition, and it is
             # a process of the agent's uid for the whole session — which is
@@ -944,10 +947,29 @@ class Launcher:
             *self._admission_step(),
             BWRAP,
             *sandbox,
+            # The runtime directory is the agent's own, and the sandbox has no
+            # `/run` — so the variable would name a path the agent cannot
+            # see. It is unset rather than left dangling.
+            "--unsetenv",
+            "XDG_RUNTIME_DIR",
             "--",
             *self._agent_command(argv),
         ]
-        return self._in_scope(command)
+        return [
+            "sudo",
+            "--non-interactive",
+            f"--user={cfg.agent_user}",
+            "--",
+            SUDO_COMMAND,
+            "-i",
+            *env,
+            # `systemd-run --user` needs the agent's runtime directory to find
+            # the bus of the agent's manager, and it refuses to start without
+            # it ("$XDG_RUNTIME_DIR not defined" — MEASURED). The agent's own
+            # manager is the one that answers.
+            f"XDG_RUNTIME_DIR={self._agent_runtime_dir()}",
+            *self._in_scope(inner),
+        ]
 
     def _shared_base(self) -> Path | None:
         """The shared pool's BASE directory, or None when there is no pool.
@@ -1015,8 +1037,8 @@ class Launcher:
         """The launch, in a systemd scope. Always.
 
         The scope is the UNIT: the agent's whole process tree is tracked by it
-        and `systemctl --user stop <unit>` terminates it as a unit. The limits
-        the root-owned host policy declares ride along as the scope's cgroup
+        and stopping that unit terminates it as a unit. The limits the
+        root-owned host policy declares ride along as the scope's cgroup
         properties, and the kernel enforces them — `heavy` coordinates,
         cgroups cap — ON THE UNIFIED HIERARCHY. A user manager may not
         enforce resource control on the legacy one, and a limit that cannot be
@@ -1024,12 +1046,22 @@ class Launcher:
         limits and cannot enforce them is REFUSED (see
         `_limits_without_a_hierarchy`).
 
-        A host with NO user manager cannot hold a scope, and then the launch is
-        a REFUSAL — with or without limits. The acceptance criterion of the
-        issue is that the agent's process tree is tracked and terminated as a
-        unit: a tree that nothing owns is a tree whose processes outlive the
-        session, and that is the lifecycle management the launch promises. A
-        cap that cannot be applied is not a cap, and a unit that cannot be
+        The scope belongs to the AGENT's own manager, because that is the
+        manager that answers for the identity inside it: MEASURED on this
+        host, a scope created in the developer's manager was GONE
+        (`LoadState=not-found`) after the uid transition, the agent's process
+        sat in the session scope systemd gives a process that changed its uid,
+        and the declared limits were not applied to it (`memory.max` = `max`).
+        The same scope, created by the agent's own manager, was `loaded/active`
+        and carried the limits (`memory.max` = `536870912`, `pids.max` =
+        `64`).
+
+        An account with NO user manager cannot hold a scope, and then the
+        launch is a REFUSAL — with or without limits. The acceptance criterion
+        of the issue is that the agent's process tree is tracked and terminated
+        as a unit: a tree that nothing owns is a tree whose processes outlive
+        the session, and that is the lifecycle management the launch promises.
+        A cap that cannot be applied is not a cap, and a unit that cannot be
         created is not a unit.
         """
         properties = self.limits.systemd_properties() if self.limits else ()
@@ -1039,12 +1071,64 @@ class Launcher:
                 raise AgentAccountError(reason)
         if not self.scope():
             raise AgentAccountError(
-                "this session has no systemd user manager, so the agent's process tree cannot be "
-                "tracked and terminated as a unit — log in on a desktop session, or start the user "
-                "manager for this session"
+                f"{self.cfg.agent_user} has no systemd user manager, so the agent's process tree "
+                "cannot be tracked and terminated as a unit — the scope that owns the session is "
+                "created by the agent's own manager, and it has none. Start the user manager for "
+                "that account, or log in on a desktop session for it"
             )
         self.unit = systemd.unit_name(os.getpid())
         return systemd.scope_argv(self.unit, properties, command)
+
+    def _agent_uid(self) -> int:
+        """The uid of the agent's account, or a refusal.
+
+        The scope is created by the agent's own manager, and that manager
+        belongs to that uid: an account that is not on the host has no
+        manager, and a tree that nothing owns is a tree whose processes
+        outlive the session.
+        """
+        entry = self.accounts.passwd(self.cfg.agent_user)
+        if entry is None:
+            raise AgentAccountError(
+                f"the {self.cfg.agent_user} account is not on this host, so the agent's process "
+                "tree cannot be tracked and terminated as a unit — run `apply` first"
+            )
+        return entry.uid
+
+    def _agent_runtime_dir(self) -> str:
+        """The runtime directory of the AGENT's own user manager.
+
+        The conventional place, `/run/user/<uid>`, and it is the answer — the
+        agent is a system account without a login session, so its manager is
+        the one systemd starts for it. The developer may not read the agent's
+        process environments, so the directory cannot be asked for: it is
+        where that manager listens.
+        """
+        return str(systemd.agent_runtime_dir(self._agent_uid()))
+
+    def _scope_reachable(self) -> bool:
+        """Whether the agent's own user manager can hold this session's scope.
+
+        The AGENT's manager, and not the developer's: a manager belongs to ONE
+        user and answers that user and nobody else, so a scope created in the
+        developer's manager does not hold the agent's tree.
+        """
+        return systemd.scope_reachable(self._agent_uid())
+
+    def _stop_hint(self) -> str:
+        """The command that stops this session's unit.
+
+        The scope lives in the AGENT's own user manager, so the developer's
+        `systemctl --user` cannot stop it — a manager answers one user. The
+        command is the transition the launch itself uses, so it needs no rule
+        of its own: `sudo --user=<agent> -- /usr/bin/env …` is what the
+        sudoers rule already allows.
+        """
+        return (
+            f"sudo --user={self.cfg.agent_user} -- /usr/bin/env -i "
+            f"XDG_RUNTIME_DIR={self._agent_runtime_dir()} systemctl --user stop "
+            f"{systemd.scope_name(self.unit)}"
+        )
 
     def _cwd(self) -> Path | None:
         """Where the developer was, when that is still knowable.
@@ -1075,8 +1159,8 @@ class Launcher:
             limits = ", ".join(f"{name}={value}" for name, value in self.limits.systemd_properties()) if self.limits else ""
             eprint(
                 f"{SELF_NAME}: systemd scope: {systemd.scope_name(self.unit)} "
-                f"(the agent's process tree is one unit; stop it with "
-                f"`systemctl --user stop {systemd.scope_name(self.unit)}`)"
+                f"(the agent's process tree is one unit, in {self.cfg.agent_user}'s own user manager; "
+                f"stop it with `{self._stop_hint()}`)"
                 + (f" — limits: {limits}" if limits else "")
             )
         if self.pool is None:

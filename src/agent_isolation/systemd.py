@@ -7,29 +7,42 @@ WHAT THIS IS, AND WHAT IT IS NOT
 running and makes the next one wait — but a process that ignores it, or one
 whose wrapper dies while its child keeps working, is not counted at all. The
 enforceable cap is a cgroup, and a cgroup is owned by a unit. So the agent's
-whole session — the `sudo` transition, the bubblewrap namespace and everything
-the agent runs inside it — is ONE systemd scope in the developer's own user
+whole session — the bubblewrap namespace and everything the agent runs inside
+it — is ONE systemd scope, and the scope belongs to the AGENT's own user
 manager:
 
-    systemd-run --user --scope --unit=agent-session-<pid> \
-        -p CPUQuota=50% -p MemoryMax=1G -- sudo ... bwrap ... -- <cmd>
+    sudo --user=<agent> -- env -i ... systemd-run --user --scope \
+        --unit=agent-session-<pid> -p CPUQuota=50% -p MemoryMax=1G -- \
+        bwrap ... -- <cmd>
 
-The scope is the UNIT: the agent's process tree is tracked by it, and
-`systemctl --user stop agent-session-<pid>.scope` terminates the tree as a unit.
-The limits are read back from the kernel by `check`, not from the declaration
-that asked for them.
+The scope is the UNIT: the agent's process tree is tracked by it, and stopping
+that unit terminates the tree as a unit. The limits are read back from the
+kernel by `check`, not from the declaration that asked for them.
 
-WHY THE USER MANAGER, AND NOT THE SYSTEM MANAGER
+WHY THE AGENT'S OWN MANAGER, AND NOT THE DEVELOPER'S
 
-The system manager is where the enforceable limits would live if the agent had
-a login session — it does not, and it must not have one. The user manager
-needs no root and no new sudo rule: it is the developer's own manager, it
-accepts a transient scope from anybody who may talk to that bus, and on a
-host with the UNIFIED (cgroup v2) hierarchy it applies the cgroup controllers
-the user's own `user@.service` delegates (measured on this host: `memory.max`,
-`cpu.max` and `pids.max` are all set on the scope's cgroup). The filesystem
-half stays with bubblewrap, which is why both tools appear here: bubblewrap
-decides what the agent may SEE, systemd decides what it may CONSUME.
+MEASURED on this host, with the scope created by the DEVELOPER's manager and
+the `sudo` transition inside it: the unit was GONE (`LoadState=not-found`,
+`ControlGroup=` empty), the agent's process sat in
+`/user.slice/user-1001.slice/session-<n>.scope` — the session scope systemd
+gives a process that changed its uid — and the declared limits were NOT
+applied to it (`memory.max` = `max`, `pids.max` = `max`). The scope did not
+own the tree, and the cap was a promise nobody kept.
+
+The same host, with the scope created by the AGENT's own manager (the scope
+runs INSIDE the `sudo` transition): the unit was `loaded/active`, the agent's
+process sat in
+`/user.slice/user-1001.slice/user@1001.service/app.slice/<unit>.scope`, and
+the declared limits were ON it (`memory.max` = `536870912`, `pids.max` = `64`).
+A manager belongs to ONE user and answers that user and nobody else, so the
+scope has to be created by the identity it is meant to hold.
+
+The user's own manager needs no root and no new sudo rule: the transition is
+already `sudo --user=<agent> -- /usr/bin/env …`, and `env` runs the
+`systemd-run` inside the transition, so the manager that is asked is the
+agent's. The filesystem half stays with bubblewrap, which is why both tools
+appear here: bubblewrap decides what the agent may SEE, systemd decides what it
+may CONSUME.
 
 AND ONLY ON THE UNIFIED HIERARCHY. systemd.resource-control(5) says it
 plainly: "Note that controller delegation to less privileged code is only safe
@@ -52,7 +65,6 @@ kernel's answer back.
 
 from __future__ import annotations
 
-import errno
 import os
 import shutil
 import stat
@@ -251,79 +263,6 @@ def scope_name(unit: str) -> str:
     return f"{unit}{SCOPE_SUFFIX}"
 
 
-def runtime_dir_for(uid: int) -> Path | None:
-    """The runtime directory of the session that belongs to UID, or None.
-
-    None when it CANNOT BE ESTABLISHED: the scan of that user's processes
-    could not be completed, so the directory the manager listens in is not
-    known here. The conventional path is a CANDIDATE, not the answer by
-    default — and a directory that is not known is not one of them.
-
-    systemd's user manager listens on `$XDG_RUNTIME_DIR/systemd/private`, and
-    for a login session that directory is `/run/user/<uid>`. A manager belongs
-    to ONE user: it answers that user and nobody else, which is why the
-    developer is asked about the developer's own manager.
-
-    For the user this process RUNS as, the session's own variable is the
-    answer — it is the manager the launcher will really reach, and a caller
-    whose `XDG_RUNTIME_DIR` points somewhere else must be answered by the
-    socket the launcher would use, not by the conventional path.
-
-    For anybody else the manager is ASKED where it lives: the processes of
-    that user carry the variable, and reading one of them is the difference
-    between a check that probes the manager the launch will use and one that
-    probes a directory that may hold nothing.
-
-    BUT THE FIRST PROCESS IS NOT AUTHORITATIVE. MEASURED on this host: a
-    process of another user may carry an `XDG_RUNTIME_DIR` that holds no
-    manager at all (`/tmp/other`), and taking that value made the check probe
-    a directory with nothing in it — it reported "no manager exists" while the
-    launcher's own manager answered, so the check and the launcher disagreed
-    about the same host. So every candidate is enumerated, and the one that
-    carries the manager's MARK comes first; the conventional path is the
-    fallback, because a user with no process at all has no manager to ask.
-
-    A MARK IS NOT A PROOF — a stale socket looks exactly like a live one — so
-    this function returns the PREFERENCE, and the truth about the manager is
-    established by asking it. `session_runtime_dir` is the directory the
-    session itself will reach.
-    """
-    if uid == os.getuid():
-        return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}")
-    candidates = _runtime_dir_candidates(uid)
-    if candidates is None:
-        # The scan could not be completed: the manager's directory is not known
-        # here, and the conventional path is not the answer by default.
-        return None
-    for candidate in candidates:
-        if _carries_a_manager_socket(candidate, uid):
-            return candidate
-    return Path(f"/run/user/{uid}")
-
-
-def _runtime_dir_candidates(uid: int) -> list[Path] | None:
-    """Every directory that could hold UID's manager, most likely first.
-
-    The conventional path comes first, because a login session's manager is
-    there and the process environments are only hints; the hints follow, and
-    a hint that holds no manager is dropped by the caller.
-
-    None when the scan of the user's processes could not be COMPLETED: the
-    hints are then unknown, and a list that holds only the conventional path
-    would say "the manager is there" for a manager that may live somewhere
-    else. "I could not look" is not "there is nothing else".
-    """
-    found = _runtime_dirs_of_the_processes(uid)
-    if found is None:
-        return None
-    candidates = [Path(f"/run/user/{uid}")]
-    for value in found:
-        candidate = Path(value)
-        if candidate not in candidates:
-            candidates.append(candidate)
-    return candidates
-
-
 def _carries_a_manager_socket(directory: Path, uid: int) -> bool:
     """Is this directory MARKED as the runtime directory of UID's manager?
 
@@ -351,104 +290,20 @@ def _carries_a_manager_socket(directory: Path, uid: int) -> bool:
     return stat.S_ISSOCK(info.st_mode) and info.st_uid == uid
 
 
-def _runtime_dirs_of_the_processes(uid: int) -> list[str] | None:
-    """Every `XDG_RUNTIME_DIR` one of UID's own processes was started with.
+def own_runtime_dir() -> Path:
+    """The runtime directory of the manager THIS session belongs to.
 
-    `None` when the answer cannot be established: the processes belong to
-    another user, and a reader that may not look is told nothing rather than
-    guessing. A process that DISAPPEARED is not that — it is gone, and it
-    cannot be holding an answer — so only an error that is not ENOENT means
-    "I could not look".
+    `systemd-run --user` talks to the manager over the socket in
+    `$XDG_RUNTIME_DIR/systemd/private`, so the session's own variable is where
+    that manager listens — and the conventional place is `/run/user/<uid>`,
+    which is what a login that has a manager has set.
 
-    Every distinct value is returned, not the first one: a process of another
-    user may carry an `XDG_RUNTIME_DIR` that holds no manager at all, and the
-    answer that matters is the one that answers.
+    Only the session's OWN manager is named this way. The AGENT's manager is
+    `agent_runtime_dir`: the agent is a system account, and the developer may
+    not read the agent's process environments, so the directory cannot be
+    asked for — it is where systemd starts that manager.
     """
-    try:
-        entries = list(os.scandir("/proc"))
-    except OSError:
-        return None
-    found: list[str] = []
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        try:
-            if entry.stat().st_uid != uid:
-                continue
-        except OSError as error:
-            if error.errno in (errno.ENOENT, errno.ESRCH):
-                # The process went away between the listing and the stat: it is
-                # gone, and it was not one of UID's processes to ask.
-                continue
-            # It could not be looked at: the answer is incomplete, and an
-            # incomplete answer is not an answer.
-            return None
-        try:
-            with open(f"/proc/{entry.name}/environ", encoding="utf-8", errors="replace") as handle:
-                for line in handle.read().split("\0"):
-                    name, _, value = line.partition("=")
-                    if name == "XDG_RUNTIME_DIR" and value and value not in found:
-                        found.append(value)
-        except OSError as error:
-            if error.errno == errno.ENOENT:
-                # Gone: it cannot be holding an answer.
-                continue
-            # It could not be read: the answer is incomplete, and an
-            # incomplete answer is not an answer.
-            return None
-    return found
-
-
-def session_runtime_dir(uid: int) -> Path | None:
-    """The runtime directory the user's own SESSION will reach, or None.
-
-    The launcher puts the agent's scope in the manager of the session it runs
-    in — `runtime_dir_for` of the user it runs as — so a check that runs as
-    root has to answer about THAT manager, and not about any manager the host
-    happens to have. A verdict about another session's manager certifies a
-    launch that cannot start: the launch will reach the session's own manager,
-    and that one may be gone.
-
-    The session is what the user's own processes carry: every distinct
-    `XDG_RUNTIME_DIR` among them. ONE value means one session, and that value
-    is the manager the launch will reach. SEVERAL values mean SEVERAL
-    sessions, and the launch will happen in one of them — which one cannot be
-    known from here — so the answer is None: the question cannot be asked, and
-    a question that cannot be asked is not a yes.
-
-    NO value at all means the user's processes carry no variable, so the
-    launcher falls back to the conventional path — which is the answer.
-    """
-    found = _runtime_dirs_of_the_processes(uid)
-    if found is None:
-        # The reader could not look: the question cannot be asked.
-        return None
-    if len(found) > 1:
-        # Several sessions: the launch will happen in one of them, and which
-        # one cannot be known from here.
-        return None
-    if found:
-        return Path(found[0])
-    # No value at all: the launcher falls back to the conventional path.
-    return Path(f"/run/user/{uid}")
-
-
-def manager_socket(uid: int) -> Path | None:
-    """The private socket of the user manager that belongs to UID, or None.
-
-    None when the manager's directory cannot be established at all.
-
-    systemd's user manager listens on `$XDG_RUNTIME_DIR/systemd/private`, and
-    for a login session that directory is `/run/user/<uid>`. A manager belongs
-    to ONE user: it answers that user and nobody else, which is why the
-    developer is asked about the developer's own manager.
-    """
-    directory = runtime_dir_for(uid)
-    if directory is None:
-        # The directory the manager listens in is not known here, so the socket
-        # is not known either. "I could not look" is not "there is none".
-        return None
-    return directory / "systemd" / "private"
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 
 
 def scope_argv(unit: str, properties: Sequence[tuple[str, str]], command: Sequence[str]) -> list[str]:
@@ -467,63 +322,64 @@ def scope_argv(unit: str, properties: Sequence[tuple[str, str]], command: Sequen
     return argv + ["--", *command]
 
 
-def runtime_socket() -> Path:
-    """The private socket of the manager this session belongs to.
+#: Where the system keeps the template that starts a user's manager.
+#:
+#: A manager that is not running is not a manager that cannot be reached:
+#: `systemd-run --user` starts `user@<uid>.service` on demand. MEASURED on
+#: this host: the agent's manager was `inactive (dead)` and `/run/user/1001`
+#: did not exist at all, and `systemd-run --user` as the agent started the
+#: manager itself — the scope it then created held the tree and carried the
+#: declared limits (`memory.max` = `536870912`, `pids.max` = `64`). The
+#: manager was gone again a minute later, with the scope.
+USER_MANAGER_TEMPLATES = (
+    "/usr/lib/systemd/system/user@.service",
+    "/lib/systemd/system/user@.service",
+    "/etc/systemd/system/user@.service",
+)
 
-    `XDG_RUNTIME_DIR` is where the session's own manager listens; without the
-    variable the conventional place is `/run/user/<uid>`, and a login that has
-    a manager has set the variable. Both are asked, because a container may
-    have one without the other.
+
+def agent_runtime_dir(uid: int) -> Path:
+    """Where the AGENT's own user manager listens.
+
+    The conventional place, `/run/user/<uid>`, and it is the answer — not a
+    candidate. The agent is a system account without a login session (it must
+    not have one), so its manager is the one systemd starts for it, and that
+    one listens there.
+
+    THE SCAN OF THE AGENT'S PROCESSES IS NOT AN OPTION HERE. The developer
+    may not read `/proc/<pid>/environ` of a process that belongs to the
+    agent, so a scan for the agent's `XDG_RUNTIME_DIR` cannot be completed —
+    and "could not be told" is not an answer a launch may be built on. The
+    conventional path is what systemd uses for that account anyway.
     """
-    socket = manager_socket(os.getuid())
-    if socket is None:
-        # The session THIS process runs in is answered by its own environment,
-        # so the answer is never unknown here.
-        return Path(f"/run/user/{os.getuid()}") / "systemd" / "private"
-    return socket
+    return Path(f"/run/user/{uid}")
 
 
-def user_manager_available() -> bool:
-    """Whether this session can talk to a user manager at all.
-
-    `systemd-run --user` needs the manager's private socket. Without it the
-    scope cannot be created, and the answer has to be known BEFORE the launch:
-    a limit that was promised and cannot be applied is a refusal, not a note.
-    """
-    if not Path(SYSTEMD_RUN).is_file():
-        return False
-    return runtime_socket().exists()
-
-
-def scope_creatable(uid: int) -> bool | None:
-    """Whether a scope can be created for the user `uid`, or None.
-
-    None when it CANNOT BE ESTABLISHED: the manager's directory is not known
-    (the scan of that user's processes could not be completed). "I cannot be
-    told" is neither a yes nor a no, and a check that turns it into a no
-    reports a host as broken that may be perfectly fine.
+def scope_reachable(uid: int) -> bool:
+    """Whether the user manager that would hold UID's scope can be reached.
 
     The SAME two things the launcher needs, asked the same way: the tool that
     creates the scope — at the ABSOLUTE path the launcher puts in its argv, so
     the answer is about the tool that will really run — and the manager that
-    would hold it.
+    would hold the scope.
 
-    A socket alone is not enough. `check` asks this question before it certifies
-    a host, and a host whose `run` refuses is a host the check must not pass.
+    A manager that is NOT LISTENING is not a manager that cannot be reached:
+    `systemd-run --user` starts `user@<uid>.service` on demand, and the
+    scope it then creates holds the tree and its limits (MEASURED — see
+    `USER_MANAGER_TEMPLATES`). So the answer is a yes when the manager is
+    listening, and a yes when the system knows how to start one.
 
-    For the user who runs the launch this is EXACTLY `user_manager_available`:
-    the developer's own session and the developer's own manager are the same
-    thing, and a caller whose `XDG_RUNTIME_DIR` points somewhere else is
-    answered by the socket the launcher would really use. For anybody else the
-    manager is asked where it lives — a manager belongs to ONE user, and the
-    developer's own processes carry the directory it listens in.
+    A MARK IS NOT A PROOF: the template's presence says the system knows how
+    to start a manager, not that this manager will answer. The truth is
+    established by asking it — by creating a scope in it and reading the
+    kernel's answer back, which is what `check` does.
     """
     if not Path(SYSTEMD_RUN).is_file():
         return False
-    socket = manager_socket(uid)
-    if socket is None:
-        return None
-    return socket.exists()
+    directory = own_runtime_dir() if uid == os.getuid() else agent_runtime_dir(uid)
+    if _carries_a_manager_socket(directory, uid):
+        return True
+    return any(Path(template).is_file() for template in USER_MANAGER_TEMPLATES)
 
 
 def systemd_run_available() -> bool:

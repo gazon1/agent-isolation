@@ -13,7 +13,6 @@ reads 1073741824, `MemoryHigh=512M` reads 536870912 and `TasksMax=64` reads
 "64".
 """
 
-import errno
 import json
 import os
 import socket
@@ -263,9 +262,30 @@ class TestTheLaunch:
         process tree is tracked, and a limit applies to all of it."""
         launcher = build_launcher(tree.context(), scope=lambda: True, limits=LIMITS)
         command = launcher.command(('true',))
-        assert command[0] == systemd.SYSTEMD_RUN, command
+        assert command[0] == 'sudo', command
+        assert systemd.SYSTEMD_RUN in command, command
         assert '--scope' in command, command
         assert launcher.unit.startswith('agent-session-'), launcher.unit
+
+    def test_the_scope_is_created_inside_the_transition(self, tree):
+        """THE AGENT'S OWN MANAGER HOLDS THE UNIT.
+
+        A manager belongs to ONE user and answers that user and nobody else,
+        so a scope created in the developer's manager does not hold the agent's
+        tree: MEASURED on this host, the unit was gone (`LoadState=not-found`)
+        after the uid transition, the agent's process sat in the session scope
+        systemd gives a process that changed its uid, and the declared limits
+        were not applied to it (`memory.max` = `max`).
+
+        So the scope is created INSIDE the `sudo` transition — by the identity
+        it is meant to hold — and the agent's own runtime directory is what
+        tells `systemd-run` which bus to ask.
+        """
+        launcher = build_launcher(tree.context(), scope=lambda: True)
+        command = launcher.command(('true',))
+        assert command.index(systemd.SYSTEMD_RUN) > command.index('sudo'), command
+        assert '--user' in command[command.index(systemd.SYSTEMD_RUN):], command
+        assert 'XDG_RUNTIME_DIR=/run/user/2001' in command, command
 
     def test_the_scope_carries_the_declared_limits(self, tree, unified):
         launcher = build_launcher(tree.context(), scope=lambda: True, limits=LIMITS)
@@ -346,7 +366,7 @@ class TestTheLaunch:
         monkeypatch.setattr(systemd, 'cgroup_hierarchy', lambda: systemd.HIERARCHY_LEGACY)
         launcher = build_launcher(tree.context(), scope=lambda: True)
         command = launcher.command(('true',))
-        assert command[0] == systemd.SYSTEMD_RUN, command
+        assert systemd.SYSTEMD_RUN in command, command
         assert '--scope' in command, command
         assert not [word for word in command if word.startswith('--property=')], command
 
@@ -365,7 +385,7 @@ class TestTheVerdict:
         # The SAME predicate the launcher asks, so `check` cannot certify a host
         # whose `run` refuses: the tool that creates the scope AND the manager
         # that would hold it.
-        monkeypatch.setattr(check_module, 'scope_creatable', lambda uid: manager)
+        monkeypatch.setattr(check_module, 'scope_reachable', lambda uid: manager)
         ctx = tree.context()
         ctx.runner.responses = (
             (('/usr/bin/env',), Result(0, answer or '', '')),
@@ -378,7 +398,7 @@ class TestTheVerdict:
         can hold the scope every launch needs."""
         checker = self._checker(tree)
         monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
-        monkeypatch.setattr(check_module, 'scope_creatable', lambda uid: True)
+        monkeypatch.setattr(check_module, 'scope_reachable', lambda uid: True)
         _, out, _ = quiet(checker._resource_limits)
         assert 'NOTE' in out, out
         assert 'FAIL' not in out, out
@@ -389,7 +409,7 @@ class TestTheVerdict:
         refuses without it."""
         checker = self._checker(tree)
         monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
-        monkeypatch.setattr(check_module, 'scope_creatable', lambda uid: False)
+        monkeypatch.setattr(check_module, 'scope_reachable', lambda uid: False)
         _, out, _ = quiet(checker._resource_limits)
         assert 'FAIL' in out, out
         assert 'no systemd user manager' in out, out
@@ -412,7 +432,7 @@ class TestTheVerdict:
         """
         checker = self._checker(tree)
         monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
-        monkeypatch.setattr(check_module, 'scope_creatable', lambda uid: None)
+        monkeypatch.setattr(check_module, 'scope_reachable', lambda uid: None)
         _, out, _ = quiet(checker._resource_limits)
         assert 'UNVERIFIED' in out, out
         assert 'FAIL' not in out, out
@@ -424,7 +444,7 @@ class TestTheVerdict:
         management that does not work."""
         checker = self._checker(tree)
         monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
-        monkeypatch.setattr(check_module, 'scope_creatable', lambda uid: True)
+        monkeypatch.setattr(check_module, 'scope_reachable', lambda uid: True)
         ctx = tree.context()
         ctx.runner.responses = (
             (('/usr/bin/env',), Result(1, '', 'Failed to create scope')),
@@ -467,7 +487,7 @@ class TestTheVerdict:
 
     def test_a_scope_that_cannot_be_created_is_a_failure(self, tree, quiet, monkeypatch):
         monkeypatch.setattr(check_module, 'read_host_limits', lambda path: LIMITS)
-        monkeypatch.setattr(check_module, 'scope_creatable', lambda uid: True)
+        monkeypatch.setattr(check_module, 'scope_reachable', lambda uid: True)
         ctx = tree.context()
         ctx.runner.responses = (
             (('/usr/bin/env',), Result(1, '', 'Failed to create scope')),
@@ -533,9 +553,16 @@ class TestTheVerdict:
         assert 'FAIL' not in out, out
         assert 'UNVERIFIED' in out, out
 
-    def test_the_probe_asks_the_developers_own_manager(self, tree, quiet, monkeypatch):
+    def test_the_probe_asks_the_agents_own_manager(self, tree, quiet, monkeypatch):
         """A verdict about a different manager would be about a different
-        host: systemd's user manager only answers the user it belongs to."""
+        host: systemd's user manager only answers the user it belongs to, and
+        the scope that holds the agent's tree is the agent's own manager's
+        scope.
+
+        MEASURED on this host: a scope created in the developer's manager was
+        gone after the uid transition, and the declared limits were not
+        applied to the agent's tree.
+        """
         checker = self._with_limits(tree, monkeypatch, answer=json.dumps({
             'cpu.max': '50000 100000',
             'memory.high': '536870912',
@@ -546,124 +573,38 @@ class TestTheVerdict:
         quiet(checker._resource_limits)
         asked = [argv for argv in checker.runner.executed if argv[0] in ('/usr/bin/env', 'sudo')]
         assert asked, checker.runner.executed
-        if os.geteuid() == 1000:
-            assert asked[0][0] == '/usr/bin/env', asked
-        else:
-            assert asked[0][:3] == ['sudo', '--non-interactive', '--user=devel'], asked
+        assert asked[0][:3] == ['sudo', '--non-interactive', '--user=agent'], asked
+        assert any('XDG_RUNTIME_DIR=/run/user/2001' in part for part in asked[0]), asked
 
 
 class TestTheManager:
-    """Whether this session can hold a scope at all."""
+    """WHICH manager holds the agent's scope, and whether it can be reached.
 
-    def test_the_session_of_another_user_is_the_one_the_launch_will_reach(self, monkeypatch):
-        """The launcher reaches the manager of the session the launch happens
-        in, so the check has to ask THAT manager — and the session is what the
-        user's own processes carry.
-        """
-        monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: ['/run/elsewhere'])
-        assert systemd.session_runtime_dir(4242) == systemd.Path('/run/elsewhere')
+    A manager belongs to ONE user and answers that user and nobody else, so
+    the scope has to be created in the AGENT's own manager — and the agent's
+    manager is the one systemd starts for that account, at the conventional
+    `/run/user/<uid>`. The developer may not read the agent's process
+    environments, so the directory cannot be ASKED for: it is where that
+    manager listens.
+    """
 
-    def test_several_sessions_leave_the_manager_unknown(self, monkeypatch):
-        """Several sessions mean several managers, and the launch will happen
-        in one of them — which one cannot be known from here. So the answer is
-        None: the question cannot be asked, and a question that cannot be asked
-        is not a yes.
-        """
-        monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: ['/tmp/other', '/run/elsewhere'])
-        assert systemd.session_runtime_dir(4242) is None
+    def test_the_agents_manager_is_the_conventional_path(self):
+        """The agent is a system account without a login session, so its
+        manager is the one systemd starts for it — at `/run/user/<uid>`."""
+        assert systemd.agent_runtime_dir(4242) == systemd.Path('/run/user/4242')
 
-    def test_a_user_with_no_variable_falls_back_to_the_conventional_path(self, monkeypatch):
-        """No variable in any of the user's processes means the launcher will
-        fall back to the conventional path — so that is the answer.
-        """
-        monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: [])
-        assert systemd.session_runtime_dir(4242) == systemd.Path('/run/user/4242')
-
-    def test_a_reader_that_may_not_look_has_no_answer(self, monkeypatch):
-        """"I could not look" is not "there is none": the scan that could not
-        be made leaves the manager unknown, and the check says UNVERIFIED
-        rather than guessing the conventional path.
-        """
-        monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: None)
-        assert systemd.session_runtime_dir(4242) is None
-
-    def test_the_socket_belongs_to_one_user(self):
-        """A user manager answers the user it belongs to, so the check asks the
-        developer's manager and not the caller's."""
-        assert systemd.manager_socket(1000) == systemd.Path('/run/user/1000/systemd/private')
-
-    def test_a_scan_that_could_not_be_completed_leaves_the_manager_unknown(self, monkeypatch):
-        """"I COULD NOT LOOK" IS NOT "THE CONVENTIONAL PATH IS THE ONLY ONE".
-
-        The scan of the user's processes may fail — the processes may be
-        unreadable, or gone while they were read. The hints are then UNKNOWN,
-        and a candidate list that held only the conventional path would say
-        "the manager is there" for a manager that may live somewhere else.
-
-        So the incompleteness travels: the directory is unknown, the socket is
-        unknown, and whether a scope can be created is unknown — and the check
-        reports UNVERIFIED instead of certifying a host or declaring it broken.
-        """
-        monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: None)
-        assert systemd._runtime_dir_candidates(4242) is None
-        assert systemd.runtime_dir_for(4242) is None
-        assert systemd.manager_socket(4242) is None
-        assert systemd.scope_creatable(4242) is None
-
-    def test_the_manager_of_this_session_is_the_one_the_launcher_will_reach(self, tree, monkeypatch):
-        """The launch asks the manager of the session it runs in, so the
-        developer's own manager is the one that counts — and its socket is
-        where that session says it is, not where the convention says.
-
-        MEASURED on this host: the session's `XDG_RUNTIME_DIR` is
+    def test_the_session_of_this_process_names_its_own_manager(self, tree, monkeypatch):
+        """MEASURED on this host: the session's `XDG_RUNTIME_DIR` is
         `/run/user/1000`, and a check that hard-codes that path answers about
-        a directory the launch may never use.
-        """
+        a directory the launch may never use."""
         runtime = tree.tmp / 'run'
         monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
-        assert systemd.runtime_dir_for(os.getuid()) == runtime
-        assert systemd.manager_socket(os.getuid()) == runtime / 'systemd' / 'private'
+        assert systemd.own_runtime_dir() == runtime
 
-    def test_the_manager_of_another_user_is_asked_where_it_lives(self, monkeypatch):
-        """A manager belongs to ONE user, and the developer is asked about the
-        developer's own manager: the directory that manager listens in is the
-        developer's own processes' `XDG_RUNTIME_DIR`, and the conventional path
-        may hold nothing at all.
-
-        The uid is one that is NOT this session's, because this session's own
-        manager is answered by this session's own variable.
-        """
-        monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: ['/run/elsewhere'])
-        monkeypatch.setattr(
-            systemd, '_carries_a_manager_socket', lambda directory, uid: directory == systemd.Path('/run/elsewhere')
-        )
-        assert systemd.manager_socket(4242) == systemd.Path('/run/elsewhere/systemd/private')
-
-    def test_a_candidate_that_holds_no_manager_is_dropped(self, monkeypatch):
-        """The FIRST process is not authoritative, and neither is the first
-        candidate: a directory that holds no manager is not that user's manager.
-
-        MEASURED on this host: a process of another user may carry an
-        `XDG_RUNTIME_DIR` that holds nothing at all (`/tmp/other`), and taking
-        that value made the check probe a directory with nothing in it — it
-        reported "no manager exists" while the launcher's own manager
-        answered. So the candidates are enumerated, and the one that ANSWERS
-        is the answer.
-        """
-        monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: ['/tmp/other', '/run/elsewhere'])
-        monkeypatch.setattr(
-            systemd,
-            '_carries_a_manager_socket',
-            lambda directory, uid: directory == systemd.Path('/run/elsewhere'),
-        )
-        assert systemd.manager_socket(4242) == systemd.Path('/run/elsewhere/systemd/private')
-
-    def test_a_user_with_no_process_has_no_manager_to_ask(self, monkeypatch):
-        """Nobody to ask is not a reason to guess: the conventional path is the
-        answer, and it is the only one left."""
-        monkeypatch.setattr(systemd, '_runtime_dirs_of_the_processes', lambda uid: [])
-        monkeypatch.setattr(systemd, '_carries_a_manager_socket', lambda directory, uid: False)
-        assert systemd.manager_socket(4242) == systemd.Path('/run/user/4242/systemd/private')
+    def test_without_a_variable_the_conventional_place_is_asked(self, monkeypatch):
+        """A container may have the manager without the variable."""
+        monkeypatch.delenv('XDG_RUNTIME_DIR', raising=False)
+        assert systemd.own_runtime_dir() == systemd.Path(f'/run/user/{os.getuid()}')
 
     def test_a_directory_with_no_manager_is_not_the_answer(self, tmp_path):
         """The conventional path comes first, and it is only used when it
@@ -698,43 +639,37 @@ class TestTheManager:
         assert systemd._carries_a_manager_socket(runtime, os.getuid())
         assert not systemd._carries_a_manager_socket(runtime, os.getuid() + 1)
 
-    def test_a_session_without_a_manager_cannot_hold_a_scope(self, tree, monkeypatch):
-        """The answer has to be known BEFORE the launch: a limit that was
-        promised and cannot be applied is a refusal, not a note."""
-        monkeypatch.setenv('XDG_RUNTIME_DIR', str(tree.tmp / 'run'))
-        assert not systemd.user_manager_available()
-
-    def test_a_session_with_a_manager_can_hold_a_scope(self, tree, monkeypatch):
-        runtime = tree.tmp / 'run'
-        (runtime / 'systemd').mkdir(parents=True)
-        (runtime / 'systemd' / 'private').touch()
-        monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
-        assert systemd.user_manager_available()
-
-    def test_without_a_runtime_dir_the_conventional_place_is_asked(self, monkeypatch):
-        """A container may have the manager without the variable."""
-        monkeypatch.delenv('XDG_RUNTIME_DIR', raising=False)
-        expected = systemd.Path(f'/run/user/{os.getuid()}/systemd/private')
-        assert systemd.user_manager_available() == expected.exists()
-
     def test_the_tool_is_the_hosts_own(self):
         """Absolute on purpose: it is the HOST's systemd, never whatever the
         agent's PATH would resolve to."""
         assert systemd.SYSTEMD_RUN == '/usr/bin/systemd-run'
         assert isinstance(systemd.systemd_run_available(), bool)
 
-    def test_a_scope_needs_the_tool_and_the_manager(self, tree, monkeypatch):
-        """A socket on its own is not enough: the tool that creates the scope
-        has to be there too, at the absolute path the launcher puts in its
-        argv."""
-        runtime = tree.tmp / 'run'
-        (runtime / 'systemd').mkdir(parents=True)
-        (runtime / 'systemd' / 'private').touch()
-        monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
+    def test_a_scope_needs_the_tool(self, tree, monkeypatch):
+        """The tool that creates the scope has to be there, at the absolute
+        path the launcher puts in its argv — a socket on its own is not
+        enough."""
         monkeypatch.setattr(systemd, 'SYSTEMD_RUN', str(tree.tmp / 'systemd-run'))
-        assert not systemd.scope_creatable(os.getuid()), 'no systemd-run: no scope'
+        monkeypatch.setattr(systemd, 'USER_MANAGER_TEMPLATES', ())
+        assert not systemd.scope_reachable(os.getuid()), 'no systemd-run: no scope'
         (tree.tmp / 'systemd-run').touch()
-        assert systemd.scope_creatable(os.getuid())
+        assert systemd.scope_reachable(os.getuid())
+
+    def test_a_manager_that_is_not_running_is_still_reachable(self, tree, monkeypatch):
+        """A manager that is not LISTENING is not a manager that cannot be
+        reached: `systemd-run --user` starts `user@<uid>.service` on demand.
+
+        MEASURED on this host: the agent's manager was `inactive (dead)` and
+        `/run/user/1001` did not exist at all, and `systemd-run --user` as the
+        agent started the manager itself — the scope it then created held the
+        tree and carried the declared limits.
+        """
+        monkeypatch.setattr(systemd, 'SYSTEMD_RUN', str(tree.tmp / 'systemd-run'))
+        (tree.tmp / 'systemd-run').touch()
+        monkeypatch.setattr(systemd, 'USER_MANAGER_TEMPLATES', (str(tree.tmp / 'user@.service'),))
+        assert not systemd.scope_reachable(4242), 'nothing here could start a manager'
+        (tree.tmp / 'user@.service').touch()
+        assert systemd.scope_reachable(4242)
 
     def test_the_check_and_the_launcher_ask_the_same_question(self, tree, monkeypatch):
         """A check that certifies a host whose `run` refuses is a check that
@@ -744,56 +679,10 @@ class TestTheManager:
         monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
         monkeypatch.setattr(systemd, 'SYSTEMD_RUN', str(tree.tmp / 'systemd-run'))
         (tree.tmp / 'systemd-run').touch()
-        assert not systemd.user_manager_available()
-        assert not systemd.scope_creatable(os.getuid())
-        (runtime / 'systemd' / 'private').touch()
-        assert systemd.user_manager_available()
-        assert systemd.scope_creatable(os.getuid())
-
-class TestTheProcessScan:
-    """The scan of the user's own processes, and what it may not swallow.
-
-    "I could not look" is not "it is gone": only ENOENT and ESRCH mean the
-    process disappeared between the listing and the stat. Every other error
-    means the answer is INCOMPLETE — and an incomplete answer is not an answer,
-    because a scan that skipped a process could name the wrong single
-    directory, and the check would then certify a manager the launch will
-    never reach.
-    """
-
-    class _Entry:
-        """One `/proc` entry, as the scan sees it."""
-
-        def __init__(self, name, error=None, uid=1000):
-            self.name = name
-            self._error = error
-            self._uid = uid
-
-        def stat(self):
-            if self._error is not None:
-                raise self._error
-            return os.stat_result((0, 0, 0, 1, self._uid, 0, 0, 0, 0, 0))
-
-    class _Proc:
-        """`os` with one seam: the listing of `/proc`."""
-
-        def __init__(self, entries):
-            self.entries = entries
-
-        def scandir(self, path):
-            return list(self.entries)
-
-        def __getattr__(self, name):
-            return getattr(os, name)
-
-    def test_a_process_that_cannot_be_looked_at_leaves_the_manager_unknown(self, monkeypatch):
-        entry = self._Entry('4242', error=PermissionError(errno.EACCES, 'Permission denied'))
-        monkeypatch.setattr(systemd, 'os', self._Proc([entry]))
-        assert systemd._runtime_dirs_of_the_processes(1000) is None
-
-    def test_a_process_that_went_away_is_skipped(self, monkeypatch):
-        """ENOENT and ESRCH mean the process is gone, and a process that is
-        gone cannot be holding an answer."""
-        gone = self._Entry('4242', error=FileNotFoundError(errno.ENOENT, 'No such file or directory'))
-        monkeypatch.setattr(systemd, 'os', self._Proc([gone]))
-        assert systemd._runtime_dirs_of_the_processes(1000) == []
+        monkeypatch.setattr(systemd, 'USER_MANAGER_TEMPLATES', ())
+        assert not systemd.scope_reachable(os.getuid())
+        # The manager's mark is a SOCKET, and it belongs to the user it
+        # answers for — a plain file that sits there is not a manager.
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(runtime / 'systemd' / 'private'))
+            assert systemd.scope_reachable(os.getuid())
