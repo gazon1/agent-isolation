@@ -205,19 +205,34 @@ class TestRunPath:
         assert str(binary_tool) in entries, 'a tool that drops its binary in the version dir'
         assert entries.index(str(toolchain)) < 1_000
 
-    def test_versions_are_ordered_the_way_a_human_reads_them(self, tree):
-        """`1.10` after `1.9`, not before it.
+    def test_the_newest_version_comes_first(self, tree):
+        """The NEWEST installed version wins, and `1.10` beats `1.9`.
 
-        The first entry on the agent's PATH wins, and a plain string sort puts
-        `3.10` BEFORE `3.9` — so after an upgrade the agent would resolve the
-        older binary. Measured with the plain sort: 3.10, 3.11, 3.9.
+        The first entry on the agent's PATH wins, so the order has to be
+        newest-first AND numeric: a plain string sort puts `3.10` before `3.9`
+        (wrong either way), and a numeric ASCENDING sort puts `3.9` first and
+        resolves every tool to its oldest version. Measured both ways.
         """
         installs = tree.shared / 'mise' / 'installs'
         for version in ('3.9', '3.10', '3.11'):
             (installs / 'python' / version / 'bin').mkdir(parents=True)
         entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/python' in entry]
         versions = [pathlib.Path(entry).parent.name for entry in entries]
-        assert versions == ['3.9', '3.10', '3.11'], versions
+        assert versions == ['3.11', '3.10', '3.9'], versions
+
+    def test_a_text_version_directory_does_not_beat_a_numbered_one(self, tree):
+        """`heavy/latest` is an alias an operator made; a numbered install wins.
+
+        A whole-tuple reverse would push the text component in front of every
+        numeric one, so `latest` would shadow the real versions beside it.
+        """
+        installs = tree.shared / 'mise' / 'installs'
+        for version in ('0', 'latest'):
+            directory = installs / 'heavy' / version
+            directory.mkdir(parents=True)
+            (directory / 'heavy').write_text('#!/bin/sh\n', encoding='utf-8')
+        entries = [entry for entry in bin_dirs(tree.context().cfg).split(':') if 'installs/heavy' in entry]
+        assert [pathlib.Path(entry).name for entry in entries] == ['0', 'latest'], entries
 
     def test_the_shims_are_still_present_but_later(self, tree):
         installs = tree.shared / 'mise' / 'installs'

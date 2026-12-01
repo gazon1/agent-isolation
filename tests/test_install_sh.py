@@ -2022,7 +2022,9 @@ class TestHostileInheritedPath:
 
     #: The tools a hostile directory pretends to own.
     MARKERED_TOOLS = (
-        'stat', 'readlink', 'dirname', 'basename', 'id', 'command',
+        # `command` is deliberately absent: it is a shell BUILTIN, so a marker
+        # file of that name could never run and would prove nothing either way.
+        'stat', 'readlink', 'dirname', 'basename', 'id',
         'uv', 'install', 'mktemp', 'chmod', 'chown', 'cp', 'mv', 'rm',
         'sha256sum', 'sed', 'grep', 'find', 'runuser', 'su', 'python3',
     )

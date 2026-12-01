@@ -80,14 +80,30 @@ def _account():
 
 
 def _collaboration_gid(account):
-    """The group a file can be made readable by through the agent's own rights.
+    """The gid of the group the CONFIGURATION names as the collaboration one.
 
-    The agent's supplementary group when it has one, else its primary group: a
-    host with no collaboration group still has to be able to answer "can the
-    agent open what its group owns".
+    It is `AGENT_GROUP` — the group the launch passes as `agent_group` and the
+    ACL layer grants — and not "whichever supplementary group the agent happens
+    to have": those are not the same question, and the test exists to pin the
+    one the tool is configured with.
+
+    There is NO fallback to the agent's primary group: a file owned by the
+    developer with the agent's own primary group would be readable through a
+    group the collaboration story never mentions, and the test would pass while
+    proving nothing. A host without the configured group SKIPS instead.
     """
-    supplementary = _agent_gids(account) - {account.pw_gid}
-    return sorted(supplementary)[0] if supplementary else account.pw_gid
+    entry = SystemAccounts().group(AGENT_GROUP)
+    if entry is None:
+        pytest.skip(
+            f'this host has no {AGENT_GROUP} group, so the collaboration-group boundary '
+            'cannot be exercised (set AGENT_ISOLATION_LAUNCHER_GROUP to the group `apply` used)'
+        )
+    if entry.gid not in _agent_gids(account):
+        pytest.skip(
+            f'the {AGENT_USER} account is not in {AGENT_GROUP}, so a 0640 file in that group '
+            'would be denied for a reason the test is not about'
+        )
+    return entry.gid
 
 
 def _agent_gids(account):

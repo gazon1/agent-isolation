@@ -35,22 +35,34 @@ RESERVED_SETTINGS = frozenset({"HEAVY_DIR", "HEAVY_POOL", "HEAVY_SLOTS", "HEAVY_
 
 
 def _version_order(path: Path, installs: Path) -> tuple:
-    """A tool version path, ordered the way a HUMAN reads it.
+    """A tool version path, ordered NEWEST FIRST — the order `PATH` needs.
 
-    `sorted()` on the path is a string sort, so `1.10` lands BEFORE `1.9` — and
-    the first entry on the agent's PATH wins, so an upgraded tool would resolve
-    to the older binary. Measured: the plain sort puts `python/3.9`,
-    `python/3.10`, `python/3.11` in the order 3.10, 3.11, 3.9.
+    Two corrections in one key, and the second is why the direction matters:
 
-    So every path component is split on dots and each piece is compared as a
+    * `sorted()` on the path is a string sort, so `1.10` lands BEFORE `1.9`;
+    * and the FIRST entry on the agent's PATH wins, so an ASCENDING order would
+      resolve every tool to its OLDEST installed version. Measured: ascending
+      put `3.9`, `3.10`, `3.11` on the PATH, and `3.9` won.
+
+    So each path component is split on dots, and each piece is compared as a
     NUMBER when it is one, as text when it is not (`latest`, a hash, a date).
+    The number is NEGATED rather than the whole sort reversed: a reversal would
+    also push every text component (1, 0, 'latest') in front of every numeric
+    one, and `latest` would then beat every real version.
+
+    Newest-first puts `latest` AFTER the numbered versions, which is right: a
+    `latest` directory is an alias an operator makes by hand, and the versions
+    beside it are what the toolchain actually installed.
+
     Only the part BELOW `installs` is ordered: the shared root's own path is
     the same for every entry and carries no version.
     """
     key: list[tuple[int, int, str]] = []
     for component in path.relative_to(installs).parts:
         for piece in component.split('.'):
-            key.append((0, int(piece), '') if piece.isdigit() else (1, 0, piece))
+            # Numeric pieces are negated so that ascending order yields
+            # DESCENDING versions; text keeps its ascending order, after them.
+            key.append((0, -int(piece), '') if piece.isdigit() else (1, 0, piece))
     return tuple(key)
 
 
