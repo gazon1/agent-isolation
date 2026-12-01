@@ -89,9 +89,7 @@ class TestRefusal:
         store = StateStore(tree.tmp / 'state', dry_run=True)
         provisioner = build_provisioner(ctx, store)
         with pytest.raises(AgentAccountError) as caught:
-            provisioner._record_memberships(
-                ctx.accounts.passwd(AGENT), []
-            )
+            provisioner._plan_memberships(ctx.accounts.passwd(AGENT), None)
         assert 'mallory' in str(caught.value), str(caught.value)
 
     def test_adopted_unsafe_system_home_is_refused(self, tree):
@@ -177,7 +175,9 @@ class TestMembership:
     def _updates(self,tree,  ctx):
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
-        return provisioner._record_memberships(ctx.accounts.passwd(AGENT), [])
+        account = ctx.accounts.passwd(AGENT)
+        plan = provisioner._plan_account(account)
+        return provisioner._plan_memberships(account, plan.passwd_code)[0]
 
     def test_the_developer_is_appended_never_replaced(self, tree):
         """`append: false` with a computed list would drop the developer from

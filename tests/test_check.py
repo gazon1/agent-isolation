@@ -1303,11 +1303,11 @@ class TestSharedGitStore:
         `core.hooksPath` it named then ran as the developer. `.git/` is `r-x` now.
         """
         ctx = tree.context(roots=(tree.wt,))
-        grants = [g for g in self._grants(ctx) if g['path'] == str(tree.common)]
+        grants = [g for g in self._grants(ctx) if g.path == str(tree.common)]
         assert grants, 'the common dir must be declared'
         for grant in grants:
-            assert grant['permissions'] == 'r-x', 'write on .git/ means rename-over-config'
-            assert not (grant['recursive']), 'a recursive grant would cover config again'
+            assert grant.permissions == 'r-x', 'write on .git/ means rename-over-config'
+            assert not grant.recursive, 'a recursive grant would cover config again'
 
     def test_check_asks_for_what_apply_writes_on_the_common_dir(self):
         """`apply` writes `.git` as `r-x`; `check` asked for `rwx` and failed every
@@ -1323,8 +1323,12 @@ class TestSharedGitStore:
         assert 'read = AclSpec("group", group, "r-x")' in source, source
         # ...and no longer asks for write there.
         assert 'self.check_grant(common, write, write.as_default(), "git")' not in source, source
-        # The default entry is asked for from the SAME predicate `apply` uses.
-        assert 'self_contained_index = common == Path(os.path.realpath(root)) / ".git"' in source, source
+        # The default entry is asked for from the SAME predicate `apply` uses —
+        # one function, in `acl`, so the two cannot drift.
+        assert 'own_index = self_contained_index(common, root)' in source, source
+        # The root is resolved ONCE, when the configuration is validated: a
+        # worktree reached through a symlink is the same worktree on both sides.
+        assert 'Path(os.path.realpath(root))' not in source, source
         # The writable subdirectories are still checked as writable.
         assert 'for writable in ("objects", "refs", "logs", "worktrees")' in source, source
 
@@ -1334,9 +1338,9 @@ class TestSharedGitStore:
         ctx = tree.context(roots=(tree.wt,))
         grants = [
             g for g in self._grants(ctx)
-            if g['path'] == str(tree.common) and not g['recursive']
+            if g.path == str(tree.common) and not g.recursive
         ]
-        assert any(g['default'] for g in grants), 'a plain worktree needs a default entry for its index'
+        assert any(g.default for g in grants), 'a plain worktree needs a default entry for its index'
 
     def test_a_linked_worktree_gets_no_default_entry_on_the_common_dir(self, tree):
         """Its index is under `worktrees/`, which is granted recursively. A default
@@ -1361,19 +1365,19 @@ class TestSharedGitStore:
         ctx.git = Git(ctx.runner, accounts=ctx.accounts, agent_user=AGENT)
         grants = [
             g for g in declared_grants(ctx)
-            if g['path'] == str(admin) and not g['recursive'] and g.get('permissions') == 'r-x'
+            if g.path == str(admin) and not g.recursive and g.permissions == 'r-x'
         ]
         assert len(grants) == 1
-        assert not (grants[0]['default']), 'a linked worktree needs no default entry'
+        assert not grants[0].default, 'a linked worktree needs no default entry'
 
     def test_only_the_directories_git_writes_are_granted_recursively(self, tree):
         """objects, refs, logs, worktrees — and nothing else. Measured: with exactly
         these writable, status/diff/add/commit/branch/checkout all still work."""
         ctx = tree.context(roots=(tree.wt,))
         recursive = {
-            g['path']
+            g.path
             for g in self._grants(ctx)
-            if g['path'].startswith(str(tree.common)) and g['recursive'] and g.get('permissions') == 'rwX'
+            if g.path.startswith(str(tree.common)) and g.recursive and g.permissions == 'rwX'
         }
         expected = {f'{tree.common}/{name}' for name in ('objects', 'refs', 'logs', 'worktrees')
                     if (tree.common / name).is_dir()}
@@ -1387,17 +1391,17 @@ class TestSharedGitStore:
                 found = [
                     g
                     for g in self._grants(ctx)
-                    if g['path'] == f'{tree.common}/{denied}' and g['default'] is default
+                    if g.path == f'{tree.common}/{denied}' and g.default is default
                 ]
                 assert len(found) == 1, f'{denied} default={default}'
-                assert found[0]['state'] == 'absent'
+                assert found[0].state == 'absent'
 
     def test_an_absent_config_or_hooks_is_skipped(self, tree):
         import shutil as sh
 
         sh.rmtree(tree.common / 'hooks', ignore_errors=True)
         ctx = tree.context(roots=(tree.wt,))
-        assert f'{tree.common}/hooks' not in [g['path'] for g in self._grants(ctx)], [g['path'] for g in self._grants(ctx)]
+        assert f'{tree.common}/hooks' not in [g.path for g in self._grants(ctx)], [g.path for g in self._grants(ctx)]
 
     def test_check_reports_a_writable_config(self, tree, quiet):
         ctx = tree.context(roots=(tree.wt,))
@@ -2049,6 +2053,40 @@ class TestStaleGrants:
         checker = build_checker(ctx)
         _, out, _ = quiet(checker._stale_grants)
         assert 'FAIL' not in out, out
+        assert 'UNVERIFIED' not in out, out
+
+
+    def test_a_root_whose_acl_cannot_be_read_is_unverified_not_a_crash(self, tree, quiet):
+        """The declaration is a calculation over the facts this check read.
+
+        A root whose ACL cannot be read has NO facts, and a calculation that
+        indexed them would raise `KeyError` — a traceback, not a verdict. The
+        question is refused instead: UNVERIFIED, exit 3, never a crash.
+        """
+        self._applied(tree, quiet, ('mise',))
+        ctx = tree.context(toolchain_specs=('bin',), roots=(tree.wt,))
+        ctx.runner.responses = (
+            (('getfacl', '--absolute-names', str(tree.wt)), Result(1, '', 'permission denied')),
+        )
+        checker = build_checker(ctx)
+        _, out, _ = quiet(checker._stale_grants)
+        assert 'UNVERIFIED' in out, out
+        assert 'KeyError' not in out, out
+
+    def test_an_absent_git_metadata_directory_is_not_unverified(self, tree, quiet):
+        """An ordinary repository has no `worktrees/` — and no `logs/` either.
+
+        The absence is not a failure to look. Reporting it UNVERIFIED failed a
+        host that is exactly as it should be: a correctly provisioned repository
+        came back with exit 3, with nothing wrong on it. The git metadata
+        directories are optional; only a directory that IS there and cannot be
+        read is unverified.
+        """
+        self._applied(tree, quiet, ('mise',))
+        ctx = tree.context(toolchain_specs=('bin',), roots=(tree.wt,))
+        assert not (tree.common / 'worktrees').exists(), 'the fixture must not carry one'
+        checker = build_checker(ctx)
+        _, out, _ = quiet(checker._stale_grants)
         assert 'UNVERIFIED' not in out, out
 
 

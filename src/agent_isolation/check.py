@@ -10,7 +10,7 @@ import json
 import os
 import shutil
 import stat
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -27,6 +27,7 @@ from .accounts import (
 )
 from .acl import (
     AclEntry,
+    AclGrant,
     AclReader,
     AclSpec,
     PathFacts,
@@ -38,6 +39,7 @@ from .acl import (
     owner_group_of,
     path_facts,
     revoked_grants,
+    self_contained_index,
     symlink_targets,
     system_user_name,
     traverses_without_ours,
@@ -240,6 +242,9 @@ class Checker:
             user_name=lambda uid: cfg.agent_user if uid == agent_uid else system_user_name(uid),
             group_name=self._group_name,
         )
+        # The common git directory of every authorized root, resolved ONCE: the
+        # facts are read from the same store the declaration names.
+        self._common_dirs: dict[Path, Path] = {}
         # Set by the first probe that shows the transition itself works. Every "the
         # agent could NOT do X" verdict is meaningless without it: an agent that can
         # run nothing at all also cannot run `sudo`, and reporting that as a PASS
@@ -532,17 +537,18 @@ class Checker:
         if current is None:
             return
         history = [
-            {
-                "path": record.path,
-                "entity": record.entity,
-                "etype": record.etype,
-                "recursive": record.recursive,
-                "default": record.default,
-            }
+            AclGrant(
+                path=record.path,
+                entity=record.entity,
+                etype=record.etype,
+                recursive=record.recursive,
+                default=record.default,
+                state="present",
+            )
             for record in state.grants
         ]
         for grant in revoked_grants(history, current):
-            path = Path(str(grant["path"]))
+            path = Path(grant.path)
             if not path.exists():
                 # Nothing there, nothing to revoke.
                 continue
@@ -554,7 +560,7 @@ class Checker:
                     "configuration is still in place is unverified"
                 )
                 continue
-            spec = AclSpec(str(grant["etype"]), str(grant["entity"]), "", bool(grant["default"]))
+            spec = AclSpec(grant.etype, grant.entity, "", grant.default)
             entry = find_entry(entries, spec)
             if entry is None:
                 continue
@@ -564,21 +570,43 @@ class Checker:
                 "take it back"
             )
 
-    def _declared_grants(self) -> list[dict[str, object]] | None:
+    def _common_dir(self, root: Path) -> Path:
+        """The common git directory of ONE root, resolved ONCE.
+
+        Git reports it, and the facts below are read from the very store the
+        declaration names: resolved twice, the two answers could be two different
+        stores — a linked worktree's pointer moved in between — and the
+        declaration would then name one while the facts came from the other.
+        """
+        cached = self._common_dirs.get(root)
+        if cached is None:
+            cached = self.git.common_dir(root)
+            self._common_dirs[root] = cached
+        return cached
+
+    def _common_dir_map(self) -> dict[Path, Path]:
+        """The common git directory of every authorized root."""
+        return {root: self._common_dir(root) for root in self.cfg.roots}
+
+    def _declared_grants(self) -> tuple[AclGrant, ...] | None:
         """The ACL entries the current configuration declares.
 
-        Only their IDENTITY matters here — where, who, which kind, and the two
-        shapes an entry can have — so the two host questions `calculate_grants`
-        asks (does a mask already cover the grant, does the host open the way
-        by itself) are answered with constants: neither of them changes the
-        identity of an entry.
+        The calculation is the production one, run over the FACTS this check has
+        read: the mask question and the host-open-the-way question are asked of
+        the entries the host actually carries, so the declaration compared against
+        the journal is the declaration `apply` would write.
         """
         try:
+            common_dirs = self._common_dir_map()
             return calculate_grants(
                 self.cfg,
-                common_dirs={root: self.git.common_dir(root) for root in self.cfg.roots},
-                covered=lambda path, needed, default: True,
-                traversable=lambda path: False,
+                common_dirs=common_dirs,
+                toolchain_parents=tuple(self.cfg.toolchain_parents),
+                shared=self._shared_grant_targets(),
+                facts=self._declared_facts(common_dirs),
+                agent_uid=self._agent_uid(),
+                agent_groups=self._agent_groups(),
+                missing_required=self.cfg.missing_required,
             )
         except AgentAccountError as error:
             self.report.unverified(
@@ -586,6 +614,112 @@ class Checker:
                 "so a grant from an earlier configuration cannot be told apart from a current one"
             )
             return None
+
+    def _agent_uid(self) -> int | None:
+        """The agent's uid on this host, or None when the account is not there yet."""
+        agent = self.accounts.passwd(self.cfg.agent_user)
+        return agent.uid if agent is not None else None
+
+    def _agent_groups(self) -> list[str]:
+        """Every group the agent is in, the collaboration seam included."""
+        return sorted({*self.accounts.groups_of(self.cfg.agent_user), self.cfg.agent_group})
+
+    def _shared_grant_targets(self) -> list[Path]:
+        """The shared resources this check grants, as the paths their ACL lands on.
+
+        The ACL lands on the REAL directory, so a symlink toolchain is named by its
+        target. An optional resource that is not there grants nothing; a required one
+        was refused before this point, so its absence never reaches the list.
+        """
+        optional = set(self.cfg.optional_toolchain_dirs)
+        targets: list[Path] = []
+        for directory in self.cfg.shared_dirs:
+            if directory in optional and not directory.is_dir():
+                continue
+            if not directory.is_dir():
+                continue
+            target = self.cfg.grant_target(directory)
+            if target not in targets:
+                targets.append(target)
+        return targets
+
+    def _declared_facts(self, common_dirs: Mapping[Path, Path]) -> dict[str, PathFacts]:
+        """The host observations the declaration calculation asks about, as this check read them.
+
+        Collected here — at the boundary that read them — so the calculation
+        itself stays a pure function of what it is given. A path that cannot be
+        read is not an absence: the answer is surfaced, and the comparison says so
+        rather than granting on a guess.
+
+        `common_dirs` is the map the calculation is given, so the facts come from
+        the same git store the declaration names.
+        """
+        facts: dict[str, PathFacts] = {}
+
+        def observe(path: Path) -> None:
+            found = self._facts_of(path)
+            if found is not None and str(path) not in facts:
+                facts[str(path)] = found
+
+        for parent in self.cfg.toolchain_parents:
+            observe(parent)
+        for directory in self.cfg.shared_dirs:
+            if directory in set(self.cfg.optional_toolchain_dirs) and not directory.is_dir():
+                continue
+            if not directory.is_dir():
+                continue
+            observe(self.cfg.grant_target(directory))
+        for root in self.cfg.roots:
+            observe(root)
+            common = common_dirs.get(root)
+            if common is None:
+                continue
+            for writable in ("objects", "refs", "logs", "worktrees"):
+                observe(common / writable)
+            dot_git = root / ".git"
+            if dot_git.is_file() and not dot_git.is_symlink():
+                observe(dot_git)
+            for denied in (common / "config", common / "hooks"):
+                observe(denied)
+        return facts
+
+    def _facts_of(self, path: Path) -> PathFacts | None:
+        """The facts of ONE path, or None when it is not there.
+
+        An ACL that cannot be read is not an absence: it raises, and the caller
+        surfaces it rather than weighing a path it cannot see.
+
+        A path that is NOT there is an absence, and not a failure to look: the
+        git metadata directories are optional — an ordinary repository has no
+        `worktrees/` — and a repository without one is provisioned correctly.
+        Reporting that as UNVERIFIED would fail a host that is exactly as it
+        should be.
+        """
+        try:
+            status = path.stat()
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            self.report.unverified(
+                f"{path}: the path could not be inspected ({error}), so its ACL is unverified"
+            )
+            return None
+        try:
+            entries = self.read_acl(path)
+        except (OSError, AgentAccountError) as error:
+            self.report.unverified(
+                f"{path}: the ACL of the directory on the way to the shared toolchain could not be read "
+                f"({error}), so whether the agent can traverse it is unverified"
+            )
+            return None
+        return PathFacts(
+            path=str(path),
+            uid=status.st_uid,
+            gid=status.st_gid,
+            mode=status.st_mode,
+            group_name=self._group_name(status.st_gid),
+            entries=tuple(entries),
+        )
 
     def _acls(self) -> None:
         cfg, report = self.cfg, self.report
@@ -856,7 +990,7 @@ class Checker:
                 report.fail(f"{root} is not a git worktree")
                 continue
             try:
-                common = self.git.common_dir(root)
+                common = self._common_dir(root)
             except AgentAccountError as error:
                 report.fail(str(error))
                 continue
@@ -868,12 +1002,16 @@ class Checker:
             #
             # The DEFAULT entry is asked for only where `apply` writes one: a plain
             # worktree keeps its index at `.git/index`, a linked one under
-            # `worktrees/` (already granted). Same predicate as `calculate_grants`, so a
+            # `worktrees/` (already granted). The SAME predicate `apply` uses, so a
             # correct host cannot fail `check` — measured on the live run.
+            #
+            # The root is the REAL one: the configuration resolves it once, so a
+            # worktree reached through a symlink is compared with the common
+            # directory git reports for that same real path.
             read = AclSpec("group", group, "r-x")
-            self_contained_index = common == Path(os.path.realpath(root)) / ".git"
+            own_index = self_contained_index(common, root)
             self.check_grant(
-                common, read, read.as_default() if self_contained_index else None, "git"
+                common, read, read.as_default() if own_index else None, "git"
             )
             # ...while the directories git actually writes must be writable.
             for writable in ("objects", "refs", "logs", "worktrees"):
@@ -884,7 +1022,7 @@ class Checker:
             # them and a check that never looks would certify the escalation.
             self.check_denied(common / "config", AclSpec("group", group, "rwX"))
             self.check_denied(common / "hooks", AclSpec("group", group, "rwX"))
-            dot_git = Path(os.path.realpath(root)) / ".git"
+            dot_git = root / ".git"
             if dot_git.is_file() and not dot_git.is_symlink():
                 self.check_denied(dot_git, AclSpec("group", group, "rwX"))
                 self.check_denied(dot_git, AclSpec("user", agent, "rwX"))
