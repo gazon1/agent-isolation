@@ -315,6 +315,24 @@ class Journal:
         self.state.record_owned(key, how)
         self.store.save(self.state)
 
+    def unowned(self, key: str, previous: str | None = None) -> None:
+        """Take back a claim that turned out to be untrue.
+
+        A claim that is not true is WORSE than no claim: `rollback` believes
+        it and acts on it. The entry is removed — or put back the way it was
+        before this claim, so a sticky record of an earlier apply survives —
+        and the record is written again, so the record and the host agree
+        about what this script owns.
+
+        The format of the record does not change: the same keys, the same
+        values, one of them gone.
+        """
+        if previous is None:
+            self.state.owned.pop(key, None)
+        else:
+            self.state.owned[key] = previous
+        self.store.save(self.state)
+
     def observe_member(self, subject: str, group: str, is_member: bool) -> None:
         self.state.observe_member(subject, group, is_member)
         self.store.save(self.state)

@@ -25,6 +25,94 @@ $ sudo agent-account rollback                  # undo what apply wrote
 | ACLs | **nothing** on the developer home — no traverse bit, no read bit; `rX` + default `rX` on the shared SDK and the shared toolchains; `--x` on the explicitly approved directories on the way to them; `rwX` + default `rwX` on authorized worktree roots and the shared Git directory |
 | sudoers | one rule, and it is the **developer's**: re-execute `/usr/bin/env` AS `agent`. The agent holds no sudo right at all |
 
+The sudoers file and the **claim** the journal makes about it are one operation. The file
+is installed first, and the claim — whether this tool **created** the file or only
+**adopted** it — is written right after it, never before: a claim on a file that never
+landed is a claim `rollback` would act on. When the claim cannot be persisted at all — a
+full disk, a read-only state directory — the installation is **taken back**: the file this
+apply created is removed, and the host is what it was. A file that was already there, with
+exactly this rule, is **not** this tool's to remove: it stays, and the next `apply`
+records it as adopted, which is what `rollback` does with an adopted file anyway. Either
+way there is never an installed file the journal knows nothing about.
+
+The take-back moves the file **aside** first — into a **private directory of its own**, mode
+`0700`, whose name carries a dot, so sudo ignores it in an include directory — and looks at
+*that* entry. Nothing outside that directory is ever read or removed: the move, the opening,
+the check and the removal all go through that directory's own descriptor, and nobody but its
+owner can put anything in it. What is removed is not "a file with the right bytes" but **the
+file this apply installed**: the tool keeps the descriptor it wrote the rule through, and the
+identity of the file — its device and its inode — is read from *that* descriptor, so no name
+can point the answer at another file. A look-alike is not ours to remove, so a file that was
+replaced — even by one holding exactly the same rule, even by a symlink whose target holds
+the rule — is put back where it was and never deleted. The name is looked at once more right
+before the removal, and the removal is *proven* afterwards by the link count of the
+descriptor, so a file that was swapped in between the read and the removal is put back rather
+than deleted. If the directory itself cannot be synced afterwards, the removal is **not**
+guaranteed to survive a crash, and the error says so: the operator is told to look at the file
+rather than left with a claim that reads "the host is what it was" when the host may not be.
+
+The installation itself is decided the same way. The name of the temporary file is checked
+against the descriptor the rule was written through — and the file that **lands** is checked
+again, so a name that was taken over between that check and the rename cannot install
+somebody else's rule where sudo reads it. A file that is not this apply's is moved **out** of
+the include directory into a private place of its own, the rule is not installed, and no claim
+is written for it. When no private place can be made, the file is given a **name of its own**
+in the same directory — a name with a dot in it, which sudo ignores in an include directory —
+so the place where sudo reads the rule holds no file that nobody validated. That file is
+**moved**, never removed: a move cannot destroy a file, and the move is the kernel's
+`renameat2` with `RENAME_NOREPLACE` (Python has no wrapper for it, so it is called through
+`ctypes`), so it lands on a name that is **free**. A name somebody else took in the meantime
+is never replaced, and no placeholder of this tool's is there to be swapped for somebody
+else's file. Where the kernel has no such move, the file is not moved at all: refusing is
+safe, replacing somebody else's file is not.
+
+The move is only accepted when the identity of the file can be read **before** and **after**
+it and the two are the same. Both answers come from a **descriptor**: the file is **held**
+open while it is moved, and the identity after the move is read through a descriptor too. A
+held inode is alive — the kernel does not hand the number of a living inode to another file
+— so the file that takes the name in the meantime cannot be given the number of the file
+that is moved, and the two answers are about **two files** and not about two numbers that
+may happen to coincide. A file whose identity cannot be read is **not moved** — moving
+it would be moving somebody else's file without knowing which file that is — and a file
+whose identity cannot be read after the move is left where it landed, with the refusal
+saying **UNRESOLVED**. If a file took the name in the meantime, it is put back where it was
+and the move is refused — the error then says **UNRESOLVED** and tells the operator to remove
+it by hand. The file itself is never removed either way: it is not this script's to remove.
+
+The claim is checked on both sides as well. The claim says "the file at this path is this
+script's", so it is written only while that is still true — the file is compared with the
+descriptor once more, immediately before the claim — and it is compared once more after the
+claim is written: a claim that has become untrue is **taken back**, because a claim `rollback`
+believes is worse than no claim.
+
+The private place is **held** by a descriptor from the moment it is created — the interval
+between the creation and the pin is one system call — and on the path where the place is
+used and then removed it stays held until it is removed: a held inode is alive, so the
+number of the directory this apply made cannot be handed to another directory, and every
+later comparison of identities decides. The name is looked at again after the place is
+opened, and a place that was taken over in the meantime is refused — nothing is moved into
+it, and the operator is told to look for it by hand. A place that was taken over before it
+could be held is refused as well: the place has to be a private directory of this script's
+own — mode `0700`, its own owner, empty — and a directory of somebody else is not. The
+place is removed by **the name that still holds it**, not by the name it was created with:
+the directory is looked up by its own identity, so a place that was renamed away is removed
+under the name it now has, and the name that was taken over — with an empty directory or
+with any other — is somebody else's and is left alone. The last look at that name and the
+removal are two steps, and the kernel has no "remove this directory only if it is this one":
+the gap is left open on purpose, and only an actor who can put entries into the directory
+the rule lives in can use it — root, for a rule in `/etc/sudoers.d` — and such an actor can
+write any rule there anyway.
+
+A refusal never removes the place by its name. A place that cannot be identified, opened,
+checked or listed is **left where it is**, for the operator: the kernel has no "remove this
+directory only if it is this one", and a removal by the name would destroy the directory
+that took the name — somebody else's directory, with somebody else's files in it. Every
+descriptor such a refusal opened is closed, and the file that is not this apply's is still
+moved out of the place where sudo reads it, by a name of its own. A refusal says what it
+knows: a place whose identity cannot be **read** is not reported as a place that was taken
+over — the two are different facts, and only one of them is an intervention of somebody
+else.
+
 The agent cannot write Git config or hooks: `.git/config` and `.git/hooks` are explicitly
 denied, and the grant is on the common Git directory (which a linked worktree does not
 carry) so commits still work.
@@ -266,6 +354,56 @@ takes away what the run is about to grant. `check` asks the same question from t
 other side: a grant from an earlier configuration that is still in place is a **FAIL** —
 the agent keeps access nobody authorized — and the journal is what it compares the host
 against.
+
+### The numbers the agent is given
+
+A **new** account does not get whatever number the system hands out: `apply` **reserves**
+the uid and the gid of the agent's own private group before the first write, and the
+playbook creates the account and the group **with** those numbers. A number that is in
+no database is not a number nobody owns — the files of a deleted account keep its
+numbers, and the next account created takes them, inheriting whatever those files
+still hold.
+
+A number is **taken** when any of these says so:
+
+* it is the uid of an account, or the gid of a group;
+* it is the **primary gid of an account**, even when no group record carries that gid —
+  a `passwd` entry may name a gid the group database does not know, and that number
+  still owns the account's files;
+* it is `0` — root's uid and root's group are never free;
+* it owns something **in the audited scope** (below) and belongs to no account and no
+  group — the leftover of a deleted one.
+
+The audited scope is **bounded**, and the bound is deliberate:
+
+| Scope | Depth | Why |
+|---|---|---|
+| the directory that holds the homes (the parent of the developer's home) | one level | a home directory says by itself who owns it; a directory of a live account holds that account's own files |
+| the shared toolchain root | through | the toolchain is read by the agent and must not be owned by a leftover number |
+
+The **root of a scope is part of the scope**: the directory that holds the homes owns
+the homes, and a directory owned by a leftover number is as much a leftover as the
+files under it. The agent that inherited that number would own the directory the
+homes live in — and a directory it owns can be replaced.
+
+**This is not a machine-wide ownership guarantee.** A file owned by a deleted account
+**outside** that scope — under `/var/lib`, under `/srv`, in a home directory that is not
+the one this tool knows — is not seen by the reservation, and its number may be handed
+to the agent's own group. Where that matters, the operator's own cleanup is the fix:
+remove the files of the deleted account, or take the number out of use before the
+account is created. A scope that is **not there** is nothing to read; a scope that is
+there and **cannot be read** — an unreadable directory, a file whose ownership cannot
+be read — is a **refusal**, before the first write, and never a guess: a reservation
+made from a half-read scope would call a leftover number free.
+
+An entry that **vanishes** while the scope is read — a directory deleted between the
+moment it was stat'ed and the moment it was walked — gets the answer of a scope that is
+not there: it is **skipped**, not refused. There is nothing left there to own anything.
+The refusal is for a scope that is **there** and cannot be read.
+
+An **adopted** account keeps the uid it has, and a private group that already exists
+keeps its gid: nothing is reserved, and nothing is scanned, for a group this apply is
+not going to create.
 
 ### What a worktree root may contain
 
@@ -903,6 +1041,57 @@ sudo mv <printed-backup-path> /usr/local/lib/agent-isolation
 
 After manual recovery, re-run `agent-account --help` or `agent-account check` as
 appropriate, then retry the install from a trusted checkout.
+
+An `apply` that cannot journal the sudoers file leaves the host in a state a human has
+to finish: the file is moved aside into a **private directory of its own** —
+`<sudoers-dir>/.agent-isolation-taken-back.<random>/entry`, a directory of mode `0700` whose
+name carries a dot, so sudo ignores it in an include directory — and the error names that
+path. Look at it before doing anything — it is either this tool's rule (the install did not
+take, and the file can go) or somebody else's file (move it back by hand). The removal of
+such a file is not durable across a crash unless the directory could be synced, and the error
+says whether it was; when it could not be, re-check the path after a reboot rather than
+trusting the message alone.
+
+A file that was **replaced** while the install was in flight is never removed, even
+when it holds exactly the same rule: the tool removes the file it wrote — the same
+device and the same inode, read from the descriptor it wrote the rule through — and puts
+anything else back where it was.
+
+An `apply` whose **installed file was taken over** — somebody else's file took the name of
+the temporary file between the check of that name and the rename that installs it — does
+not install the rule at all. The file that landed is moved out of the include directory into
+the same kind of private place (`<sudoers-dir>/.agent-isolation-taken-back.<random>/entry`),
+no claim is written, and the error says so: the directory where sudo reads the rule holds
+no file that was not validated. That file is not this tool's to remove — look at it and move
+it back by hand.
+
+If such a file cannot be moved out of the include directory at all — no private place could
+be made and no name of its own could be given — the error says **UNRESOLVED**: a file nobody
+validated is still where sudo reads it, and only the operator can end that. Remove it by hand
+before running the tool again.
+
+The same is true when the file is taken over *after* the rule was installed: the ownership
+claim is taken back, so the journal never claims a file this script does not own.
+
+### The name of its own: a move that lands on a free name
+
+When no private place can be used, the foreign file is moved to a name of its own —
+`.<name>.not-ours-<pid>-<n>` in the same directory, with a dot in it, so sudo ignores it
+there. That move is `renameat2(RENAME_NOREPLACE)`: it lands on a name that is **free**, and
+it is ONE kernel call, so the file is never under two names at once and a name taken in the
+meantime is never replaced — the tool's own placeholder is not needed at all, and a
+substituted destination is preserved rather than overwritten. If the kernel offers no such
+move, the file is **not** moved: the tool refuses instead of replacing something.
+
+The move counts only when the identity of the file can be read before it and after it and
+the two are the same. A file whose identity cannot be read before the move is not moved at
+all — the error says it cannot be identified and tells the operator to look at it — and a
+file whose identity cannot be read after the move is left where it landed, with the refusal
+saying **UNRESOLVED**. Nothing is removed in either case.
+
+The same is true when a file takes the name of the foreign file **while it is being moved**:
+the move cannot destroy anything, so that file is put back where it was, the move is refused,
+and the error says **UNRESOLVED**. Nothing of somebody else's is lost either way.
 
 ### Rollback of the install (not the account)
 

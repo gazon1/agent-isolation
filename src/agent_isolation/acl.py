@@ -2,11 +2,15 @@
 
 The ACL of a path is read from the kernel's own `system.posix_acl_access`
 xattr: one syscall per path, no subprocess, and nothing to parse of somebody
-else's formatting. Grant CALCULATION is a pure function of the configuration;
-the one question it cannot answer alone — "does this path's mask already cover
-the grant" — is asked by `mask_covers_grant` and handed in as a callable, so
-the policy is testable without a host and `apply` and `check` read the same
-answer.
+else's formatting.
+
+Grant CALCULATION is a pure function of the configuration and of the FACTS the
+host was asked about: the observations are collected at the infrastructure
+boundary and handed in as data, and the answer comes back as typed grants. The
+one question it cannot answer alone — "does this path's mask already cover the
+grant" — is decided by the pure `mask_covers_grant` over the entries it is
+given, so the policy is testable without a host and `apply` and `check` read the
+same answer.
 
 `getfacl` is still run for one thing only: the SNAPSHOT of the ACLs before
 `apply` writes. That text is what `setfacl --restore` reads back, so it has to
@@ -22,7 +26,7 @@ import pwd
 import re
 import stat
 import struct
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -525,6 +529,13 @@ def unrelated_would_widen(
     widened: list[str] = []
     entities = set(our_entities)
     for entry in entries:
+        if entry.default != default:
+            # One widening question is asked per ACL FACE: the access mask and the
+            # default mask are two ceilings over two namespaces, and weighing an
+            # access entry against a default mask (and the other way round) mixes
+            # what the kernel keeps apart. The mask itself is found namespace-aware,
+            # so only the entries under test have to be filtered here.
+            continue
         if entry.tag == "mask":
             continue
         # Our own two identities are the point of the grant, not third parties.
@@ -1158,12 +1169,42 @@ def walk_below(root: str, onerror: Callable[[OSError], None] | None = None) -> I
         onerror(error)
 
 
+@dataclass(frozen=True)
+class AclGrant:
+    """One declared ACL entry: what the agent is granted, or must not have.
+
+    The typed form of the declaration `apply` writes and Ansible applies. The
+    fields are the words an ACL entry is made of, plus the DESIRED STATE, so a
+    removal is a grant like any other and nothing about it is guessed:
+
+    * `path` — the REAL directory the ACL lands on (a symlink is written
+      through, never to), and the path a stale grant is taken back from;
+    * `entity`/`etype` — the subject: the agent user, or the seam group;
+    * `permissions` — the bits the grant asks for (`--x`, `rX`, `rwX`), or None
+      for a removal, which carries no bits;
+    * `recursive` — the tree grant: everything under the path is covered;
+    * `default` — the DEFAULT entry: what a file created there inherits;
+    * `preserve_mask` — the mask must not be recalculated (`--no-mask`), because
+      growing it for our grant would widen an unrelated entry;
+    * `state` — `present` (write the entry) or `absent` (take it back).
+    """
+
+    path: str
+    entity: str
+    etype: str
+    permissions: str | None = None
+    recursive: bool = False
+    default: bool = False
+    preserve_mask: bool = False
+    state: str = "present"
+
+
 def mask_covers_grant(
-    acl_of: Callable[[str], Sequence[AclEntry]],
-    cfg: Config,
-    path: Path,
+    entries: Sequence[AclEntry],
     needed: str,
-    default: bool,
+    is_dir: bool,
+    default: bool = False,
+    our_entities: Sequence[str] = (),
 ) -> bool:
     """Can our grant be added WITHOUT growing the mask over someone else's bits?
 
@@ -1174,26 +1215,27 @@ def mask_covers_grant(
     stops with that entry named. Silently rewriting somebody's ACL is not a
     provisioning detail; the snapshot would restore it, but only at rollback, and
     the expansion lasts for the whole time the agent works.
+
+    The decision is over the EXPLICIT inputs — the entries of one path, the bits
+    the grant would need, and the identities that belong to this tool — so it is
+    a pure policy question, asked by the boundary that read the entries.
     """
-    entries = [e for e in acl_of(str(path)) if e.default == default]
-    if mask_covers(entries, needed, path.is_dir(), default=default):
+    if mask_covers(entries, needed, is_dir, default=default):
         return True
     # BOTH of this tool's identities are exempt in ONE call: a path grants the
     # agent user or the seam group, and capping "the other one" protects nobody.
-    widened = unrelated_would_widen(
-        entries, (cfg.agent_user, cfg.agent_group), needed, path.is_dir(), default=default
-    )
+    widened = unrelated_would_widen(entries, our_entities, needed, is_dir, default=default)
     if widened:
         raise AgentAccountError(
-            f"{path}: granting {needed} needs a wider ACL mask"
+            f"granting {needed} needs a wider ACL mask"
             f"{' (default)' if default else ''}, and that would widen permissions nobody asked about: "
             + "; ".join(widened)
-            + ". Narrow those entries by hand, or drop this path from the authorization"
+            + ". Narrow those entries by hand, or drop this grant from the authorization"
         )
     return False
 
 
-def grant_identity(grant: Mapping[str, object]) -> tuple[str, str, str, bool, bool]:
+def grant_identity(grant: AclGrant) -> tuple[str, str, str, bool, bool]:
     """What makes one ACL entry THE SAME entry as another.
 
     The path, the entity, the kind, and the two shapes an entry can have: a
@@ -1207,18 +1249,18 @@ def grant_identity(grant: Mapping[str, object]) -> tuple[str, str, str, bool, bo
     revocation of something the host still declares.
     """
     return (
-        str(grant["path"]),
-        str(grant["entity"]),
-        str(grant["etype"]),
-        bool(grant["recursive"]),
-        bool(grant["default"]),
+        grant.path,
+        grant.entity,
+        grant.etype,
+        grant.recursive,
+        grant.default,
     )
 
 
 def revoked_grants(
-    previous: Sequence[Mapping[str, object]],
-    current: Sequence[Mapping[str, object]],
-) -> list[dict[str, object]]:
+    previous: Sequence[AclGrant],
+    current: Sequence[AclGrant],
+) -> tuple[AclGrant, ...]:
     """The entries this tool wrote before and does not write now.
 
     A toolchain the operator drops from the configuration leaves its ACL
@@ -1238,35 +1280,55 @@ def revoked_grants(
     back what the configuration still declares.
     """
     declared = {grant_identity(grant) for grant in current}
-    revoked: list[dict[str, object]] = []
+    revoked: list[AclGrant] = []
     for grant in previous:
         if grant_identity(grant) in declared:
             continue
         revoked.append(
-            {
-                "path": str(grant["path"]),
-                "entity": str(grant["entity"]),
-                "etype": str(grant["etype"]),
-                "recursive": bool(grant["recursive"]),
-                "default": bool(grant["default"]),
+            AclGrant(
+                path=grant.path,
+                entity=grant.entity,
+                etype=grant.etype,
+                recursive=grant.recursive,
+                default=grant.default,
                 # `--no-mask`: taking an entry away must not recalculate the
                 # mask, because that would change what the entries nobody
                 # asked about effectively allow.
-                "preserve_mask": True,
-                "state": "absent",
-            }
+                preserve_mask=True,
+                state="absent",
+            )
         )
-    return revoked
+    return tuple(revoked)
+
+
+def self_contained_index(common: Path, root: Path) -> bool:
+    """Does this worktree keep its own git index under its own `.git`?
+
+    ONE predicate, read by `apply` and `check` alike: a plain worktree keeps
+    the index at `.git/index` and needs a default entry there, a linked one
+    keeps it under `worktrees/` (already granted recursively) and needs none.
+
+    The two paths compared here are the REAL ones: the root is resolved when
+    the configuration is validated, and the common directory is what git
+    reports for that real path. A worktree reached through a symlink is
+    therefore the same worktree on both sides — the drift that made `apply`
+    write no default entry and `check` then fail "no 'default:group:agent-dev:r-x'".
+    """
+    return common == root / ".git"
 
 
 def calculate_grants(
     cfg: Config,
     *,
     common_dirs: Mapping[Path, Path],
-    covered: Callable[[Path, str, bool], bool],
-    traversable: Callable[[Path], bool],
+    toolchain_parents: Sequence[Path],
+    shared: Sequence[Path],
+    facts: Mapping[str, PathFacts],
+    agent_uid: int | None,
+    agent_groups: Sequence[str],
+    missing_required: Sequence[Path] = (),
     state: str = "present",
-) -> list[dict[str, object]]:
+) -> tuple[AclGrant, ...]:
     """Every ACL this tool writes, as declared entries.
 
     The developer's home carries NO grant for the agent — not even a traverse bit.
@@ -1297,30 +1359,40 @@ def calculate_grants(
     unrelated `user:nobody:rwx` capped to `#effective:r--` by `mask::r--` became
     fully effective the moment a group entry was added. Where a mask already covers
     our grant, it is left alone.
+
+    The host's answers arrive as FACTS — the entries of a path under the mask
+    question, the paths whose host permissions already open the way — collected by
+    the caller before the first mutation and handed in as data, and the whole answer
+    is computed from them alone. Nothing here reads the host, runs a command or
+    prints, and a path nobody could answer about is surfaced as a refusal rather
+    than treated as an absence.
+
+    The answer is an IMMUTABLE collection: the entries are frozen, and so is the
+    list of them. A caller cannot extend or re-order the declaration it was
+    given — the cached answer in `apply` stays the answer it computed.
     """
-    missing = cfg.missing_required
-    if missing:
+    if missing_required:
         raise AgentAccountError(
             "required shared path is missing: "
-            + ", ".join(str(directory) for directory in missing)
+            + ", ".join(str(directory) for directory in missing_required)
             + f" — a toolchain the agent needs has to live under {cfg.shared_root} "
             "(move it there, or bind-mount it there), not in the developer's home"
         )
-    grants: list[dict[str, object]] = []
+    grants: list[AclGrant] = []
     # The developer's home: no grant at all, and the agent's OLD entry removed.
     # `state: absent` is a repair, not a grant: a host provisioned by an earlier
     # version carries `user:agent:--x` there, and leaving it would keep the broad
     # access this change removes.
     for default in (False, True):
         grants.append(
-            {
-                "path": str(cfg.dev_home),
-                "entity": cfg.agent_user,
-                "etype": "user",
-                "recursive": False,
-                "default": default,
-                "state": "absent",
-            }
+            AclGrant(
+                path=str(cfg.dev_home),
+                entity=cfg.agent_user,
+                etype="user",
+                recursive=False,
+                default=default,
+                state="absent",
+            )
         )
     # Traverse the intermediate directories on the way to a shared resource — a
     # leaf grant is unreachable through an ancestor that cannot be traversed.
@@ -1339,79 +1411,113 @@ def calculate_grants(
     # entry the bits the mask used to cap — measured on a `mask::r--` directory
     # with `user:another:rwx`, the other user became effectively `rwx`. The leaf
     # grants ask the same question, and the answer is the same refusal.
-    for parent in cfg.toolchain_parents:
-        if not parent.is_dir():
+    for parent in toolchain_parents:
+        fact = facts.get(str(parent))
+        if fact is None:
+            # No observation for this intermediate: it is not on the way to a
+            # resource that was asked about, so there is nothing to grant.
             continue
-        if traversable(parent):
+        if traverses_without_ours(fact, agent_uid, agent_groups):
             grants.append(
-                {
-                    "path": str(parent),
-                    "entity": cfg.agent_user,
-                    "etype": "user",
-                    "recursive": False,
-                    "default": False,
-                    "preserve_mask": True,
-                    "state": "absent",
-                }
+                AclGrant(
+                    path=str(parent),
+                    entity=cfg.agent_user,
+                    etype="user",
+                    recursive=False,
+                    default=False,
+                    preserve_mask=True,
+                    state="absent",
+                )
             )
             continue
         grants.append(
-            {
-                "path": str(parent),
-                "entity": cfg.agent_user,
-                "etype": "user",
-                "permissions": "--x",
-                "recursive": False,
-                "default": False,
-                "preserve_mask": covered(parent, "--x", False),
-                "state": state,
-            }
+            AclGrant(
+                path=str(parent),
+                entity=cfg.agent_user,
+                etype="user",
+                permissions="--x",
+                recursive=False,
+                default=False,
+                preserve_mask=mask_covers_grant(
+                    fact.entries,
+                    "--x",
+                    True,
+                    default=False,
+                    our_entities=(cfg.agent_user, cfg.agent_group),
+                ),
+                state=state,
+            )
         )
-    for directory in cfg.shared_dirs:
-        if not directory.is_dir():
-            # An OPTIONAL resource that is not there. A required one was already
-            # refused above, so this is never a silent skip of something needed.
+    for target in shared:
+        fact = facts.get(str(target))
+        if fact is None:
+            # An OPTIONAL resource that is not there. A required one was refused
+            # above, so this is never a silent skip of something needed.
             continue
         # The ACL lands on the REAL directory. A symlink holds no ACL of its own:
         # `setfacl --physical` on one fails with ELOOP, and the kernel opens the
         # target — so the target is what gets the grant.
-        target = cfg.grant_target(directory)
         for default in (False, True):
             grants.append(
-                {
-                    "path": str(target),
-                    "entity": cfg.agent_user,
-                    "etype": "user",
-                    "permissions": "rX",
-                    "recursive": True,
-                    "default": default,
-                    "preserve_mask": covered(target, "rX", default),
-                    "state": state,
-                }
+                AclGrant(
+                    path=str(target),
+                    entity=cfg.agent_user,
+                    etype="user",
+                    permissions="rX",
+                    recursive=True,
+                    default=default,
+                    preserve_mask=mask_covers_grant(
+                        fact.entries,
+                        "rX",
+                        True,
+                        default=default,
+                        our_entities=(cfg.agent_user, cfg.agent_group),
+                    ),
+                    state=state,
+                )
             )
     for root in cfg.roots:
         # Where git keeps this worktree's index decides whether `.git/` needs a
         # default entry: `.git/index` for a plain worktree, `.git/worktrees/<name>/`
         # (already granted recursively) for a linked one. ONE predicate, read by
         # `apply` and `check` alike.
-        common = common_dirs[root]
-        self_contained_index = common == Path(os.path.realpath(root)) / ".git"
+        common = common_dirs.get(root)
+        if common is None:
+            raise AgentAccountError(
+                f"{root}: the common git directory was not resolved, so the grants for it can not be declared"
+            )
+        own_index = self_contained_index(common, root)
+        # The root's own entries are asked about — the mask question needs them —
+        # and a root nobody could observe has NO answer to give. That is a
+        # refusal, not an absence: the calculation says so instead of indexing
+        # a fact that is not there.
+        root_facts = facts.get(str(root))
+        if root_facts is None:
+            raise AgentAccountError(
+                f"{root}: the ACL of the worktree root could not be read, so the grants for it can not be declared"
+            )
         # The WORKTREE only. The common git dir is NOT granted here — it is handled
         # below, per subdirectory, because a recursive grant on `.git` itself lets
         # the agent rename a fresh `.git/config.lock` over `config` (POSIX rename
         # needs write on the DIRECTORY, not on the target).
         for default in (False, True):
             grants.append(
-                {
-                    "path": str(root),
-                    "entity": cfg.agent_group,
-                    "etype": "group",
-                    "permissions": "rwX",
-                    "recursive": True,
-                    "default": default,
-                    "preserve_mask": covered(root, "rwX", default),
-                    "state": state,
-                }
+                AclGrant(
+                    path=str(root),
+                    entity=cfg.agent_group,
+                    etype="group",
+                    permissions="rwX",
+                    recursive=True,
+                    default=default,
+                    preserve_mask=mask_covers_grant(
+                        root_facts.entries,
+                        "rwX",
+                        True,
+                        default=default,
+                        our_entities=(cfg.agent_user, cfg.agent_group),
+                    ),
+                    state=state,
+                )
             )
         # The shared git store: the agent gets EXACTLY the subdirectories git writes
         # to, and NOT the `.git` directory itself.
@@ -1442,20 +1548,27 @@ def calculate_grants(
         # host that already carries them writable is repaired.
         for writable in ("objects", "refs", "logs", "worktrees"):
             directory = common / writable
-            if not directory.is_dir():
+            directory_facts = facts.get(str(directory))
+            if directory_facts is None:
                 continue
             for default in (False, True):
                 grants.append(
-                    {
-                        "path": str(directory),
-                        "entity": cfg.agent_group,
-                        "etype": "group",
-                        "permissions": "rwX",
-                        "recursive": True,
-                        "default": default,
-                        "preserve_mask": covered(directory, "rwX", default),
-                        "state": state,
-                    }
+                    AclGrant(
+                        path=str(directory),
+                        entity=cfg.agent_group,
+                        etype="group",
+                        permissions="rwX",
+                        recursive=True,
+                        default=default,
+                        preserve_mask=mask_covers_grant(
+                            directory_facts.entries,
+                            "rwX",
+                            True,
+                            default=default,
+                            our_entities=(cfg.agent_user, cfg.agent_group),
+                        ),
+                        state=state,
+                    )
                 )
         # `.git/` itself: traverse and read, never write. This is what makes the
         # rename-over-config impossible, and it must come AFTER the recursive grants
@@ -1470,56 +1583,89 @@ def calculate_grants(
         # then failed "no 'default:group:agent-dev:r-x'"). `check` derives the same
         # answer from the same predicate, so the two cannot drift.
         grants.append(
-            {
-                "path": str(common),
-                "entity": cfg.agent_group,
-                "etype": "group",
-                "permissions": "r-x",
-                "recursive": False,
-                "default": self_contained_index,
-                "state": state,
-            }
+            AclGrant(
+                path=str(common),
+                entity=cfg.agent_group,
+                etype="group",
+                permissions="r-x",
+                recursive=False,
+                default=own_index,
+                state=state,
+            )
         )
         # Linked worktree .git pointer file lives in the authorized root and would be
         # writable via the root recursive rwX grant. Deny group ACL entries on it and
         # force the pointer to be root-owned and not group/world writable.
-        dot_git = Path(os.path.realpath(root)) / ".git"
-        if dot_git.is_file() and not dot_git.is_symlink():
+        dot_git = root / ".git"
+        dot_git_facts = facts.get(str(dot_git))
+        if dot_git_facts is not None and dot_git_facts.target is None and stat.S_ISREG(dot_git_facts.mode):
             for default in (False, True):
                 grants.append(
-                    {
-                        "path": str(dot_git),
-                        "entity": cfg.agent_group,
-                        "etype": "group",
-                        "default": default,
-                        "recursive": False,
-                        "state": "absent",
-                    }
+                    AclGrant(
+                        path=str(dot_git),
+                        entity=cfg.agent_group,
+                        etype="group",
+                        default=default,
+                        recursive=False,
+                        state="absent",
+                    )
                 )
             grants.append(
-                {
-                    "path": str(dot_git),
-                    "entity": cfg.agent_user,
-                    "etype": "user",
-                    "default": False,
-                    "recursive": False,
-                    "state": "absent",
-                }
+                AclGrant(
+                    path=str(dot_git),
+                    entity=cfg.agent_user,
+                    etype="user",
+                    default=False,
+                    recursive=False,
+                    state="absent",
+                )
             )
         # And the two paths that must carry no grant at all, access or default: a host
         # that already has them writable is repaired here, and `check` fails on them.
         for denied in (common / "config", common / "hooks"):
-            if not denied.exists():
+            denied_facts = facts.get(str(denied))
+            if denied_facts is None:
                 continue
             for default in (False, True):
                 grants.append(
-                    {
-                        "path": str(denied),
-                        "entity": cfg.agent_group,
-                        "etype": "group",
-                        "default": default,
-                        "recursive": True,
-                        "state": "absent",
-                    }
+                    AclGrant(
+                        path=str(denied),
+                        entity=cfg.agent_group,
+                        etype="group",
+                        default=default,
+                        recursive=True,
+                        state="absent",
+                    )
                 )
-    return grants
+    return tuple(grants)
+
+
+def playbook_grants(grants: Iterable[AclGrant]) -> tuple[dict[str, object], ...]:
+    """The Ansible/playbook input shape, from the typed grants.
+
+    One boundary: below here a grant is an `AclGrant`, the playbook task speaks
+    this shape, and nothing else re-maps between the two. A removal (`state:
+    absent`) carries no permissions — the module refuses them together — and it
+    takes the mask with it (`--no-mask` is meaningless when there is nothing to
+    cap).
+
+    The collection is immutable too, like the grants it comes from: the answer
+    is not re-ordered or extended on the way to the playbook.
+    """
+    declared: list[dict[str, object]] = []
+    for grant in grants:
+        entry: dict[str, object] = {
+            "path": grant.path,
+            "entity": grant.entity,
+            "etype": grant.etype,
+            "default": grant.default,
+            "recursive": grant.recursive,
+            "follow": False,
+            "preserve_mask": grant.preserve_mask,
+            "recalculate_mask": "no_mask" if grant.preserve_mask else "default",
+            "state": grant.state,
+        }
+        if grant.state != "absent" and grant.permissions:
+            entry["permissions"] = grant.permissions
+        declared.append(entry)
+    return tuple(declared)

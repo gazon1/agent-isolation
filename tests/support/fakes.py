@@ -45,6 +45,9 @@ class FakeAccounts:
     def all_passwd(self):
         return list(self.users.values())
 
+    def all_groups(self):
+        return list(self.groups.values())
+
     def primary_group(self, name):
         entry = self.users.get(name)
         group = self.group_by_gid(entry.gid) if entry else None

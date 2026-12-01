@@ -136,7 +136,7 @@ class TestConfig:
         shutil.rmtree(tree.shared / 'bin')
         ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('bin',))
         assert ctx.cfg.missing_required == (), 'an absent OPTIONAL resource is not a missing one'
-        granted = [g['path'] for g in declared_grants(ctx)]
+        granted = [g.path for g in declared_grants(ctx)]
         assert str(tree.shared / 'bin') not in granted
         assert str(tree.shared / 'mise') in granted
 
@@ -166,6 +166,24 @@ class TestConfig:
         assert root in parents, 'the directory both chains start from'
         assert link not in parents, 'a symlink holds no ACL of its own'
         assert home not in parents, 'the home is never on the way'
+
+    def test_the_authorized_roots_are_resolved_once(self, tmp_path):
+        """A root that is a symlink names ONE worktree through TWO paths.
+
+        Git reports the common directory of the REAL path, the ACL belongs to
+        the real inode, and a layer that compared the typed path with the real
+        one would answer about a worktree that does not exist. The root is
+        therefore resolved at the boundary — once — so `apply`, `check` and the
+        grant calculation all name the same worktree.
+        """
+        home = tmp_path / 'home'
+        home.mkdir()
+        real = tmp_path / 'real'
+        real.mkdir()
+        link = tmp_path / 'link'
+        link.symlink_to(real)
+        cfg = Config(dev_name=DEV, dev_home=home, agent_user=AGENT, roots=(link,))
+        assert cfg.roots == (real,), cfg.roots
 
     def test_the_sudoers_rule_names_the_developer_and_the_agent(self):
         cfg = Config(dev_name=DEV, dev_home=pathlib.Path('/home/x'))
