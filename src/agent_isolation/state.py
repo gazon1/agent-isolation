@@ -125,31 +125,11 @@ class State(_Model):
             _absolute_utf8(Path(key))
         return targets
 
-    # "created" is sticky and everything else is first-write-wins: a second apply
-    # over an account this script made sees it as "already there", and recording
-    # that would make rollback keep what it created.
-    def record_owned(self, key: str, how: str) -> None:
-        if how == "created":
-            self.owned[key] = "created"
-        else:
-            self.owned.setdefault(key, how)
-
     def owns(self, key: str) -> bool:
         return self.owned.get(key) == "created"
 
-    def observe_member(self, subject: str, group: str, is_member: bool) -> None:
-        self.observed_members.setdefault(f"{subject}:{group}", is_member)
-
     def was_member(self, subject: str, group: str) -> bool:
         return self.observed_members.get(f"{subject}:{group}", False)
-
-    def record_passwd(self, code: str) -> None:
-        if self.passwd is None:
-            self.passwd = code
-
-    def record_removed_group(self, group: str, gid: int | None, primary: bool) -> None:
-        if not any(r.group == group and r.primary == primary for r in self.removed_groups):
-            self.removed_groups.append(RemovedGroup(group=group, gid=gid, primary=primary))
 
     def to_json(self) -> str:
         return self.model_dump_json(indent=2) + "\n"
@@ -162,6 +142,126 @@ class State(_Model):
             raise AgentAccountError(
                 f"the state file is not one this script understands: {describe_validation_error(error)}"
             ) from None
+
+
+# ---------------------------------------------------------------------------
+# pure transitions — the next state, never the same one changed in place
+# ---------------------------------------------------------------------------
+
+
+def _copy_owned(
+    owned: dict[str, str],
+) -> dict[
+    Literal["user", "group", "own-group", "sudoers", "heavy-pool", "heavy-base"],
+    Literal["created", "adopted"],
+]:
+    return dict(owned)
+
+
+def _copy_targets(targets: dict[str, TargetRecord]) -> dict[str, TargetRecord]:
+    return {k: v.model_copy(deep=True) for k, v in targets.items()}
+
+
+def _copy_removed_groups(groups: list[RemovedGroup]) -> list[RemovedGroup]:
+    return [g.model_copy(deep=True) for g in groups]
+
+
+def _copy_grants(grants: list[GrantRecord]) -> list[GrantRecord]:
+    return [g.model_copy(deep=True) for g in grants]
+
+
+def _next_state(
+    state: State,
+    *,
+    owned: dict[str, str] | None = None,
+    observed_members: dict[str, bool] | None = None,
+    passwd: str | None = ...,  # type: ignore[assignment]
+    removed_groups: list[RemovedGroup] | None = None,
+    targets: dict[str, TargetRecord] | None = None,
+    grants: list[GrantRecord] | None = None,
+) -> State:
+    return State(
+        version=state.version,
+        owned=_copy_owned(state.owned) if owned is None else _copy_owned(owned),
+        observed_members=dict(state.observed_members) if observed_members is None else dict(observed_members),
+        passwd=state.passwd if passwd is ... else passwd,  # type: ignore[arg-type]
+        removed_groups=_copy_removed_groups(state.removed_groups) if removed_groups is None else _copy_removed_groups(removed_groups),
+        targets=_copy_targets(state.targets) if targets is None else _copy_targets(targets),
+        grants=_copy_grants(state.grants) if grants is None else _copy_grants(grants),
+    )
+
+
+def record_owned(state: State, key: str, how: str) -> State:
+    """Record that this script created or adopted a resource.
+
+    "created" is sticky and everything else is first-write-wins: a second apply
+    over an account this script made sees it as "already there", and recording
+    that would make rollback keep what it created.
+    """
+    owned = _copy_owned(state.owned)
+    if how == "created":
+        owned[key] = "created"
+    else:
+        owned.setdefault(key, how)
+    return _next_state(state, owned=owned)
+
+
+def unown(state: State, key: str, previous: str | None = None) -> State:
+    """Take back a claim that turned out to be untrue.
+
+    A claim that is not true is WORSE than no claim: `rollback` believes it and
+    acts on it. The entry is removed — or put back the way it was before this
+    claim, so a sticky record of an earlier apply survives.
+    """
+    owned = _copy_owned(state.owned)
+    if previous is None:
+        owned.pop(key, None)
+    else:
+        owned[key] = previous
+    return _next_state(state, owned=owned)
+
+
+def observe_member(state: State, subject: str, group: str, is_member: bool) -> State:
+    """Remember whether a subject was a member before the first apply."""
+    key = f"{subject}:{group}"
+    if key in state.observed_members:
+        return _next_state(state)
+    members = dict(state.observed_members)
+    members[key] = is_member
+    return _next_state(state, observed_members=members)
+
+
+def record_passwd(state: State, code: str) -> State:
+    """Record the password state before the first lock, once."""
+    if state.passwd is not None:
+        return _next_state(state)
+    return _next_state(state, passwd=code)
+
+
+def record_removed_group(state: State, group: str, gid: int | None, primary: bool) -> State:
+    """Remember a privileged group taken from a pre-existing agent."""
+    if any(r.group == group and r.primary == primary for r in state.removed_groups):
+        return _next_state(state)
+    groups = _copy_removed_groups(state.removed_groups)
+    groups.append(RemovedGroup(group=group, gid=gid, primary=primary))
+    return _next_state(state, removed_groups=groups)
+
+
+def record_target(state: State, path: str, kind: str, dump: str | None) -> State:
+    """Record the snapshot taken for a target before apply writes it."""
+    targets = _copy_targets(state.targets)
+    targets[path] = TargetRecord(kind=kind, dump=dump)
+    return _next_state(state, targets=targets)
+
+
+def record_grants(state: State, records: Sequence[GrantRecord]) -> State:
+    """Replace the grant set with the grants this apply wrote.
+
+    The set REPLACES the previous one: it is the current state of the grants,
+    and the next apply revokes whatever it finds here that it does not write
+    itself.
+    """
+    return _next_state(state, grants=_copy_grants(list(records)))
 
 
 def unescape_var(text: str) -> str:
@@ -306,14 +406,14 @@ class StateStore:
                 f = line.split("\t")
                 key = f[0]
                 if key in ("user", "group", "own-group", "sudoers") and len(f) >= 2:
-                    state.record_owned(key, f[1])
+                    state = record_owned(state, key, f[1])
                 elif key == "member" and len(f) >= 3:
-                    state.observe_member(f[1], f[2], True)
+                    state = observe_member(state, f[1], f[2], True)
                 elif key in ("removed-group", "removed-primary-group") and len(f) >= 3:
                     gid = int(f[2]) if f[2].isdigit() else None
-                    state.record_removed_group(f[1], gid, key == "removed-primary-group")
+                    state = record_removed_group(state, f[1], gid, key == "removed-primary-group")
                 elif key == "passwd" and len(f) >= 2:
-                    state.record_passwd(f[1])
+                    state = record_passwd(state, f[1])
         legacy_targets = self.directory / "targets"
         if legacy_targets.exists():
             for line in legacy_targets.read_text(encoding="utf-8", errors="surrogateescape").split("\n"):
@@ -324,7 +424,7 @@ class StateStore:
                 name = f"{f[0]}.acl"
                 path = unescape_var(f[0])
                 require_storable(path)
-                state.targets[path] = TargetRecord(kind=kind, dump=name if self.dump_exists(name) else None)
+                state = record_target(state, path, kind, name if self.dump_exists(name) else None)
         return state
 
 
@@ -334,56 +434,37 @@ class Journal:
     The record is written before the write it describes: a `useradd` that
     succeeded followed by a record that failed to write leaves an account with
     nothing that says it is this script's, and rollback removes nothing.
+
+    The transitions themselves are pure functions over `State`; this class is
+    the persistence boundary that saves the next state and keeps it as the
+    current one.
     """
 
     def __init__(self, store: StateStore, state: State):
         self.store = store
         self.state = state
 
+    def _commit(self, next_state: State) -> None:
+        self.store.save(next_state)
+        self.state = next_state
+
     def owned(self, key: str, how: str) -> None:
-        self.state.record_owned(key, how)
-        self.store.save(self.state)
+        self._commit(record_owned(self.state, key, how))
 
     def unowned(self, key: str, previous: str | None = None) -> None:
-        """Take back a claim that turned out to be untrue.
-
-        A claim that is not true is WORSE than no claim: `rollback` believes
-        it and acts on it. The entry is removed — or put back the way it was
-        before this claim, so a sticky record of an earlier apply survives —
-        and the record is written again, so the record and the host agree
-        about what this script owns.
-
-        The format of the record does not change: the same keys, the same
-        values, one of them gone.
-        """
-        if previous is None:
-            self.state.owned.pop(key, None)
-        else:
-            self.state.owned[key] = previous
-        self.store.save(self.state)
+        self._commit(unown(self.state, key, previous))
 
     def observe_member(self, subject: str, group: str, is_member: bool) -> None:
-        self.state.observe_member(subject, group, is_member)
-        self.store.save(self.state)
+        self._commit(observe_member(self.state, subject, group, is_member))
 
     def passwd(self, code: str) -> None:
-        self.state.record_passwd(code)
-        self.store.save(self.state)
+        self._commit(record_passwd(self.state, code))
 
     def removed_group(self, group: str, gid: int | None, primary: bool) -> None:
-        self.state.record_removed_group(group, gid, primary)
-        self.store.save(self.state)
+        self._commit(record_removed_group(self.state, group, gid, primary))
 
     def target(self, path: str, kind: str, dump: str) -> None:
-        self.state.targets[path] = TargetRecord(kind=kind, dump=dump)
-        self.store.save(self.state)
+        self._commit(record_target(self.state, path, kind, dump))
 
     def grants(self, records: Sequence[GrantRecord]) -> None:
-        """The ACL entries this apply wrote, in full.
-
-        The set REPLACES the previous one: it is the current state of the
-        grants, and the next apply revokes whatever it finds here that it does
-        not write itself.
-        """
-        self.state.grants = list(records)
-        self.store.save(self.state)
+        self._commit(record_grants(self.state, records))

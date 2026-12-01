@@ -43,6 +43,7 @@ packages = ["src/agent_isolation"]
 # them, and `install.sh` exports the lock with `--no-emit-project`, so adding them
 # here cannot change what the elevated half resolves.
 dev = [
+  "hypothesis>=6.170.27",
   "import-linter>=2.0,<3",
   "pytest>=8.0",
   "pytest-cov>=5.0",

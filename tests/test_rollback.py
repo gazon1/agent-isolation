@@ -17,10 +17,16 @@ from agent_isolation.bootstrap import BuiltConfig, Deps
 from agent_isolation.cli import cli
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.heavy import base_dir, pool_dir
-from agent_isolation.rollback import Rollback
+from agent_isolation.rollback import Rollback, RollbackFacts, plan_rollback
 from agent_isolation.runner import Result
-from agent_isolation.state import State, StateStore, TargetRecord
-from support.builders import AGENT, SEAM, build_rollback
+from agent_isolation.state import (
+    State,
+    StateStore,
+    TargetRecord,
+    record_removed_group,
+    record_target,
+)
+from support.builders import AGENT, DEV, SEAM, build_rollback
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -106,7 +112,7 @@ class TestRollback:
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         state = State(owned={'user': 'adopted', 'group': 'adopted'})
-        state.record_removed_group('docker', 969, False)
+        state = record_removed_group(state, 'docker', 969, False)
         store.save(state)
         rollback = build_rollback(ctx, store)
         ctx.accounts.groups['docker'] = GroupEntry('docker', 969, ())
@@ -127,8 +133,8 @@ class TestRollback:
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         state = State(owned={'user': 'adopted', 'group': 'created'})
-        state.record_removed_group('docker', 969, False)
-        state.record_removed_group('kvm', 36, False)
+        state = record_removed_group(state, 'docker', 969, False)
+        state = record_removed_group(state, 'kvm', 36, False)
         store.save(state)
         ctx.accounts.groups['docker'] = GroupEntry('docker', 969, ())
         ctx.accounts.groups['kvm'] = GroupEntry('kvm', 36, ())
@@ -146,7 +152,7 @@ class TestRollback:
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         state = State(owned={'user': 'adopted', 'group': 'created'})
-        state.record_removed_group('wheel', 10, False)
+        state = record_removed_group(state, 'wheel', 10, False)
         store.save(state)
         ctx.accounts.groups['wheel'] = GroupEntry('wheel', 10, ())
         rollback = build_rollback(ctx, store)
@@ -161,7 +167,7 @@ class TestRollback:
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         state = State(owned={'user': 'adopted', 'group': 'adopted'})
-        state.record_removed_group('docker', 969, True)
+        state = record_removed_group(state, 'docker', 969, True)
         store.save(state)
         ctx.accounts.groups['docker'] = GroupEntry('docker', 969, ())
         rollback = build_rollback(ctx, store)
@@ -181,12 +187,43 @@ class TestRollback:
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         state = State(owned={'user': 'adopted', 'group': 'adopted'})
-        state.record_removed_group('vanished', 4242, True)
+        state = record_removed_group(state, 'vanished', 4242, True)
         store.save(state)
         rollback = build_rollback(ctx, store)
         quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
         updates = ctx.ansible.variables['agent_user_updates']
         assert not (any(u.get('primary_group') for u in updates)), 'a group that is gone cannot be restored'
+
+    def test_a_primary_group_recreated_with_same_name_but_different_gid_is_not_restored(self, tree, quiet):
+        """A same-named group recreated with a different GID is a different identity.
+        Rollback must not silently restore the old name as the primary group."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        state = State(owned={'user': 'adopted', 'group': 'adopted'})
+        state = record_removed_group(state, 'docker', 969, True)
+        store.save(state)
+        ctx.accounts.groups['docker'] = GroupEntry('docker', 970, ())  # same name, different GID
+        rollback = build_rollback(ctx, store)
+        _, out, _ = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        updates = ctx.ansible.variables['agent_user_updates']
+        assert not any(u.get('primary_group') == 'docker' for u in updates), updates
+        assert 'primary group to docker' not in out, out
+
+    def test_a_primary_group_renamed_but_gid_retained_is_not_restored_by_old_name(self, tree, quiet):
+        """If the recorded GID exists only under a different name, the old name cannot
+        be restored honestly; rollback must skip it."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        state = State(owned={'user': 'adopted', 'group': 'adopted'})
+        state = record_removed_group(state, 'docker', 969, True)
+        store.save(state)
+        # GID 969 exists now, but under a different name.
+        ctx.accounts.groups.pop('docker', None)
+        ctx.accounts.groups['docker-renamed'] = GroupEntry('docker-renamed', 969, ())
+        rollback = build_rollback(ctx, store)
+        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        updates = ctx.ansible.variables['agent_user_updates']
+        assert not any(u.get('primary_group') for u in updates), updates
 
     def test_primary_and_supplementary_restorations_are_both_emitted(self, tree, quiet):
         """One adopted account can have held `docker` as its primary AND `wheel` as
@@ -194,8 +231,8 @@ class TestRollback:
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         state = State(owned={'user': 'adopted', 'group': 'created'})
-        state.record_removed_group('docker', 969, True)
-        state.record_removed_group('wheel', 10, False)
+        state = record_removed_group(state, 'docker', 969, True)
+        state = record_removed_group(state, 'wheel', 10, False)
         store.save(state)
         ctx.accounts.groups['docker'] = GroupEntry('docker', 969, ())
         ctx.accounts.groups['wheel'] = GroupEntry('wheel', 10, ())
@@ -232,8 +269,8 @@ class TestRollback:
         ctx.runner.responses = ((('passwd', '--status'), Result(0, 'agent L 01/01/2026\n', '')),)
         store = StateStore(tree.tmp / 'state')
         state = State(owned={'user': 'adopted', 'group': 'created'}, passwd='P')
-        state.record_removed_group('docker', 969, True)   # was the PRIMARY gid
-        state.record_removed_group('wheel', 10, False)    # was supplementary
+        state = record_removed_group(state, 'docker', 969, True)   # was the PRIMARY gid
+        state = record_removed_group(state, 'wheel', 10, False)    # was supplementary
         store.save(state)
 
         ctx.accounts.groups['docker'] = GroupEntry('docker', 969, ())
@@ -280,7 +317,7 @@ class TestRollback:
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         state = State(owned={'user': 'adopted'})
-        state.targets[str(tree.tmp / 'gone')] = TargetRecord(kind='tree', dump=None)
+        state = record_target(state, str(tree.tmp / 'gone'), 'tree', None)
         store.save(state)
         _, _, err = quiet(build_rollback(ctx, store).run)
         assert 'no longer exists' in err, err
@@ -559,7 +596,7 @@ class TestTheSharedPool:
         state = State(owned={'heavy-pool': 'created', 'heavy-base': 'created'})
         target = tree.tmp / 'worktree'
         target.mkdir()
-        state.targets[str(target)] = TargetRecord(kind='tree', dump=None)
+        state = record_target(state, str(target), 'tree', None)
         store.save(state)
         seen = {}
         inner = ctx.runner.run
@@ -731,6 +768,51 @@ class TestPasswordRollback:
         assert sudoers.exists(), 'a rootless dry-run must not remove a sudoers file it cannot read'
         assert restorable, 'a kept rule is not a failed rollback'
 
+    def test_sudoers_changed_after_fact_collection_is_not_removed(self, tree, quiet):
+        """Execution must re-read sudoers content before removal; a drift after fact
+        collection must not cause deletion of unexpected content."""
+        ctx = tree.context()
+        sudoers = pathlib.Path(ctx.cfg.sudoers_path)
+        sudoers.parent.mkdir(parents=True, exist_ok=True)
+        sudoers.write_text('agent ALL=(devel) NOPASSWD: /usr/bin/true\n', encoding='utf-8')
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'user': 'adopted', 'group': 'adopted', 'sudoers': 'created'}))
+        rollback = build_rollback(ctx, store)
+
+        facts = rollback.collect_facts()
+        plan = rollback.build_plan(facts)
+        sudoers.write_text('agent ALL=(ALL) ALL\n', encoding='utf-8')  # drift after collection
+
+        _, out, err = quiet(rollback._execute_sudoers, plan.sudoers)
+        assert sudoers.exists(), 'drifted sudoers content must not be removed'
+        assert 'not what this script wrote' in (out + err), out + err
+
+    def test_sudoers_unreadable_at_execution_time_is_not_removed(self, tree, quiet, monkeypatch):
+        """A real rollback must not trust stale collected content if the execution-time
+        sudoers read fails with PermissionError."""
+        ctx = tree.context()
+        sudoers = pathlib.Path(ctx.cfg.sudoers_path)
+        sudoers.parent.mkdir(parents=True, exist_ok=True)
+        sudoers.write_text('agent ALL=(devel) NOPASSWD: /usr/bin/true\n', encoding='utf-8')
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'user': 'adopted', 'group': 'adopted', 'sudoers': 'created'}))
+        rollback = build_rollback(ctx, store)
+
+        facts = rollback.collect_facts()
+        plan = rollback.build_plan(facts)
+
+        original_read_text = pathlib.Path.read_text
+
+        def fail_read(self, *args, **kwargs):
+            if self == sudoers:
+                raise PermissionError('denied')
+            return original_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(pathlib.Path, 'read_text', fail_read)
+        _, out, err = quiet(rollback._execute_sudoers, plan.sudoers)
+        assert sudoers.exists(), 'unverifiable sudoers content must not be removed'
+        assert 'cannot verify its current content' in (out + err), out + err
+
     def test_a_journal_without_a_password_baseline_is_incomplete_not_guessed(self, tree, quiet):
         """No recorded original means the step cannot be planned or performed
         honestly; the rollback must not guess a baseline and unlock or lock."""
@@ -765,7 +847,7 @@ class TestPasswordRollback:
         ctx = tree.context(agent_exists=False)
         store = StateStore(tree.tmp / 'state')
         state = State(owned={'user': 'adopted', 'group': 'adopted'})
-        state.targets[str(tree.tmp / 'gone')] = TargetRecord(kind='tree', dump=None)
+        state = record_target(state, str(tree.tmp / 'gone'), 'tree', None)
         store.save(state)
         rollback = build_rollback(ctx, store)
         restorable, out, _err = quiet(rollback.run)
@@ -799,6 +881,121 @@ class TestPasswordRollback:
         assert not restorable, 'a drifted password state cannot be restored, so the rollback is incomplete'
         updates = ctx.ansible.variables['agent_user_updates']
         assert not any('password' in u for u in updates), updates
+
+
+class TestRollbackPlanning:
+    """Rollback decisions are a pure value over state and observed facts."""
+
+    def _facts(self, **overrides):
+        facts = RollbackFacts(
+            has_record=True,
+            agent_exists=True,
+            agent_home='/home/agent',
+            group_exists=True,
+            own_group_exists=True,
+            supplementary_groups=('agent-dev',),
+            dev_supplementary_groups=('agent-dev',),
+            group_gid={'agent-dev': 2002, 'docker': 969},
+            passwd_status='L',
+            target_exists={'/a': True},
+            dump_present={'/a': True},
+            sudoers_path_exists=True,
+            sudoers_content='agent ALL=(devel) NOPASSWD: /usr/bin/true',
+            pool_paths=('/var/lib/agent-account/heavy/pool/slot-0',),
+        )
+        return facts.__class__(**{**facts.__dict__, **overrides})
+
+    def test_plan_rollback_is_pure_and_never_plans_deleting_adopted_resources(self):
+        state = State(
+            owned={'user': 'adopted', 'group': 'adopted', 'own-group': 'adopted', 'sudoers': 'adopted'},
+            passwd='P',
+            grants=[{'path': '/a', 'entity': 'agent', 'etype': 'user'}],
+            targets={'/a': {'kind': 'tree', 'dump': 'a.acl'}},
+        )
+        before = state.model_copy(deep=True)
+        facts = self._facts()
+
+        plan = plan_rollback(
+            state,
+            facts,
+            agent=AGENT,
+            group=SEAM,
+            dev_name=DEV,
+            sudoers_path='/etc/sudoers.d/50-agent-account',
+            sudoers_rule='agent ALL=(devel) NOPASSWD: /usr/bin/true',
+            heavy_base='/var/lib/agent-account/heavy',
+            heavy_pool='/var/lib/agent-account/heavy/pool',
+            dry_run=False,
+        )
+
+        assert state == before
+        assert plan.account.remove_user is False
+        assert plan.account.remove_group is False
+        assert plan.account.remove_own_group is False
+        assert plan.sudoers is not None and plan.sudoers.owned is False
+        assert plan.destroy_journal is True
+
+    def test_plan_rollback_plans_created_resources_for_removal(self):
+        state = State(
+            owned={'user': 'created', 'group': 'created', 'own-group': 'created', 'heavy-pool': 'created', 'heavy-base': 'created'},
+            passwd='L',
+        )
+        plan = plan_rollback(
+            state,
+            self._facts(sudoers_path_exists=False),
+            agent=AGENT,
+            group=SEAM,
+            dev_name=DEV,
+            sudoers_path='/etc/sudoers.d/50-agent-account',
+            sudoers_rule='rule',
+            heavy_base='/var/lib/agent-account/heavy',
+            heavy_pool='/var/lib/agent-account/heavy/pool',
+            dry_run=False,
+        )
+        assert plan.account.remove_user is True
+        assert plan.account.remove_group is True
+        assert plan.account.remove_own_group is True
+        assert plan.account.remove_heavy_pool is True
+        assert plan.account.remove_heavy_base is True
+        assert plan.take_pool is True
+
+    def test_missing_password_baseline_makes_plan_not_restorable(self):
+        state = State(owned={'user': 'adopted', 'group': 'adopted'})
+        plan = plan_rollback(
+            state,
+            self._facts(passwd_status='L'),
+            agent=AGENT,
+            group=SEAM,
+            dev_name=DEV,
+            sudoers_path='/etc/sudoers.d/50-agent-account',
+            sudoers_rule='rule',
+            heavy_base='/var/lib/agent-account/heavy',
+            heavy_pool='/var/lib/agent-account/heavy/pool',
+            dry_run=False,
+        )
+        assert plan.account.restorable is False
+        assert plan.destroy_journal is False
+        assert any('no password baseline' in note for note in plan.account.notes)
+
+    def test_rollback_plan_nested_collections_are_immutable(self):
+        state = State(owned={'user': 'adopted', 'group': 'adopted'}, passwd='P')
+        facts = self._facts(group_gid={'agent-dev': 2002, 'docker': 969})
+        plan = plan_rollback(
+            state,
+            facts,
+            agent=AGENT,
+            group=SEAM,
+            dev_name=DEV,
+            sudoers_path='/etc/sudoers.d/50-agent-account',
+            sudoers_rule='rule',
+            heavy_base='/var/lib/agent-account/heavy',
+            heavy_pool='/var/lib/agent-account/heavy/pool',
+            dry_run=False,
+        )
+        with pytest.raises((TypeError, AttributeError)):
+            plan.account.user_updates[0]['groups'].append('wheel')  # type: ignore[index]
+        with pytest.raises(TypeError):
+            facts.group_gid['docker'] = 1  # type: ignore[index]
 
 
 class TestRollbackCli:

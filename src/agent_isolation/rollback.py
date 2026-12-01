@@ -7,13 +7,16 @@ What is removed is what the JOURNAL says this tool created. An account that pred
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
 
 from .accounts import (
     LOCKABLE_PASSWORD_STATES,
     PasswdEntry,
     SystemAccounts,
     agent_home,
-    in_group,
     parse_password_status,
     require_no_running_agent,
 )
@@ -23,7 +26,306 @@ from .config import Config
 from .errors import AgentAccountError, eprint
 from .heavy import Retirement, base_dir, pool_dir, prove_the_pool_is_free, slot_files
 from .runner import Runner
-from .state import StateStore, TargetRecord
+from .state import State, StateStore, TargetRecord
+
+
+@dataclass(frozen=True)
+class TargetAction:
+    """One recorded ACL target: restore its snapshot, or scrub only this tool's entries."""
+
+    path: str
+    kind: str
+    dump: str | None
+    dump_present: bool
+    path_exists: bool
+
+
+@dataclass(frozen=True)
+class SudoersAction:
+    """What rollback does with the sudoers file this tool may have installed."""
+
+    path: str
+    owned: bool
+    path_exists: bool
+    content: str | None  # None when the file could not be read / not needed
+    rule: str
+
+
+def _freeze_value(value: object) -> object:
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_value(v) for v in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze_value(v) for v in value)
+    if isinstance(value, set):
+        return frozenset(_freeze_value(v) for v in value)
+    return value
+
+
+def _freeze_mapping(mapping: Mapping[str, object]) -> Mapping[str, object]:
+    """Return a read-only deep-frozen view."""
+    if isinstance(mapping, MappingProxyType):
+        return MappingProxyType({k: _freeze_value(v) for k, v in mapping.items()})
+    return MappingProxyType({k: _freeze_value(v) for k, v in dict(mapping).items()})
+
+
+def _freeze_updates(
+    updates: tuple[Mapping[str, object], ...] | list[dict[str, object]],
+) -> tuple[Mapping[str, object], ...]:
+    return tuple(_freeze_mapping(u) for u in updates)
+
+
+@dataclass(frozen=True)
+class AccountAction:
+    """The account/group/password decisions, derived from journal and host facts."""
+
+    agent: str
+    group: str
+    agent_home: str
+    agent_exists: bool
+    remove_user: bool
+    remove_group: bool
+    remove_own_group: bool
+    group_exists: bool
+    own_group_exists: bool
+    user_updates: tuple[Mapping[str, object], ...]
+    heavy_base: str
+    heavy_pool: str
+    remove_heavy_base: bool
+    remove_heavy_pool: bool
+    restorable: bool
+    notes: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "user_updates", _freeze_updates(self.user_updates))
+
+
+@dataclass(frozen=True)
+class RollbackFacts:
+    """Host facts the rollback decision reads. Collected at the boundary."""
+
+    has_record: bool
+    agent_exists: bool
+    agent_home: str
+    group_exists: bool
+    own_group_exists: bool
+    supplementary_groups: tuple[str, ...]
+    dev_supplementary_groups: tuple[str, ...]
+    group_gid: Mapping[str, int | None]
+    passwd_status: str | None  # None when not readable / not needed
+    target_exists: Mapping[str, bool]
+    dump_present: Mapping[str, bool]
+    sudoers_path_exists: bool
+    sudoers_content: str | None  # None when unreadable/not needed
+    pool_paths: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "group_gid", _freeze_mapping(self.group_gid))
+        object.__setattr__(self, "target_exists", _freeze_mapping(self.target_exists))
+        object.__setattr__(self, "dump_present", _freeze_mapping(self.dump_present))
+
+
+@dataclass(frozen=True)
+class RollbackPlan:
+    """The rollback decisions, before any host mutation.
+
+    Built from persisted state and observed host facts. Execution follows it; it
+    does not re-decide policy from missing data.
+    """
+
+    agent: str
+    group: str
+    has_record: bool
+    agent_exists: bool
+    has_targets: bool
+    owns_group: bool
+    owns_heavy_pool: bool
+    owns_heavy_base: bool
+    take_pool: bool
+    pool_paths: tuple[str, ...]
+    targets: tuple[TargetAction, ...]
+    sudoers: SudoersAction | None
+    account: AccountAction
+    destroy_journal: bool
+
+
+def plan_rollback(
+    state: State,
+    facts: RollbackFacts,
+    *,
+    agent: str,
+    group: str,
+    dev_name: str,
+    sudoers_path: str,
+    sudoers_rule: str,
+    heavy_base: str,
+    heavy_pool: str,
+    dry_run: bool,
+) -> RollbackPlan:
+    """Decide rollback actions from persisted state and observed facts.
+
+    Pure: it reads only its arguments and returns a plan value. Host facts are
+    collected at the infrastructure boundary before calling this.
+    """
+    targets = tuple(
+        TargetAction(
+            path=key,
+            kind=record.kind,
+            dump=record.dump,
+            dump_present=facts.dump_present.get(key, False),
+            path_exists=facts.target_exists.get(key, False),
+        )
+        for key, record in state.targets.items()
+    )
+    sudoers = _plan_sudoers(state, facts, sudoers_path=sudoers_path, sudoers_rule=sudoers_rule)
+    account = _plan_account(
+        state,
+        facts,
+        agent=agent,
+        group=group,
+        dev_name=dev_name,
+        heavy_base=heavy_base,
+        heavy_pool=heavy_pool,
+        dry_run=dry_run,
+    )
+    return RollbackPlan(
+        agent=agent,
+        group=group,
+        has_record=facts.has_record,
+        agent_exists=facts.agent_exists,
+        has_targets=bool(state.targets),
+        owns_group=state.owns("group"),
+        owns_heavy_pool=state.owns("heavy-pool"),
+        owns_heavy_base=state.owns("heavy-base"),
+        take_pool=state.owns("heavy-pool"),
+        pool_paths=facts.pool_paths if state.owns("heavy-pool") else (),
+        targets=targets,
+        sudoers=sudoers,
+        account=account,
+        destroy_journal=account.restorable,
+    )
+
+
+def _plan_sudoers(
+    state: State, facts: RollbackFacts, *, sudoers_path: str, sudoers_rule: str
+) -> SudoersAction | None:
+    if not facts.sudoers_path_exists:
+        return None
+    return SudoersAction(
+        path=sudoers_path,
+        owned=state.owns("sudoers"),
+        path_exists=True,
+        content=facts.sudoers_content,
+        rule=sudoers_rule,
+    )
+
+
+def _plan_account(
+    state: State,
+    facts: RollbackFacts,
+    *,
+    agent: str,
+    group: str,
+    dev_name: str,
+    heavy_base: str,
+    heavy_pool: str,
+    dry_run: bool,
+) -> AccountAction:
+    """Decide account/group/password rollback actions from journal and facts."""
+    updates: list[dict[str, object]] = []
+    notes: list[str] = []
+    restorable = True
+
+    if not state.owns("user"):
+        notes.append(f"kept the {agent} account: this script adopted it rather than created it")
+        current = list(facts.supplementary_groups)
+        desired = [g for g in current if g != group]
+        restored: list[str] = []
+        returned_primary: str | None = None
+        for removed in state.removed_groups:
+            if removed.primary:
+                if removed.gid is None or facts.group_gid.get(removed.group) != removed.gid:
+                    continue
+                returned_primary = removed.group
+            else:
+                still_member = removed.group in current
+                group_exists = facts.group_gid.get(removed.group) is not None
+                if still_member or not group_exists:
+                    continue
+                if removed.group not in desired:
+                    desired.append(removed.group)
+                restored.append(removed.group)
+        if desired != current:
+            updates.append({"name": agent, "groups": desired, "append": False})
+        for name in restored:
+            notes.append(f"returning {agent} to {name} (it held it before apply)")
+        if returned_primary is not None:
+            notes.append(
+                f"returning {agent}'s primary group to {returned_primary} "
+                f"(gid {next(r.gid for r in state.removed_groups if r.group == returned_primary and r.primary)})"
+            )
+            updates.append({"name": agent, "primary_group": returned_primary})
+        baseline = state.passwd
+        if facts.agent_exists and baseline is None:
+            restorable = False
+            notes.append(
+                f"note: the journal for {agent} records no password baseline — "
+                f"the password state cannot be restored; it is left as it is"
+            )
+        elif facts.agent_exists and baseline in LOCKABLE_PASSWORD_STATES and (dry_run or facts.passwd_status == "L"):
+            if baseline == "NP":
+                updates.append({"name": agent, "password_unlock_to_empty": True})
+                if dry_run:
+                    notes.append(f"[dry-run] would remove the lock from {agent}'s password (it had NO password before apply)")
+                    notes.append(f"[dry-run] note: {agent} would be back to having no password — it was passwordless before apply,")
+                    notes.append("      which a PAM stack with `nullok` treats as a login")
+                else:
+                    notes.append(f"removing the lock from {agent}'s password (it had NO password before apply)")
+                    notes.append(f"note: {agent} is back to having no password — it was passwordless before apply,")
+                    notes.append("      which a PAM stack with `nullok` treats as a login")
+            else:
+                updates.append({"name": agent, "password_lock": False})
+                if dry_run:
+                    notes.append(f"[dry-run] would unlock {agent}'s password (it was usable before apply)")
+                else:
+                    notes.append(f"unlocking {agent}'s password (it was usable before apply)")
+        elif (
+            facts.agent_exists
+            and baseline in LOCKABLE_PASSWORD_STATES
+            and not dry_run
+            and facts.passwd_status != baseline
+        ):
+            restorable = False
+            notes.append(
+                f"note: {agent}'s password state ({facts.passwd_status}) does not match "
+                f"the recorded baseline ({baseline}); the rollback is incomplete"
+            )
+
+    if not state.owns("group"):
+        notes.append(f"kept the {group} group: this script adopted it rather than created it")
+        current = list(facts.dev_supplementary_groups)
+        if group in current and not state.was_member(dev_name, group):
+            updates.append({"name": dev_name, "groups": [g for g in current if g != group], "append": False})
+
+    return AccountAction(
+        agent=agent,
+        group=group,
+        agent_home=facts.agent_home,
+        agent_exists=facts.agent_exists,
+        remove_user=state.owns("user") and facts.agent_exists,
+        remove_group=state.owns("group") and facts.group_exists,
+        remove_own_group=state.owns("own-group") and facts.own_group_exists,
+        group_exists=facts.group_exists,
+        own_group_exists=facts.own_group_exists,
+        user_updates=tuple(updates),
+        heavy_base=heavy_base,
+        heavy_pool=heavy_pool,
+        remove_heavy_base=state.owns("heavy-base"),
+        remove_heavy_pool=state.owns("heavy-pool"),
+        restorable=restorable,
+        notes=tuple(notes),
+    )
 
 
 class Rollback:
@@ -49,6 +351,85 @@ class Rollback:
         #: preflight: a refusal here happens before the first mutation.
         self._retirement: Retirement | None = None
 
+    def collect_facts(self) -> RollbackFacts:
+        """Collect host facts at the infrastructure boundary.
+
+        The pure planner decides from these facts and the persisted state; it
+        does not read the host itself.
+        """
+        cfg, state = self.cfg, self.state
+        existing = self.accounts.passwd(cfg.agent_user)
+        has_record = self.store.exists()
+        agent_home_dir = agent_home(cfg, self.accounts)
+        group_gid = {g.name: g.gid for g in self.accounts.all_groups()}
+        supplementary_groups = tuple(self.accounts.supplementary_groups(cfg.agent_user)) if existing is not None else ()
+        dev_supplementary_groups = tuple(self.accounts.supplementary_groups(cfg.dev_name))
+
+        passwd_status: str | None = None
+        baseline = state.passwd
+        if (
+            existing is not None
+            and not state.owns("user")
+            and baseline in LOCKABLE_PASSWORD_STATES
+            and not cfg.dry_run
+        ):
+            passwd_status = self._password_state()
+
+        target_exists = {key: os.path.exists(key) for key in state.targets}
+        dump_present = {
+            key: record.dump is not None and self.store.dump_exists(record.dump)
+            for key, record in state.targets.items()
+        }
+
+        sudoers_path_exists = cfg.sudoers_path.exists()
+        sudoers_content: str | None = None
+        if sudoers_path_exists and state.owns("sudoers"):
+            try:
+                sudoers_content = cfg.sudoers_path.read_text(encoding="utf-8").strip()
+            except PermissionError:
+                sudoers_content = None
+
+        pool_paths = tuple(str(p) for p in slot_files(cfg)) if state.owns("heavy-pool") else ()
+
+        return RollbackFacts(
+            has_record=has_record,
+            agent_exists=existing is not None,
+            agent_home=agent_home_dir,
+            group_exists=self.accounts.group(cfg.agent_group) is not None,
+            own_group_exists=self.accounts.group(cfg.agent_user) is not None,
+            supplementary_groups=supplementary_groups,
+            dev_supplementary_groups=dev_supplementary_groups,
+            group_gid=group_gid,
+            passwd_status=passwd_status,
+            target_exists=target_exists,
+            dump_present=dump_present,
+            sudoers_path_exists=sudoers_path_exists,
+            sudoers_content=sudoers_content,
+            pool_paths=pool_paths,
+        )
+
+    def build_plan(self, facts: RollbackFacts | None = None) -> RollbackPlan:
+        """Decide what rollback must do, from persisted state and observed facts.
+
+        The plan is a value: it can be inspected and tested without changing the
+        host. Execution follows it; missing facts produce explicit notes/refusal,
+        never guessed actions.
+        """
+        facts = self.collect_facts() if facts is None else facts
+        cfg = self.cfg
+        return plan_rollback(
+            self.state,
+            facts,
+            agent=cfg.agent_user,
+            group=cfg.agent_group,
+            dev_name=cfg.dev_name,
+            sudoers_path=str(cfg.sudoers_path),
+            sudoers_rule=cfg.sudoers_rule,
+            heavy_base=str(base_dir(cfg)),
+            heavy_pool=str(pool_dir(cfg)),
+            dry_run=cfg.dry_run,
+        )
+
     def run(self) -> bool:
         """Undo what apply did, from the record it left.
 
@@ -56,19 +437,26 @@ class Rollback:
         journal — when a step could not be completed honestly, so the recovery state
         survives for a later attempt instead of being destroyed by a partial rollback.
         """
-        cfg, state, accounts = self.cfg, self.state, self.accounts
-        existing = accounts.passwd(cfg.agent_user)
+        cfg = self.cfg
+        facts = self.collect_facts()
+        plan = self.build_plan(facts)
         # Without a record there is nothing that says what is this script's.
-        if not self.store.exists():
+        if not plan.has_record:
             print(f"nothing to roll back: no record of an apply for {cfg.agent_user}")
             return True
         # The ACCOUNT may be gone while this script's own writes are not: a failed
         # `apply` that created the group and then could not create the account left
         # both behind. The record decides what is rolled back — not the passwd database.
-        if existing is None and not state.targets and not state.owns("group") and not state.owns("heavy-pool") and not state.owns("heavy-base"):
+        if (
+            not plan.agent_exists
+            and not plan.has_targets
+            and not plan.owns_group
+            and not plan.owns_heavy_pool
+            and not plan.owns_heavy_base
+        ):
             print(f"nothing to roll back: no {cfg.agent_user}")
             return True
-        if existing is None:
+        if not plan.agent_exists:
             eprint(f"the {cfg.agent_user} account is already gone; undoing this script's remaining writes")
 
         # The shared pool is taken away BEFORE anything else changes, and the
@@ -82,34 +470,36 @@ class Rollback:
         # the developer's builds would count against a budget that no longer
         # exists. The same precondition the provisioning side enforces — one
         # predicate, one message, both sides refuse.
-        require_no_running_agent(cfg, accounts)
-        if state.owns("heavy-pool"):
+        require_no_running_agent(cfg, self.accounts)
+        if plan.take_pool:
             self._take_the_pool()
         try:
             # The roots passed to `rollback` are NOT a licence to clean them: a target is
             # this script's only when the RECORD says so.
+            recorded_paths = {t.path for t in plan.targets}
             for root in cfg.roots:
-                if root.is_dir() and str(root) not in state.targets:
+                if root.is_dir() and str(root) not in recorded_paths:
                     eprint(f"kept {root}: this script never provisioned it, so its ACL is not ours to change")
 
             # Every target this script ever touched, not only the roots passed in:
             # undoing wt1 and leaving wt2 writable would then delete the group whose gid
             # those entries name.
-            for key, record in state.targets.items():
-                if not os.path.exists(key):
-                    eprint(f"note: recorded target {key} no longer exists")
+            for target in plan.targets:
+                if not target.path_exists:
+                    eprint(f"note: recorded target {target.path} no longer exists")
                     continue
-                if self._restore(key, record):
-                    print(f"restored {key} (the ACL it had before apply)")
-                    self._scrub(key, record)
+                record = TargetRecord(kind=target.kind, dump=target.dump)
+                if target.dump_present and self._restore(target.path, record):
+                    print(f"restored {target.path} (the ACL it had before apply)")
+                    self._scrub(target.path, record)
                 else:
                     # No snapshot: the entry is ours to remove. `-x` leaves the `mask::`
                     # and the `default:` block it created, which is why a snapshot exists.
-                    self.runner.run("setfacl", "--recursive", "-x", f"u:{cfg.agent_user}", "-x", f"d:u:{cfg.agent_user}", key)
-                    self.runner.run("setfacl", "--recursive", "-x", f"g:{cfg.agent_group}", "-x", f"d:g:{cfg.agent_group}", key)
+                    self.runner.run("setfacl", "--recursive", "-x", f"u:{cfg.agent_user}", "-x", f"d:u:{cfg.agent_user}", target.path)
+                    self.runner.run("setfacl", "--recursive", "-x", f"g:{cfg.agent_group}", "-x", f"d:g:{cfg.agent_group}", target.path)
 
-            self._sudoers()
-            complete = self._account_and_groups(existing)
+            self._execute_sudoers(plan.sudoers)
+            complete = self._execute_account(plan.account)
             # The record is removed LAST: a failed step above (`userdel` refuses an
             # account with running processes) must leave the snapshots in place, or the
             # next rollback falls back to REMOVING entries instead of restoring them.
@@ -122,38 +512,31 @@ class Rollback:
                 eprint(f"the journal for {cfg.agent_user} was kept: its password state could not be restored, so the rollback is incomplete")
             return complete
         finally:
-            # The pool stays closed and locked until the playbook has removed it.
-            # A rollback that failed restores the modes, so a pool that was NOT
-            # removed is a pool that still works.
             self._release_pool()
 
     def _take_the_pool(self) -> None:
-        """Take the shared pool away — or refuse, before anything is changed.
+        """Close the shared pool to new participants and prove it is empty.
 
-        THE PREFLIGHT IS THE RETIREMENT. There is no separate "is the pool
-        busy?" question and no separate answer to keep in step with it: the
-        question is asked once, with the predicate the removal itself uses.
+        The pool is a directory of slot files the kernel `flock`s, so "taking
+        it away" means no participant holds a slot and no participant can take
+        one while the files are being removed. The admission lock is held
+        across the whole removal: the lock is the GATE, and a slot that is gone
+        cannot be locked — so while the lock is held, nobody reaches a slot
+        that has been removed and nobody reaches a slot that is about to be.
 
-        Removing a slot file that somebody holds does not take the lock away
-        from them: their build keeps running against an inode nobody else can
-        open, and the next pool with a fresh file of the same name is a second
-        lock for one logical slot — which is exactly how a pool oversubscribes.
-        And a participant that has OPENED the file and is waiting for the lock
-        is not stopped by a lock that is held, so "nobody holds the lock" was
-        never the whole question: the open descriptors are part of it, and so
-        are the waiters.
+        A REFUSAL here leaves the pool as it was found: the files stay, the
+        modes stay, and the error says who is still holding it. The caller has
+        not changed the host yet, so a refusal is a refusal before the first
+        mutation.
 
-        So the pool is CLOSED (every slot file becomes owner-only, which no
-        participant may open), LOCKED, and PROVEN empty — in that order, and
-        before a single ACL is restored or a single account is touched. A
-        refusal at any step puts the modes back, so a refusal leaves the host
-        exactly as it was found. The pool stays closed and locked until the
-        playbook has removed it.
-
-        A DRY RUN cannot close a file to new participants — that would change
-        the host it is only reporting about — so it asks the SAME question
-        read-only: the kernel's lock table (holders AND waiters) and the open
-        descriptors. Same predicate, same refusal, no mutation.
+        THE DRY RUN. A plan must not close the pool on the participants, so
+        the dry run holds no lock and changes no mode. It does the same
+        OBSERVATION: it reads the kernel's lock table, and it reads the open
+        descriptors — because a participant that has the slot file OPEN but
+        has not taken the lock yet is exactly the race the pool is built to
+        close. So a dry run that would refuse for real refuses in the plan,
+        and a plan that would go through says so. No lock held, no mode
+        changed: the host it reports about is the host it leaves.
         """
         paths = slot_files(self.cfg)
         if self.cfg.dry_run:
@@ -223,175 +606,72 @@ class Rollback:
             # abort the rollback.
             self.runner.run(*argv, path, tolerate=True)
 
-    def _sudoers(self) -> None:
-        path = self.cfg.sudoers_path
-        if not path.exists():
+    def _execute_sudoers(self, action: SudoersAction | None) -> None:
+        if action is None:
             return
-        if not self.state.owns("sudoers"):
+        path = Path(action.path)
+        if not action.owned:
             eprint(f"kept {path}: this script adopted it rather than created it")
-        else:
-            try:
-                current = path.read_text(encoding="utf-8").strip()
-            except PermissionError:
-                # The sudoers file this tool writes is root-owned, so reading it is a
-                # privileged step. A rootless `--dry-run` cannot read it and so cannot
-                # plan the removal — keep the rule and say so instead of failing.
-                if self.cfg.dry_run:
-                    eprint(f"[dry-run] kept {path}: cannot read the sudoers rule without root, so it could not be verified")
-                    return
-                raise
-            if current == self.cfg.sudoers_rule:
-                self.runner.do(f"rm --force {path}", lambda: path.unlink(missing_ok=True))
-            else:
-                eprint(f"kept {path}: its content is not what this script wrote — inspect it by hand")
-
-    def _account_and_groups(self, existing: PasswdEntry | None) -> bool:
-        """Removal of the account and the group, decided from the journal and
-        performed by the playbook — `state: absent` only for what this script created.
-
-        Returns True when the rollback could be carried out to its end, and False when
-        a step could not be resolved honestly — the caller then keeps the journal
-        instead of destroying it as part of an incomplete rollback.
-        """
-        cfg, state = self.cfg, self.state
-        agent, group = cfg.agent_user, cfg.agent_group
-        updates: list[dict[str, object]] = []
-        restorable = True
-
-        if state.owns("user"):
-            # The removal itself is the playbook's `Remove the agent account this
-            # tool created` task, driven by `agent_remove_user` — not a facet here.
-            pass
-        else:
-            eprint(f"kept the {agent} account: this script adopted it rather than created it")
-            # A membership `apply` did not add is not `apply`'s to remove.
-            # ONE list, computed once. Two separate updates each naming the seam
-            # failed on a live host: rollback deletes the collaboration group first, so the
-            # second declaration was validated against a group that no longer exists
-            # — "Group agent-dev does not exist" — and the privileged groups never
-            # came back. `append: false` REPLACES the list, so the seam must simply
-            # not be in it, and every restored group must be in this same list.
-            current = self.accounts.supplementary_groups(agent)
-            desired = [g for g in current if g != group]
-            restored: list[str] = []
-            returned_primary: str | None = None
-            for removed in state.removed_groups:
-                if removed.primary:
-                    # Held as the PRIMARY gid, so it comes back as the primary gid.
-                    if removed.gid is None or self.accounts.group_by_gid(removed.gid) is None:
-                        continue
-                    returned_primary = removed.group
-                    print(f"returning {agent}'s primary group to {removed.group} (gid {removed.gid})")
-                else:
-                    if in_group(self.accounts, removed.group, agent) or self.accounts.group(removed.group) is None:
-                        continue
-                    if removed.group not in desired:
-                        desired.append(removed.group)
-                    restored.append(removed.group)
-            if desired != current:
-                updates.append({"name": agent, "groups": desired, "append": False})
-            for name in restored:
-                print(f"returning {agent} to {name} (it held it before apply)")
-            if returned_primary is not None:
-                updates.append({"name": agent, "primary_group": returned_primary})
-            # And the password state: `apply` locked a usable password, which is right
-            # for the boundary and wrong to keep on an account it is leaving.
-            #
-            # The baseline decides, not the current state alone. `P` and `NP` were
-            # both lockable, so both are restored — and an account recorded as `L` is
-            # NEVER unlocked, no matter what `apply` found, because a lock that
-            # predates this tool is its owner's, not ours to remove. That is the
-            # difference the old `state.passwd == "P"` comparison lost.
-            #
-            # NP cannot be restored with `password_lock: false` — measured on Fedora
-            # 43: `usermod` refuses ("unlocking the user's password would result in a
-            # passwordless account") because a passwordless `L` has no hash to bring
-            # back. It is reproduced with an empty password instead, which is the
-            # state `passwd -d` leaves behind.
-            baseline = state.passwd
-            if existing is not None and baseline is None:
-                # No recorded original, and the account still in place: the step cannot
-                # be planned or performed honestly, and guessing would either leave a
-                # locked account in place or unlock one that was never locked. Report it
-                # and touch nothing rather than assume a baseline — and leave the record
-                # itself alone, because destroying it would make a still-locked account
-                # unrecoverable. An account that is ALREADY gone has no password state
-                # left to restore, so the cleanup is complete without a baseline.
-                restorable = False
+            return
+        try:
+            current = path.read_text(encoding="utf-8").strip()
+        except PermissionError:
+            # Root-owned sudoers file may be unreadable in dry-run. Keep it.
+            if self.cfg.dry_run:
                 eprint(
-                    f"note: the journal for {agent} records no password baseline — "
-                    f"the password state cannot be restored; it is left as it is"
+                    f"[dry-run] kept {path}: cannot read the sudoers rule without root, so it could not be verified"
                 )
-            elif existing is not None and baseline in LOCKABLE_PASSWORD_STATES and (self.cfg.dry_run or self._password_state() == "L"):
-                if baseline == "NP":
-                    updates.append({"name": agent, "password_unlock_to_empty": True})
-                    if self.cfg.dry_run:
-                        # The plan is built from the journaled baseline; the host is
-                        # not asked for a password state it does not need to know.
-                        print(f"[dry-run] would remove the lock from {agent}'s password (it had NO password before apply)")
-                        eprint(f"[dry-run] note: {agent} would be back to having no password — it was passwordless before apply,")
-                        eprint("      which a PAM stack with `nullok` treats as a login")
-                    else:
-                        print(f"removing the lock from {agent}'s password (it had NO password before apply)")
-                        eprint(f"note: {agent} is back to having no password — it was passwordless before apply,")
-                        eprint("      which a PAM stack with `nullok` treats as a login")
-                else:
-                    updates.append({"name": agent, "password_lock": False})
-                    if self.cfg.dry_run:
-                        print(f"[dry-run] would unlock {agent}'s password (it was usable before apply)")
-                    else:
-                        print(f"unlocking {agent}'s password (it was usable before apply)")
-            elif existing is not None and baseline in LOCKABLE_PASSWORD_STATES and not self.cfg.dry_run and self._password_state() != baseline:
-                # The password state is neither the recorded baseline nor the lock this
-                # tool applied — it drifted externally — so restoring is no longer honest,
-                # and dropping the record would turn the mismatch into a silent success.
-                restorable = False
-                eprint(f"note: {agent}'s password state ({self._password_state()}) does not match the recorded baseline ({baseline}); the rollback is incomplete")
+                return
+            eprint(f"kept {path}: cannot verify its current content, so it was not removed")
+            return
+        except FileNotFoundError:
+            return
+        if current == action.rule:
+            self.runner.do(f"rm --force {path}", lambda: path.unlink(missing_ok=True))
+        else:
+            eprint(f"kept {path}: its content is not what this script wrote — inspect it by hand")
 
-        if not state.owns("group"):
-            eprint(f"kept the {group} group: this script adopted it rather than created it")
-            current = self.accounts.supplementary_groups(cfg.dev_name)
-            # Only when this script added it. The developer's OTHER groups are not
-            # in the list because `append: false` replaces it — so the list is the
-            # current one minus the seam, read in the same pass.
-            # shortcut: read-modify-write, so a group added between the read and the
-            # task would be dropped; upgrade if rollback ever runs while people are
-            # edited concurrently (it is a single-operator repair tool today).
-            if group in current and not state.was_member(cfg.dev_name, group):
-                updates.append({"name": cfg.dev_name, "groups": [g for g in current if g != group], "append": False})
-
+    def _execute_account(self, action: AccountAction) -> bool:
+        """Execute the account rollback plan via Ansible."""
+        for note in action.notes:
+            if (
+                note.startswith("note:")
+                or note.startswith("[dry-run] note:")
+                or note.startswith("      ")
+                or note.startswith("kept the ")
+            ):
+                eprint(note)
+            else:
+                print(note)
         variables = {
             "agent_account_state": "absent",
-            "agent_user": agent,
-            "agent_group": group,
-            "agent_home": agent_home(self.cfg, self.accounts),
-            "agent_group_exists": self.accounts.group(group) is not None,
-            "agent_remove_user": state.owns("user") and existing is not None,
-            "agent_remove_group": state.owns("group") and self.accounts.group(group) is not None,
-            # The account's OWN group is removed by name, separately from the seam
-            # group: `userdel --remove` deletes it only when USERGROUPS_ENAB is yes,
-            # so rollback asks whether it is still there and declares its removal.
-            "agent_remove_own_group": state.owns("own-group") and self.accounts.group(agent) is not None,
-            "agent_user_updates": updates,
-            # The snapshot restored the entries; the playbook must not re-write them.
+            "agent_user": action.agent,
+            "agent_group": action.group,
+            "agent_home": action.agent_home,
+            "agent_group_exists": action.group_exists,
+            "agent_remove_user": action.remove_user,
+            "agent_remove_group": action.remove_group,
+            "agent_remove_own_group": action.remove_own_group,
+            "agent_user_updates": [dict(u) for u in action.user_updates],
             "agent_acl_grants": [],
-            # The shared `heavy` pool: removed only when the JOURNAL says this tool
-            # created it. The pool and the base that holds it are SEPARATE
-            # ownership units, because they have separate lifetimes: a base that
-            # predated `apply` may hold a pool this tool created, and then the
-            # pool goes and the base stays exactly as it was found.
-            # The playbook does it before `store.destroy()`, whose `rmdir` would
-            # otherwise leave the `heavy/` directory behind.
-            "agent_heavy_base": str(base_dir(cfg)),
-            "agent_heavy_pool": str(pool_dir(cfg)),
-            "agent_heavy_remove_base": state.owns("heavy-base"),
-            "agent_heavy_remove_pool": state.owns("heavy-pool"),
+            "agent_heavy_base": action.heavy_base,
+            "agent_heavy_pool": action.heavy_pool,
+            "agent_heavy_remove_base": action.remove_heavy_base,
+            "agent_heavy_remove_pool": action.remove_heavy_pool,
         }
-        # The pool's slot files are already closed and locked: `run` took the
-        # pool away before it touched anything else, so the removal cannot
-        # happen under a participant that arrives now.
-        self.ansible.run(variables, check=cfg.dry_run)
-        return restorable
+        self.ansible.run(variables, check=self.cfg.dry_run)
+        return action.restorable
+
+    # Compatibility wrappers used by existing tests/callers.
+    def _sudoers(self) -> None:
+        facts = self.collect_facts()
+        plan = self.build_plan(facts)
+        self._execute_sudoers(plan.sudoers)
+
+    def _account_and_groups(self, existing: PasswdEntry | None) -> bool:
+        facts = self.collect_facts()
+        plan = self.build_plan(facts)
+        return self._execute_account(plan.account)
 
     def _password_state(self) -> str:
         """The CURRENT state, read the same fail-closed way `apply` reads it.

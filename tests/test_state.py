@@ -10,7 +10,18 @@ from agent_isolation.accounts import PasswdEntry
 from agent_isolation.config import require_storable
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.runner import Result
-from agent_isolation.state import GrantRecord, Journal, State, StateStore, TargetRecord
+from agent_isolation.state import (
+    GrantRecord,
+    Journal,
+    State,
+    StateStore,
+    observe_member,
+    record_grants,
+    record_owned,
+    record_passwd,
+    record_removed_group,
+    record_target,
+)
 from support.builders import AGENT, DEV, SEAM, build_provisioner
 
 #: The `passwd --status` answers that cannot be read as a state.
@@ -52,12 +63,12 @@ class TestStateStore:
 
     def test_a_json_record_round_trips(self):
         state = State()
-        state.record_owned('user', 'created')
-        state.record_owned('group', 'adopted')
-        state.observe_member(DEV, SEAM, True)
-        state.record_passwd('P')
-        state.record_removed_group('docker', 969, True)
-        state.targets['/a/b'] = TargetRecord(kind='tree', dump='x.acl')
+        state = record_owned(state, 'user', 'created')
+        state = record_owned(state, 'group', 'adopted')
+        state = observe_member(state, DEV, SEAM, True)
+        state = record_passwd(state, 'P')
+        state = record_removed_group(state, 'docker', 969, True)
+        state = record_target(state, '/a/b', 'tree', 'x.acl')
         again = State.from_json(state.to_json())
         assert state.owned == again.owned
         assert state.removed_groups == again.removed_groups
@@ -215,17 +226,52 @@ class TestJournal:
 
     def test_created_is_sticky_and_adopted_is_first_write_wins(self):
         state = State()
-        state.record_owned('user', 'created')
-        state.record_owned('user', 'adopted')
+        state = record_owned(state, 'user', 'created')
+        state = record_owned(state, 'user', 'adopted')
         assert state.owns('user'), 'a second apply must not make it removable'
 
         # "created" is sticky in BOTH directions: once this script made the
         # resource, a later run that sees it (and therefore says "adopted") must
         # not quietly hand it back to rollback as somebody else's.
         state = State()
-        state.record_owned('group', 'adopted')
-        state.record_owned('group', 'created')
+        state = record_owned(state, 'group', 'adopted')
+        state = record_owned(state, 'group', 'created')
         assert state.owns('group')
+
+    def test_transitions_return_new_state_and_do_not_mutate_input(self):
+        original = State(
+            owned={'user': 'adopted'},
+            observed_members={'agent:agent-dev': True},
+            passwd='P',
+            removed_groups=[{'group': 'docker', 'gid': 969, 'primary': False}],
+            targets={'/a': {'kind': 'tree', 'dump': 'a.acl'}},
+            grants=[{'path': '/a', 'entity': 'agent', 'etype': 'user', 'recursive': True, 'default': False}],
+        )
+        snapshot = original.model_copy(deep=True)
+
+        next_state = record_owned(original, 'group', 'created')
+        next_state = observe_member(next_state, 'devel', 'agent-dev', False)
+        next_state = record_passwd(next_state, 'L')
+        next_state = record_removed_group(next_state, 'wheel', 10, False)
+        next_state = record_target(next_state, '/b', 'node', 'b.acl')
+        next_state = record_grants(next_state, [GrantRecord(path='/b', entity='agent', etype='user')])
+
+        assert original == snapshot
+        assert next_state is not original
+        assert next_state.owned['group'] == 'created'
+        assert next_state.observed_members['devel:agent-dev'] is False
+        assert next_state.passwd == 'P'
+        assert len(next_state.removed_groups) == 2
+        assert set(next_state.targets) == {'/a', '/b'}
+        assert [g.path for g in next_state.grants] == ['/b']
+
+        # Nested collections in the result are independent copies.
+        next_state.targets['/a'].dump = 'mutated'
+        next_state.grants[0].path = '/mutated'
+        next_state.removed_groups[0].group = 'mutated'
+        assert original.targets['/a'].dump == 'a.acl'
+        assert original.grants[0].path == '/a'
+        assert original.removed_groups[0].group == 'docker'
 
     def test_a_membership_that_existed_before_is_recorded(self, tree, quiet):
         ctx = tree.context()
@@ -266,20 +312,20 @@ class TestJournalBaseline:
 
     def test_the_password_state_is_recorded_once(self):
         state = State()
-        state.record_passwd('P')   # first apply: usable
-        state.record_passwd('L')   # second apply: the lock we just applied
+        state = record_passwd(state, 'P')   # first apply: usable
+        state = record_passwd(state, 'L')   # second apply: the lock we just applied
         assert state.passwd == 'P', 'rollback must restore the ORIGINAL state'
 
     def test_a_membership_is_recorded_once(self):
         state = State()
-        state.observe_member(DEV, SEAM, False)  # before the first apply: not a member
-        state.observe_member(DEV, SEAM, True)   # after: the membership apply added
+        state = observe_member(state, DEV, SEAM, False)  # before the first apply: not a member
+        state = observe_member(state, DEV, SEAM, True)   # after: the membership apply added
         assert not (state.was_member(DEV, SEAM)), 'rollback must remove what apply added'
 
     def test_a_removed_group_is_recorded_once(self):
         state = State()
-        state.record_removed_group('docker', 969, False)
-        state.record_removed_group('docker', 969, False)
+        state = record_removed_group(state, 'docker', 969, False)
+        state = record_removed_group(state, 'docker', 969, False)
         assert len(state.removed_groups) == 1
 
     def test_a_second_apply_writes_the_first_observation_and_not_the_second(self, tree, quiet):

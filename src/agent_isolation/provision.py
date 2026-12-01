@@ -68,7 +68,7 @@ from .heavy import (
     surplus_slots,
 )
 from .runner import Runner
-from .state import GrantRecord, Journal, RemovedGroup, StateStore
+from .state import GrantRecord, Journal, RemovedGroup, State, StateStore
 
 #: The first uid a NEW agent account may take. The uid is RESERVED here — the
 #: account is created WITH it — because a uid that is in no passwd database is
@@ -207,8 +207,7 @@ class Provisioner:
         self.git = git
         self.ansible = ansible
         self.store = store
-        self.state = store.load()
-        self.journal = Journal(store, self.state)
+        self.journal = Journal(store, store.load())
         #: The admission lock the pool's own maintenance takes while the
         #: playbook retires the slot files the budget no longer covers.
         self._retirement: Retirement | None = None
@@ -1305,6 +1304,11 @@ class Provisioner:
                 f"on {grant.path}"
             )
         return (*revoked, *current)
+
+    @property
+    def state(self) -> State:
+        """The current journal state (read-only view for callers/tests)."""
+        return self.journal.state
 
     def _granted_before(self) -> list[AclGrant]:
         """The entries the last apply wrote, as the journal kept them."""
