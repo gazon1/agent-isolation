@@ -242,8 +242,8 @@ def build_provisioner(host, store):
     return provisioner
 
 
-def build_checker(host):
-    checker = Checker(host.cfg, host.runner, host.accounts, host.git)
+def build_checker(host, plan=None):
+    checker = Checker(host.cfg, host.runner, host.accounts, host.git, plan)
     checker.acls = FakeAclReader(host.runner)
     return checker
 

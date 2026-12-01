@@ -48,7 +48,7 @@ from .config import Config, is_absent, is_inside_home
 from .errors import SELF_NAME, AgentAccountError
 from .git import Git
 from .heavy import base_dir, budget_path, entries_that_are_not_slots, existing_slots, pool_dir, read_budget
-from .policy import read_host_limits
+from .policy import ExecutionPlan, read_host_limits
 from .runner import Result, Runner
 from .state import StateStore
 from .systemd import (
@@ -219,11 +219,16 @@ class Checker:
     """`check`. Reads the host and prints verdicts; changes nothing, so it needs no
     git store to write to — only the same worktree predicate `apply` used."""
 
-    def __init__(self, cfg: Config, runner: Runner, accounts: SystemAccounts, git: Git):
+    def __init__(self, cfg: Config, runner: Runner, accounts: SystemAccounts, git: Git,
+                 plan: ExecutionPlan | None = None):
         self.cfg = cfg
         self.runner = runner
         self.accounts = accounts
         self.git = git
+        #: The resolved plan, when there is one. The devices it names are a
+        #: promise the host has to keep, so the check asks the kernel whether
+        #: it does.
+        self.plan = plan
         self.report = Report()
         # The ACLs are read from the kernel's own xattr — one syscall per path,
         # no subprocess. The agent's uid is mapped to the agent's name even when
@@ -988,6 +993,12 @@ class Checker:
                 f"{agent}'s write access to the shared toolchain is UNVERIFIED (needs root to run "
                 f"a command as the agent): sudo -n -u {agent} test -w <shared path>"
             )
+            if self.plan and self.plan.devices:
+                report.unverified(
+                    f"{agent}'s access to the devices the plan names "
+                    f"({', '.join(self.plan.devices)}) is UNVERIFIED (needs root to run a command as "
+                    f"the agent): sudo -n -u {agent} test -r <device>"
+                )
             return
 
         # An OPTIONAL toolchain that is PRESENT is a toolchain like any other:
@@ -1190,6 +1201,25 @@ class Checker:
                 report.fail(f"{agent} CAN write /dev/kvm — the emulator boundary is open")
             else:
                 report.ok(f"{agent} cannot write /dev/kvm")
+
+        # The devices the PLAN names. `--dev-bind` makes a node VISIBLE inside
+        # the namespace and grants nothing: measured on this host, the same
+        # process got the same answers inside and outside, so the access
+        # decision is the HOST's, applied to the agent's real uid and groups.
+        # The kernel is asked here, as the agent, because a plan that promises
+        # a device the agent cannot open is a promise the host does not keep —
+        # and `run` refuses such a launch.
+        for device in self.plan.devices if self.plan else ():
+            path = Path(device)
+            if not path.exists():
+                report.fail(f"the plan names {device}, which this host does not have")
+            elif self.agent_can(path, "r"):
+                report.ok(f"{agent} can open {device} (kernel, not the plan's word for it)")
+            else:
+                report.fail(
+                    f"{agent} CANNOT open {device} — the plan declares it, and the namespace grants "
+                    "no access the host does not"
+                )
 
     # -- the shared `heavy` pool --------------------------------------------
 

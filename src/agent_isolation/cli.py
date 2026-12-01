@@ -287,7 +287,7 @@ def check(deps: bootstrap.Deps, roots: tuple[Path, ...], project: Path | None,
         deps, roots=roots, needs_ansible=False, project=project, plan=plan, **identity
     )
     cfg, runner = built.config, built.runner
-    click.get_current_context().exit(bootstrap.checker(deps, cfg, runner).run())
+    click.get_current_context().exit(bootstrap.checker(deps, cfg, runner, plan).run())
 
 
 @cli.command()

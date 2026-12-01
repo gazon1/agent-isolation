@@ -132,6 +132,36 @@ class RecordingAnsible(Ansible):
         return self.calls[-1]['variables']
 
 
+class FakeStat:
+    """`os.stat` that answers with one crafted entry.
+
+    The rules that are about the MODE BITS — the kernel's owner/group/other
+    decision, and the device check that follows it — need a node the test
+    cannot build: a device node needs root, and the host's own /dev is not
+    the host under test. So the stat answer is crafted, and everything else
+    about the identity stays real.
+    """
+
+    def __init__(self, entry=None, error=None):
+        self.entry = entry
+        self.error = error
+        self.paths = []
+
+    def stat(self, path, *args, **kwargs):
+        self.paths.append(path)
+        if self.error is not None:
+            raise self.error
+        return self.entry
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+
+def device_entry(mode=0o660, uid=0, gid=0):
+    """A `stat` answer for a character device, with the mode the test needs."""
+    return os.stat_result((stat.S_IFCHR | mode, 0, 0, 1, uid, gid, 0, 0, 0, 0))
+
+
 class FakeDeps:
     def __init__(self):
         self.accounts = None

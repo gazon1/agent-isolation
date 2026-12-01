@@ -19,6 +19,7 @@ from agent_isolation.check import Report, SharedSample, sample_shared_files
 from agent_isolation.cli import cli
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.git import Git, validate_roots
+from agent_isolation.policy import ExecutionPlan
 from agent_isolation.runner import Result, Runner
 from support.builders import AGENT, DEV, SEAM, build_checker, declared_grants, module_source
 from support.fakes import FakeRunner
@@ -2153,3 +2154,57 @@ class TestTheScopeProbe:
         assert result.rc == 1, result
         assert len(asked) == 1, asked
         assert any('XDG_RUNTIME_DIR=/run/wherever' in part for part in asked[0]), asked[0]
+
+
+class TestTheDevices:
+    """The devices the plan names: a promise the host has to KEEP.
+
+    `--dev-bind` makes a node visible inside the namespace and grants nothing:
+    measured on this host, the same process got the same answers inside and
+    outside, so the access decision is the HOST's, applied to the agent's real
+    uid and groups. A plan that names a device the agent cannot open promises
+    a capability the agent does not have — and `run` refuses such a launch, so
+    the check has to say so too.
+    """
+
+    def _checker(self, ctx, plan):
+        checker = build_checker(ctx, plan)
+        checker.report = Report()
+        return checker
+
+    def test_a_device_the_agent_cannot_open_is_a_failure(self, tree, quiet):
+        ctx = tree.context()
+        plan = ExecutionPlan(devices=('/dev/null',))
+        checker = self._checker(ctx, plan)
+        checker.transition_ok = True
+        checker.agent_can = lambda path, bits: False
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'CANNOT open /dev/null' in out, out
+
+    def test_a_device_the_agent_can_open_passes(self, tree, quiet):
+        ctx = tree.context()
+        plan = ExecutionPlan(devices=('/dev/null',))
+        checker = self._checker(ctx, plan)
+        checker.transition_ok = True
+        checker.agent_can = lambda path, bits: path == Path('/dev/null')
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'can open /dev/null' in out, out
+        assert 'CANNOT open /dev/null' not in out, out
+
+    def test_a_device_this_host_does_not_have_is_a_failure(self, tree, quiet):
+        ctx = tree.context()
+        plan = ExecutionPlan(devices=('/dev/agent-isolation-has-no-such-device',))
+        checker = self._checker(ctx, plan)
+        checker.transition_ok = True
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'this host does not have' in out, out
+
+    def test_the_devices_are_unverified_without_a_transition(self, tree, quiet):
+        """A device the agent cannot be asked about is a device that was NOT
+        examined — and a plan that names one has to be reported as such."""
+        ctx = tree.context()
+        plan = ExecutionPlan(devices=('/dev/null',))
+        checker = self._checker(ctx, plan)
+        _, out, _ = quiet(checker._behaviour_probes)
+        assert 'UNVERIFIED' in out, out
+        assert 'devices the plan names' in out, out

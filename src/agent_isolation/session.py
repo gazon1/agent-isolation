@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Literal
 
 from . import heavy
+from .accounts import EXEC, READ, may_use
 from .errors import SELF_NAME, AgentAccountError, eprint
 
 #: The module the step runs as. Named in ONE place, so the launcher and the
@@ -54,10 +55,6 @@ MODULE = "agent_isolation.session"
 
 #: What the launcher decided about the shared pool.
 Decision = Literal["shared", "private"]
-
-#: The permission bits the checks are about: read is 4, execute is 1.
-READ = 4
-EXEC = 1
 
 #: A refusal is exit 2, like every other refusal this tool frames. A command
 #: that could not be STARTED is 126, the shell's own answer for that.
@@ -151,18 +148,18 @@ def why_the_agent_cannot_run_the_step(*, interpreter: Path, package: Path, uid: 
     """
     problems = []
     for directory in _ancestors(interpreter.parent):
-        if not _may_use(directory, uid, gids, EXEC):
+        if not may_use(directory, uid, gids, EXEC):
             problems.append(f"{directory} cannot be walked by uid {uid}")
-    if not _may_use(interpreter, uid, gids, EXEC):
+    if not may_use(interpreter, uid, gids, EXEC):
         problems.append(f"{interpreter} cannot be executed by uid {uid}")
     for directory in _ancestors(package.parent):
-        if not _may_use(directory, uid, gids, EXEC):
+        if not may_use(directory, uid, gids, EXEC):
             problems.append(f"{directory} cannot be walked by uid {uid}")
-    if not _may_use(package.parent, uid, gids, EXEC | READ):
+    if not may_use(package.parent, uid, gids, EXEC | READ):
         problems.append(f"{package.parent} cannot be read by uid {uid}")
-    if not _may_use(package, uid, gids, EXEC | READ):
+    if not may_use(package, uid, gids, EXEC | READ):
         problems.append(f"{package} cannot be read by uid {uid}")
-    if not _may_use(package / "__init__.py", uid, gids, READ):
+    if not may_use(package / "__init__.py", uid, gids, READ):
         problems.append(f"{package / '__init__.py'} cannot be read by uid {uid}")
     if not problems:
         return ""
@@ -177,29 +174,6 @@ def why_the_agent_cannot_run_the_step(*, interpreter: Path, package: Path, uid: 
 def _ancestors(directory: Path) -> list[Path]:
     """DIRECTORY and every directory above it, from the root down."""
     return list(reversed(directory.parents)) + [directory]
-
-
-def _may_use(path: Path, uid: int, gids: frozenset[int], want: int) -> bool:
-    """May the identity (UID, GIDS) use PATH the way WANT says?
-
-    The permission bits are read the way the kernel reads them: the OWNER's
-    bits when the identity owns the file, the GROUP's bits when one of its
-    groups owns it, and the OTHER bits for everybody else. `stat` follows
-    links, which is what the kernel does when the path is opened — a
-    symlinked interpreter is the interpreter it points at.
-    """
-    try:
-        entry = os.stat(path)
-    except OSError:
-        return False
-    mode = entry.st_mode
-    if entry.st_uid == uid:
-        bits = (mode >> 6) & 7
-    elif entry.st_gid in gids:
-        bits = (mode >> 3) & 7
-    else:
-        bits = mode & 7
-    return bool(bits & want)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

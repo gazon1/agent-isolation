@@ -288,8 +288,14 @@ def provisioner(deps: Deps, cfg: Config, runner: Runner, store: StateStore) -> P
     return Provisioner(cfg, runner, deps.accounts, git(deps, cfg, runner), deps.ansible_factory(cfg, runner), store)
 
 
-def checker(deps: Deps, cfg: Config, runner: Runner) -> Checker:
-    return Checker(cfg, runner, deps.accounts, git(deps, cfg, runner))
+def checker(deps: Deps, cfg: Config, runner: Runner, plan: ExecutionPlan | None = None) -> Checker:
+    """The checker, with the plan it has to certify.
+
+    The plan names the devices the agent is promised, and the check asks the
+    kernel whether the agent can really open them: a plan that promises a
+    device the agent cannot open is a promise the host does not keep.
+    """
+    return Checker(cfg, runner, deps.accounts, git(deps, cfg, runner), plan)
 
 
 def launcher(

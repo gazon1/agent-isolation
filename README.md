@@ -368,7 +368,7 @@ resources:
 | Field | Meaning |
 |---|---|
 | `capabilities.<name>.executables` | absolute paths of the commands the agent may **find on its `PATH`** — not an execution allowlist, see below |
-| `capabilities.<name>.devices` | absolute device nodes under `/dev` the agent may open |
+| `capabilities.<name>.devices` | absolute **device nodes** under `/dev` the agent may open — and the agent has to be able to open it, see [the devices](#the-devices-a-capability-the-agent-has-to-have) |
 | `capabilities.<name>.settings` | environment variables the host fixes for the agent (a name and a literal, never an expansion) |
 | `resources.<name>.paths[].path` | an absolute path, or one relative to the project (`..` is refused, and the resolved path must still be inside the project). The path must exist and be a directory: the plan may not promise a grant that `apply` will not write. Every directory of the path must be one only the host can change: owned by root, by the owner of the host policy, or by the owner of the project tree (inside the project tree only), and not writable by group or other — a group-writable directory is refused everywhere, inside the project tree as well, because the agent is in the group of the developer. The one exception to the write rule is a **sticky** directory: there only the owner of an entry may replace that entry, so the entry below it must be one the host owns |
 | `resources.<name>.paths[].mode` | `read-only` or `read-write` |
@@ -411,13 +411,44 @@ that plan is what both halves of the tool use:
 | the project tree | the only path the manifest may have written; the write itself comes from the operator's own roots, see below |
 | executables | the agent's `PATH` becomes the directories of the approved executables (plus the operator's own toolchain directories), and the system directories are gone |
 | settings | appended **last** to the environment, so the root-owned policy wins over what the tool would have chosen on its own |
-| devices | recorded in the plan; the ACL layer does not enforce them — device access is host-enforced, and the plan documents it rather than pretending to grant it |
+| devices | recorded in the plan and bound into the namespace with `--dev-bind`; the ACL layer does not enforce them — device access is host-enforced, and the plan documents it rather than pretending to grant it. A device the agent cannot open is a **refusal**, not a note: see [the devices](#the-devices-a-capability-the-agent-has-to-have) |
 
 **`PATH` is not an execution boundary.** The approved executables narrow what the agent
 *finds*; the filesystem ACL is what decides what it may *run*, and a command the agent
 knows the path of is still reachable if the ACL allows it. An empty executable list is
 not a deny-all either: it means the resolved plan carries no executables — the manifest
 named no capability that has any — and the system `PATH` stays as it was.
+
+### The devices: a capability the agent has to have
+
+`--dev-bind` makes a node **visible** inside the namespace; it grants **nothing**. The
+access decision is the host's, applied to the agent's real uid and groups — measured on
+this host with bubblewrap 0.12.0: the same process, outside the namespace and inside it,
+got the same answers. `/dev/kvm` (`root:kvm 0660`) opened read-write because the caller
+was in the `kvm` group, `/dev/loop0` (`root:disk 0660`) was refused with `EACCES`
+because it was not, and `/etc/shadow` was refused inside the namespace too. The namespace
+grants no access the host does not, and takes none away.
+
+So a device the agent may not open on the host stays unopenable inside, and a plan that
+names one promises a capability the agent does not have. The agent is deliberately kept
+out of the privileged device groups (`kvm`, `disk`, … — see `PRIVILEGED_GROUPS`), so a
+device only a member of one of those may open is one the agent cannot have.
+
+Two refusals, and both are refusals rather than notes:
+
+- `run` refuses the launch when the plan names a device the agent cannot open — the
+  kernel's own owner/group/other rule, applied to the agent's uid and groups;
+- `check` asks the kernel, **as the agent**, and **fails** — or reports **UNVERIFIED**
+  when the transition does not work — the same question, measured rather than predicted.
+
+The two ways out are the operator's: drop the device from the root-owned host policy, or
+make the node readable by the agent on this host (an ACL entry for the agent user on that
+one node). The tool does not put the agent into a device group to make a plan work: a
+group membership is exactly what the boundary refuses.
+
+A path under `/dev` that is not a **device node** is refused as well: `--dev-bind` binds
+what the path resolves to, so a path that points at an ordinary file would put that file
+into the namespace.
 
 **The ACL layer never follows a symlink.** The grant is applied by pathname, so the
 question is what could change that path between the resolution and the write. Two
@@ -575,7 +606,7 @@ is an empty tmpfs, and nothing of it comes back — the approved resources live 
 | `objects`, `refs`, `logs`, `worktrees` | `--bind` — the four directories git genuinely writes |
 | `config` and `hooks` | `--ro-bind` — writing `config` picks `core.hooksPath` |
 | the agent's own home, **read-write** | `--bind` |
-| `/dev`, and the devices the plan names | `--dev /dev`, `--dev-bind` |
+| `/dev`, and the devices the plan names | `--dev /dev`, `--dev-bind` — a device is only *visible* there; the host's own mode bits decide whether the agent may open it, and a plan that names one the agent cannot open is refused |
 
 Outside the developer's home the host filesystem is **not** visible: the namespace is the
 **system** the agent runs on, and nothing more. The runtime baseline is a list of named

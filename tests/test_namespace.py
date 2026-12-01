@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_isolation import accounts as accounts_module
 from agent_isolation.acl import calculate_grants
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.git import Git
@@ -31,7 +32,7 @@ from agent_isolation.namespace import (
 from agent_isolation.policy import ExecutionPlan, read_manifest
 from agent_isolation.runner import Runner
 from support.builders import build_launcher, declared_grants, make_context
-from support.fakes import AGENT
+from support.fakes import AGENT, FakeStat, device_entry
 
 
 def _namespace_works() -> bool:
@@ -904,3 +905,43 @@ class TestTheGitWorkflow:
 def _git_out(cwd, *args):
     result = subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True)
     return result.stdout
+
+
+class TestTheDevices:
+    """The devices the plan names: a capability the agent has to HAVE.
+
+    `--dev-bind` makes a node VISIBLE inside the namespace and grants nothing.
+    Measured on this host with bubblewrap 0.12.0: the same process, outside
+    the namespace and inside it, got the SAME answers — `/dev/kvm`
+    (root:kvm 0660) opened read-write because the caller was in the `kvm`
+    group, `/dev/loop0` (root:disk 0660) was refused with EACCES because it
+    was not, and `/etc/shadow` was refused inside as well. The access decision
+    is the HOST's, applied to the agent's real uid and groups.
+
+    So a plan that names a device the agent cannot open promises a capability
+    the agent does not have, and the launch is refused.
+    """
+
+    def test_a_plan_that_names_a_device_the_agent_cannot_open_is_refused(self, tree, monkeypatch):
+        monkeypatch.setattr(accounts_module, 'os', FakeStat(device_entry(0o660)))
+        ctx = tree.context()
+        plan = ExecutionPlan(read_write_paths=(tree.wt,), devices=('/dev/kvm',))
+        with pytest.raises(AgentAccountError) as caught:
+            build_launcher(ctx, plan=plan).command(('true',))
+        message = str(caught.value)
+        assert 'devices the agent cannot open' in message, message
+        assert '/dev/kvm' in message, message
+
+    def test_a_device_the_agent_may_open_is_launched(self, tree, monkeypatch):
+        monkeypatch.setattr(accounts_module, 'os', FakeStat(device_entry(0o666)))
+        ctx = tree.context()
+        plan = ExecutionPlan(read_write_paths=(tree.wt,), devices=('/dev/null',))
+        command = build_launcher(ctx, plan=plan).command(('true',))
+        argv, _env = namespace_of(command)
+        assert '--dev-bind' in argv, argv
+
+    def test_a_plan_without_devices_is_not_about_devices(self, tree):
+        ctx = tree.context()
+        command = build_launcher(ctx, plan=ExecutionPlan(read_write_paths=(tree.wt,))).command(('true',))
+        argv, _env = namespace_of(command)
+        assert '--dev-bind' not in argv, argv

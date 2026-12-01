@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from . import heavy, session, systemd
-from .accounts import SystemAccounts, agent_home
+from .accounts import SystemAccounts, agent_home, device_problem
 from .config import SUDO_COMMAND, Config
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
@@ -119,6 +119,54 @@ class Launcher:
         be a report the agent cannot trust.
         """
         return unauthorized_trees(self.cfg, self.plan, self._cwd())
+
+    def _device_refusal(self) -> str:
+        """Why the devices the plan names cannot be used by the agent, or "".
+
+        THE PLAN PROMISES A CAPABILITY, and a capability the agent does not
+        have is a promise this launch cannot keep. A node bound with
+        `--dev-bind` is only VISIBLE inside the namespace: the access
+        decision is the HOST's, applied to the agent's real uid and groups
+        (measured: the same process got the same answers inside and outside),
+        so a device the agent may not open on the host stays unopenable
+        inside.
+
+        The agent is deliberately kept out of the privileged device groups
+        (`kvm`, `disk`, ... — see `accounts.PRIVILEGED_GROUPS`), so a device
+        only a member of one of those may open is one the agent cannot have.
+        The refusal names the two ways out: drop the device from the
+        root-owned host policy, or make the node readable by the agent on
+        this host.
+
+        No account, no identity, and no opinion: the transition itself
+        refuses a host without one.
+        """
+        devices = self.plan.devices if self.plan else ()
+        if not devices:
+            return ""
+        agent = self.accounts.passwd(self.cfg.agent_user)
+        if agent is None:
+            return ""
+        gids = frozenset(
+            entry.gid
+            for entry in (self.accounts.group(name) for name in self.accounts.groups_of(self.cfg.agent_user))
+            if entry is not None
+        )
+        problems = [
+            f"{device}: {problem}"
+            for device in devices
+            if (problem := device_problem(Path(device), agent.uid, gids))
+        ]
+        if not problems:
+            return ""
+        return (
+            f"the plan names devices the agent cannot open: {'; '.join(problems)}. A device bound "
+            "into the namespace is only VISIBLE there — the access decision is the HOST's, applied "
+            "to the agent's own uid and groups — and the agent is deliberately kept out of the "
+            "privileged device groups (kvm, disk, ...), so a device only one of those may open is "
+            "one the agent cannot have. Drop the device from the host policy, or make the node "
+            "readable by the agent on this host."
+        )
 
     def _common_dirs(self) -> dict[Path, Path]:
         """The Git common directory of every tree this launch may write.
@@ -469,6 +517,12 @@ class Launcher:
         cfg = self.cfg
         home = agent_home(self.cfg, self.accounts)
         common_dirs = self._common_dirs()
+        # The devices the plan names, before anything is built: a plan that
+        # promises a device the agent cannot open is a plan this launch cannot
+        # keep, and the refusal has to come before the sandbox exists.
+        device_reason = self._device_refusal()
+        if device_reason:
+            raise AgentAccountError(device_reason)
         # The environment is built here rather than inherited: `--preserve-env`
         # would hand the agent every token and credential path the developer's shell
         # carries, which is the opposite of what a dedicated uid is for.
