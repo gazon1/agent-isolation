@@ -7,8 +7,10 @@ What is removed is what the JOURNAL says this tool created. An account that pred
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 from .accounts import (
     LOCKABLE_PASSWORD_STATES,
@@ -49,6 +51,19 @@ class SudoersAction:
     rule: str
 
 
+def _freeze_mapping(mapping: Mapping[str, object]) -> Mapping[str, object]:
+    """Return a read-only view; the plan/facts value must not be mutated by callers."""
+    if isinstance(mapping, MappingProxyType):
+        return mapping
+    return MappingProxyType(dict(mapping))
+
+
+def _freeze_updates(
+    updates: tuple[Mapping[str, object], ...] | list[dict[str, object]],
+) -> tuple[Mapping[str, object], ...]:
+    return tuple(_freeze_mapping(u) for u in updates)
+
+
 @dataclass(frozen=True)
 class AccountAction:
     """The account/group/password decisions, derived from journal and host facts."""
@@ -62,13 +77,16 @@ class AccountAction:
     remove_own_group: bool
     group_exists: bool
     own_group_exists: bool
-    user_updates: tuple[dict[str, object], ...]
+    user_updates: tuple[Mapping[str, object], ...]
     heavy_base: str
     heavy_pool: str
     remove_heavy_base: bool
     remove_heavy_pool: bool
     restorable: bool
     notes: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "user_updates", _freeze_updates(self.user_updates))
 
 
 @dataclass(frozen=True)
@@ -82,13 +100,18 @@ class RollbackFacts:
     own_group_exists: bool
     supplementary_groups: tuple[str, ...]
     dev_supplementary_groups: tuple[str, ...]
-    group_gid: dict[str, int | None]
+    group_gid: Mapping[str, int | None]
     passwd_status: str | None  # None when not readable / not needed
-    target_exists: dict[str, bool]
-    dump_present: dict[str, bool]
+    target_exists: Mapping[str, bool]
+    dump_present: Mapping[str, bool]
     sudoers_path_exists: bool
     sudoers_content: str | None  # None when unreadable/not needed
     pool_paths: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "group_gid", _freeze_mapping(self.group_gid))
+        object.__setattr__(self, "target_exists", _freeze_mapping(self.target_exists))
+        object.__setattr__(self, "dump_present", _freeze_mapping(self.dump_present))
 
 
 @dataclass(frozen=True)
@@ -612,7 +635,7 @@ class Rollback:
             "agent_remove_user": action.remove_user,
             "agent_remove_group": action.remove_group,
             "agent_remove_own_group": action.remove_own_group,
-            "agent_user_updates": list(action.user_updates),
+            "agent_user_updates": [dict(u) for u in action.user_updates],
             "agent_acl_grants": [],
             "agent_heavy_base": action.heavy_base,
             "agent_heavy_pool": action.heavy_pool,
