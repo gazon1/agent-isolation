@@ -56,9 +56,24 @@ against the descriptor the rule was written through — and the file that **land
 again, so a name that was taken over between that check and the rename cannot install
 somebody else's rule where sudo reads it. A file that is not this apply's is moved **out** of
 the include directory into a private place of its own, the rule is not installed, and no claim
-is written for it. The private place is opened and identified before anything is moved into
-it, and it is removed by name only while that name still points at the directory this apply
-opened: a place that was taken over is somebody else's and is left alone.
+is written for it. When no private place can be made, the file is given a **name of its own**
+in the same directory — a name with a dot in it, which sudo ignores in an include directory —
+so the place where sudo reads the rule holds no file that nobody validated. The file itself is
+never removed: it is not this script's to remove. If it cannot even be moved aside, the error
+says **UNRESOLVED** and tells the operator to remove it by hand.
+
+The claim is checked on both sides as well. The claim says "the file at this path is this
+script's", so it is written only while that is still true — the file is compared with the
+descriptor once more, immediately before the claim — and it is compared once more after the
+claim is written: a claim that has become untrue is **taken back**, because a claim `rollback`
+believes is worse than no claim.
+
+The private place is opened and identified before anything is moved into it, and it is removed
+only while its name still points at the directory this apply opened — checked by the name and,
+last of all, through the descriptor itself: a directory that still has its name has two links
+of its own, and one whose name was taken away has none. A place that was taken over is
+somebody else's and is left alone, even when the replacement is empty and the removal would
+have succeeded.
 
 The agent cannot write Git config or hooks: `.git/config` and `.git/hooks` are explicitly
 denied, and the grant is on the common Git directory (which a linked worktree does not
@@ -1003,6 +1018,14 @@ the same kind of private place (`<sudoers-dir>/.agent-isolation-taken-back.<rand
 no claim is written, and the error says so: the directory where sudo reads the rule holds
 no file that was not validated. That file is not this tool's to remove — look at it and move
 it back by hand.
+
+If such a file cannot be moved out of the include directory at all — no private place could
+be made and no name of its own could be given — the error says **UNRESOLVED**: a file nobody
+validated is still where sudo reads it, and only the operator can end that. Remove it by hand
+before running the tool again.
+
+The same applies when the file is taken over *after* the rule was installed: the ownership
+claim is taken back, so the journal never claims a file this script does not own.
 
 ### Rollback of the install (not the account)
 

@@ -3,6 +3,7 @@
 import os
 import pathlib
 import shutil
+import tempfile
 
 import pytest
 
@@ -3086,6 +3087,239 @@ class TestTheSudoersIsRecoverable:
         assert keeper['file'].exists(), 'the file of somebody else was removed'
         assert keeper['file'].read_text(encoding='utf-8') == 'somebody else\n'
         assert not ctx.cfg.sudoers_path.exists(), 'the file of this apply was not taken back'
+
+    def test_the_file_that_took_the_name_of_ours_after_the_verification_is_not_claimed(
+        self, tree, quiet, monkeypatch
+    ):
+        """Somebody else takes the place of the file BETWEEN the two checks.
+
+        The file that landed is checked against the descriptor it was written
+        through — and the claim is checked once more, immediately before it is
+        written, because the claim says "the file at this path is this
+        script's". A file that took the place in between is not claimed: the
+        claim would be a claim about somebody else's file.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        real_stat = os.stat
+        checks = {'count': 0}
+
+        def substituting_stat(path, *args, **kwargs):
+            try:
+                name = os.fspath(path)
+            except TypeError:
+                name = ''
+            if name == str(ctx.cfg.sudoers_path) and kwargs.get('follow_symlinks') is False:
+                checks['count'] += 1
+                if checks['count'] == 2:
+                    # Somebody else takes the place of the file, between the
+                    # check of the file that landed and the claim for it.
+                    ctx.cfg.sudoers_path.unlink()
+                    ctx.cfg.sudoers_path.write_text('somebody else\n', encoding='utf-8')
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'stat', substituting_stat)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'does not hold the file this apply wrote' in str(caught.value), str(caught.value)
+        assert checks['count'] == 2, 'the file was not checked twice'
+        assert not ctx.cfg.sudoers_path.exists(), 'the file of somebody else was left where sudo reads it'
+        places = self._private_places(ctx)
+        assert len(places) == 1, places
+        assert (places[0] / 'entry').read_text(encoding='utf-8') == 'somebody else\n'
+        saved = State.from_json(store.path.read_text())
+        assert 'sudoers' not in saved.owned, saved.owned
+
+    def test_the_claim_is_taken_back_when_the_file_is_taken_over_after_it(
+        self, tree, quiet, monkeypatch
+    ):
+        """Somebody else takes the place of the file AFTER the claim is written.
+
+        The claim says "the file at this path is this script's". When that is
+        no longer true, the claim is taken back: a claim `rollback` believes
+        is worse than no claim.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        original = provisioner.journal.owned
+
+        def substituting_owned(key, how):
+            original(key, how)
+            if key == 'sudoers':
+                # Somebody else takes the place of the file, after the claim
+                # for it was written.
+                ctx.cfg.sudoers_path.unlink()
+                ctx.cfg.sudoers_path.write_text('somebody else\n', encoding='utf-8')
+
+        monkeypatch.setattr(provisioner.journal, 'owned', substituting_owned)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'does not hold the file this apply wrote' in str(caught.value), str(caught.value)
+        saved = State.from_json(store.path.read_text())
+        assert 'sudoers' not in saved.owned, saved.owned
+        assert not ctx.cfg.sudoers_path.exists(), 'the file of somebody else was left where sudo reads it'
+        places = self._private_places(ctx)
+        assert len(places) == 1, places
+        assert (places[0] / 'entry').read_text(encoding='utf-8') == 'somebody else\n'
+
+    def test_the_private_place_that_was_taken_over_with_an_empty_directory_is_not_removed(
+        self, tree, quiet, monkeypatch
+    ):
+        """Somebody else takes the name of the private place with an EMPTY one.
+
+        The name is checked, and then the directory this apply opened is
+        checked THROUGH ITS DESCRIPTOR: a directory that still has its name
+        has two links of its own, and one whose name was taken away has none.
+        So a place that was taken over is not removed — not even when the
+        replacement is empty and the removal would succeed.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
+        real_listdir = os.listdir
+        listings = {'count': 0}
+        seen = {}
+
+        def substituting_listdir(path=None):
+            result = real_listdir(path)
+            if isinstance(path, int):
+                listings['count'] += 1
+                if listings['count'] == 2:
+                    # The listing right before the removal: somebody else
+                    # takes the name of the private place, with an empty
+                    # directory of their own.
+                    place = pathlib.Path(os.readlink(f'/proc/self/fd/{path}'))
+                    seen['place'] = place
+                    os.rmdir(place)
+                    place.mkdir(mode=0o700)
+            return result
+
+        monkeypatch.setattr(os, 'listdir', substituting_listdir)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'was taken over' in str(caught.value), str(caught.value)
+        assert seen.get('place') is not None, 'the private place was never listed'
+        assert seen['place'].is_dir(), 'the directory of somebody else was removed'
+        assert list(seen['place'].iterdir()) == [], 'the directory of somebody else was not empty'
+        assert not ctx.cfg.sudoers_path.exists(), 'the file of this apply was not taken back'
+
+    def test_the_foreign_file_is_given_a_name_of_its_own_when_no_private_place_can_be_made(
+        self, tree, quiet, monkeypatch
+    ):
+        """No private place can be made — the foreign file is still moved out.
+
+        A private directory is the better place for it, but it is not the
+        only one: a NAME with a dot in it is enough, because sudo ignores
+        names with a dot in an include directory. The file is not removed,
+        and the place where sudo reads the rule holds no file that nobody
+        validated.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        real_replace = os.replace
+
+        def failing_mkdtemp(*args, **kwargs):
+            raise OSError(28, 'No space left on device')
+
+        def taking_replace(source, destination, *args, **kwargs):
+            if os.fspath(destination) == str(ctx.cfg.sudoers_path):
+                # Somebody else takes the name of the temporary file, so the
+                # file that lands is not this apply's.
+                name = pathlib.Path(os.fspath(source))
+                name.unlink()
+                name.write_text('somebody else\n', encoding='utf-8')
+            return real_replace(source, destination, *args, **kwargs)
+
+        monkeypatch.setattr(tempfile, 'mkdtemp', failing_mkdtemp)
+        monkeypatch.setattr(os, 'replace', taking_replace)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'was moved out of the include directory' in str(caught.value), str(caught.value)
+        assert not ctx.cfg.sudoers_path.exists(), 'the file of somebody else was left where sudo reads it'
+        others = list(ctx.cfg.sudoers_path.parent.glob(f'.{ctx.cfg.sudoers_path.name}.not-ours-*'))
+        assert len(others) == 1, others
+        assert others[0].read_text(encoding='utf-8') == 'somebody else\n'
+
+    def test_the_foreign_file_is_reported_when_it_cannot_be_moved_aside(
+        self, tree, quiet, monkeypatch
+    ):
+        """The foreign file cannot be moved out of the place sudo reads it.
+
+        There is no private place and no name of its own: the file stays
+        where sudo reads it. That is an UNRESOLVED state, and it is reported
+        as one — the operator is told to remove the file by hand — not as an
+        installation that merely did not happen.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        real_replace = os.replace
+
+        def failing_mkdtemp(*args, **kwargs):
+            raise OSError(28, 'No space left on device')
+
+        def failing_link(*args, **kwargs):
+            raise OSError(30, 'Read-only file system')
+
+        def taking_replace(source, destination, *args, **kwargs):
+            if os.fspath(destination) == str(ctx.cfg.sudoers_path):
+                name = pathlib.Path(os.fspath(source))
+                name.unlink()
+                name.write_text('somebody else\n', encoding='utf-8')
+            return real_replace(source, destination, *args, **kwargs)
+
+        monkeypatch.setattr(tempfile, 'mkdtemp', failing_mkdtemp)
+        monkeypatch.setattr(os, 'link', failing_link)
+        monkeypatch.setattr(os, 'replace', taking_replace)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'UNRESOLVED' in str(caught.value), str(caught.value)
+        assert 'remove it by hand' in str(caught.value), str(caught.value)
+        assert ctx.cfg.sudoers_path.exists(), 'the file of somebody else was removed'
+        assert ctx.cfg.sudoers_path.read_text(encoding='utf-8') == 'somebody else\n'
+        saved = State.from_json(store.path.read_text())
+        assert 'sudoers' not in saved.owned, saved.owned
+
+    def test_the_foreign_file_is_given_a_name_of_its_own_when_the_private_place_cannot_be_used(
+        self, tree, quiet, monkeypatch
+    ):
+        """The private place cannot be used — the foreign file is still moved out.
+
+        The move into the private place can fail even when the place was made.
+        The name of its own is then the way out, and the place where sudo
+        reads the rule is left holding nothing.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        real_replace = os.replace
+        real_rename = os.rename
+
+        def failing_rename(source, destination, *args, **kwargs):
+            if os.fspath(destination) == 'entry' and kwargs.get('dst_dir_fd') is not None:
+                raise OSError(30, 'Read-only file system')
+            return real_rename(source, destination, *args, **kwargs)
+
+        def taking_replace(source, destination, *args, **kwargs):
+            if os.fspath(destination) == str(ctx.cfg.sudoers_path):
+                name = pathlib.Path(os.fspath(source))
+                name.unlink()
+                name.write_text('somebody else\n', encoding='utf-8')
+            return real_replace(source, destination, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'rename', failing_rename)
+        monkeypatch.setattr(os, 'replace', taking_replace)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'was moved out of the include directory' in str(caught.value), str(caught.value)
+        assert not ctx.cfg.sudoers_path.exists(), 'the file of somebody else was left where sudo reads it'
+        others = list(ctx.cfg.sudoers_path.parent.glob(f'.{ctx.cfg.sudoers_path.name}.not-ours-*'))
+        assert len(others) == 1, others
+        assert others[0].read_text(encoding='utf-8') == 'somebody else\n'
 
 
 class TestTheVanishedScopeIsSkipped:

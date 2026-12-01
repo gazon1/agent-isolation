@@ -1480,11 +1480,8 @@ class Provisioner:
             # the include directory — it is not this script's to remove — and
             # the operator is told where it went.
             if self._identity_of_entry(path) != written:
-                aside = self._park_a_file_that_is_not_ours(path)
-                raise AgentAccountError(
-                    f"{path} does not hold the file this apply wrote — it was taken "
-                    "over while it was being installed; the rule was not installed; "
-                    f"{aside}"
+                raise self._refuse_a_file_that_is_not_ours(
+                    path, "it was taken over while it was being installed"
                 )
             # The file IS installed. The claim is a fact NOW, and it is written
             # before the directory is synced: a crash — or a failing fsync —
@@ -1575,7 +1572,20 @@ class Provisioner:
         the take-back measures the file against: a descriptor cannot be
         pointed at another file, so the answer to "is this still our file?"
         does not depend on a name.
+
+        The claim itself is checked on both sides. Before it is written, the
+        file at the path is compared with the descriptor — the claim says
+        "the file at this path is this script's", and it must not say that
+        about somebody else's file. And after it is written, the same
+        comparison is made again: a claim that has become untrue is taken
+        back, because a claim `rollback` believes is worse than no claim.
         """
+        installed = self._identity_of_fd(keep)
+        if installed is None or self._identity_of_entry(path) != installed:
+            raise self._refuse_a_file_that_is_not_ours(
+                path, "it was taken over while the claim for it was being written"
+            )
+        previous = self.journal.state.owned.get("sudoers")
         try:
             self.journal.owned("sudoers", ownership)
         except BaseException as error:
@@ -1588,6 +1598,23 @@ class Provisioner:
                         "— inspect the file, then run this again"
                     ) from error
             raise
+        # The claim is written, and it says that the file at this path is
+        # this script's. It has to STILL be true: a claim that is not true is
+        # worse than no claim, because `rollback` believes it. So it is taken
+        # back — and the file that took the place is moved out of the
+        # directory where sudo reads the rule.
+        if self._identity_of_entry(path) != installed:
+            try:
+                self.journal.unowned("sudoers", previous)
+            except BaseException as error:
+                raise AgentAccountError(
+                    f"{path} was taken over after the claim for it was written, and the "
+                    f"claim could not be taken back ({error}) — remove {path} by hand, "
+                    "then run this again"
+                ) from error
+            raise self._refuse_a_file_that_is_not_ours(
+                path, "it was taken over after the claim for it was written"
+            )
 
     def _take_the_installed_file_back(
         self, path: Path, rule: str, keep: int
@@ -1748,6 +1775,16 @@ class Provisioner:
                 f"the private place {place} still holds {', '.join(sorted(entries))} — "
                 "it was not removed"
             )
+        # The LAST look, and it is made through the DESCRIPTOR: a directory
+        # that still has its name has two links of its own, and a directory
+        # whose name was taken away has none. Ours has lost its name, so the
+        # name at this path belongs to somebody else — and it is not removed.
+        try:
+            links = os.fstat(directory).st_nlink
+        except OSError as error:
+            return f"the private place {place} cannot be checked ({error})"
+        if links != 2:
+            return f"the private place {place} was taken over — it was not removed"
         try:
             os.rmdir(place)
         except OSError as error:
@@ -1768,39 +1805,129 @@ class Provisioner:
             )
         return ""
 
-    def _park_a_file_that_is_not_ours(self, path: Path) -> str:
-        """A file that is not this apply's is moved OUT of the place sudo reads.
+    def _refuse_a_file_that_is_not_ours(self, path: Path, why: str) -> AgentAccountError:
+        """The refusal for a file at the rule's path that is NOT this apply's.
+
+        The file is moved out of the directory where sudo reads the rule, if
+        that can be done safely — it is never removed, it is not this
+        script's to remove. When it cannot be moved aside, the refusal says
+        so as an UNRESOLVED state: a file nobody validated is still where
+        sudo reads it, and only the operator can end that.
+        """
+        moved, where = self._park_a_file_that_is_not_ours(path)
+        if moved:
+            return AgentAccountError(
+                f"{path} does not hold the file this apply wrote — {why}; the rule was "
+                f"not installed; {where}"
+            )
+        return AgentAccountError(
+            f"{path} does not hold the file this apply wrote — {why}; the rule was not "
+            f"installed; UNRESOLVED: {where}"
+        )
+
+    def _park_a_file_that_is_not_ours(self, path: Path) -> tuple[bool, str]:
+        """Move a file that is not this apply's OUT of the place sudo reads.
 
         It is moved into a private directory of this apply's making, where it
-        stays: it is not this script's to remove. The operator is told where
-        it is, and the directory where sudo reads the rule holds no file that
-        this apply did not write.
+        stays: it is not this script's to remove. When that private place
+        cannot be made — or cannot be used — the file is given a NAME of its
+        own in the same directory instead: a name with a dot in it, which sudo
+        ignores in an include directory. The file itself is never removed
+        either way.
+
+        Returns whether the file is out of the place where sudo reads the
+        rule, and what was done about it.
         """
         try:
             place, directory, identity = self._make_a_private_place(path.parent)
         except AgentAccountError as error:
-            return f"{error}; the file at {path} was left where it is"
+            return self._move_the_file_out_of_the_way(path, str(error))
         problem = ""
         try:
             os.rename(path, "entry", dst_dir_fd=directory)
         except OSError as error:
-            problem = (
-                f"the file at {path} cannot be moved aside ({error}); it was left where it is"
-            )
+            problem = f"it cannot be moved into a private place ({error})"
         finally:
             cleanup = self._remove_the_private_place(place, directory, identity)
             with contextlib.suppress(OSError):
                 os.close(directory)
         if problem:
-            return f"{problem}; {cleanup}" if cleanup else problem
+            moved, where = self._move_the_file_out_of_the_way(path, problem)
+            if cleanup:
+                return moved, f"{where}; {cleanup}"
+            return moved, where
         sync = self._sync_the_directory(path.parent)
         where = (
-            "the file that was installed instead is not this script's — it is at "
-            f"{place / 'entry'}"
+            "the file that is not this script's was moved out of the include directory; "
+            f"it is at {place / 'entry'} — remove it by hand"
         )
         if sync:
             where = f"{where}; {sync}"
-        return where
+        return True, where
+
+    def _move_the_file_out_of_the_way(self, path: Path, why: str) -> tuple[bool, str]:
+        """Give a file that is not this apply's a name of its own, in place.
+
+        A private place may not be available; a NAME will do. The name
+        carries a dot, so sudo ignores it in an include directory. The file
+        is never removed: the new name is made FIRST — a link fails when the
+        name is taken, so nothing is overwritten — and only then is the name
+        at the rule's path removed, and only after that name is checked to
+        still hold the very file that was linked.
+
+        Returns whether the file is out of the place where sudo reads the
+        rule, and what was done about it.
+        """
+        moved, where = self._give_the_file_a_name_of_its_own(path, why)
+        if moved:
+            return True, (
+                "the file that is not this script's was moved out of the include "
+                f"directory — {where}"
+            )
+        return False, (
+            "a file that is not this script's is STILL where sudo reads it "
+            f"({path}) — {where}; remove it by hand before running this again"
+        )
+
+    def _give_the_file_a_name_of_its_own(self, path: Path, why: str) -> tuple[bool, str]:
+        """Give a file that is not this apply's a name of its own, in place.
+
+        A private place may not be available; a NAME will do. The name
+        carries a dot, so sudo ignores it in an include directory. The file
+        is never removed: the new name is made FIRST — a link fails when the
+        name is taken, so nothing is overwritten — and only then is the name
+        at the rule's path removed, and only after that name is checked to
+        still hold the very file that was linked.
+        """
+        for attempt in range(8):
+            candidate = path.parent / f".{path.name}.not-ours-{os.getpid()}-{attempt}"
+            try:
+                os.link(path, candidate, follow_symlinks=False)
+            except FileExistsError:
+                continue
+            except OSError as error:
+                return False, f"it cannot be given a name of its own ({error})"
+            try:
+                linked = os.stat(candidate, follow_symlinks=False)
+            except OSError as error:
+                return False, (
+                    f"it was given the name {candidate}, but that name cannot be checked ({error})"
+                )
+            if self._identity_of_entry(path) != (linked.st_dev, linked.st_ino):
+                return False, (
+                    f"it was given the name {candidate}, but {path} was taken over in "
+                    "the meantime — look at both by hand"
+                )
+            try:
+                os.unlink(path)
+            except OSError as error:
+                return False, (
+                    f"it was given the name {candidate}, but the name {path} could not "
+                    f"be removed ({error}) — remove it by hand"
+                )
+            return True, f"it is now called {candidate}"
+        return False, f"it cannot be given a name of its own ({why})"
+
 
     def _take_the_file_out_of_the_private_place(
         self,
