@@ -1034,10 +1034,13 @@ developer was in `agent-dev` in NSS and **not** in the running session.
 
 ### The agent's side, and what it refuses
 
-`agent-account run -- CMD` hands the command to `heavy` against the same pool, inside the
-sandbox. It **refuses** (exit code `2`) in the same cases the developer's side does, and for
-the same reason — a command that silently does not count is worse than a command that never
-started:
+`agent-account run -- CMD` counts the command against the same pool, inside the sandbox.
+**What it does with the pool is the unit's business**: under the unit `command` it hands the
+command to `heavy` itself, and under the unit `build` — the default — the session takes no
+slot and the agent's own builds take a slot each (see [What the pool
+counts](#what-the-pool-counts-the-command-or-the-builds)). It **refuses** (exit code `2`) in
+the same cases the developer's side does, and for the same reason — a command that silently
+does not count is worse than a command that never started:
 
 | Refusal | Why |
 |---|---|
