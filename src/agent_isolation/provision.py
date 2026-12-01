@@ -224,15 +224,30 @@ class Provisioner:
         # host was NOT untouched. The second check below the preflight is
         # kept, because the preflight and the playbook are minutes apart.
         require_no_running_agent(cfg, self.accounts)
-        # Every refusal and every record happens BEFORE the playbook runs, so a
-        # refused host is untouched and rollback has a record to work from.
-        removed = self._record_account(account)
-        self._record_heavy_pool()
         # The pool may have to SHRINK, and a slot file that a participant holds
         # must not be retired under them. The slot files are CLOSED to new
         # participants here — and proved to be empty — and they stay closed
         # until the playbook has removed them.
+        #
+        # THE RETIREMENT IS A PREFLIGHT, AND IT COMES BEFORE THE JOURNAL IS
+        # WRITTEN. A retirement can be REFUSED: a participant may hold the
+        # slot, a descriptor may still be open, or the file may not be
+        # inspectable at all. It used to run AFTER `_record_account()` and
+        # `_record_heavy_pool()` had already persisted the ownership records,
+        # so a refused apply left a journal that claimed an ownership the run
+        # never established — and "a refused host is untouched" was not true
+        # of it. The order is the fix: everything that can refuse comes first.
         self._retire_surplus_slots()
+        # The seam is the collaboration group, and it is documented as the
+        # developer and the agent ONLY: a third member would receive the same
+        # recursive write access to every authorized worktree. That is asked
+        # here too, before the first record — a refusal after the records is a
+        # refusal that left something behind.
+        self._refuse_foreign_members()
+        # Every refusal and every record happens BEFORE the playbook runs, so a
+        # refused host is untouched and rollback has a record to work from.
+        removed = self._record_account(account)
+        self._record_heavy_pool()
         updates = self._record_memberships(account, removed)
         # Sudo preflight before provisioning: adopted accounts are checked before
         # any write. Newly created accounts are checked after identity/group setup
@@ -875,20 +890,35 @@ class Provisioner:
         self.journal.owned("heavy-base", "created" if _entry_is_absent(base_dir(cfg)) else "adopted")
         self.journal.owned("heavy-pool", "created" if _entry_is_absent(pool_dir(cfg)) else "adopted")
 
+    def _refuse_foreign_members(self) -> None:
+        """The seam group is the developer's and the agent's — nobody else.
+
+        The group is the collaboration seam: both identities, NOBODY ELSE. A
+        pre-existing member would silently receive the same recursive write
+        access to every authorized worktree. Reported, not removed: it may be
+        somebody's deliberate configuration.
+
+        Asked in the PREFLIGHT, before the journal is written: a refusal that
+        comes after the records is a refusal that left something behind.
+        """
+        foreign = foreign_members(self.cfg, self.accounts)
+        if not foreign:
+            return
+        raise AgentAccountError(
+            f"{self.cfg.agent_group} already holds {', '.join(foreign)} — "
+            f"it is documented as {self.cfg.dev_name} and {self.cfg.agent_user} only"
+        )
+
     def _record_memberships(self, account: PasswdEntry | None, removed: list[RemovedGroup]) -> list[dict[str, object]]:
         """The `user` facets the playbook applies, computed here because the DECISION
         (which group may stay, what it was before) is the journal's, not Ansible's."""
         cfg = self.cfg
-        # The group is the collaboration seam: both identities, NOBODY ELSE. A
-        # pre-existing member would silently receive the same recursive write access
-        # to every authorized worktree. Reported, not removed: it may be somebody's
-        # deliberate configuration.
-        foreign = foreign_members(self.cfg, self.accounts)
-        if foreign:
-            raise AgentAccountError(
-                f"{cfg.agent_group} already holds {', '.join(foreign)} — "
-                f"it is documented as {cfg.dev_name} and {cfg.agent_user} only"
-            )
+        # The seam is the collaboration group: both identities, NOBODY ELSE. The
+        # preflight asks it too, before the journal is written — and it is
+        # asked AGAIN here, so that no path can record a membership for a
+        # group that holds a stranger. One predicate, one message, two
+        # places to ask it.
+        self._refuse_foreign_members()
         subjects = (cfg.dev_name, cfg.agent_user)
         # Recorded BEFORE the membership changes: a rollback that deleted a
         # membership this script did not add would remove the developer from a group

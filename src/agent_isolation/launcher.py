@@ -118,6 +118,11 @@ class Launcher:
         #: `build` it is a REFUSAL, not a cover: the marker exempts every
         #: build the agent runs (see `_nesting_refusal`).
         self.reserved: bool = False
+        #: What the KERNEL said about our ancestors' reservation: one of
+        #: `heavy.RESERVATION_HELD`, `heavy.RESERVATION_ABSENT` or
+        #: `heavy.RESERVATION_UNKNOWN`. "Could not be told" is an answer of its
+        #: own, and it is not the same answer as "no".
+        self.reservation: str = heavy.RESERVATION_ABSENT
         #: The unit the session runs in, or "" when it runs in none.
         self.unit: str = ""
 
@@ -444,17 +449,35 @@ class Launcher:
             return "build"
         return self.limits.heavy_accounting
 
-    def _reservation(self) -> bool:
-        """Does one of OUR ancestors really hold a slot of the shared pool?
+    def _reservation_outcome(self) -> str:
+        """What the KERNEL says about a slot one of OUR ancestors holds.
 
         The kernel is the proof: the holder of a slot holds an exclusive
         `flock` on the slot file, and `/proc/locks` names it. `HEAVY_HELD` in
         the environment is only a CLAIM — a developer can set it by hand — so
         it is believed only when the kernel agrees.
+
+        THREE ANSWERS, and the third is not the second: the kernel may name
+        one of our ancestors (`RESERVATION_HELD`), name nobody of ours
+        (`RESERVATION_ABSENT`), or refuse to answer at all
+        (`RESERVATION_UNKNOWN` — `/proc/locks` unreadable, the ancestor chain
+        unwalkable, the holder unconfirmable). A caller that treats "I could
+        not ask" as "there is none" launches into a budget it cannot vouch
+        for.
         """
         if self.pool is None:
-            return False
-        return heavy.reserved_by_our_ancestors(self.cfg)
+            return heavy.RESERVATION_ABSENT
+        return heavy.reservation_outcome(self.cfg)
+
+    def _claims_the_shared_pool(self) -> bool:
+        """Does the INHERITED environment claim the shared pool by name?
+
+        `HEAVY_HELD` is a claim, and it is the claim the marker makes: it names
+        the pool its holder is using. It is asked about the ENVIRONMENT the
+        launcher inherited, because that is the environment the developer's
+        own `heavy` run put there.
+        """
+        return self.shared is not None and self.environ.get("HEAVY_HELD") == self.shared["HEAVY_POOL"]
 
     def _nesting_refusal(self) -> str:
         """Why a session may not be launched under a slot an ancestor holds.
@@ -536,6 +559,42 @@ class Launcher:
             )
         return ""
 
+    def _unproven_reservation_refusal(self) -> str:
+        """Why a session may not be launched under a CLAIM that cannot be checked.
+
+        The kernel is the proof of a reservation, and there are two answers it
+        can give that are not "yes": "nobody of ours holds a slot" and "I
+        could not ask". They are told apart, because a session that is really
+        covered by an ancestor's slot behaves differently from one that is
+        not: with the marker in the environment every `heavy` the session runs
+        is exempt from the budget, and without it every `heavy` waits for a
+        slot the ancestor may hold.
+
+        So the second answer is a REFUSAL under the unit `build`: the
+        inherited marker names the shared pool, and the pool may well be busy
+        with an ancestor's slot — and the launch would then be a session whose
+        builds either run uncounted or wait for the slot their own ancestor
+        holds. Neither is a launch this tool can vouch for.
+
+        The ways out are the two that were there for the proven case: launch
+        the agent OUTSIDE the `heavy` run, or declare the unit `command`.
+        And the third: make the kernel answerable — `/proc/locks` has to be
+        readable to the developer, and the ancestor chain has to be walkable.
+        """
+        return (
+            f"HEAVY_HELD names the shared pool ({self.shared['HEAVY_POOL']}) but the kernel could not "
+            "say whether one of our ancestors holds a slot of it: /proc/locks could not be read, or "
+            "the ancestor chain could not be walked, or the holder's descriptors could not be read. "
+            "That is not the same as nobody holding a slot, and this host counts every heavy BUILD "
+            f"the agent runs against the shared pool at {self.pool}. A session launched under a "
+            "slot an ancestor holds would have every build it runs exempt from the budget (a "
+            "command that sees its own pool named in HEAVY_HELD runs at once WITHOUT taking a slot "
+            "— measured on heavy v0.1.2), or would wait for the slot its own ancestor holds. "
+            "Launch the agent OUTSIDE the `heavy` run that holds the slot, or declare the unit "
+            "`command` in the host policy, where the session is the workload and the ancestor's slot "
+            "covers it."
+        )
+
     def _counted(self) -> list[str]:
         """The environment entries that keep the agent's command COUNTED.
 
@@ -572,10 +631,20 @@ class Launcher:
         under a held slot at all (see `_nesting_refusal`), and under the unit
         `command` the session IS the workload the ancestor's slot covers,
         which is that unit's declared meaning.
+
+        AND "COULD NOT BE ASKED" IS NOT "NO". The kernel has three answers
+        about our ancestors' reservation: it names one of them, it names
+        nobody of ours, or it will not answer at all. The third one is not the
+        second one: a session whose inherited marker names the shared pool
+        may really be covered by an ancestor's slot, and neither the budget
+        nor the deadlock it risks can be ruled out. So under the unit `build`
+        that session is refused as well (see `_unproven_reservation_refusal`).
         """
         if self.shared is None:
             return []
-        reserved = self._reservation()
+        outcome = self._reservation_outcome()
+        self.reservation = outcome
+        reserved = outcome == heavy.RESERVATION_HELD
         self.reserved = reserved
         if self._unit() == "build":
             # The session takes no slot in this unit, and NOTHING may exempt
@@ -584,8 +653,15 @@ class Launcher:
             # concurrent agent builds (see `_nesting_refusal`).
             if reserved:
                 raise AgentAccountError(self._nesting_refusal())
+            # The claim cannot be checked, and the claim names the shared
+            # pool: an ancestor's slot may be there, and the session's builds
+            # would either run uncounted or wait for it.
+            if outcome == heavy.RESERVATION_UNKNOWN and self._claims_the_shared_pool():
+                raise AgentAccountError(self._unproven_reservation_refusal())
             return []
-        claimed = self.environ.get("HEAVY_HELD") == self.shared["HEAVY_POOL"]
+        claimed = self._claims_the_shared_pool()
+        if claimed and outcome == heavy.RESERVATION_UNKNOWN:
+            raise AgentAccountError(self._unproven_reservation_refusal())
         if claimed and not reserved:
             raise AgentAccountError(
                 f"HEAVY_HELD names the shared pool ({self.shared['HEAVY_POOL']}) but no ancestor of "
@@ -889,14 +965,64 @@ class Launcher:
             return None
         return heavy.base_dir(self.cfg)
 
+    def _limits_without_a_hierarchy(self) -> str:
+        """Why these limits cannot be enforced here, or "".
+
+        A systemd USER manager may not enforce resource control on the legacy
+        (v1) hierarchy: systemd.resource-control(5) says that controller
+        delegation to less privileged code is only safe on the unified
+        hierarchy, and that access to the controllers will not be granted to
+        unprivileged services on the legacy hierarchy, even when requested.
+        A user manager IS an unprivileged service, so the limits would be
+        DECLARED to systemd and never applied — and a cap that is not applied
+        is not a cap, it is a promise the tool cannot keep.
+
+        On a hybrid host the same question has no answer this tool can give:
+        which controllers the manager applies is not established, and an
+        unestablished answer is not a yes.
+
+        The scope itself is NOT the problem: it tracks and terminates the
+        agent's process tree as a unit on any hierarchy, and `heavy` still
+        coordinates the builds. So the ways out are named: drop the limits
+        from the host policy, and the launch goes on as a lifecycle-only
+        scope; or run the agent on a host with the unified cgroup v2
+        hierarchy, and the limits are enforced.
+        """
+        hierarchy = systemd.cgroup_hierarchy()
+        if systemd.user_manager_may_limit(hierarchy):
+            return ""
+        which = {
+            systemd.HIERARCHY_LEGACY: "the legacy (cgroup v1)",
+            systemd.HIERARCHY_HYBRID: "a hybrid",
+            systemd.HIERARCHY_UNKNOWN: "an unknown",
+        }.get(hierarchy, hierarchy)
+        names = ", ".join(f"{name}={value}" for name, value in self.limits.systemd_properties())
+        return (
+            f"this host runs {which} cgroup hierarchy, not the unified cgroup v2 one, and a systemd "
+            "USER manager may not enforce resource control there: systemd.resource-control(5) says "
+            "that controller delegation to less privileged code is only safe on the unified control "
+            "group hierarchy, and that access to the specified controllers will not be granted to "
+            "unprivileged services on the legacy hierarchy, even when requested. A user manager IS "
+            f"an unprivileged service, so the limits this host policy declares ({names}) would be "
+            "declared to systemd and never applied — a cap that is not applied is not a cap. The "
+            "scope itself is still the right unit here: it tracks and terminates the agent's process "
+            "tree as a unit. Remove the limits from the host policy and the launch goes on as a "
+            "lifecycle-only scope, or run the agent on a host with the unified cgroup v2 hierarchy, "
+            "where the limits are enforced."
+        )
+
     def _in_scope(self, command: list[str]) -> list[str]:
         """The launch, in a systemd scope. Always.
 
         The scope is the UNIT: the agent's whole process tree is tracked by it
         and `systemctl --user stop <unit>` terminates it as a unit. The limits
         the root-owned host policy declares ride along as the scope's cgroup
-        properties, and the kernel enforces them — `heavy` coordinates, cgroups
-        cap.
+        properties, and the kernel enforces them — `heavy` coordinates,
+        cgroups cap — ON THE UNIFIED HIERARCHY. A user manager may not
+        enforce resource control on the legacy one, and a limit that cannot be
+        applied is a promise this launch cannot keep: so a host that declares
+        limits and cannot enforce them is REFUSED (see
+        `_limits_without_a_hierarchy`).
 
         A host with NO user manager cannot hold a scope, and then the launch is
         a REFUSAL — with or without limits. The acceptance criterion of the
@@ -907,6 +1033,10 @@ class Launcher:
         created is not a unit.
         """
         properties = self.limits.systemd_properties() if self.limits else ()
+        if properties:
+            reason = self._limits_without_a_hierarchy()
+            if reason:
+                raise AgentAccountError(reason)
         if not self.scope():
             raise AgentAccountError(
                 "this session has no systemd user manager, so the agent's process tree cannot be "

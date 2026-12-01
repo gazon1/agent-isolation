@@ -939,6 +939,15 @@ lock away from them, their build would keep running against an inode nobody else
 and the next pool with a fresh file of the same name would be a second lock for one logical
 slot.
 
+**The retirement is a preflight, and it runs before the journal is written.** A retirement
+can be refused — a participant holds the slot, a descriptor is still open, the file cannot be
+inspected — and a refusal that leaves an ownership record behind is not a refusal of a
+host that was left untouched: the journal would claim a possession the run never
+established, and `rollback` would then undo something `apply` never did. So everything
+that can refuse comes first: the retirement of the surplus slots, and the check that the
+collaboration seam group holds nobody but the developer and the agent. Only then are the
+ownership records written, and only then does the playbook run.
+
 **A lock is not an admission mechanism, so the file is.** A participant that opens the slot
 file and *waits* for the lock is not stopped by a lock: when the lock is released it takes
 one on an inode that is about to be unlinked, and the fresh file of the same name is then a
@@ -1027,6 +1036,7 @@ silently does not count is worse than a command that never started:
 | the session does not carry `agent-dev` | the slot files belong to that group. A group added after the last login is in NSS and **not** in the running session: log out and in again, or run under `sg agent-dev` |
 | `CI` is set to a non-empty value | `heavy` would not take a slot. An empty `CI=` still takes one, so it is not refused |
 | `HEAVY_HELD` names the shared pool, but no ancestor really holds a slot of it | `heavy` would run the command without taking a second slot. The marker is a claim in the environment; it is believed only when the kernel shows one of our ancestors holding the `flock` on a slot of that pool |
+| `HEAVY_HELD` names the shared pool, and the kernel **cannot say** whether an ancestor holds a slot | "I could not ask" is not "no". `/proc/locks` unreadable, the ancestor chain unwalkable, or the holder's descriptors unreadable — the claim can neither be confirmed nor dismissed, and `heavy` would still run the command **without** taking a slot. A claim that cannot be checked is not a claim that is disproved, and a command that would not count is not a command this tool runs |
 | no `heavy` on the `PATH` | there is nothing to hand the command to |
 
 The membership is worth stating because it is easy to get wrong: measured on this host, the
@@ -1046,6 +1056,7 @@ does not count is worse than a command that never started:
 |---|---|
 | the host has a shared pool, but no `heavy` the AGENT can run | the agent's command would run uncounted. The **agent's** `PATH` is the question, not the developer's: the developer's home is closed to the agent, and a *shim* is not a binary — measured on this host, the mise shim answered "heavy is not a valid shim" for the agent, so a shim on the `PATH` is skipped and the real install tree is used instead |
 | `HEAVY_HELD` names the shared pool, but no ancestor really holds a slot of it | the marker is a claim in the environment, and a developer can set it by hand. It is believed only when the kernel shows one of our ancestors holding the `flock` on a slot of that pool — the same proof the developer's verb demands |
+| `HEAVY_HELD` names the shared pool, and the kernel **cannot say** whether an ancestor holds a slot | the proof is the kernel's, and the kernel has **three** answers: it names one of our ancestors, it names nobody of ours, or it will not answer at all. The third is not the second: `/proc/locks` unreadable, the ancestor chain unwalkable, or the holder's descriptors unreadable. A session that may really be covered by an ancestor's slot would then have every build it runs **exempt** from the budget (the marker exempts every `heavy` the session runs), or would **wait** for the slot its own ancestor holds. Neither is a launch this tool can vouch for, so the launch is refused — with the two ways out named: launch the agent **outside** the `heavy` run that holds the slot, or declare the unit `command` |
 | an ancestor really holds a slot of the shared pool, and the unit is `build` | the marker exempts **every** heavy build the agent runs, so one ancestor's slot would cover an unlimited number of concurrent agent builds. The session may not be launched under a held slot in this unit: launch the agent **outside** the `heavy` run that holds the slot, or declare the unit `command`, where the session is the workload the ancestor's slot covers |
 | the shared pool's path is a file, a link or a device | it is a **broken** pool, not an absent one. `Path.is_dir()` follows links and answers False for every error it meets, so a broken pool used to look exactly like a host with no shared pool — and the agent then counted against a private pool while the developer counted against the shared one, which is the budget neither of them was counting |
 | the shared pool cannot be inspected | "I could not look" is not "it is not there". The question is asked about the pool's **entry** with `lstat`, and an entry this reader may not inspect is a refusal — the developer's own verb asks the same question the same way |
@@ -1136,6 +1147,14 @@ workload and the ancestor's slot covers it, which is what that unit says and wha
 In the unit `command` the marker goes in exactly when the kernel proves that an ancestor holds
 a slot of the shared pool: the session is that one workload, and a `heavy` inside it is the
 same workload, so it takes no second slot.
+
+**"The kernel cannot say" is a third answer, and it is not "no".** The proof rests on
+`/proc/locks`, on the ancestor chain, and on the holder's own descriptors; when one of them
+cannot be read, the question is unanswered — not answered "no". Under the unit `build` a
+session whose inherited marker names the shared pool is then **refused**, because an
+ancestor's slot may really be there, and the session's builds would either run exempt from
+the budget or wait for that slot. A **proven** absence is not a refusal: the launch goes on
+as usual.
 
 What no unit can count: a build the agent runs **without** `heavy`. The pool is a
 cooperative semaphore, and issue #14 forbids writing a scheduler of its own — so a build
@@ -1258,10 +1277,14 @@ agent-account: systemd scope: agent-session-12345.scope (the agent's process tre
 **Why the user manager and not the system manager.** The agent has no login session, so there
 is no system unit for it, and a system unit would mean root and a new sudo rule. The user
 manager needs neither: it is the developer's own manager, it accepts a transient scope from
-anybody who may talk to that bus, and it applies the cgroup controllers the user's
-`user@.service` delegates (measured on this host: `memory.max`, `cpu.max` and `pids.max` are
-all set on the scope's cgroup). Bubblewrap decides what the agent may **see**; systemd decides
-what it may **consume**. The two do not overlap.
+anybody who may talk to that bus, and on a host with the **unified (cgroup v2)** hierarchy it
+applies the cgroup controllers the user's `user@.service` delegates (measured on this host:
+`memory.max`, `cpu.max` and `pids.max` are all set on the scope's cgroup). Bubblewrap decides
+what the agent may **see**; systemd decides what it may **consume**. The two do not overlap.
+The unified hierarchy is not a detail: a user manager is an unprivileged service, and systemd
+grants the controllers to unprivileged services on the unified hierarchy only — on the legacy
+one the limits would be declared and never applied, so `run` refuses a host that declares them
+there.
 
 | Question | Answer |
 |---|---|
@@ -1269,7 +1292,7 @@ what it may **consume**. The two do not overlap.
 | No limits in the policy? | The session still runs **in a scope** — the scope is what tracks the process tree as a unit — and it is simply uncapped. `check` says in a NOTE that no ceiling is declared, and it still **creates a real scope** to prove the unit can be held: a host whose `run` refuses must not pass `check`. Nothing is promised that cannot be delivered |
 | No user manager at all? | **A refusal, limits or not.** The scope is not only the cap; it is the unit that owns the agent's process tree. A tree that nothing owns outlives the session, and that is the lifecycle management the launch promises. There is no flag that turns the scope off |
 | How does `check` know the limits are **enforced**? | It creates a scope with the SAME properties and reads `memory.max`, `memory.high`, `pids.max` and `cpu.max` back from **inside** it. The declaration is a request; the cgroup file is the answer. A scope cannot be told to stay after its command exits (`--remain-after-exit` is refused in scope mode), so it is gone before `systemctl show` could ask it anything |
-| What if the host does not run the **unified** hierarchy? | **UNVERIFIED, and never FAIL.** The probe reads `/proc/self/cgroup` first and reports the hierarchy it ran in: `unified` (cgroup v2 only), `hybrid` (both), or `legacy` (cgroup v1 only). `memory.max` and `cpu.max` are **v2** files — a v1 host has no such files, and reporting "the file is not there" as "the limit is not enforced" would say of a host where systemd **does** enforce it, through the v1 controllers. So on a non-unified host `check` says **UNVERIFIED** and exits `3`: the limits are **DECLARED** to systemd, and this tool does not read the v1 path back. The launcher does **not** refuse a v1 host — the limits are still declared to systemd, and systemd applies them; this tool simply does not verify that path. Reading back the v1 controllers is a **known limit of the verification**, not a claim that the limits are off |
+| What if the host does not run the **unified** hierarchy? | **UNVERIFIED in `check`, and a REFUSAL in `run`.** The probe reads `/proc/self/cgroup` first and reports the hierarchy it ran in: `unified` (cgroup v2 only), `hybrid` (both), or `legacy` (cgroup v1 only). `memory.max` and `cpu.max` are **v2** files — a v1 host has no such files, and reporting "the file is not there" as "the limit is not enforced" would be a claim about a limit this tool cannot see. So on a non-unified host `check` says **UNVERIFIED** and exits `3`: the limits are **DECLARED** to systemd, and this tool does not read the v1 path back. And `run` **refuses** a launch that declares limits there, because the manager that would hold the scope is an *unprivileged* service and systemd does not grant the controllers to one on the legacy hierarchy — `systemd.resource-control(5)`: "controller delegation to less privileged code is only safe on the unified control group hierarchy. Accordingly, access to the specified controllers will not be granted to unprivileged services on the legacy hierarchy, even when requested." The limits would be declared and **never applied**, and a cap that is not applied is not a cap. A host that declares **no** limits still launches: the scope tracks and terminates the agent's process tree as a unit, and that needs no controller at all. The two ways out are named in the refusal: drop the limits (a lifecycle-only scope), or run on a unified (cgroup v2) host |
 | Is the number in the cgroup file the number that was declared? | **Not exactly, and both differences are measured on this host.** systemd parses a size in **exact decimal** — `192.192T` is 211317338765524, where a binary float says ...525 — and the kernel then holds the limit **floored to whole pages**, so `1.234G` (1324997410) is held as 1324994560. The floor is always DOWN, so the kernel never enforces more than was declared. `check` compares the declaration with what the kernel can hold: a float, or an unfloored number, would report a mismatch that does not exist — and would miss a real one |
 | Whose manager does the check ask? | The developer's, and **exactly one** of them. A user manager only answers the user it belongs to, so a check run as root asks the developer's manager *as the developer*. And the manager is **addressed**, not enumerated: the launcher puts the agent's scope in the manager of the **session the launch happens in** — the session's own `XDG_RUNTIME_DIR` — so that is the only manager whose answer is about this launch. The directory comes from the developer's own processes: **one** distinct `XDG_RUNTIME_DIR` among them means one session and that is the answer; **no** value at all means the launcher falls back to the conventional `/run/user/<uid>`, which is the answer too |
 | What if the developer's sessions do not agree on one runtime directory? | **UNVERIFIED, and never a pass about somebody else's manager.** Several distinct values mean several sessions, and the launch will happen in one of them — which one cannot be known from here. So the check asks **no** manager: the boundary was not examined, and that is not a pass and not a failure. `check` exits `3`. The same goes for a reader that may not look: a scan of the developer's processes that could not be made is **not** the answer "they have no session", so the answer is UNVERIFIED |

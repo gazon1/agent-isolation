@@ -137,8 +137,8 @@ class Pool:
                 "pool. Unset CI for this command, or run `heavy` yourself with --no-skip-ci."
             )
 
-    def _reserved(self) -> bool:
-        """Does one of our ancestors really hold a slot of this pool?
+    def _reserved(self) -> str:
+        """What the KERNEL says about a slot one of our ancestors holds.
 
         `heavy` names the pool it holds in `HEAVY_HELD`, and a command that
         sees its OWN pool named there runs at once WITHOUT taking a second
@@ -152,11 +152,15 @@ class Pool:
         it; when it is not, the marker is a bare claim and the command would
         run unaccounted.
 
+        THREE ANSWERS: the kernel names one of our ancestors, names nobody of
+        ours, or will not answer at all. The third one is not the second one,
+        and a claim that cannot be checked is not a claim that is disproved.
+
         The proof itself lives in `heavy`, because the LAUNCHER asks the same
         question about the same pool: one answer, asked the same way, in one
         place.
         """
-        return heavy.reserved_by_our_ancestors(self.cfg)
+        return heavy.reservation_outcome(self.cfg)
 
     def _not_skipped(self, shared: Mapping[str, str]) -> None:
         """The command must not be one `heavy` will run WITHOUT a slot.
@@ -172,8 +176,18 @@ class Pool:
         """
         if self.environ.get("HEAVY_HELD") != shared["HEAVY_POOL"]:
             return
-        if self._reserved():
+        outcome = self._reserved()
+        if outcome == heavy.RESERVATION_HELD:
             return
+        if outcome == heavy.RESERVATION_UNKNOWN:
+            raise AgentAccountError(
+                f"HEAVY_HELD names the shared pool ({shared['HEAVY_POOL']}) but the kernel could not "
+                "say whether one of our ancestors holds a slot of it: /proc/locks could not be read, "
+                "or the ancestor chain could not be walked, or the holder's descriptors could not be "
+                "read. `heavy` would run the command WITHOUT taking a slot, so it would not count "
+                "against the shared pool, and that is not a risk this command may take. Unset "
+                "HEAVY_HELD, or run the command inside the `heavy` run that holds the slot."
+            )
         raise AgentAccountError(
             f"HEAVY_HELD names the shared pool ({shared['HEAVY_POOL']}) but no ancestor of this "
             "process holds a slot of it — `heavy` would run the command WITHOUT taking one, so it "

@@ -1220,6 +1220,105 @@ class TestThePolicyMayNotMoveThePool:
         assert 'SOME_OTHER_SETTING=value' in command, command
 
 
+class TestTheReservationThatCannotBeChecked:
+    """THE KERNEL HAS THREE ANSWERS about our ancestors' reservation.
+
+    It may name one of them, name nobody of ours, or refuse to answer at all
+    — `/proc/locks` unreadable, the ancestor chain unwalkable, the holder's
+    descriptors unreadable. The third one is NOT the second one: "I could not
+    ask" is not "there is none", and a caller that treats it as one launches
+    into a budget it cannot vouch for.
+    """
+
+    def test_a_proven_absence_is_an_absence(self, tmp_path):
+        """Nobody of ours holds a slot: the kernel was asked and said so."""
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=1)
+        assert heavy.reservation_outcome(cfg) == heavy.RESERVATION_ABSENT
+
+    def test_a_kernel_that_will_not_answer_is_not_an_absence(self, tmp_path, monkeypatch):
+        """`/proc/locks` is not readable: nothing is proven, so nothing may be
+        believed."""
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=1)
+        monkeypatch.setattr(heavy, 'flock_holders', lambda: None)
+        assert heavy.reservation_outcome(cfg) == heavy.RESERVATION_UNKNOWN
+
+    def test_a_chain_that_cannot_be_walked_is_not_an_absence(self, tmp_path, monkeypatch):
+        """A parent whose `/proc` entry cannot be read leaves a gap in the
+        chain, and a gap hides the very ancestor the question is about."""
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=1)
+        monkeypatch.setattr(heavy, 'ancestor_pids', lambda: None)
+        assert heavy.reservation_outcome(cfg) == heavy.RESERVATION_UNKNOWN
+
+    def test_a_holder_whose_descriptors_cannot_be_read_is_not_an_absence(self, tmp_path, monkeypatch):
+        """The kernel names a holder, but the inode is not an identity: without
+        the descriptor the holder can be neither confirmed nor dismissed."""
+        cfg = _cfg(tmp_path)
+        pool = make_pool(cfg, slots=1)
+        inode = os.lstat(pool / 'slot-0').st_ino
+        monkeypatch.setattr(heavy, 'flock_holders', lambda: [(os.getpid(), inode)])
+        monkeypatch.setattr(heavy, 'holds_open', lambda pid, path: None)
+        assert heavy.reservation_outcome(cfg) == heavy.RESERVATION_UNKNOWN
+
+    def test_a_holder_that_opens_the_slot_is_a_proven_reservation(self, tmp_path, monkeypatch):
+        """The kernel names the holder AND the holder holds the file open: that
+        is a proof, and it is the proof the marker rests on."""
+        cfg = _cfg(tmp_path)
+        pool = make_pool(cfg, slots=1)
+        inode = os.lstat(pool / 'slot-0').st_ino
+        monkeypatch.setattr(heavy, 'flock_holders', lambda: [(os.getpid(), inode)])
+        monkeypatch.setattr(heavy, 'holds_open', lambda pid, path: True)
+        assert heavy.reservation_outcome(cfg) == heavy.RESERVATION_HELD
+
+    def test_a_session_under_a_claim_the_kernel_cannot_check_is_refused(self, tree, monkeypatch):
+        """The unit `build`, a marker that names the shared pool, and a kernel
+        that will not answer: the reservation may be real, and neither the
+        budget nor the deadlock it risks can be ruled out."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=1)
+        heavy_for_the_agent(tree)
+        limits = HostLimits(heavy_accounting='build')
+        monkeypatch.setattr(heavy, 'flock_holders', lambda: None)
+        with pytest.raises(AgentAccountError, match='could not say whether one of our ancestors'):
+            build_launcher(ctx, limits=limits, environ={'HEAVY_HELD': 'default'}).command(('make',))
+
+    def test_a_session_with_no_claim_goes_on_when_the_kernel_cannot_answer(self, tree, monkeypatch):
+        """Nobody claims a reservation, so there is nothing to rule out: the
+        launch goes on, and the agent's builds each take a slot of their own."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=1)
+        heavy_for_the_agent(tree)
+        limits = HostLimits(heavy_accounting='build')
+        monkeypatch.setattr(heavy, 'flock_holders', lambda: None)
+        command = build_launcher(ctx, limits=limits).command(('make',))
+        assert command[-1] == 'make', command
+
+    def test_a_proven_absence_may_proceed(self, tree):
+        """The kernel was asked and named nobody of ours: a proven absence is
+        not a refusal, and the session runs."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=1)
+        heavy_for_the_agent(tree)
+        limits = HostLimits(heavy_accounting='build')
+        command = build_launcher(ctx, limits=limits, environ={'HEAVY_HELD': 'default'}).command(('make',))
+        assert command[-1] == 'make', command
+
+    def test_the_developer_is_refused_a_claim_that_cannot_be_checked(self, tree, monkeypatch, tmp_path):
+        """The developer's own verb: a marker nobody can prove is a bare claim,
+        and a claim that cannot even be CHECKED is not a claim that is
+        disproved."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=1)
+        binary = fake_heavy(tmp_path)
+        monkeypatch.setattr(os, 'getgroups', lambda: [2002])
+        monkeypatch.setattr(heavy, 'flock_holders', lambda: None)
+        pool = Pool(ctx.cfg, ctx.accounts, {'PATH': str(binary.parent), 'HEAVY_HELD': 'default'})
+        with pytest.raises(AgentAccountError, match='could not say whether one of our ancestors'):
+            pool.command(('make',))
+
+
 class TestTheProvisioningAdmission:
     """A launch must not fall back to a private pool under a provisioning run.
 

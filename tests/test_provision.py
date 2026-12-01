@@ -1852,6 +1852,44 @@ class TestAShrinkingPool:
         finally:
             handle.close()
 
+    def test_a_refused_retirement_leaves_no_journal_behind(self, tree, quiet, the_kernel_sees_every_process):
+        """THE RETIREMENT IS A PREFLIGHT, and it comes before the journal is written.
+
+        A retirement can legitimately fail: a participant holds the slot, a
+        descriptor is still open, or the file cannot be inspected at all. It
+        used to run after `_record_account()` and `_record_heavy_pool()` had
+        already persisted the ownership records — so a refused apply left a
+        journal that claimed an ownership the run never established, and "a
+        refused host is untouched" was not true of it.
+
+        The refusal is the same refusal; what changed is that the host now
+        keeps nothing either.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        handle = open(pool / 'slot-2', 'r+')  # noqa: SIM115
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            ctx = tree.context()
+            store = StateStore(tree.tmp / 'state')
+            with pytest.raises(AgentAccountError) as caught:
+                quiet(build_provisioner(ctx, store).apply)
+            assert 'cannot shrink' in str(caught.value), str(caught.value)
+            assert not store.exists(), 'a refused host was left with a journal'
+        finally:
+            handle.close()
+
+    def test_a_foreign_member_is_refused_before_the_journal_is_written(self, tree, quiet):
+        """The seam is the developer's and the agent's: a third member would
+        silently receive the same recursive write access to every authorized
+        worktree. It is asked in the preflight, so the refusal leaves nothing
+        behind."""
+        ctx = tree.context(seam_members=(DEV, AGENT, 'somebody-else'))
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(build_provisioner(ctx, store).apply)
+        assert 'already holds' in str(caught.value), str(caught.value)
+        assert not store.exists(), 'a refused host was left with a journal'
+
     def test_the_surplus_slots_are_closed_to_new_participants_while_they_are_retired(
         self, tree, quiet, the_kernel_sees_every_process
     ):

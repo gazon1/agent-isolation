@@ -24,12 +24,24 @@ WHY THE USER MANAGER, AND NOT THE SYSTEM MANAGER
 The system manager is where the enforceable limits would live if the agent had
 a login session — it does not, and it must not have one. The user manager
 needs no root and no new sudo rule: it is the developer's own manager, it
-accepts a transient scope from anybody who may talk to that bus, and it applies
-the cgroup controllers the user's own `user@.service` delegates (measured on
-this host: `memory.max`, `cpu.max` and `pids.max` are all set on the scope's
-cgroup). The filesystem half stays with bubblewrap, which is why both tools
-appear here: bubblewrap decides what the agent may SEE, systemd decides what
-it may CONSUME.
+accepts a transient scope from anybody who may talk to that bus, and on a
+host with the UNIFIED (cgroup v2) hierarchy it applies the cgroup controllers
+the user's own `user@.service` delegates (measured on this host: `memory.max`,
+`cpu.max` and `pids.max` are all set on the scope's cgroup). The filesystem
+half stays with bubblewrap, which is why both tools appear here: bubblewrap
+decides what the agent may SEE, systemd decides what it may CONSUME.
+
+AND ONLY ON THE UNIFIED HIERARCHY. systemd.resource-control(5) says it
+plainly: "Note that controller delegation to less privileged code is only safe
+on the unified control group hierarchy. Accordingly, access to the specified
+controllers will not be granted to unprivileged services on the legacy
+hierarchy, even when requested." A user manager IS an unprivileged service
+(`user@.service`), so on the legacy (v1) hierarchy — and on a hybrid host,
+where this tool cannot establish which controllers the manager applies — a
+scope's limits are DECLARED to systemd and never enforced. A scope is still
+the right unit there: it tracks and terminates the agent's process tree as a
+unit. The LIMITS are what cannot be honoured, so a host that declares them
+and cannot apply them is a host whose launch is refused.
 
 WHAT IS NOT HERE
 
@@ -79,6 +91,77 @@ CONTROL_FILES = {
 #: `os.sysconf('SC_PAGE_SIZE')` is 4096 — and it is the unit the kernel
 #: rounds a memory limit to.
 PAGE_SIZE = os.sysconf('SC_PAGE_SIZE')
+
+#: The cgroup hierarchies this tool tells apart.
+#:
+#: `unified` is the cgroup v2 one — the only hierarchy on which a systemd USER
+#: manager may enforce resource control at all (see `user_manager_may_limit`).
+#: `legacy` is cgroup v1, and `hybrid` is a host that runs both.
+HIERARCHY_UNIFIED = 'unified'
+HIERARCHY_LEGACY = 'legacy'
+HIERARCHY_HYBRID = 'hybrid'
+#: The answer could not be established: `/proc/self/cgroup` could not be read.
+HIERARCHY_UNKNOWN = 'unknown'
+
+
+def hierarchy_of(lines: Sequence[str]) -> str:
+    """The cgroup hierarchy `/proc/self/cgroup` describes.
+
+    `/proc/self/cgroup` names the controllers this process is in: a line that
+    starts with `0::` is the UNIFIED (cgroup v2) hierarchy, and the other
+    lines are the legacy (v1) controllers. A file with the unified line alone
+    is a unified host; a file with no unified line is a legacy one; a file
+    with both is a hybrid.
+
+    The file is the WHOLE answer: one line `0::/` is a unified host, and
+    MEASURED on this host that is exactly what `/proc/self/cgroup` holds.
+    """
+    if not lines:
+        return HIERARCHY_UNKNOWN
+    unified = [line for line in lines if line.startswith("0::")]
+    if not unified:
+        return HIERARCHY_LEGACY
+    if len(lines) == 1:
+        return HIERARCHY_UNIFIED
+    return HIERARCHY_HYBRID
+
+
+def cgroup_hierarchy() -> str:
+    """The cgroup hierarchy this host runs.
+
+    `unknown` when the file cannot be read: a question that cannot be asked
+    is not an answer that says yes — and "I do not know whether the limits
+    are enforced" is not "the limits are enforced".
+    """
+    try:
+        lines = Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return HIERARCHY_UNKNOWN
+    return hierarchy_of(lines)
+
+
+def user_manager_may_limit(hierarchy: str | None = None) -> bool:
+    """May the USER manager enforce resource control on this host?
+
+    systemd.resource-control(5), MEASURED on this host's man page (systemd
+    259): "Note that controller delegation to less privileged code is only
+    safe on the unified control group hierarchy. Accordingly, access to the
+    specified controllers will not be granted to unprivileged services on the
+    legacy hierarchy, even when requested."
+
+    A user manager IS an unprivileged service — `user@.service` — so on the
+    legacy hierarchy the controllers are not granted to it, and the limits a
+    scope is given are declared to systemd and never enforced. On a hybrid
+    host this tool cannot establish which controllers the manager applies, so
+    the answer there is the same: an unestablished answer is not a yes.
+
+    So the answer is a YES only on the unified hierarchy — and a scope is
+    still the right unit everywhere else: it tracks and terminates the agent's
+    process tree as a unit. The LIMITS are what cannot be honoured.
+    """
+    if hierarchy is None:
+        hierarchy = cgroup_hierarchy()
+    return hierarchy == HIERARCHY_UNIFIED
 
 
 def _page_floor(value: int) -> int:
@@ -458,9 +541,12 @@ def systemd_run_available() -> bool:
 #: unified hierarchy's (cgroup v2) files: a host that runs the legacy (v1)
 #: controllers — or a hybrid of the two — has no `cpu.max` and no `memory.max`
 #: to read, and a probe that answered "these files are not there" would say
-#: "the limits are not enforced" about a host where systemd enforces them
-#: through the v1 controllers. So the answer says which hierarchy it is, and
-#: the reader decides what that means.
+#: "the limits are not enforced" about a host where the SYSTEM manager
+#: enforces them through the v1 controllers. But the manager that holds this
+#: scope is the developer's USER manager, and systemd does not grant the
+#: controllers to an unprivileged service on the legacy hierarchy at all
+#: (see `user_manager_may_limit`). So the answer says which hierarchy it is,
+#: and the reader decides what that means.
 PROBE = (
     "import json\n"
     "lines = open('/proc/self/cgroup').read().strip().splitlines()\n"

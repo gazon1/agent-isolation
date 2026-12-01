@@ -32,6 +32,19 @@ from support.builders import build_checker, build_launcher
 LIMITS = HostLimits(cpu_quota='50%', memory_high='512M', memory_max='1G', tasks_max=64)
 
 
+@pytest.fixture
+def unified(monkeypatch):
+    """Pin the host's cgroup hierarchy to the unified (cgroup v2) one.
+
+    A USER manager may enforce resource control on the unified hierarchy
+    only, so the tests that are about anything ELSE must not depend on the
+    hierarchy of the machine they run on: MEASURED on this host it is the
+    unified one, and a test suite that only passes on this host is a test
+    suite that tests the machine.
+    """
+    monkeypatch.setattr(systemd, 'cgroup_hierarchy', lambda: systemd.HIERARCHY_UNIFIED)
+
+
 class TestTheCgroupSpelling:
     """What the kernel writes into a cgroup file for a systemd property."""
 
@@ -205,10 +218,47 @@ class TestTheScope:
         assert systemd.unit_name(4242) == 'agent-session-4242'
 
 
+class TestTheHierarchy:
+    """Which cgroup hierarchy the host runs — and who may enforce limits on
+    it.
+
+    systemd.resource-control(5), MEASURED on this host's man page (systemd
+    259): "Note that controller delegation to less privileged code is only
+    safe on the unified control group hierarchy. Accordingly, access to the
+    specified controllers will not be granted to unprivileged services on the
+    legacy hierarchy, even when requested." A user manager IS an unprivileged
+    service, so the answer is a yes on the unified hierarchy only.
+    """
+
+    def test_a_unified_host_is_told_apart(self):
+        """MEASURED on this host: `/proc/self/cgroup` holds the single line
+        `0::/`."""
+        assert systemd.hierarchy_of(['0::/']) == systemd.HIERARCHY_UNIFIED
+
+    def test_a_legacy_host_is_told_apart(self):
+        """The legacy controllers are named by their own lines, and none of
+        them is the unified one."""
+        lines = ['12:cpuset:/', '11:memory:/user.slice', '10:cpu,cpuacct:/']
+        assert systemd.hierarchy_of(lines) == systemd.HIERARCHY_LEGACY
+
+    def test_a_hybrid_host_is_told_apart(self):
+        assert systemd.hierarchy_of(['0::/user.slice', '7:cpu,cpuacct:/']) == systemd.HIERARCHY_HYBRID
+
+    def test_an_empty_file_is_not_a_yes(self):
+        """A file that says nothing establishes nothing."""
+        assert systemd.hierarchy_of([]) == systemd.HIERARCHY_UNKNOWN
+
+    def test_only_the_unified_hierarchy_lets_a_user_manager_limit(self):
+        assert systemd.user_manager_may_limit(systemd.HIERARCHY_UNIFIED) is True
+        assert systemd.user_manager_may_limit(systemd.HIERARCHY_LEGACY) is False
+        assert systemd.user_manager_may_limit(systemd.HIERARCHY_HYBRID) is False
+        assert systemd.user_manager_may_limit(systemd.HIERARCHY_UNKNOWN) is False
+
+
 class TestTheLaunch:
     """What the launcher does with the limits."""
 
-    def test_the_whole_launch_runs_in_one_scope(self, tree):
+    def test_the_whole_launch_runs_in_one_scope(self, tree, unified):
         """The `sudo` transition, the namespace and the agent are one unit: the
         process tree is tracked, and a limit applies to all of it."""
         launcher = build_launcher(tree.context(), scope=lambda: True, limits=LIMITS)
@@ -217,13 +267,13 @@ class TestTheLaunch:
         assert '--scope' in command, command
         assert launcher.unit.startswith('agent-session-'), launcher.unit
 
-    def test_the_scope_carries_the_declared_limits(self, tree):
+    def test_the_scope_carries_the_declared_limits(self, tree, unified):
         launcher = build_launcher(tree.context(), scope=lambda: True, limits=LIMITS)
         command = launcher.command(('true',))
         assert '--property=MemoryMax=1G' in command, command
         assert '--property=CPUQuota=50%' in command, command
 
-    def test_a_promised_limit_that_cannot_be_applied_is_a_refusal(self, tree):
+    def test_a_promised_limit_that_cannot_be_applied_is_a_refusal(self, tree, unified):
         """No user manager, no scope, no cap. A limit that was promised and
         cannot be applied is not a limit."""
         launcher = build_launcher(tree.context(), scope=lambda: False, limits=LIMITS)
@@ -250,7 +300,7 @@ class TestTheLaunch:
         assert f'{launcher.unit}.scope' in err, err
         assert 'systemctl --user stop ' in err, err
 
-    def test_the_scope_is_reported_before_the_handover(self, tree, capsys):
+    def test_the_scope_is_reported_before_the_handover(self, tree, capsys, unified):
         launcher = build_launcher(
             tree.context(), scope=lambda: True, limits=LIMITS, execvp=lambda name, argv: None
         )
@@ -258,6 +308,47 @@ class TestTheLaunch:
         err = capsys.readouterr().err
         assert launcher.unit in err, err
         assert 'MemoryMax=1G' in err, err
+
+    @pytest.mark.parametrize(
+        'hierarchy,which',
+        (
+            (systemd.HIERARCHY_LEGACY, 'the legacy (cgroup v1)'),
+            (systemd.HIERARCHY_HYBRID, 'a hybrid'),
+            (systemd.HIERARCHY_UNKNOWN, 'an unknown'),
+        ),
+    )
+    def test_a_limit_the_manager_cannot_enforce_is_a_refusal(self, tree, monkeypatch, hierarchy, which):
+        """A USER manager may not enforce resource control on the legacy (v1)
+        hierarchy: systemd.resource-control(5) says the controllers are not
+        granted to unprivileged services there, even when requested. A user
+        manager IS an unprivileged service, so the limits would be DECLARED
+        to systemd and never applied — and a cap that is not applied is not a
+        cap, it is a promise the launch cannot keep.
+
+        So the launch is refused, and the refusal names both ways out: drop
+        the limits and the scope becomes a lifecycle-only one, or move to a
+        host with the unified hierarchy.
+        """
+        monkeypatch.setattr(systemd, 'cgroup_hierarchy', lambda: hierarchy)
+        launcher = build_launcher(tree.context(), scope=lambda: True, limits=LIMITS)
+        with pytest.raises(AgentAccountError) as caught:
+            launcher.command(('true',))
+        message = str(caught.value)
+        assert which in message, message
+        assert 'unified cgroup v2' in message, message
+        assert 'lifecycle-only scope' in message, message
+
+    def test_a_scope_without_limits_works_on_any_hierarchy(self, tree, monkeypatch):
+        """THE SCOPE IS NOT THE PROBLEM. It tracks and terminates the agent's
+        process tree as a unit, and that needs no controller at all — so a
+        host that declares no limits launches on the legacy hierarchy too.
+        """
+        monkeypatch.setattr(systemd, 'cgroup_hierarchy', lambda: systemd.HIERARCHY_LEGACY)
+        launcher = build_launcher(tree.context(), scope=lambda: True)
+        command = launcher.command(('true',))
+        assert command[0] == systemd.SYSTEMD_RUN, command
+        assert '--scope' in command, command
+        assert not [word for word in command if word.startswith('--property=')], command
 
 
 class TestTheVerdict:
@@ -389,12 +480,16 @@ class TestTheVerdict:
 
     def test_a_legacy_hierarchy_is_unverified_and_not_a_failure(self, tree, quiet, monkeypatch):
         """The probe reads the UNIFIED hierarchy's files. A host that runs the
-        legacy (v1) controllers has no `cpu.max` and no `memory.max` to read,
-        and systemd enforces the limits there through the v1 controllers.
+        legacy (v1) controllers has no `cpu.max` and no `memory.max` to read.
 
         So the answer is UNVERIFIED, not FAIL: a check that reports "the limit
         is not enforced" about a host that enforces it is lying, and a check
         that reports PASS about a limit it could not read is lying too.
+
+        AND THE SCOPE BELONGS TO A USER MANAGER, so on the legacy hierarchy
+        the limits are not merely unverifiable here: systemd does not grant
+        the controllers to an unprivileged service there at all, which is why
+        `run` REFUSES a launch that declares them.
         """
         checker = self._with_limits(tree, monkeypatch, answer=json.dumps({
             'cpu.max': None,

@@ -1606,7 +1606,9 @@ class Checker:
                 return
             report.note(
                 "the host policy declares no resource limits — an agent session runs in a scope "
-                "without a cap (`heavy` coordinates, it does not cap)"
+                "without a cap (`heavy` coordinates, it does not cap). The scope is the unit that "
+                "tracks and terminates the agent's process tree, and that does not need a "
+                "controller: it works on every hierarchy"
             )
             report.ok("a scope can be created here, so the agent's process tree is one unit")
             return
@@ -1631,19 +1633,31 @@ class Checker:
         if hierarchy != "unified":
             # The probe reads the UNIFIED hierarchy's files. A host that runs
             # the legacy (v1) controllers — or a hybrid of the two — has no
-            # `cpu.max` and no `memory.max` to read, and reporting "the file is
-            # not there" as "the limit is not enforced" would say of a host
-            # where systemd DOES enforce it, through the v1 controllers. So the
-            # answer is UNVERIFIED, not FAIL: the limit is declared to systemd,
-            # and this tool does not read the v1 path back.
+            # `cpu.max` and no `memory.max` to read.
+            #
+            # AND THE MANAGER THAT HOLDS THIS SCOPE IS THE DEVELOPER'S USER
+            # MANAGER, so the limits are not merely unverifiable here: systemd
+            # does not grant the controllers to an unprivileged service on the
+            # legacy hierarchy at all (systemd.resource-control(5): "access to
+            # the specified controllers will not be granted to unprivileged
+            # services on the legacy hierarchy, even when requested"), and on a
+            # hybrid host this tool cannot establish which controllers the
+            # manager applies. So the answer is UNVERIFIED, not FAIL — the
+            # limits are DECLARED to systemd, and this tool does not read the
+            # v1 path back — and the LAUNCH refuses a host that declares
+            # limits it cannot enforce.
             which = "the legacy cgroup v1" if hierarchy == "legacy" else (
                 "a hybrid" if hierarchy == "hybrid" else "an unknown"
             )
             report.unverified(
                 f"this host runs {which} cgroup hierarchy, not the unified cgroup v2 one, so the "
-                "declared limits cannot be read back from the cgroup's own files: systemd applies "
-                "them through the v1 controllers, and this tool does not verify that path. The "
-                "limits are DECLARED to systemd; they are not VERIFIED here."
+                "declared limits cannot be read back from the cgroup's own files — and a systemd USER "
+                "manager may not enforce resource control there at all: systemd.resource-control(5) "
+                "says the controllers are not granted to unprivileged services on the legacy "
+                "hierarchy, even when requested. The limits are DECLARED to systemd; they are not "
+                "VERIFIED here, and `run` will REFUSE a launch that declares limits on this "
+                "hierarchy. The scope itself still tracks and terminates the agent's process tree "
+                "as a unit."
             )
             return
         for name, value in limits.systemd_properties():

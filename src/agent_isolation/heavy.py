@@ -96,6 +96,21 @@ SLOT_MODE = 0o660
 BUDGET_NAME = "slots"
 BUDGET_MODE = 0o644
 
+#: THE THREE ANSWERS to "does one of OUR ancestors really hold a slot of the
+#: shared pool?".
+#:
+#: `HELD` is a PROOF: the kernel names one of our ancestors as the holder of an
+#: exclusive `flock` on one of the pool's slot files, and that ancestor holds
+#: the file open. `ABSENT` is a proof too: the kernel was asked, and it named
+#: nobody of ours. `UNKNOWN` is NEITHER: the kernel could not be asked, the
+#: ancestor chain could not be walked, or the holder could not be confirmed.
+#:
+#: "I could not ask" is not "no" — and a caller that treats it as one launches
+#: into a budget it cannot vouch for, and calls a pool free that may be busy.
+RESERVATION_HELD = "held"
+RESERVATION_ABSENT = "absent"
+RESERVATION_UNKNOWN = "unknown"
+
 
 def base_dir(cfg: Config) -> Path:
     """`HEAVY_DIR`: the directory that holds every pool."""
@@ -570,21 +585,34 @@ def _descriptor_paths(pid: int) -> list[str] | None:
     None means "cannot be told": the process belongs to another user and the
     reader may not look. A caller that has to be sure treats that as "it may
     hold it".
+
+    A process that is GONE is not that: it holds nothing now, so the ordinary
+    races of a live machine (the process exited between the listing and the
+    read) are an empty list and not a refusal.
     """
     try:
         entries = os.listdir(f"/proc/{pid}/fd")
-    except OSError:
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ESRCH):
+            # Gone: it cannot be holding anything.
+            return []
         return None
     paths: list[str] = []
     for entry in entries:
         try:
             paths.append(os.readlink(f"/proc/{pid}/fd/{entry}"))
-        except OSError:
-            continue
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.ESRCH):
+                # The descriptor was closed while the list was read: it holds
+                # nothing now.
+                continue
+            # It could not be read: the answer is incomplete, and an
+            # incomplete answer is not an answer.
+            return None
     return paths
 
 
-def holds_open(pid: int, path: Path) -> bool:
+def holds_open(pid: int, path: Path) -> bool | None:
     """Does `pid` hold an open descriptor on `path`?
 
     The inode alone is not enough to identify a file — inode numbers repeat
@@ -592,17 +620,24 @@ def holds_open(pid: int, path: Path) -> bool:
     holds the file open, and the kernel's own path for that descriptor is the
     path of the slot.
 
-    A process whose descriptors cannot be read is NOT believed: this answers
-    "does it hold it", and only a proof counts as a yes.
+    None when the answer CANNOT BE TOLD: the descriptors of that process could
+    not be read. A process whose descriptors cannot be read is NOT believed:
+    this answers "does it hold it", and only a proof counts as a yes — and the
+    absence of a proof is not a proof of absence.
     """
     paths = _descriptor_paths(pid)
     if paths is None:
-        return False
+        return None
     return str(path) in paths
 
 
-def ancestor_pids() -> set[int]:
-    """The pids this process descends from, itself included.
+def ancestor_pids() -> set[int] | None:
+    """The pids this process descends from, itself included — or None.
+
+    None when the chain could not be walked: a parent whose `/proc` entry
+    cannot be read leaves a GAP in the chain, and a gap hides the very
+    ancestor the question is about. The chain is then not known, and "not
+    known" is not "nobody".
 
     `/proc/<pid>/stat` puts the command name in brackets, and that name may
     contain spaces and parentheses of its own, so the fields that count start
@@ -612,28 +647,38 @@ def ancestor_pids() -> set[int]:
     pid = os.getpid()
     for _ in range(64):
         if pid <= 1 or pid in pids:
-            break
+            # The chain ended at the top: it is COMPLETE.
+            return pids
         pids.add(pid)
-        pid = _parent_pid(pid)
-    return pids
+        parent = _parent_pid(pid)
+        if parent is None:
+            # The chain has a gap in it: it is not known.
+            return None
+        pid = parent
+    # A chain this long is not one this walk can vouch for.
+    return None
 
 
-def _parent_pid(pid: int) -> int:
-    """The parent of `pid`, read from the kernel."""
+def _parent_pid(pid: int) -> int | None:
+    """The parent of `pid`, read from the kernel — or None.
+
+    None when the entry cannot be read: the process may be gone, and then the
+    chain has a gap in it that this walk cannot see past.
+    """
     try:
         text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except OSError:
-        return 1
+        return None
     fields = text.rsplit(")", 1)[-1].split()
     if len(fields) < 2:
-        return 1
+        return None
     try:
         return int(fields[1])
     except ValueError:
-        return 1
+        return None
 
 
-def reserved_by_our_ancestors(cfg: Config) -> bool:
+def reservation_outcome(cfg: Config) -> str:
     """Does one of OUR ancestors really hold a slot of the shared pool?
 
     `heavy` names the pool it holds in `HEAVY_HELD`, and a command that sees
@@ -647,22 +692,36 @@ def reserved_by_our_ancestors(cfg: Config) -> bool:
     real and the command is covered by it; when it is not, the marker is a
     bare claim and the command would run unaccounted.
 
-    False when the kernel cannot be asked: an unanswerable question is not a
-    yes, and a reservation nobody can prove is a reservation nobody may rely
-    on.
+    THE ANSWER HAS THREE OUTCOMES, and the third is not the second:
+
+    * `RESERVATION_HELD` — the kernel named one of our ancestors as the
+      holder of the lock on one of the pool's slot files, and that ancestor
+      holds the file open;
+    * `RESERVATION_ABSENT` — the kernel was asked and named nobody of ours;
+    * `RESERVATION_UNKNOWN` — the kernel could not be asked (`/proc/locks` is
+      not readable), the ancestor chain could not be walked, or the holder
+      could not be confirmed because its descriptors are not readable.
+
+    `UNKNOWN` is not `ABSENT`. A caller that treats "I could not ask" as
+    "there is none" concludes that a busy pool is free — and a session that
+    is really covered by a slot would then take a second one, or deadlock
+    against the ancestor that holds the first.
     """
     ancestors = ancestor_pids()
-    if not ancestors:
-        return False
+    if ancestors is None:
+        # The chain has a gap in it: the holder, if there is one, may be above
+        # the gap.
+        return RESERVATION_UNKNOWN
     locks = flock_holders()
     if locks is None:
         # The kernel could not be asked, so nothing is proven: the marker
         # stays a bare claim, and a command that runs unaccounted is
         # refused rather than allowed.
-        return False
+        return RESERVATION_UNKNOWN
     locks = set(locks)
     if not locks:
-        return False
+        return RESERVATION_ABSENT
+    unknown = False
     for number in existing_slots(cfg):
         slot = pool_dir(cfg) / f"slot-{number}"
         try:
@@ -672,9 +731,15 @@ def reserved_by_our_ancestors(cfg: Config) -> bool:
         for pid in ancestors:
             if (pid, inode) not in locks:
                 continue
-            if holds_open(pid, slot):
-                return True
-    return False
+            opened = holds_open(pid, slot)
+            if opened is True:
+                return RESERVATION_HELD
+            if opened is None:
+                # The kernel says this pid holds a lock on this inode, but the
+                # inode is not an identity and the descriptor could not be
+                # read: the holder can be neither confirmed nor dismissed.
+                unknown = True
+    return RESERVATION_UNKNOWN if unknown else RESERVATION_ABSENT
 
 
 def slot_files(cfg: Config) -> list[Path]:
