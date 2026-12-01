@@ -369,7 +369,7 @@ resources:
 |---|---|
 | `capabilities.<name>.executables` | absolute paths of the commands the agent may **find on its `PATH`** — not an execution allowlist, see below |
 | `capabilities.<name>.devices` | absolute **device nodes** under `/dev` the agent may open — and the agent has to be able to open it, see [the devices](#the-devices-a-capability-the-agent-has-to-have) |
-| `capabilities.<name>.settings` | environment variables the host fixes for the agent (a name and a literal, never an expansion) |
+| `capabilities.<name>.settings` | environment variables the host fixes for the agent (a name and a literal, never an expansion). The pool's own variables — `HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`, `HEAVY_HELD` — may not be set here: they are the launcher's, and a policy that set one would move the agent off the shared budget |
 | `resources.<name>.paths[].path` | an absolute path, or one relative to the project (`..` is refused, and the resolved path must still be inside the project). The path must exist and be a directory: the plan may not promise a grant that `apply` will not write. Every directory of the path must be one only the host can change: owned by root, by the owner of the host policy, or by the owner of the project tree (inside the project tree only), and not writable by group or other — a group-writable directory is refused everywhere, inside the project tree as well, because the agent is in the group of the developer. The one exception to the write rule is a **sticky** directory: there only the owner of an entry may replace that entry, so the entry below it must be one the host owns |
 | `resources.<name>.paths[].mode` | `read-only` or `read-write` |
 | `resources.<name>.git_common_dir` | `read-write` — a **declaration** that this profile covers the project tree and the shared Git directory that serves it. The ACL layer grants that directory for every authorized root anyway, so the field records the boundary; it does not control the grant |
@@ -410,7 +410,7 @@ that plan is what both halves of the tool use:
 | read-only paths | granted like an SDK: `rX` on the tree, probed by the kernel in `check` for read and traverse — not for an executable, a data resource has nothing to run |
 | the project tree | the only path the manifest may have written; the write itself comes from the operator's own roots, see below |
 | executables | the agent's `PATH` becomes the directories of the approved executables (plus the operator's own toolchain directories), and the system directories are gone |
-| settings | appended **last** to the environment, so the root-owned policy wins over what the tool would have chosen on its own |
+| settings | appended **last** to the environment, so the root-owned policy wins over what the tool would have chosen on its own — except the pool's own variables, which the policy may not set at all (see [the agent's side](#the-agents-side-and-what-it-refuses)) |
 | devices | recorded in the plan and bound into the namespace with `--dev-bind`; the ACL layer does not enforce them — device access is host-enforced, and the plan documents it rather than pretending to grant it. A device the agent cannot open is a **refusal**, not a note: see [the devices](#the-devices-a-capability-the-agent-has-to-have) |
 
 **`PATH` is not an execution boundary.** The approved executables narrow what the agent
@@ -1046,6 +1046,7 @@ started:
 | an ancestor really holds a slot of the shared pool, and the unit is `build` | the marker exempts **every** heavy build the agent runs, so one ancestor's slot would cover an unlimited number of concurrent agent builds. The session may not be launched under a held slot in this unit: launch the agent **outside** the `heavy` run that holds the slot, or declare the unit `command`, where the session is the workload the ancestor's slot covers |
 | the shared pool's path is a file, a link or a device | it is a **broken** pool, not an absent one. `Path.is_dir()` follows links and answers False for every error it meets, so a broken pool used to look exactly like a host with no shared pool — and the agent then counted against a private pool while the developer counted against the shared one, which is the budget neither of them was counting |
 | the shared pool cannot be inspected | "I could not look" is not "it is not there". The question is asked about the pool's **entry** with `lstat`, and an entry this reader may not inspect is a refusal — the developer's own verb asks the same question the same way |
+| the host policy sets one of the **pool's own variables** — `HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`, `HEAVY_HELD` | the policy's settings are appended to the agent's environment **last**, so they win — measured on this host: `/usr/bin/env -i A=first A=second` keeps `A=second`. A policy that set one of these would move the agent off the shared budget: to a pool of its own, to a pool that does not exist, to a bigger budget than the pool has, or — with `HEAVY_HELD` — to **no budget at all**, because a command that sees its own pool named in `HEAVY_HELD` takes no slot. The pool is the tool's to configure; the policy declares what the agent may do, not which pool it counts against |
 | the agent cannot run the **admission step** | the step is what commits the launch, and it runs as the agent — so a tool the agent cannot reach cannot admit anything. The launcher refuses with the reason, instead of handing the agent a step that would die inside `sudo` with a permission error |
 | the **admission step** finds the host changed | the launch was admitted against "shared" and the pool is gone, or it was admitted against "private" and the pool has appeared — or `apply` holds the lock right now. The step refuses (exit code `2`) and the launch does not happen: see [The commitment is made INSIDE the transition](#the-commitment-is-made-inside-the-transition) |
 
@@ -1100,6 +1101,18 @@ the agent: `heavy` takes no slot when `CI` is set to a non-empty value (measured
 and here there is no `--no-skip-ci` the launcher could add, because the one running `heavy`
 is the agent. A policy that sets `CI` would silently un-count every heavy build the agent
 runs — the oversubscription the pool exists to prevent, arranged by the policy itself.
+
+For the same reason the pool's **own** variables are not the policy's to set. The policy's
+settings are appended to the agent's environment last, so they win over what the launcher
+chose — measured on this host: `/usr/bin/env -i A=first A=second` keeps `A=second`. That is
+right for the settings the policy exists to fix, and a hole for `HEAVY_DIR`, `HEAVY_POOL`,
+`HEAVY_SLOTS` and `HEAVY_HELD`: a policy that set one of them would move the agent off the
+shared budget — to a pool of its own (the agent's builds uncounted against the budget the
+developer counts), to a pool that does not exist (the agent's builds fail), to a bigger budget
+than the pool has, or, with `HEAVY_HELD`, to **no budget at all**, because a command that sees
+its own pool named in `HEAVY_HELD` takes no slot. So a policy that sets one of them is
+**refused**, and the refusal names the way out: remove it — the pool is the tool's to
+configure, and the policy declares what the agent may do, not which pool it counts against.
 
 **The unit decides whether the SESSION takes a slot; the KERNEL decides whether the
 marker is passed on — and in the unit `build` it never is.** Measured on `heavy` v0.1.2: a

@@ -17,6 +17,21 @@ from .namespace import BWRAP, MECHANISM, namespace_argv, unauthorized_trees, una
 from .policy import ExecutionPlan, HostLimits
 from .state import lock_path
 
+#: The variables that decide WHICH pool the agent counts against.
+#:
+#: `HEAVY_DIR`, `HEAVY_POOL` and `HEAVY_SLOTS` name the pool, and `HEAVY_HELD`
+#: is the marker a session that is covered by a slot carries. They belong to
+#: the LAUNCHER: the host policy's settings are appended to the environment
+#: LAST — MEASURED on this host, `/usr/bin/env -i A=first A=second` keeps
+#: `A=second`, so the last assignment wins — and a policy that set one of
+#: them would move the agent off the shared budget: to a pool of its own, to
+#: a pool that does not exist, or (with `HEAVY_HELD`) to no budget at all.
+#:
+#: The policy declares what the agent may DO, not which pool it counts
+#: against, so a policy that sets one of these is refused (see
+#: `_reserved_setting_refusal`).
+RESERVED_SETTINGS = frozenset({"HEAVY_DIR", "HEAVY_POOL", "HEAVY_SLOTS", "HEAVY_HELD"})
+
 
 def bin_dirs(cfg: Config) -> str:
     """The agent-visible REAL binaries of every configured toolchain directory.
@@ -478,6 +493,49 @@ class Launcher:
             "where the session is the workload and the ancestor's slot covers it."
         )
 
+    def _reserved_setting_refusal(self) -> str:
+        """Why this host policy may not set the pool's own variables, or "".
+
+        The policy's settings are appended to the agent's environment LAST, so
+        they win over what the launcher chose — MEASURED on this host:
+        `/usr/bin/env -i A=first A=second` keeps `A=second`. That is
+        deliberate for the settings the policy is there to fix (a `CI`, an
+        `ANDROID_HOME`), and it is a HOLE for the pool's own variables.
+
+        `HEAVY_DIR`, `HEAVY_POOL` and `HEAVY_SLOTS` say which pool the agent
+        counts against, and `HEAVY_HELD` is the marker a covered session
+        carries. A policy that set one of them would move the agent off the
+        shared budget: to a pool of its own (the agent's builds uncounted
+        against a budget the developer counts), to a pool that does not exist
+        (the agent's builds fail), to a larger budget than the pool has
+        (`HEAVY_SLOTS`), or — with `HEAVY_HELD` — to no budget at all, because
+        a command that sees its own pool named in `HEAVY_HELD` takes no slot
+        (measured on `heavy` v0.1.2). That last one is the hole the marker
+        itself is: the exemption is for EVERY `heavy` the session runs.
+
+        So it is a REFUSAL, and the way out is named: the pool is configured by
+        the tool, and the policy declares what the agent may do — not which
+        pool it counts against.
+        """
+        if self.plan is None:
+            return ""
+        for setting in self.plan.settings:
+            if setting.name not in RESERVED_SETTINGS:
+                continue
+            return (
+                f"the host policy sets {setting.name}={setting.value!r} for the agent, but that "
+                "variable is the launcher's: HEAVY_DIR, HEAVY_POOL and HEAVY_SLOTS say which pool the "
+                "agent counts against, and HEAVY_HELD is the marker a session that is covered by a slot "
+                "carries. The policy's settings are appended last, so such a setting would win (measured "
+                "on this host: `/usr/bin/env -i A=first A=second` keeps A=second) and would move the "
+                "agent off the shared budget — to a pool of its own, to a pool that does not exist, or "
+                "with HEAVY_HELD to no budget at all, because a command that sees its own pool named in "
+                "HEAVY_HELD takes no slot. Remove it from the policy: the pool is the tool's to "
+                "configure, and the policy declares what the agent may do, not which pool it counts "
+                "against."
+            )
+        return ""
+
     def _counted(self) -> list[str]:
         """The environment entries that keep the agent's command COUNTED.
 
@@ -760,7 +818,13 @@ class Launcher:
             env.append(f"ANDROID_HOME={sdk}")
         # The host policy's bounded settings come LAST, so what the root-owned
         # policy fixes wins over what this tool would have chosen on its own.
+        # The pool's OWN variables are the exception: they are the launcher's,
+        # and a policy that set one of them would move the agent off the
+        # shared budget (see `_reserved_setting_refusal`).
         if self.plan:
+            reason = self._reserved_setting_refusal()
+            if reason:
+                raise AgentAccountError(reason)
             env += [f"{setting.name}={setting.value}" for setting in self.plan.settings]
         # The settings come last, so the refusal has to be asked AFTER they are
         # in: a policy that sets `CI` for the agent is a policy that turns every

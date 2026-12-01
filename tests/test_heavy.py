@@ -1143,6 +1143,83 @@ class TestTheCiInTheAgentsEnvironment:
         assert not [entry for entry in command if entry.startswith('CI=')], command
 
 
+class TestThePolicyMayNotMoveThePool:
+    """The host policy's settings are appended LAST — so they win.
+
+    MEASURED on this host: `/usr/bin/env -i A=first A=second` keeps
+    `A=second`, so the last assignment is the one the child sees. That is
+    deliberate for the settings the policy is there to fix (a `CI`, an
+    `ANDROID_HOME`), and it is a HOLE for the pool's own variables: they say
+    which pool the agent counts against, and a policy that set one of them
+    would move the agent off the shared budget.
+    """
+
+    def test_a_policy_heavy_pool_is_refused(self, tree):
+        """`HEAVY_POOL` names the pool the agent counts against."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        heavy_for_the_agent(tree)
+        plan = ExecutionPlan(settings=(('HEAVY_POOL', 'other'),))
+        with pytest.raises(AgentAccountError, match='HEAVY_POOL'):
+            build_launcher(ctx, plan=plan).command(('make',))
+
+    def test_a_policy_heavy_dir_is_refused(self, tree):
+        """`HEAVY_DIR` is the base the pool is looked up in — a pool of the
+        agent's own is a pool the developer does not count against."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        heavy_for_the_agent(tree)
+        plan = ExecutionPlan(settings=(('HEAVY_DIR', '/tmp/somewhere'),))
+        with pytest.raises(AgentAccountError, match='HEAVY_DIR'):
+            build_launcher(ctx, plan=plan).command(('make',))
+
+    def test_a_policy_heavy_slots_is_refused(self, tree):
+        """`HEAVY_SLOTS` is the ceiling — a policy that raised it would let
+        `heavy` ask for more slots than the pool has."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        heavy_for_the_agent(tree)
+        plan = ExecutionPlan(settings=(('HEAVY_SLOTS', '99'),))
+        with pytest.raises(AgentAccountError, match='HEAVY_SLOTS'):
+            build_launcher(ctx, plan=plan).command(('make',))
+
+    def test_a_policy_heavy_held_is_refused(self, tree):
+        """`HEAVY_HELD` is the marker that exempts EVERY `heavy` the session
+        runs — the hole the marker itself is, reached through the policy."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        heavy_for_the_agent(tree)
+        plan = ExecutionPlan(settings=(('HEAVY_HELD', 'default'),))
+        with pytest.raises(AgentAccountError, match='HEAVY_HELD'):
+            build_launcher(ctx, plan=plan).command(('make',))
+
+    def test_the_refusal_is_the_same_in_the_command_unit(self, tree):
+        """Under the unit `command` the launcher passes `HEAVY_HELD` itself
+        when the kernel proves the reservation — so the variable is the
+        launcher's there too."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        heavy_for_the_agent(tree)
+        plan = ExecutionPlan(settings=(('HEAVY_HELD', 'default'),))
+        limits = HostLimits(heavy_accounting='command')
+        with pytest.raises(AgentAccountError, match='HEAVY_HELD'):
+            build_launcher(ctx, plan=plan, limits=limits).command(('make',))
+
+    def test_the_agents_own_pool_variables_survive_a_policy(self, tree):
+        """The refusal is the point: the agent's environment names the SHARED
+        pool, whatever else the policy sets."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        heavy_for_the_agent(tree)
+        plan = ExecutionPlan(settings=(('SOME_OTHER_SETTING', 'value'),))
+        command = build_launcher(ctx, plan=plan).command(('make',))
+        env = {entry.split('=', 1)[0]: entry.split('=', 1)[1] for entry in command if entry.startswith('HEAVY_')}
+        assert env['HEAVY_POOL'] == 'default', env
+        assert env['HEAVY_DIR'] == str(heavy.base_dir(ctx.cfg)), env
+        assert env['HEAVY_SLOTS'] == '2', env
+        assert 'SOME_OTHER_SETTING=value' in command, command
+
+
 class TestTheProvisioningAdmission:
     """A launch must not fall back to a private pool under a provisioning run.
 

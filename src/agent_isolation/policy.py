@@ -137,6 +137,14 @@ class HostCapability(BaseModel):
     The commands are PATHS, not command lines: there is no shell, so there is
     nothing to quote and nothing to inject. The settings are bounded values the
     host fixes for the agent — a name and a literal, never an expansion.
+
+    The pool's own variables (`HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`,
+    `HEAVY_HELD`) are NOT the host's to set here: they say which pool the
+    agent counts against, and the policy's settings are appended to the
+    agent's environment last — so a setting here would win and move the
+    agent off the shared budget. The launcher refuses such a policy (see
+    `launcher.RESERVED_SETTINGS`); the refusal happens at the launch, not
+    at the parse, because the plan is also read by the developer-side verbs.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
