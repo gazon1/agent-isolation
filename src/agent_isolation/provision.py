@@ -1472,6 +1472,20 @@ class Provisioner:
             # without a working rule.
             os.replace(tmp, path)
             renamed = True
+            # The file that LANDED is checked against the descriptor it was
+            # written through. The NAME of the temporary file could have been
+            # taken between the check above and the rename, and then the rename
+            # installs somebody else's file where sudo reads it. Only the file
+            # this apply wrote may stay there: anything else is moved OUT of
+            # the include directory — it is not this script's to remove — and
+            # the operator is told where it went.
+            if self._identity_of_entry(path) != written:
+                aside = self._park_a_file_that_is_not_ours(path)
+                raise AgentAccountError(
+                    f"{path} does not hold the file this apply wrote — it was taken "
+                    "over while it was being installed; the rule was not installed; "
+                    f"{aside}"
+                )
             # The file IS installed. The claim is a fact NOW, and it is written
             # before the directory is synced: a crash — or a failing fsync —
             # between the two leaves the file and the claim consistent, and no
@@ -1621,34 +1635,172 @@ class Provisioner:
             # A private place of our own: nobody but the owner of this
             # directory can put anything in it. Its name carries a dot, so
             # sudo ignores it in an include directory.
-            quarantine = Path(
-                tempfile.mkdtemp(prefix=".agent-isolation-taken-back.", dir=str(path.parent))
-            )
-        except OSError as error:
-            return False, f"no private place to move {path} aside could be made ({error}) — remove it by hand"
-        directory = None
+            place, directory, identity = self._make_a_private_place(path.parent)
+        except AgentAccountError as error:
+            return False, f"{error} — remove {path} by hand"
+        removed = False
+        problem = ""
         try:
-            try:
-                directory = os.open(quarantine, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            except OSError as error:
-                return False, (
-                    f"the private place for {path} cannot be opened ({error}) — remove it by hand"
-                )
             removed, problem = self._take_the_file_out_of_the_private_place(
-                path, rule, directory, quarantine, installed
+                path, rule, directory, place, installed
             )
         finally:
-            if directory is not None:
-                with contextlib.suppress(OSError):
-                    os.close(directory)
+            # The place is removed BY NAME, and only while the name is ours.
+            cleanup = self._remove_the_private_place(place, directory, identity)
             with contextlib.suppress(OSError):
-                quarantine.rmdir()
+                os.close(directory)
+        if cleanup:
+            problem = f"{problem}; {cleanup}" if problem else cleanup
         # The move, the removal and the removal of the private place all change
         # the directory the rule lives in, so that directory is synced.
         sync = self._sync_the_directory(path.parent)
         if sync:
             problem = f"{problem}; {sync}" if problem else sync
         return removed, problem
+
+    def _make_a_private_place(self, parent: Path) -> tuple[Path, int, tuple[int, int]]:
+        """A private directory of this apply's own — opened and identified, or refused.
+
+        The place is where a file that is not this apply's is moved to, so it
+        has to be a directory nobody else can put anything into. It is made
+        with a name the kernel just created, and it is a directory of mode
+        0700 owned by this script's own user: a directory that is not that is
+        refused outright, and nothing is moved into it.
+
+        The directory is opened right away and everything that happens in it
+        afterwards happens THROUGH that descriptor. The name is checked
+        against the descriptor before the directory is used, so a name that
+        was taken over between the creation and the opening is caught — and
+        the private place is then not used at all.
+        """
+        try:
+            place = Path(
+                tempfile.mkdtemp(prefix=".agent-isolation-taken-back.", dir=str(parent))
+            )
+        except OSError as error:
+            raise AgentAccountError(
+                f"no private place to move a file aside could be made ({error})"
+            ) from error
+        identity = self._identity_of_entry(place)
+        if identity is None:
+            with contextlib.suppress(OSError):
+                place.rmdir()
+            raise AgentAccountError(f"the private place {place} cannot be identified")
+        try:
+            directory = os.open(place, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as error:
+            with contextlib.suppress(OSError):
+                place.rmdir()
+            raise AgentAccountError(
+                f"the private place {place} cannot be opened ({error})"
+            ) from error
+        opened = self._identity_of_fd(directory)
+        if opened != identity:
+            with contextlib.suppress(OSError):
+                os.close(directory)
+            raise AgentAccountError(
+                f"the private place {place} was taken over before it could be opened — "
+                "nothing was moved into it"
+            )
+        status = os.fstat(directory)
+        if status.st_mode & 0o777 != 0o700 or status.st_uid != os.geteuid():
+            with contextlib.suppress(OSError):
+                os.close(directory)
+            raise AgentAccountError(
+                f"the private place {place} is not a private directory of this script's "
+                f"own (mode {oct(status.st_mode & 0o777)}, owner {status.st_uid}) — "
+                "nothing was moved into it"
+            )
+        if os.listdir(directory):
+            with contextlib.suppress(OSError):
+                os.close(directory)
+            raise AgentAccountError(
+                f"the private place {place} was not empty when it was opened — "
+                "nothing was moved into it"
+            )
+        return place, directory, identity
+
+    def _remove_the_private_place(
+        self, place: Path, directory: int, identity: tuple[int, int]
+    ) -> str:
+        """The private place is removed BY NAME — only while the name is ours.
+
+        The name is looked at before the removal: a place that was taken over
+        is somebody else's directory and is not removed. A place that still
+        holds a file is left for the operator — that file is theirs. The
+        removal is then PROVEN by the descriptor: a directory that was removed
+        has no name left, so the link count of the descriptor drops to zero.
+        """
+        try:
+            current = os.stat(place, follow_symlinks=False)
+        except FileNotFoundError:
+            return ""
+        except OSError as error:
+            return f"the private place {place} cannot be checked ({error})"
+        if (current.st_dev, current.st_ino) != identity:
+            return f"the private place {place} was taken over — it was not removed"
+        try:
+            entries = os.listdir(directory)
+        except OSError as error:
+            return f"the private place {place} cannot be listed ({error})"
+        if entries:
+            return (
+                f"the private place {place} still holds {', '.join(sorted(entries))} — "
+                "it was not removed"
+            )
+        try:
+            os.rmdir(place)
+        except OSError as error:
+            return f"the private place {place} cannot be removed ({error})"
+        if os.path.lexists(place):
+            return (
+                f"the private place {place} was taken over while it was being removed — "
+                "look at it before running this again"
+            )
+        try:
+            left = os.fstat(directory).st_nlink
+        except OSError as error:
+            return f"the private place {place} was removed but cannot be checked ({error})"
+        if left != 0:
+            return (
+                f"the private place {place} that was removed was not the one this apply "
+                "made — look at it before running this again"
+            )
+        return ""
+
+    def _park_a_file_that_is_not_ours(self, path: Path) -> str:
+        """A file that is not this apply's is moved OUT of the place sudo reads.
+
+        It is moved into a private directory of this apply's making, where it
+        stays: it is not this script's to remove. The operator is told where
+        it is, and the directory where sudo reads the rule holds no file that
+        this apply did not write.
+        """
+        try:
+            place, directory, identity = self._make_a_private_place(path.parent)
+        except AgentAccountError as error:
+            return f"{error}; the file at {path} was left where it is"
+        problem = ""
+        try:
+            os.rename(path, "entry", dst_dir_fd=directory)
+        except OSError as error:
+            problem = (
+                f"the file at {path} cannot be moved aside ({error}); it was left where it is"
+            )
+        finally:
+            cleanup = self._remove_the_private_place(place, directory, identity)
+            with contextlib.suppress(OSError):
+                os.close(directory)
+        if problem:
+            return f"{problem}; {cleanup}" if cleanup else problem
+        sync = self._sync_the_directory(path.parent)
+        where = (
+            "the file that was installed instead is not this script's — it is at "
+            f"{place / 'entry'}"
+        )
+        if sync:
+            where = f"{where}; {sync}"
+        return where
 
     def _take_the_file_out_of_the_private_place(
         self,

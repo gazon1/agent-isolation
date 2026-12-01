@@ -2974,6 +2974,119 @@ class TestTheSudoersIsRecoverable:
         assert not ctx.cfg.sudoers_path.exists(), 'the file of this apply was not taken back'
         assert self._private_places(ctx) == [], self._private_places(ctx)
 
+    def test_the_file_that_took_the_name_of_ours_after_the_check_is_not_installed(
+        self, tree, quiet, monkeypatch
+    ):
+        """Somebody else takes the name of the temporary file AFTER the check.
+
+        The name of the temporary file is checked against the descriptor it
+        was written through — and the file that LANDED is checked again. A
+        file that is not this apply's is never left where sudo reads it: it
+        is moved into a private place, the operator is told where it went,
+        and no claim is written for a file this apply did not write.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        real_replace = os.replace
+        taken = {'done': False}
+
+        def taking_replace(source, destination, *args, **kwargs):
+            if not taken['done'] and os.fspath(destination) == str(ctx.cfg.sudoers_path):
+                taken['done'] = True
+                # Somebody else takes the name of the temporary file between
+                # the check of that name and the rename that installs it.
+                name = pathlib.Path(os.fspath(source))
+                name.unlink()
+                name.write_text('somebody else\n', encoding='utf-8')
+            return real_replace(source, destination, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'replace', taking_replace)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'does not hold the file this apply wrote' in str(caught.value), str(caught.value)
+        assert taken['done'], 'the name of the temporary file was not taken over'
+        assert not ctx.cfg.sudoers_path.exists(), 'the file of somebody else was left where sudo reads it'
+        places = self._private_places(ctx)
+        assert len(places) == 1, places
+        assert (places[0] / 'entry').read_text(encoding='utf-8') == 'somebody else\n'
+        saved = State.from_json(store.path.read_text())
+        assert 'sudoers' not in saved.owned, saved.owned
+
+    def test_the_private_place_that_was_taken_over_is_not_used(self, tree, quiet, monkeypatch):
+        """Somebody else takes the name of the private place before it is opened.
+
+        The place is opened and its identity compared with the identity of the
+        name: a place that was taken over is NOT used, nothing is moved into
+        it, and the file this apply installed is left where it was.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
+        real_open = os.open
+        swapped = {'done': False}
+
+        def swapping_open(path, flags, *args, **kwargs):
+            try:
+                candidate = pathlib.Path(os.fspath(path))
+            except TypeError:
+                candidate = None
+            if not swapped['done'] and candidate is not None \
+                    and candidate.name.startswith('.agent-isolation-taken-back.'):
+                swapped['done'] = True
+                # Somebody else takes the name of the private place, before
+                # it is opened.
+                os.rmdir(candidate)
+                candidate.mkdir(mode=0o700)
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'open', swapping_open)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'was taken over before it could be opened' in str(caught.value), str(caught.value)
+        assert swapped['done'], 'the private place was never opened'
+        assert ctx.cfg.sudoers_path.exists(), 'the file of this apply was moved into a place of somebody else'
+        assert ctx.cfg.sudoers_path.read_text(encoding='utf-8').strip() == ctx.cfg.sudoers_rule
+        for place in self._private_places(ctx):
+            assert not (place / 'entry').exists(), 'something was moved into a place of somebody else'
+
+    def test_the_private_place_that_was_taken_over_is_not_removed(self, tree, quiet, monkeypatch):
+        """Somebody else takes the name of the private place before it is removed.
+
+        The place is removed BY NAME, and only while the name still points at
+        the directory this apply opened: a name that was taken over is
+        somebody else's directory, and what is in it is left alone.
+        """
+        ctx = self._host(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
+        real_rmdir = os.rmdir
+        swapped = {'done': False}
+        keeper = {}
+
+        def swapping_rmdir(name, *args, **kwargs):
+            place = pathlib.Path(os.fspath(name))
+            if not swapped['done'] and place.name.startswith('.agent-isolation-taken-back.'):
+                swapped['done'] = True
+                # Somebody else takes the name of the private place, before
+                # it is removed.
+                real_rmdir(place)
+                place.mkdir(mode=0o700)
+                keeper['file'] = place / 'somebody-elses-file'
+                keeper['file'].write_text('somebody else\n', encoding='utf-8')
+            return real_rmdir(name, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'rmdir', swapping_rmdir)
+        with pytest.raises(AgentAccountError) as caught:
+            quiet(provisioner.apply)
+        assert 'private place' in str(caught.value), str(caught.value)
+        assert swapped['done'], 'the private place was never removed'
+        assert keeper['file'].exists(), 'the file of somebody else was removed'
+        assert keeper['file'].read_text(encoding='utf-8') == 'somebody else\n'
+        assert not ctx.cfg.sudoers_path.exists(), 'the file of this apply was not taken back'
+
 
 class TestTheVanishedScopeIsSkipped:
     """An entry that vanishes is not a failure to read.

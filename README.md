@@ -51,6 +51,15 @@ than deleted. If the directory itself cannot be synced afterwards, the removal i
 guaranteed to survive a crash, and the error says so: the operator is told to look at the file
 rather than left with a claim that reads "the host is what it was" when the host may not be.
 
+The installation itself is decided the same way. The name of the temporary file is checked
+against the descriptor the rule was written through — and the file that **lands** is checked
+again, so a name that was taken over between that check and the rename cannot install
+somebody else's rule where sudo reads it. A file that is not this apply's is moved **out** of
+the include directory into a private place of its own, the rule is not installed, and no claim
+is written for it. The private place is opened and identified before anything is moved into
+it, and it is removed by name only while that name still points at the directory this apply
+opened: a place that was taken over is somebody else's and is left alone.
+
 The agent cannot write Git config or hooks: `.git/config` and `.git/hooks` are explicitly
 denied, and the grant is on the common Git directory (which a linked worktree does not
 carry) so commits still work.
@@ -986,6 +995,14 @@ A file that was **replaced** while the install was in flight is never removed, e
 when it holds exactly the same rule: the tool removes the file it wrote — the same
 device and the same inode, read from the descriptor it wrote the rule through — and puts
 anything else back where it was.
+
+An `apply` whose **installed file was taken over** — somebody else's file took the name of
+the temporary file between the check of that name and the rename that installs it — does
+not install the rule at all. The file that landed is moved out of the include directory into
+the same kind of private place (`<sudoers-dir>/.agent-isolation-taken-back.<random>/entry`),
+no claim is written, and the error says so: the directory where sudo reads the rule holds
+no file that was not validated. That file is not this tool's to remove — look at it and move
+it back by hand.
 
 ### Rollback of the install (not the account)
 
