@@ -176,7 +176,7 @@ class TestMembership:
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
         account = ctx.accounts.passwd(AGENT)
-        plan = provisioner._plan_account(account)
+        plan = provisioner._plan_account(account, *provisioner._group_facts())
         return provisioner._plan_memberships(account, plan.passwd_code)[0]
 
     def test_the_developer_is_appended_never_replaced(self, tree):

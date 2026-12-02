@@ -27,6 +27,7 @@ from .errors import AgentAccountError, eprint
 from .heavy import Retirement, base_dir, pool_dir, prove_the_pool_is_free, slot_files
 from .runner import Runner
 from .state import State, StateStore, TargetRecord
+from .sudoers_fs import FileIdentity, read_the_file_at, remove_the_file_at
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,11 @@ class SudoersAction:
     path_exists: bool
     content: str | None  # None when the file could not be read / not needed
     rule: str
+    # The identity of the file this tool CREATED, as it was recorded when the
+    # file was installed. None when the record names no file — a record from
+    # before this tool kept one — and then the file is KEPT: it cannot be
+    # confirmed as this tool's.
+    identity: FileIdentity | None = None
 
 
 def _freeze_value(value: object) -> object:
@@ -212,12 +218,14 @@ def _plan_sudoers(
 ) -> SudoersAction | None:
     if not facts.sudoers_path_exists:
         return None
+    record = state.sudoers
     return SudoersAction(
         path=sudoers_path,
         owned=state.owns("sudoers"),
         path_exists=True,
         content=facts.sudoers_content,
         rule=sudoers_rule,
+        identity=record.identity if record is not None else None,
     )
 
 
@@ -385,9 +393,11 @@ class Rollback:
         sudoers_content: str | None = None
         if sudoers_path_exists and state.owns("sudoers"):
             try:
-                sudoers_content = cfg.sudoers_path.read_text(encoding="utf-8").strip()
-            except PermissionError:
-                sudoers_content = None
+                entry = read_the_file_at(cfg.sudoers_path)
+            except (PermissionError, AgentAccountError):
+                entry = None
+            if entry is not None:
+                sudoers_content = entry[0]
 
         pool_paths = tuple(str(p) for p in slot_files(cfg)) if state.owns("heavy-pool") else ()
 
@@ -607,6 +617,19 @@ class Rollback:
             self.runner.run(*argv, path, tolerate=True)
 
     def _execute_sudoers(self, action: SudoersAction | None) -> None:
+        """Remove the rule — only when the file at the path is THIS TOOL'S file.
+
+        The record says the file was created; the IDENTITY says which file
+        that was. A file that took the place of it — with the very same rule
+        in it — is somebody else's file, and it is kept. A record from before
+        this tool kept an identity names no file at all, so the file is kept
+        too: it cannot be confirmed as this tool's.
+
+        The removal does not unlink the name where it stands: the file is moved
+        onto a name of this tool's own first, and what moved is looked at. So a
+        name that was taken over in the meantime is not removed — the file this
+        tool wrote is, and nothing else is.
+        """
         if action is None:
             return
         path = Path(action.path)
@@ -614,7 +637,7 @@ class Rollback:
             eprint(f"kept {path}: this script adopted it rather than created it")
             return
         try:
-            current = path.read_text(encoding="utf-8").strip()
+            entry = read_the_file_at(path)
         except PermissionError:
             # Root-owned sudoers file may be unreadable in dry-run. Keep it.
             if self.cfg.dry_run:
@@ -624,12 +647,38 @@ class Rollback:
                 return
             eprint(f"kept {path}: cannot verify its current content, so it was not removed")
             return
-        except FileNotFoundError:
+        except AgentAccountError as error:
+            eprint(f"kept {path}: {error}")
             return
-        if current == action.rule:
-            self.runner.do(f"rm --force {path}", lambda: path.unlink(missing_ok=True))
-        else:
+        if entry is None:
+            return
+        current, identity = entry
+        if current != action.rule:
             eprint(f"kept {path}: its content is not what this script wrote — inspect it by hand")
+            return
+        if action.identity is None:
+            eprint(
+                f"kept {path}: this script cannot confirm which file it created — the record "
+                "names no file; inspect it by hand"
+            )
+            return
+        if identity != action.identity:
+            eprint(
+                f"kept {path}: the file there is not the one this script created — it was "
+                "changed or replaced; inspect it by hand"
+            )
+            return
+
+        def remove() -> None:
+            # The whole identity is handed on — device, inode, change time,
+            # size and digest — and the content is checked again on the file
+            # that was MOVED: the check above is a moment earlier, and a file
+            # that was changed in place keeps its inode.
+            removal = remove_the_file_at(path, action.identity, action.rule)
+            if not removal.gone:
+                eprint(f"kept {path}: {removal.detail}")
+
+        self.runner.do(f"rm --force {path}", remove)
 
     def _execute_account(self, action: AccountAction) -> bool:
         """Execute the account rollback plan via Ansible."""
