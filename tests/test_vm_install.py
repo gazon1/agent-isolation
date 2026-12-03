@@ -734,24 +734,44 @@ def _script(vm: vm_harness.VM, script: str, timeout: int = 300) -> subprocess.Co
 def _start(vm: vm_harness.VM, wt: str, *command: str) -> tuple[str, str]:
     """A session started in the BACKGROUND, the id that names it, and its pid.
 
-    The client NAMES the session — `run --session ID` — so the id is known
-    BEFORE the launch and is what the client will use to ask about the
-    session and to stop it. The pid of the launcher comes back too, because a
-    case needs to kill it: the command is a SIMPLE one, since a compound one
-    would fork a subshell and hand back the subshell's pid, which names no
-    scope at all.
+    The launcher MINTS the id and prints it — the client does not name the
+    session, so the id is read back from the launch's own report. The pid of
+    the launcher comes back too, because a case needs to kill it: the command
+    is a SIMPLE one, since a compound one would fork a subshell and hand back
+    the subshell's pid, which names no scope at all.
     """
-    session = uuid.uuid4().hex
     argv = ' '.join(shlex.quote(part) for part in command)
+    report = f'/tmp/agent-session-report-{uuid.uuid4().hex}'
     script = (
         f'cd {shlex.quote(wt)}\n'
-        f'nohup {BIN} run --project {shlex.quote(wt)} --session {session} -- {argv} >/dev/null 2>&1 &\n'
+        f'nohup {BIN} run --project {shlex.quote(wt)} -- {argv} >/dev/null 2>{report} &\n'
         'echo $!\n'
     )
     result = _script(vm, script)
     pid = result.stdout.strip().splitlines()[-1].strip()
     assert pid.isdigit(), f'the background launch did not report a pid: {result.stdout}{result.stderr}'
-    return session, pid
+    return _session_id(vm, report), pid
+
+
+def _session_id(vm: vm_harness.VM, report: str, tries: int = 30) -> str:
+    """The id the launch printed, asked for until it is there.
+
+    The launch prints the id on a line of its own, and it prints it a moment
+    after the launch starts — so the report is read again rather than given
+    up on.
+    """
+    found = None
+    for _ in range(tries):
+        found = _script(vm, f"grep -Eo 'agent-account: session: [0-9a-f]{{32}}' {report} | head -1")
+        session = found.stdout.strip().split(' ')[-1] if found.stdout.strip() else ''
+        if session:
+            return session
+        time.sleep(0.5)
+    report_text = _script(vm, f'cat {report} 2>&1').stdout
+    raise AssertionError(
+        f'the launch printed no session id: {found.stdout}{found.stderr}\n'
+        f'--- the launch report ---\n{report_text}'
+    )
 
 
 def _state(vm: vm_harness.VM, session: str) -> str:
@@ -794,6 +814,32 @@ def _wait_gone(vm: vm_harness.VM, pid: str, tries: int = 30) -> bool:
             return True
         time.sleep(0.5)
     return False
+
+
+def _cleanup(vm: vm_harness.VM, session: str, tries: int = 5) -> str:
+    """Stop the session, and say what could not be confirmed.
+
+    `unknown` IS NOT A CLEANUP. The scope is created DURING the launch, so a
+    session that has not reached it yet answers `unknown` — and a client that
+    reads that as "stopped" reports a cleanup that never happened. So the
+    answer is asked again a few times, a session that turns out to be running
+    is stopped, and a stop that is not CONFIRMED is a failure rather than a
+    cleanup.
+    """
+    state = _state(vm, session)
+    for _ in range(tries):
+        if state != 'unknown':
+            break
+        time.sleep(0.5)
+        state = _state(vm, session)
+    if state == 'running':
+        stopped = _script(vm, f'{BIN} session {session} --stop')
+        if stopped.stdout.strip() != 'stopped':
+            return f'session {session} is {stopped.stdout.strip()!r} after the stop, not stopped'
+        return ''
+    if state == 'stopped':
+        return ''
+    return f'session {session} is {state!r}: the cleanup could not be confirmed'
 
 
 def _wait_for(vm: vm_harness.VM, pattern: str, tries: int = 30) -> str:
@@ -863,20 +909,23 @@ class Sessions:
     """The sessions one case started, and the descendants it noticed.
 
     The registry is what the teardown walks: every session the case started
-    is stopped, every descendant it noticed is checked, and neither replaces
-    the failure the case already has.
+    is stopped, every launcher process and every descendant it noticed is
+    checked, and none of it replaces the failure the case already has.
     """
 
     def __init__(self, vm: vm_harness.VM, wt: str):
         self.vm = vm
         self.wt = wt
         self.started: list[str] = []
+        self.launchers: dict[str, list[str]] = {}
         self.descendants: dict[str, list[str]] = {}
 
     def start(self, *command: str) -> tuple[str, str]:
-        """Start a session, and remember it."""
+        """Start a session, and remember it — and the launcher process, whose
+        pid the teardown has to check."""
         session, pid = _start(self.vm, self.wt, *command)
         self.started.append(session)
+        self.launchers.setdefault(session, []).append(pid)
         return session, pid
 
     def watch(self, session: str, pid: str) -> None:
@@ -894,7 +943,7 @@ def sessions(host, request):
     after it.
 
     So the teardown stops every session the case registered, waits for the
-    stop to be CONFIRMED, and re-checks the descendants the case noticed. A
+    stop to be CONFIRMED, and re-checks every process the case registered. A
     cleanup that fails is reported only when the case itself passed: the
     error a case already has is the one worth reading, and a second failure
     must not replace it.
@@ -905,15 +954,14 @@ def sessions(host, request):
     failures: list[str] = []
     for session in registry.started:
         try:
-            state = _state(vm, session)
-            if state == 'running':
-                stopped = _script(vm, f'{BIN} session {session} --stop')
-                if stopped.stdout.strip() != 'stopped':
-                    failures.append(f'session {session} is {stopped.stdout.strip()!r}, not stopped')
-            elif state not in ('stopped', 'unknown'):
-                failures.append(f'session {session} is {state!r}')
+            problem = _cleanup(vm, session)
         except Exception as error:  # a cleanup must not hide the case's own error
-            failures.append(f'session {session}: {error}')
+            problem = f'session {session}: {error}'
+        if problem:
+            failures.append(problem)
+        for pid in registry.launchers.get(session, ()):
+            if not _wait_gone(vm, pid):
+                failures.append(f'the launcher {pid} of session {session} outlived the scope')
         for pid in registry.descendants.get(session, ()):
             if not _wait_gone(vm, pid):
                 failures.append(f'the descendant {pid} of session {session} outlived the scope')
@@ -989,12 +1037,17 @@ class TestTheProcessRunnerContract:
     def test_the_launch_reports_the_session_it_owns(self, host):
         """The launch SAYS which session it is: the id on a line of its own,
         and the scope named after it — so a client that has to cancel the
-        session later does not have to parse the report around it."""
+        session later does not have to parse the report around it.
+
+        The id is the LAUNCHER's: the client does not name the session, so
+        the id it learns here is the only handle there is.
+        """
         vm, wt = host
-        named = '0123456789abcdef0123456789abcdef'
         result = _script(vm, f'cd {shlex.quote(wt)} && {BIN} run --project {shlex.quote(wt)} '
-                              f'--session {named} -- /usr/bin/sleep 1')
-        assert f'agent-account: session: {named}' in result.stderr, result.stderr
+                              f'-- /usr/bin/sleep 1')
+        assert 'agent-account: session: ' in result.stderr, result.stderr
+        named = result.stderr.split('agent-account: session: ')[1].split()[0]
+        assert len(named) == 32 and all(c in '0123456789abcdef' for c in named), named
         assert f'agent-session-{named}.scope' in result.stderr, result.stderr
 
     def test_a_name_that_is_not_a_session_id_is_refused(self, host):

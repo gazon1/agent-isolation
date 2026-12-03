@@ -35,7 +35,7 @@ from .provision import Provisioner
 from .rollback import Rollback
 from .runner import Runner
 from .state import StateStore
-from .systemd import Scopes, SessionId
+from .systemd import Scopes
 
 
 @dataclass
@@ -305,7 +305,6 @@ def launcher(
     environ: Mapping[str, str],
     plan: ExecutionPlan | None = None,
     runner: Runner | None = None,
-    session: SessionId | None = None,
 ) -> Launcher:
     """The launcher, with the `Git` it needs to find a worktree's boundary.
 
@@ -331,7 +330,6 @@ def launcher(
         plan,
         git(deps, cfg, runner if runner is not None else deps.runner_factory(cfg.dry_run)),
         limits=limits,
-        session_id=session,
     )
 
 

@@ -294,8 +294,9 @@ class SessionId:
     A PID IS A NAME, NOT A TOKEN. The kernel reuses process ids, so a handle
     that outlives its session can come to mean a DIFFERENT session — and a
     stop that lands on somebody else's workload is not a small mistake. The id
-    is minted once for a launch and never reused, so the only thing that
-    answers to it is the session that asked for it.
+    is minted once for a launch and is PRACTICALLY UNIQUE — `uuid4` is random,
+    not a proof — so the only thing that answers to it is the session that
+    asked for it.
 
     The pid is not lost by this: it stays in the launch's report, as
     DIAGNOSTIC information about where the session came from. It is simply
@@ -316,7 +317,7 @@ class SessionId:
         """A fresh id, from the standard library's `uuid4`.
 
         No generator of its own and no database of sessions: an id is a name
-        that is never reused, and `uuid4` is that.
+        that is practically unique, and `uuid4` is that.
         """
         return cls(uuid.uuid4().hex)
 
@@ -670,9 +671,10 @@ class Scopes:
     are asked of it: is the session still running, and may it be stopped.
 
     THE HANDLE IS A SESSION ID. `run` puts the session in the scope
-    `agent-session-<id>.scope`, and the id is unique and never reused — a pid
-    is a name the kernel hands out again, and a handle that can come to mean
-    another session is a handle that can stop another session.
+    `agent-session-<id>.scope`, and the id is minted by the launcher and is
+    practically unique — a pid is a name the kernel hands out again, and a
+    handle that can come to mean another session is a handle that can stop
+    another session.
 
     THE SCOPE IS ASKED THROUGH THE AGENT'S MANAGER, AND ONLY THERE. A manager
     belongs to ONE user and answers that user and nobody else, so the question
@@ -727,23 +729,19 @@ class Scopes:
         return parse_state(result.rc, result.out, existed=self._existed(unit) if gone else False)
 
     def stop(self, session: SessionId) -> str:
-        """Stop the session's scope, and report what the manager says after.
+        """Stop the session's scope, and report the state AFTER the stop.
 
-        The stop's OWN answer is not the answer: the question that matters is
-        whether the tree is gone, and that is asked again afterwards. A stop
-        that failed leaves the scope running, and the report says so.
+        ONLY THE STATE AFTER THE STOP IS EVIDENCE. The stop's own answer is
+        not the answer, and neither is the state BEFORE it: a scope that held
+        the workload a moment ago says nothing about the tree that is there
+        now, and a "before" that was never checked again is a memory, not a
+        proof. So the scope is asked ONCE — after the stop — and that answer
+        is what is reported, `unknown` included.
 
-        And the state BEFORE the stop is kept, because it is the PROOF when
-        the journal cannot help: a scope that held the workload and is gone
-        now held nothing and holds nothing — that is a confirmed cleanup,
-        whatever the journal says about it.
+        `unknown` IS NEVER `stopped`. A manager that could not be asked has
+        confirmed nothing, and a cleanup that could not be confirmed is not a
+        cleanup: the caller gets `unknown` and the exit code that says so.
         """
         unit = self.unit(session)
-        before = self.state(session)
         self._ask(scope_stop_argv(unit))
-        after = self.state(session)
-        if after == STATE_RUNNING:
-            return STATE_RUNNING
-        if before == STATE_RUNNING and after == STATE_UNKNOWN:
-            return STATE_STOPPED
-        return after
+        return self.state(session)

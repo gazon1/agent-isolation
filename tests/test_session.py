@@ -24,7 +24,7 @@ import pytest
 
 from agent_isolation import heavy, session
 from agent_isolation.errors import AgentAccountError
-from agent_isolation.launcher import Launcher
+from agent_isolation.launcher import SYMLINK_HOPS, Launcher
 from agent_isolation.namespace import BWRAP
 from support.builders import build_launcher
 
@@ -348,6 +348,54 @@ class TestTheDescriptor:
                 launcher.command((str(alias),))
         finally:
             os.close(handle)
+
+    def _chain(self, tmp_path, links: int, target: str) -> str:
+        """A name that points through `links` symlinks and ends at `target`."""
+        for index in range(links - 1):
+            (tmp_path / f'link{index}').symlink_to(str(tmp_path / f'link{index + 1}'))
+        (tmp_path / f'link{links - 1}').symlink_to(target)
+        return str(tmp_path / 'link0')
+
+    @pytest.mark.parametrize('links', (SYMLINK_HOPS - 1, SYMLINK_HOPS, SYMLINK_HOPS + 1))
+    def test_a_chain_of_symlinks_to_a_descriptor_is_refused(self, tree, tmp_path, links):
+        """A name that points through symlinks is a descriptor when the chain
+        ENDS at one — and a chain that is as long as the budget allows was
+        never read to its end, so it is refused too.
+
+        The limit FAILS CLOSED: a name that was not examined is not known not
+        to be a descriptor, and "not known" is not "no".
+        """
+        alias = self._chain(tmp_path, links, '/proc/self/fd/3')
+        launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError, match='is a descriptor'):
+            launcher.command((alias,))
+
+    def test_a_chain_at_the_limit_is_refused_even_without_a_descriptor(self, tree, tmp_path):
+        """The refusal is about the chain, not about the descriptor: a name
+        the checker could not read to its end is refused whatever it ends
+        at."""
+        alias = self._chain(tmp_path, SYMLINK_HOPS, '/usr/bin/make')
+        launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError, match='is a descriptor'):
+            launcher.command((alias,))
+
+    @pytest.mark.parametrize(
+        'alias',
+        (
+            '/proc//self/fd/3',
+            '/proc/self/./fd/3',
+            '/proc/self/fd/../fd/3',
+            '/dev//stdin',
+            '/dev/./stdout',
+        ),
+    )
+    def test_a_name_that_normalizes_to_a_descriptor_is_refused(self, tree, alias):
+        """`.`, `..` and a repeated `/` name the same path, so the check
+        normalizes the TEXT: a descriptor spelled differently is the same
+        descriptor."""
+        launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError, match='is a descriptor'):
+            launcher.command((alias,))
 
     def test_the_refusal_names_the_alternative(self, tree):
         """The immutable path under the root-owned shared toolchain is the

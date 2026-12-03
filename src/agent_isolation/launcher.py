@@ -82,30 +82,68 @@ def _link_target(path: str) -> str | None:
         return None
 
 
+def _names_a_descriptor(path: str) -> bool:
+    """Whether the TEXT of a path names a descriptor."""
+    if any(path.startswith(prefix) for prefix in DESCRIPTOR_PREFIXES):
+        return True
+    if path in DESCRIPTOR_NAMES:
+        return True
+    return _is_another_process_descriptor(path)
+
+
+def _normalized(path: str) -> str:
+    """The path as the kernel reads it, TEXTUALLY.
+
+    `.`, `..` and a repeated `/` all name the same path, so a check that
+    compares TEXT has to normalize TEXT: `/proc//self/fd/3` and
+    `/proc/self/./fd/3` name a descriptor as much as `/proc/self/fd/3`
+    does, and a check that does not see that lets a descriptor through.
+
+    The normalization is textual on purpose. `Path.resolve()` would ask the
+    filesystem, and what it answers for the kernel's magic links is the FILE
+    the descriptor holds — the very thing that must not be mistaken for a
+    path.
+    """
+    absolute = path.startswith("/")
+    parts: list[str] = []
+    for part in path.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts and parts[-1] != "..":
+                parts.pop()
+            elif not absolute:
+                parts.append("..")
+            continue
+        parts.append(part)
+    return "/" + "/".join(parts) if absolute else "/".join(parts)
+
+
 def is_a_descriptor(program: str) -> bool:
     """Whether the program is named by a DESCRIPTOR, not by a path.
 
-    THE NAME IS THE EVIDENCE — the path as it was written, and the text of the
-    symlinks it points through. `Path.resolve()` is NOT the answer: the
-    kernel's magic links in `/proc/<pid>/fd/N` resolve to the FILE the
-    descriptor holds, so resolving one turns `/proc/self/fd/3` into
-    `/usr/bin/something` — a path that looks innocent and names a descriptor
-    all the same. So the text is read, and a symlink's own target is read as
-    text too.
+    THE NAME IS THE EVIDENCE — the path as it was written, NORMALIZED as
+    text, and the text of the symlinks it points through. `Path.resolve()`
+    is NOT the answer: the kernel's magic links in `/proc/<pid>/fd/N`
+    resolve to the FILE the descriptor holds, so resolving one turns
+    `/proc/self/fd/3` into `/usr/bin/something` — a path that looks
+    innocent and names a descriptor all the same. So the text is read, and a
+    symlink's own target is read as text too.
+
+    THE HOP LIMIT FAILS CLOSED. A name that points through as many symlinks
+    as the budget allows was never examined to its end, so it cannot be
+    cleared: the answer is a REFUSAL, not "no" — a name that was not read
+    must not be let through.
     """
-    path = program
+    path = _normalized(program)
     for _ in range(SYMLINK_HOPS):
-        if any(path.startswith(prefix) for prefix in DESCRIPTOR_PREFIXES):
-            return True
-        if path in DESCRIPTOR_NAMES:
-            return True
-        if _is_another_process_descriptor(path):
+        if _names_a_descriptor(path):
             return True
         target = _link_target(path)
         if target is None:
             return False
-        path = target if os.path.isabs(target) else str(Path(path).parent / target)
-    return False
+        path = _normalized(target if os.path.isabs(target) else str(Path(path).parent / target))
+    return True
 
 
 def _version_order(path: Path, installs: Path) -> tuple:
@@ -226,7 +264,6 @@ class Launcher:
         limits: HostLimits | None = None,
         scope: Callable[[], bool] | None = None,
         admission: Callable[[], str] | None = None,
-        session_id: systemd.SessionId | None = None,
     ):
         self.cfg = cfg
         self.accounts = accounts
@@ -272,10 +309,12 @@ class Launcher:
         self.reservation: str = heavy.RESERVATION_ABSENT
         #: The unit the session runs in, or "" when it runs in none.
         self.unit: str = ""
-        #: THE NAME OF THIS SESSION. The client may name it (`run --session`),
-        #: and when it does not, one is minted here: unique, and never reused,
-        #: so the only thing that answers to it is this session.
-        self.session: systemd.SessionId = session_id or systemd.SessionId.mint()
+        #: THE NAME OF THIS SESSION. The LAUNCHER mints it and the client
+        #: does not name it: a client that could name the session could hand
+        #: the same name to two launches, and a name that names two sessions
+        #: stops the wrong one. The minted id is practically unique — `uuid4`
+        #: is random, not a proof — and it is printed for the client to keep.
+        self.session: systemd.SessionId = systemd.SessionId.mint()
 
     def _writable(self) -> list[Path]:
         """The trees this launch may write: the plan's, or — without a plan —

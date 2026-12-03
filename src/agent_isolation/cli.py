@@ -310,17 +310,12 @@ def plan(deps: bootstrap.Deps, project: Path) -> None:
 @cli.command(context_settings={"ignore_unknown_options": True, "allow_interspersed_args": False})
 @agent_options
 @project_option()
-@click.option(
-    "--session", "session_id", default=None, metavar="ID",
-    help="This session's name: 32 hexadecimal characters. One is minted when this is not given.",
-)
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
 @click.pass_obj
 def run(
     deps: bootstrap.Deps,
     command: tuple[str, ...],
     project: Path | None,
-    session_id: str | None,
     **identity: object,
 ) -> None:
     """Run COMMAND as the agent (needs no root, gains none): run -- CMD [ARGS...]
@@ -337,11 +332,10 @@ def run(
     refuses that root, and the namespace refuses to bind it writable — the
     launch says so. There is no opt-in: the home is closed to the agent.
 
-    With `--session ID`, the client names this session — the handle it will
-    later use to ask about it or to stop it. The ID is checked BEFORE the
-    launch, and one is minted when it is not given.
+    The session's name is NOT the client's to give: the launcher mints it and
+    prints it — `agent-account: session: <id>` — so a client that names the
+    session itself cannot hand the same name to two launches.
     """
-    identifier = systemd.SessionId(session_id) if session_id else None
     plan = bootstrap.project_plan(deps, project, None)
     built = bootstrap.build_config(
         deps, roots=(), needs_ansible=False, project=project, plan=plan, **identity
@@ -352,7 +346,7 @@ def run(
     # that acquired `docker` since `apply` ran.
     require_unprivileged_uid(cfg, deps.accounts)
     require_boundary(cfg, deps.accounts, runner)
-    bootstrap.launcher(deps, cfg, os.environ, plan, runner, identifier).run(command)
+    bootstrap.launcher(deps, cfg, os.environ, plan, runner).run(command)
 
 
 @cli.command()
@@ -365,8 +359,9 @@ def session(deps: bootstrap.Deps, session_id: str, stop_it: bool, agent_user: st
 
     `run` puts the whole session in ONE systemd scope in the AGENT's own user
     manager, and that scope is the authority on whether the session's process
-    tree is still there. The ID names that session: unique, never reused, and
-    never a process id — the kernel hands pids out again.
+    tree is still there. The ID names that session: the launcher mints it,
+    prints it, and never reuses it — and it is never a process id, because
+    the kernel hands pids out again.
 
     Prints ONE word — `running`, `stopped` or `unknown` — and `unknown` is
     never `stopped`, so it exits 3. With `--stop` the scope is stopped

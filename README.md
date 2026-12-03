@@ -731,7 +731,7 @@ A descendant cannot climb out of that either: the agent holds no sudo rule at al
 | failure before the hand-over | `exec` failed (`sudo` missing, not executable, denied) — a refusal with exit code `2`, and **nothing** is left running |
 | the admission step | between the environment and the namespace, the launch is re-checked **as the agent** — a refusal here (exit code `2`) happens before the sandbox exists, so nothing of the session is left behind: see [The commitment is made INSIDE the transition](#the-commitment-is-made-inside-the-transition) |
 | failure after the hand-over | `sudo` is running, so its own message and exit code are the honest answer; the tool does not translate them |
-| termination | `SIGINT`/`SIGTERM` reach the foreground process group, so the agent's own processes die with it; `sudo` exits when the command exits |
+| termination | `SIGINT`/`SIGTERM` reach the **foreground process group**, so the processes in that group die with the launcher; a descendant that made a POSIX session of its own (`setsid`) is outside that group and does not — the FULL cancellation is `agent-account session <id> --stop`, which ends the scope, and the cgroup with it |
 | the process tree as a unit | the whole session is one systemd scope (`agent-session-<id>.scope`) in the **agent's own** user manager, and `agent-account session <id> --stop` terminates the tree as a unit — and reports whether the tree is really gone afterwards. A host that cannot hold a scope is refused, limits or not — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
 | cleanup | nothing to clean up: no state file, no lock, no daemon. `run` holds no lock and writes nothing |
 | restart | the **caller** owns the restart. The tool never respawns anything: a supervisor that wants a restart policy runs `agent-account run` again |
@@ -748,7 +748,7 @@ Nothing in it opens a second way in: `run` stays the only supported transition.
 | What | The contract |
 |---|---|
 | the command | an **argv vector**: `agent-account run --project DIR -- CMD [ARGS...]`. No shell is involved, so nothing is word-split, globbed or interpreted; a client that wants a shell asks for one by name (`-- /bin/sh -c '…'`) |
-| the session | `--session ID` names the session: 32 lowercase hexadecimal characters, which the client may mint itself (`uuid4().hex`) or let the launcher mint. The launcher prints the id on a line of its own — `agent-account: session: <id>` — so a client that did not name the session still learns the name. The id is the ONLY handle the client needs afterwards |
+| the session | the client does **not** name it: the launcher mints the id — 32 lowercase hexadecimal characters — and prints it on a line of its own (`agent-account: session: <id>`). A client that could name the session could hand the same name to two launches, and a name that names two sessions stops the wrong one. The client keeps the id it is given, and that id is the ONLY handle it needs afterwards |
 | the project | `--project DIR` names the ONE authorized worktree the launch is for. It is the tree the manifest is resolved against, and the launch refuses a project the host policy does not authorize (exit `2`) |
 | the working directory | the effective cwd is the **caller's own directory when it is inside a tree this launch may write**, the first such tree otherwise, and `/` when there is none. A client that selects a project therefore starts the launch **with its working directory inside that project**: the cwd is then the project's own path, and it is visible inside the namespace **at that same path**, because the project tree is bound there. MEASURED on this host: `run --project /tmp/probe-wt -- pwd` from `/tmp` printed `/tmp/probe-wt`, and from `/tmp/probe-wt/sub` printed `/tmp/probe-wt/sub` — with the project's own files listed inside the namespace |
 | the environment | the launcher **builds** the environment — `env -i` plus the names the host policy fixes — and the command inherits that. There is deliberately **no** environment passthrough: a client cannot add a variable, and a token in the caller's shell cannot reach a descendant |
@@ -772,8 +772,8 @@ Nothing in it opens a second way in: `run` stays the only supported transition.
 ### Cancellation: the scope is the authority
 
 The session's whole process tree is one systemd **scope** — `agent-session-<id>.scope` —
-in the **agent's own** user manager, where `<id>` is the session id the client named (or
-the launcher minted). The scope holds the **cgroup**, so the cancellation reaches every
+in the **agent's own** user manager, where `<id>` is the session id the launcher minted and
+printed. The scope holds the **cgroup**, so the cancellation reaches every
 descendant: a descendant that made a new POSIX session of its own (`setsid`) is still in
 the cgroup and dies with it. A POSIX process group is not enough — the launcher hands over
 to a child that may have left the group, and a group would leave that child running.
@@ -786,10 +786,12 @@ $ agent-account session <id> --stop   # stops the scope, then reports the state 
 ```
 
 `--stop` exits `0` **only** when the cleanup is confirmed: the scope is gone, so nothing
-of that session is left running. The verb's own exit code is never the answer — the state
-**after** the stop is, and it is asked again. `unknown` (exit `3`) means the manager could
-not be asked, or answered something the tool cannot read: unknown is **never** `stopped`
-and never a success.
+of that session is left running. The verb's own exit code is never the answer, and
+neither is the state **before** the stop — a scope that held the workload a moment ago
+says nothing about the tree that is there now. **Only the state after the stop is
+evidence**, so that is the one the verb asks for and the one it reports. `unknown`
+(exit `3`) means the manager could not be asked, or answered something the tool cannot
+read: unknown is **never** `stopped` and never a success.
 
 **THE SCOPE IS CREATED DURING THE LAUNCH**, so the first moments of a session answer
 `unknown`: the launch is running and its scope does not exist yet — MEASURED on this
@@ -833,6 +835,16 @@ $ agent-account run -- /proc/self/fd/3
 agent-account: /proc/self/fd/3 is a descriptor, and this launcher does not carry descriptors: sudo closes what it does not need, and the namespace is built behind it — so the descriptor would name something else by the time the command ran. Run the tool by its absolute path under the root-owned shared toolchain instead.
 ```
 
+The name is read as TEXT, and normalized as text: `.`, `..` and a repeated `/` name the same
+path, so `/proc//self/fd/3` and `/proc/self/./fd/3` are refused exactly as `/proc/self/fd/3` is.
+The normalization is textual on purpose — `Path.resolve()` would ask the filesystem, and what
+it answers for the kernel's magic links is the FILE the descriptor holds, which is the
+very thing that must not be mistaken for a path.
+
+A name that points through more symlinks than the check reads is refused too: it was
+never read to its end, and a name that was not read is not known **not** to be a
+descriptor. The limit fails CLOSED.
+
 The alternative is named, and it is the honest one: a client that needs an executable it
 can trust runs it **by absolute path under the root-owned shared toolchain**
 (`--sdk-dir`, `--toolchain`), which is root-owned and read-only to the agent and needs
@@ -853,11 +865,15 @@ command such as `run -- ./gradlew build` is unchanged.
 
 A pid is a name the kernel hands out again, so a session named after a pid could be
 stopped through a handle that has come to mean a **different** session. The scope is
-named after the session id instead — 32 lowercase hexadecimal characters, minted once
-and never reused — so the only thing that answers to an id is the session that was given
-it. The pid is not lost by this: it stays in the launch's report as **diagnostic**
-information about where the session came from, and it is simply not what the client
-names.
+named after the session id instead — 32 lowercase hexadecimal characters, minted by the
+launcher and **practically unique** (`uuid4` is random, not a proof) — so the only thing
+that answers to an id is the session that was given it. The pid is not lost by this: it
+stays in the launch's report as **diagnostic** information about where the session came
+from, and it is simply not what the client names.
+
+The client does not get to name the session: the launcher mints the id and prints it. A
+client that could choose the name could hand the same name to two launches, and the
+stop would land on the wrong one — so the name is minted where it is minted once.
 
 The limit that is left is the obvious one: there is **no lookup**. An id a client did
 not write down cannot be asked about later — the tool keeps no registry of sessions, and
@@ -1935,9 +1951,9 @@ Exit codes: `0` every invariant holds **and** every security boundary was verifi
 `1` at least one invariant does not hold, `2` usage or error, `3` nothing failed but at
 least one security boundary could not be examined — so the host is **not** certified.
 
-`session ID` is the lifecycle of a launched session: the id is the one the caller named
-(`run --session ID`), or the one the launcher minted and printed
-(`agent-account: session: <id>`). It prints ONE word — `running`, `stopped` or `unknown` — and
+`session ID` is the lifecycle of a launched session: the id is the one the launcher
+minted and printed (`agent-account: session: <id>`), and the client does not name it. It
+prints ONE word — `running`, `stopped` or `unknown` — and
 `unknown` is never `stopped`, so the verb exits `3` when it could not tell — which includes
 the first moments of a launch, whose scope is created during it. With `--stop` it
 stops the scope FIRST and reports the state **after** the stop, so the exit code is `0` only
