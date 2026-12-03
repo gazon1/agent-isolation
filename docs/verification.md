@@ -84,7 +84,7 @@ Every step below has two forms, and they are NOT the same thing:
 | 4 | `apply` again, `diff` the two dumps | the same case | the ACL dump after the second apply is byte for byte the one before it |
 | 5 | `loginctl enable-linger`, `systemctl start user@<uid>`, `check` | the same case, and `test_a_verdict_that_cannot_be_taken_is_not_a_verdict` | exit 0 and `every invariant holds` as the developer; exit 3 and `UNVERIFIED` for the caller that cannot read the agent's sudo rules — a full sudoer gets exit 0, only the narrow-rule developer gets exit 3 |
 | 6 | `agent-account run -- id -u` | the same case | exit 2 without the pool tool, exit 0 and the agent's uid with it |
-| 7 | `git status`, `git hash-object -w`, `git add`, `git commit` | `test_git_in_the_authorized_worktree_reads_but_does_not_write` | the reads work, the writes are refused, and the index and the refs do not move |
+| 7 | `git status`, `git hash-object -w`, `git add`, `git commit`, with the pool tool of step 6 in place | `test_git_in_the_authorized_worktree_reads_but_does_not_write` | the reads work, the writes are refused, and the index and the refs do not move |
 | 8–9 | `rollback`, then `diff` against the baseline | `test_a_rollback_restores_the_acl_state_it_captured` | the ACL state, the accounts, the journal and the control files, compared with the captured baseline |
 | 10 | `chattr +i` on the object store | `test_a_failure_at_the_acl_phase_leaves_a_journal_a_rollback_can_use`, `test_a_rollback_that_cannot_finish_keeps_the_journal` | the journal and the snapshots survive a failed apply, an incomplete rollback keeps them, and the retry finishes |
 
@@ -234,6 +234,11 @@ and the systemd scope the tool promises (`unit` for the hand-off,
 `VM` for the whole transition on a real host).
 
 ### 7. Git, inside the authorized worktree
+
+THE POOL TOOL MUST BE IN PLACE: the agent's git calls go through the
+launcher, and a host that counts heavy builds against a shared pool refuses
+the launch when the agent has no `heavy` on its PATH (step 6). On a host
+with no shared pool there is nothing to install.
 
 ```console
 $ agent-account run -- git status --porcelain

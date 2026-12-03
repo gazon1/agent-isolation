@@ -1128,6 +1128,10 @@ class TestVMHostLifecycle:
 
         # The agent needs a user manager: the launcher's scope lives in it.
         start_the_agent_manager(ready, the_agent_uid(ready))
+        # The agent's git calls go through the launcher, and this host has a
+        # shared pool -- so the launcher needs the pool tool on the agent's
+        # PATH before it launches anything at all.
+        install_a_heavy_standin(ready)
         try:
             # Git, inside the authorized worktree, as the agent. The reads work
             # (git's own ownership guard does not turn them into a refusal), and
@@ -1187,6 +1191,7 @@ class TestVMHostLifecycle:
             intact = ready.ssh('git', '-C', wt, 'fsck', '--no-progress', check=False)
             assert intact.returncode == 0, intact.stdout + intact.stderr
         finally:
+            remove_a_heavy_standin(ready)
             stop_the_agent_manager(ready)
 
     def test_a_rollback_restores_the_acl_state_it_captured(self, ready, fresh_host):
@@ -1213,7 +1218,7 @@ class TestVMHostLifecycle:
         )
 
         baseline = HostBaseline.capture(ready, wt, unrelated_sudoers, keep)
-        before = baseline.acl
+        before = baseline.worktree_acl
 
         applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
         assert applied.returncode == 0, applied.stdout + applied.stderr
