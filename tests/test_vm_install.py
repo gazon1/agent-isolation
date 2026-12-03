@@ -36,6 +36,7 @@ import pathlib
 import shlex
 import subprocess
 import time
+from dataclasses import dataclass
 
 import pytest
 import vm_harness
@@ -782,27 +783,175 @@ def remove_a_heavy_standin(vm) -> None:
     vm.ssh('sudo', 'rm', '-f', HEAVY_STANDIN, check=False)
 
 
+@dataclass(frozen=True)
+class FileState:
+    """A file as the host sees it: what is in it, and who may touch it."""
+
+    content: str
+    owner: str
+    group: str
+    mode: str
+
+
+@dataclass(frozen=True)
+class HostBaseline:
+    """What the host looked like BEFORE the tool touched it.
+
+    Only the resources the rollback contract covers: the ACL state of the
+    worktree, the accounts, and the files the tool did NOT write. A snapshot
+    of the whole Linux host would be a snapshot nobody compares.
+    """
+
+    acl: str
+    account: str
+    seam_group: str
+    files: dict[str, FileState]
+
+
+def file_state(vm, path: str) -> FileState:
+    """A file's content, owner, group and mode, read from the host."""
+    meta = guest_text(vm, 'sudo', 'stat', '-c', '%U %G %a', path, check=False).strip()
+    owner, group, mode = meta.split()
+    content = guest_text(vm, 'sudo', 'cat', path, check=False)
+    return FileState(content=content, owner=owner, group=group, mode=mode)
+
+
+def capture_host_baseline(vm, worktree_path: str, *paths: str) -> HostBaseline:
+    """The host before the tool touches it -- the material the rollback is judged against."""
+    return HostBaseline(
+        acl=acl_dump(vm, worktree_path),
+        account=guest_text(vm, 'getent', 'passwd', 'agent', check=False),
+        seam_group=guest_text(vm, 'getent', 'group', 'agent-dev', check=False),
+        files={path: file_state(vm, path) for path in paths},
+    )
+
+
+def assert_host_restored(vm, baseline: HostBaseline, worktree_path: str) -> None:
+    """The host is back: the ACL state, the accounts, and the untouched files.
+
+    The files are compared by CONTENT and by ownership and mode, not by
+    existence: a rollback that rewrote a file it had no business touching
+    would pass an existence check.
+    """
+    after = acl_dump(vm, worktree_path)
+    assert after == baseline.acl, ('the rollback did not restore the ACL state:\n'
+                                   + where_two_dumps_differ(baseline.acl, after))
+    assert guest_text(vm, 'getent', 'passwd', 'agent', check=False) == baseline.account, (
+        'the rollback changed the agent account'
+    )
+    assert guest_text(vm, 'getent', 'group', 'agent-dev', check=False) == baseline.seam_group, (
+        'the rollback changed the seam group'
+    )
+    for path, state in baseline.files.items():
+        now = file_state(vm, path)
+        assert now == state, (f'the rollback changed {path}:\n'
+                              f'  before: {state}\n'
+                              f'  after:  {now}')
+
+
+def assert_host_clean(vm) -> None:
+    """No trace of a provisioning: no account, no groups, no journal, no snapshots."""
+    for what, argv in (
+        ('the agent account', ('getent', 'passwd', 'agent')),
+        ("the agent's private group", ('getent', 'group', 'agent')),
+        ('the seam group', ('getent', 'group', 'agent-dev')),
+    ):
+        assert vm.ssh(*argv, check=False).returncode != 0, f'{what} survived the reset'
+    for path in (STATE_FILE, SNAPSHOT_DIR, '/etc/sudoers.d/50-agent-account'):
+        assert vm.ssh('sudo', 'test', '-e', path, check=False).returncode != 0, (
+            f'{path} survived the reset'
+        )
+
+
+def the_private_group(vm, gid: str) -> str:
+    """The NAME of a group, given its gid -- and only if the agent owns it.
+
+    The fourth field of a passwd record is the GID, not the name, and
+    'groupdel' takes a name.
+    """
+    record = guest_text(vm, 'getent', 'group', gid, check=False).strip()
+    if not record:
+        return ''
+    fields = record.split(':')
+    name = fields[0]
+    members = fields[3] if len(fields) > 3 else ''
+    assert 'agent' in members.split(','), (
+        f'group {gid} ({name}) is not the agent\'s private group: {record!r}'
+    )
+    return name
+
+
+def the_journal_can_restore_the_password(vm) -> bool:
+    """Does the journal hold the password baseline the rollback needs?
+
+    Without it the rollback can not restore the password state of an account
+    it ADOPTED, so it keeps the journal for it and reports the rollback as
+    incomplete (MEASURED: "the journal for agent records no password
+    baseline — the password state cannot be restored"). The account then has
+    to go before the rollback can finish.
+    """
+    probe = ('from agent_isolation.state import StateStore; '
+             f's = StateStore("{STATE_DIR}").load(); '
+             'print("passwd=" + str(s.passwd))')
+    journal = guest_text(vm, 'sudo', f'{LIB}/agent-isolation/bin/python', '-I', '-c',
+                         probe, check=False)
+    return 'passwd=None' not in journal
+
+
 def reset_the_host(vm) -> None:
     """The host as it was before anybody provisioned it.
 
     The tool's own rollback is the way back and it is tried FIRST: it is the
     thing that restores the ACLs from its snapshots and clears the journal it
-    wrote. But it keeps an account it ADOPTED -- one it did not create, so it
-    will not remove it -- and an earlier case in this module can leave exactly
-    that behind. The host operator can remove it, so this does: a case may not
-    inherit the state of another one.
+    wrote. If it does NOT finish, the recovery data is still needed -- so
+    this fails the case instead of deleting it: a case that carried on would
+    run on a host nobody restored and would report a result about it.
+
+    The tool keeps an account it ADOPTED -- one it did not create, so it
+    will not remove it -- and an earlier case in this module can leave
+    exactly that behind. The host operator can remove it, so this does: a
+    case may not inherit the state of another one.
     """
     stop_the_agent_manager(vm)
-    vm.ssh(BIN, 'rollback', '--dev', BUILDER, WORKTREE, check=False, timeout=900)
+    if vm.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode == 0:
+        # An account this tool ADOPTED is one it will not remove, and an
+        # adopted account whose password was never locked has no baseline in
+        # the journal -- so the rollback can never restore its password state
+        # and keeps the journal for it. The operator takes the adopted
+        # account away; then the tool's own rollback finishes and destroys
+        # the journal ITSELF. The journal is never deleted here.
+        if not the_journal_can_restore_the_password(vm):
+            vm.ssh('sudo', 'userdel', '-r', 'agent', check=False)
+        rolled = vm.ssh(BIN, 'rollback', '--dev', BUILDER, WORKTREE, check=False, timeout=900)
+        assert rolled.returncode == 0, (
+            'the rollback did not finish, so the recovery data is still needed '
+            'and was kept:\n' + rolled.stdout + rolled.stderr
+        )
+        assert vm.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode != 0, (
+            'the rollback reported success but kept the journal'
+        )
     record = guest_text(vm, 'getent', 'passwd', 'agent', check=False).strip()
     if record:
-        private = record.split(':')[3].strip()
+        # The fourth field of the passwd record is the GID; the NAME of the
+        # group is what 'groupdel' takes.
+        private = the_private_group(vm, record.split(':')[3].strip())
         vm.ssh('sudo', 'rm', '-f', '/etc/sudoers.d/50-agent-account', check=False)
         vm.ssh('sudo', 'userdel', '-r', 'agent', check=False)
         if private:
             vm.ssh('sudo', 'groupdel', private, check=False)
     vm.ssh('sudo', 'groupdel', 'agent-dev', check=False)
-    vm.ssh('sudo', 'rm', '-rf', STATE_DIR, check=False)
+    # The private group can OUTLIVE the account: a rollback that removed the
+    # account may leave the group behind, and an orphaned group is exactly
+    # what the next provisioning would adopt. It goes only when it is the
+    # agent's own and nobody else's.
+    orphan = guest_text(vm, 'getent', 'group', 'agent', check=False).strip()
+    if orphan:
+        fields = orphan.split(':')
+        members = fields[3] if len(fields) > 3 else ''
+        assert members in ('', 'agent'), (
+            f"the group 'agent' has members the tool did not put there: {orphan!r}"
+        )
+        vm.ssh('sudo', 'groupdel', 'agent', check=False)
     vm.ssh('sudo', 'rm', '-rf', '/home/agent', check=False)
 
 
@@ -821,6 +970,24 @@ def run_as_the_developer(vm, worktree_path: str, *command: str) -> subprocess.Co
     )
 
 
+@pytest.fixture
+def fresh_host(ready):
+    """A host with no trace of a provisioning, and a worktree of its own.
+
+    One place prepares the host and one place says whether it is clean, so a
+    case means the same thing alone and in a full run. The teardown puts the
+    host back the way it was -- and a rollback that does NOT finish fails the
+    case instead of being cleaned up: recovery data is never deleted to make
+    a host look clean, and a host nobody restored is not a host the next
+    case may inherit.
+    """
+    reset_the_host(ready)
+    wt = worktree(ready)
+    assert_host_clean(ready)
+    yield wt
+    reset_the_host(ready)
+
+
 class TestVMHostLifecycle:
     """The lifecycle, end to end on the disposable guest.
 
@@ -833,36 +1000,14 @@ class TestVMHostLifecycle:
     own), so each one passes when it is selected alone.
     """
 
-    def _fresh_host(self, ready):
-        """A host with no journal, no account, and a worktree of its own."""
-        reset_the_host(ready)
-        wt = worktree(ready)
-        assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
-            'the guest still has an agent account, so this case did not start '
-            'from the host it prepared'
-        )
-        assert ready.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode != 0, (
-            'the guest still has a journal, so this case did not start from the '
-            'host it prepared'
-        )
-        assert ready.ssh('sudo', 'test', '-e', '/etc/sudoers.d/50-agent-account', check=False).returncode != 0, (
-            'the guest still has the sudoers drop-in, so this case did not start '
-            'from the host it prepared'
-        )
-        assert ready.ssh('getent', 'group', 'agent-dev', check=False).returncode != 0, (
-            'the guest still has the seam group, so this case did not start from '
-            'the host it prepared'
-        )
-        return wt
-
-    def test_the_lifecycle_from_a_fresh_host_to_a_verified_one(self, ready):
+    def test_the_lifecycle_from_a_fresh_host_to_a_verified_one(self, ready, fresh_host):
         """Provision, re-apply, check, launch, and work with git -- in that order.
 
         The re-apply is the part that has no unit case worth the name: it runs
         the whole apply against a host that is ALREADY provisioned, and the
         host has to come out the way it went in.
         """
-        wt = self._fresh_host(ready)
+        wt = fresh_host
 
         applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
         assert applied.returncode == 0, applied.stdout + applied.stderr
@@ -923,18 +1068,61 @@ class TestVMHostLifecycle:
                 f'the object the agent wrote is not in the developer repository: '
                 f'{seen.stdout}{seen.stderr}'
             )
+
+            # The writes that would change the developer's work are REFUSED,
+            # and the refusal is proven by the STATE and not by the message:
+            # the index and the refs have to be exactly what they were.
+            index_before = guest_text(ready, 'git', '-C', wt, 'ls-files', '--stage')
+            head_before = guest_text(ready, 'git', '-C', wt, 'rev-parse', 'HEAD')
+            ready.ssh('sh', '-c', f'printf changed > {wt}/f')
+
+            staged = run_as_the_developer(ready, wt, 'git', 'add', 'f')
+            assert staged.returncode != 0, (
+                'the agent staged a file, so the index is writable for it:\n'
+                + staged.stdout + staged.stderr
+            )
+            assert 'index.lock' in staged.stdout + staged.stderr, (
+                'the git add failed for another reason than the read-only index:\n'
+                + staged.stdout + staged.stderr
+            )
+            assert guest_text(ready, 'git', '-C', wt, 'ls-files', '--stage') == index_before, (
+                'the refused git add changed the index'
+            )
+
+            # And the commit: the developer stages a change of their own, and
+            # the agent tries to commit it.
+            ready.ssh('git', '-C', wt, 'add', 'f')
+            index_staged = guest_text(ready, 'git', '-C', wt, 'ls-files', '--stage')
+            committed = run_as_the_developer(ready, wt, 'git', 'commit', '-m', 'the agent commits')
+            assert committed.returncode != 0, (
+                'the agent committed, so it can move the history:\n'
+                + committed.stdout + committed.stderr
+            )
+            assert 'index.lock' in committed.stdout + committed.stderr, (
+                'the git commit failed for another reason than the read-only index:\n'
+                + committed.stdout + committed.stderr
+            )
+            assert guest_text(ready, 'git', '-C', wt, 'rev-parse', 'HEAD') == head_before, (
+                'the refused git commit moved the history'
+            )
+            assert guest_text(ready, 'git', '-C', wt, 'ls-files', '--stage') == index_staged, (
+                'the refused git commit changed the index'
+            )
+            # The attempts did not damage the repository either.
+            intact = ready.ssh('git', '-C', wt, 'fsck', '--no-progress', check=False)
+            assert intact.returncode == 0, intact.stdout + intact.stderr
         finally:
             remove_a_heavy_standin(ready)
             stop_the_agent_manager(ready)
 
-    def test_a_rollback_restores_the_acl_state_it_captured(self, ready):
+    def test_a_rollback_restores_the_acl_state_it_captured(self, ready, fresh_host):
         """The baseline comparison: the ACL state before apply, and after rollback.
 
         The rollback is only worth anything if it puts the host BACK. So the
         evidence is a reading of the host taken before anything was provisioned
         and a reading taken after the rollback -- not a reading of the journal.
         """
-        wt = self._fresh_host(ready)
+        wt = fresh_host
 
         # What the tool did NOT create, and must not touch: a sudoers file of
         # somebody else's and a file in the worktree. The rollback removes
@@ -950,7 +1138,8 @@ class TestVMHostLifecycle:
             f'the fixture file was never created: {listing}'
         )
 
-        before = acl_dump(ready, wt)
+        baseline = capture_host_baseline(ready, wt, unrelated_sudoers, keep)
+        before = baseline.acl
 
         applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
         assert applied.returncode == 0, applied.stdout + applied.stderr
@@ -959,13 +1148,16 @@ class TestVMHostLifecycle:
         rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
         assert rolled.returncode == 0, rolled.stdout + rolled.stderr
         after_rollback = guest_text(ready, 'sudo', 'ls', '/etc/sudoers.d')
-        after = acl_dump(ready, wt)
-        assert after == before, ('the rollback did not restore the ACL state:\n'
-                                 + where_two_dumps_differ(before, after))
 
-        # And it removed only what this tool created: the account, the group,
-        # the journal and its own sudoers drop-in are gone; the worktree, its
-        # git data and the file this tool never wrote are untouched.
+        # The host is back: the ACL state, the accounts, and the files the
+        # tool did NOT write -- with their content and their ownership, not
+        # merely their existence.
+        assert_host_restored(ready, baseline, wt)
+
+        # And it removed only what this tool created: the account and the
+        # group it created are gone (the baseline above says so), and so are
+        # its own sudoers drop-in and the journal; the worktree, its git data
+        # and the file this tool never wrote are untouched.
         assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
             'the rollback left the account it created behind'
         )
@@ -992,7 +1184,7 @@ class TestVMHostLifecycle:
             "the rollback removed the repository's history"
         )
 
-    def test_a_failure_at_the_acl_phase_leaves_a_journal_a_rollback_can_use(self, ready):
+    def test_a_failure_at_the_acl_phase_leaves_a_journal_a_rollback_can_use(self, ready, fresh_host):
         """The externally visible mutation boundary, failed on purpose.
 
         The object store is made immutable, so the ACL phase cannot write to
@@ -1003,7 +1195,7 @@ class TestVMHostLifecycle:
         What must survive is the recovery data: the journal and its snapshots,
         so a later rollback can put the host back.
         """
-        wt = self._fresh_host(ready)
+        wt = fresh_host
         before = acl_dump(ready, wt)
         objects = f'{wt}/.git/objects'
 
@@ -1040,7 +1232,7 @@ class TestVMHostLifecycle:
             'the rollback left the journal behind'
         )
 
-    def test_a_rollback_that_cannot_finish_keeps_the_journal(self, ready):
+    def test_a_rollback_that_cannot_finish_keeps_the_journal(self, ready, fresh_host):
         """A rollback that cannot put the ACL back is INCOMPLETE, and says so.
 
         The grant lands on the object store, and then the object store is made
@@ -1049,7 +1241,7 @@ class TestVMHostLifecycle:
         destroys the recovery data leaves the next attempt with nothing to
         work from.
         """
-        wt = self._fresh_host(ready)
+        wt = fresh_host
         before = acl_dump(ready, wt)
         objects = f'{wt}/.git/objects'
 
@@ -1081,7 +1273,7 @@ class TestVMHostLifecycle:
             'the retried rollback left the journal behind'
         )
 
-    def test_a_verdict_that_cannot_be_taken_is_not_a_verdict(self, ready):
+    def test_a_verdict_that_cannot_be_taken_is_not_a_verdict(self, ready, fresh_host):
         """A caller who cannot read the agent's sudo rules gets NO verdict.
 
         The documented developer holds ONE narrow rule
@@ -1091,7 +1283,6 @@ class TestVMHostLifecycle:
         invariants hold: a probe that could not answer is not a passing probe.
         """
         dev = 'narrowdev'
-        reset_the_host(ready)
         ready.ssh('sudo', 'sh', '-c',
                   f'id {dev} >/dev/null 2>&1 || useradd -m -s /bin/bash {dev}')
         wt = '/srv/agent-work/wt'
@@ -1127,5 +1318,8 @@ class TestVMHostLifecycle:
         finally:
             stop_the_agent_manager(ready)
             # The host goes back the way it was: the drop-in and the account
-            # this case created are gone.
-            ready.ssh(BIN, 'rollback', '--dev', dev, wt, check=False, timeout=900)
+            # this case created are gone, and so is the narrow developer the
+            # case made -- a case may not leave its own state behind.
+            rolled = ready.ssh(BIN, 'rollback', '--dev', dev, wt, check=False, timeout=900)
+            assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+            ready.ssh('sudo', 'userdel', '-r', dev, check=False)

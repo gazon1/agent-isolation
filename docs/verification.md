@@ -18,7 +18,7 @@ hope.
 | `unit` | pytest, no privileges, the tool's own seams replaced by fakes | `tests/` | the decision logic, the refusals, the journal transitions | anything about the kernel, about root, or about a real `chown` |
 | `container` | `install.sh` end to end in a throwaway container, real root inside it | `tests/test_container_install.py` | the shell logic against a real package manager and a real filesystem | the host: no systemd user session, no real `/dev/kvm`, no cloud image |
 | `VM` | a booted Fedora Cloud guest under KVM, the shipped script as root, nothing stubbed in the guest | `tests/test_vm_install.py` | the host behaviour: ownership, ACLs, sudoers, the launcher hand-off, the rollback | anything about a host that is not the image in §2 |
-| `manual` | a human ran the procedure of §3 on a disposable host | this file, §5 | that the procedure is followable and produced the recorded results | anything beyond the host it ran on |
+| `manual-host` | a human ran the procedure of §3 on a disposable host | this file, §5 | that the procedure is followable and produced the recorded results | anything beyond the host it ran on |
 
 **A container result is never evidence about a host.** The container image and
 the cloud image differ in exactly the ways that matter here — recorded example:
@@ -64,6 +64,30 @@ names the command, the verdict that means "it worked", and the claim the step
 proves. Steps 0–2 are the setup, 3–7 the lifecycle, 8–9 the rollback, 10 the
 failure path.
 
+### 3.1 The manual procedure and its automated equivalent
+
+Every step below has two forms, and they are NOT the same thing:
+
+- **The manual procedure** — the commands an operator runs on a disposable
+  host, and the verdict that means it worked. Running it produces NOTHING by
+  itself: the results of a manual run have to be written into §5 by hand, and
+  until somebody has done that, the step is unverified.
+- **The automated equivalent** — the case in
+  `tests/test_vm_install.py::TestVMHostLifecycle` that runs the same commands
+  on the disposable guest and asserts the same verdicts. It is `VM` evidence,
+  and it is produced by the suite, not by a human.
+
+| Step | Manual procedure | Automated equivalent | What the automated case asserts |
+|---|---|---|---|
+| 2 | `getfacl -R -p <worktree> > /tmp/acl.before` | `acl_dump()` in the case | the ACL dump of the worktree, kept in memory and compared with the one taken after the rollback |
+| 3 | `agent-account apply` | `test_the_lifecycle_from_a_fresh_host_to_a_verified_one` | exit 0, the uid of the agent, and the membership of the seam group |
+| 4 | `apply` again, `diff` the two dumps | the same case | the ACL dump after the second apply is byte for byte the one before it |
+| 5 | `loginctl enable-linger`, `systemctl start user@<uid>`, `check` | the same case, and `test_a_verdict_that_cannot_be_taken_is_not_a_verdict` | exit 0 and `every invariant holds` as the developer; exit 3 and `UNVERIFIED` for the caller that cannot read the agent's sudo rules |
+| 6 | `agent-account run -- id -u` | the same case | exit 2 without the pool tool, exit 0 and the agent's uid with it |
+| 7 | `git status`, `git hash-object -w`, `git add`, `git commit` | the same case | the reads work, the writes are refused, and the index and the refs do not move |
+| 8–9 | `rollback`, then `diff` against the baseline | `test_a_rollback_restores_the_acl_state_it_captured` | the ACL state, the accounts, the journal and the files the tool did not write, compared with the captured baseline |
+| 10 | `chattr +i` on the object store | `test_a_failure_at_the_acl_phase_leaves_a_journal_a_rollback_can_use`, `test_a_rollback_that_cannot_finish_keeps_the_journal` | the journal and the snapshots survive a failed apply, an incomplete rollback keeps them, and the retry finishes |
+
 ### 0. The host
 
 A disposable, supported Linux host (Fedora 43 was used) with KVM or real
@@ -101,6 +125,11 @@ HOST, not of the tool's journal:
 ```console
 $ sudo getfacl -R -p /srv/agent-work/wt > /tmp/acl.before
 ```
+
+In the automated equivalent the dump is not written to a file: the case keeps
+it in memory (`acl_dump()`) and compares it with the dump taken after the
+rollback. Same reading of the host, same comparison — the file is only what
+a human needs to do it by hand.
 
 ### 3. Fresh provisioning
 
@@ -195,7 +224,18 @@ and the systemd scope the tool promises (`unit` for the hand-off,
 $ agent-account run -- git status --porcelain
 $ agent-account run -- sh -c 'printf hello | git hash-object -w --stdin'
 $ git -C /srv/agent-work/wt cat-file -t <the sha the agent printed>
+$ agent-account run -- git add f                           # must be refused
+$ agent-account run -- git commit -m 'the agent commits'   # must be refused
+$ git -C /srv/agent-work/wt ls-files --stage               # unchanged
+$ git -C /srv/agent-work/wt rev-parse HEAD                 # unchanged
 ```
+
+| Operation | Expected result |
+|---|---|
+| `git status` | allowed — exit 0 |
+| `git hash-object -w` | allowed — exit 0, and the object lands in the developer's repository |
+| `git add` | refused — non-zero exit, `index.lock` |
+| `git commit` | refused — non-zero exit, `index.lock` |
 
 Verdicts: the reads exit 0 — git's own ownership guard does not turn the
 agent's calls in the developer's repository into a refusal — and the object the
@@ -208,6 +248,20 @@ INDEX is read-only and `git add` / `git commit` are refused (MEASURED:
 writable parts are the object store, the refs and the logs — so what the
 agent writes lands in the developer's repository without the agent being able
 to rewrite the index the developer staged.
+
+THE REFUSAL IS PROVEN BY THE STATE, NOT BY THE MESSAGE: after the two refused
+commands the index (`git ls-files --stage`) and the history
+(`git rev-parse HEAD`) are exactly what they were, and `git fsck` is clean.
+A command that failed and changed the index anyway would be a failure that
+did not hold.
+
+SCOPE: this is the shape of a PLAIN worktree, where the index is
+`.git/index` — inside the metadata directory the agent may not write. In a
+LINKED worktree the index is `.git/worktrees/<name>/index`, inside a
+directory the agent MAY write, and there `git add` and `git commit` work —
+the measurement is recorded in the tool's own source, in the comment above the
+grants in `src/agent_isolation/acl.py`. This step covers the plain worktree;
+the linked one is a different shape and is NOT claimed here.
 
 Proves: the authorized worktree is writable for the agent, the git metadata
 the agent writes to is the developer's, and the policy's read-only index is
@@ -242,9 +296,21 @@ $ ls /etc/sudoers.d/50-agent-account || echo 'the drop-in is gone'
 $ ls /var/lib/agent-account/state.json || echo 'the journal is gone'
 ```
 
+The files the tool did NOT write are compared by CONTENT and by ownership,
+not by existence — a rollback that rewrote a file it had no business touching
+would pass an existence check:
+
+```console
+$ stat -c '%U %G %a' /etc/sudoers.d/99-not-ours
+$ cat /etc/sudoers.d/99-not-ours
+$ stat -c '%U %G %a' /srv/agent-work/wt/keep-me
+$ cat /srv/agent-work/wt/keep-me
+```
+
 Verdict: `diff` prints nothing; the account, the group, the sudoers drop-in
 and the journal are gone; the worktree, its git history and everything the
-tool did NOT create are untouched.
+tool did NOT create are untouched — with the content, the owner, the group
+and the mode they had before.
 
 Proves: the rollback restored the captured ACL state AND removed only the
 resources the journal recorded as created. Anything else on the host — a
@@ -296,6 +362,12 @@ exits 0 and the host is back to the baseline of step 2.
 Proves: a failed apply retains enough journal and snapshots for a safe retry,
 and an incomplete rollback never destroys the recovery data.
 
+AND NOTHING MAY DELETE THE RECOVERY DATA TO MAKE A HOST LOOK CLEAN: the
+cleanup between the cases of the automated equivalent fails the case when the
+rollback does not finish, instead of removing the journal and the snapshots.
+A case that carried on would run on a host nobody restored and would report a
+result about it.
+
 
 ## 4. The phase matrix
 
@@ -328,20 +400,23 @@ in every time the procedure is run; an empty table is an unverified procedure.
 | # | Step | Verdict observed | Layer |
 |---|---|---|---|
 | 1 | install | `Installed:`; the tree is root-owned and not group/world writable | `VM` |
-| 2 | baseline captured | `getfacl -R -p` of the worktree, before anything was provisioned | `manual` |
+| 2 | baseline captured | `getfacl -R -p` of the worktree, before anything was provisioned | `manual-host` |
 | 3 | fresh provisioning | exit 0; `=== done; verify with: …`; the agent got uid 1001, the group agent-dev holds fedora and agent | `VM` |
 | 4 | idempotent re-apply | exit 0; the ACL dump is byte for byte the one before it | `VM` |
 | 5 | check (unprivileged / root) | exit 0 and `every invariant holds` as the developer; exit 3 with `UNVERIFIED agent's sudo rights UNVERIFIED (needs root)` as the narrow-rule developer; exit 0 as root | `VM` |
 | 6 | launcher hand-off | exit 2 with "there is no `heavy` on the agent's PATH at all"; exit 0 and the agent's uid once a stand-in for that tool is installed | `VM` |
-| 7 | git in the authorized worktree | `git status` exits 0 (no dubious-ownership refusal); the object the agent wrote is a `blob` in the developer's repository; `git add` is refused with "Read-only file system" (the index is read-only by policy) | `VM` |
+| 7 | git in the authorized worktree | `git status` exits 0 (no dubious-ownership refusal); the object the agent wrote is a `blob` in the developer's repository; `git add` and `git commit` are refused with "fatal: Unable to create '.../.git/index.lock': Read-only file system" (the index is read-only by policy), and the index and `HEAD` are unchanged after both refusals | `VM` |
 | 8 | rollback | exit 0 and `=== rolled back; the worktrees, their branches and their git data were not touched ===` | `VM` |
-| 9 | baseline restored | the ACL dump after the rollback is identical to the one of step 2; the account, the group, the sudoers drop-in and the journal are gone; the worktree, its history, and everything the tool did not create are not | `VM` |
+| 9 | baseline restored | the ACL dump after the rollback is identical to the one of step 2; the account, the group, the sudoers drop-in and the journal are gone; the worktree, its history, and everything the tool did not create are not — the latter compared by content, owner, group and mode, not by existence | `VM` |
 | 10 | failure injection and retry | the apply exits 2 in the ACL phase and leaves the journal, the snapshots and the account; the rollback that cannot restore exits non-zero and KEEPS the journal; the retry exits 0 and the host is back to the baseline of step 2 | `VM` |
 
-The whole procedure is automated for the `VM` rows: the cases in
-`tests/test_vm_install.py::TestVMHostLifecycle` are §3 and §4 of this file
-as code, on the disposable guest, with the same commands and the same
-assertions.
+The `VM` rows are automated: the cases in
+`tests/test_vm_install.py::TestVMHostLifecycle` are §3 and §4 of this file as
+code, on the disposable guest, with the same commands and the same verdicts
+(the mapping is in §3.1). The `manual-host` rows are NOT: they are what a
+human gets by following §3 by hand, and they belong in this table only after
+somebody has run it and written down what happened. A step nobody ran is not
+a `manual-host` result.
 
 ```console
 $ AGENT_ISOLATION_VM_TEST=1 pytest tests/test_vm_install.py -k TestVMHostLifecycle -v
