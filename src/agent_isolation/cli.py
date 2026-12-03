@@ -310,9 +310,19 @@ def plan(deps: bootstrap.Deps, project: Path) -> None:
 @cli.command(context_settings={"ignore_unknown_options": True, "allow_interspersed_args": False})
 @agent_options
 @project_option()
+@click.option(
+    "--session", "session_id", default=None, metavar="ID",
+    help="This session's name: 32 hexadecimal characters. One is minted when this is not given.",
+)
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
 @click.pass_obj
-def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, **identity: object) -> None:
+def run(
+    deps: bootstrap.Deps,
+    command: tuple[str, ...],
+    project: Path | None,
+    session_id: str | None,
+    **identity: object,
+) -> None:
     """Run COMMAND as the agent (needs no root, gains none): run -- CMD [ARGS...]
 
     Refuses to start when the agent's sudo rights cannot be INSPECTED — a
@@ -326,7 +336,12 @@ def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, **
     A worktree inside the developer's home is never launched: the ACL layer
     refuses that root, and the namespace refuses to bind it writable — the
     launch says so. There is no opt-in: the home is closed to the agent.
+
+    With `--session ID`, the client names this session — the handle it will
+    later use to ask about it or to stop it. The ID is checked BEFORE the
+    launch, and one is minted when it is not given.
     """
+    identifier = systemd.SessionId(session_id) if session_id else None
     plan = bootstrap.project_plan(deps, project, None)
     built = bootstrap.build_config(
         deps, roots=(), needs_ansible=False, project=project, plan=plan, **identity
@@ -337,34 +352,31 @@ def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, **
     # that acquired `docker` since `apply` ran.
     require_unprivileged_uid(cfg, deps.accounts)
     require_boundary(cfg, deps.accounts, runner)
-    bootstrap.launcher(deps, cfg, os.environ, plan, runner).run(command)
+    bootstrap.launcher(deps, cfg, os.environ, plan, runner, identifier).run(command)
 
 
 @cli.command()
-@agent_options
-@click.argument("pid", type=int)
+@click.option("--agent-user", envvar="AGENT_USER", default="agent", show_default=True, show_envvar=True)
+@click.argument("session_id")
 @click.option("--stop", "stop_it", is_flag=True, help="Stop the session's scope before reporting.")
 @click.pass_obj
-def session(deps: bootstrap.Deps, pid: int, stop_it: bool, **identity: object) -> None:
-    """The lifecycle of a launched session: session PID [--stop]
+def session(deps: bootstrap.Deps, session_id: str, stop_it: bool, agent_user: str) -> None:
+    """The lifecycle of a launched session: session ID [--stop]
 
     `run` puts the whole session in ONE systemd scope in the AGENT's own user
     manager, and that scope is the authority on whether the session's process
-    tree is still there. PID is the pid of the `run` process the caller
-    started — the scope is named after it.
+    tree is still there. The ID names that session: unique, never reused, and
+    never a process id — the kernel hands pids out again.
 
     Prints ONE word — `running`, `stopped` or `unknown` — and `unknown` is
     never `stopped`, so it exits 3. With `--stop` the scope is stopped
     FIRST, and the state AFTER the stop is what is reported: the exit code is
-    0 only when the cleanup is CONFIRMED.
-
-    The contract this verb keeps is written down in README.md ("The external
-    process-runner contract").
+    0 only when the cleanup is CONFIRMED. The contract this verb keeps is
+    written down in README.md.
     """
-    built = bootstrap.build_config(deps, roots=(), needs_ansible=False, **identity)
-    cfg, runner = built.config, built.runner
-    scopes = bootstrap.scopes(deps, cfg, runner)
-    state = scopes.stop(pid) if stop_it else scopes.state(pid)
+    identifier = systemd.SessionId(session_id)
+    scopes = bootstrap.scopes(deps, agent_user, deps.runner_factory(False))
+    state = scopes.stop(identifier) if stop_it else scopes.state(identifier)
     click.echo(state)
     if state == systemd.STATE_UNKNOWN or (stop_it and state != systemd.STATE_STOPPED):
         click.get_current_context().exit(3)

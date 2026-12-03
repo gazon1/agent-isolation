@@ -40,12 +40,72 @@ RESERVED_SETTINGS = frozenset({"HEAVY_DIR", "HEAVY_POOL", "HEAVY_SLOTS", "HEAVY_
 #: The caller's `execFd` guarantee cannot be assumed to survive sudo, `env -i`,
 #: the admission step and bubblewrap, so a program named this way is refused
 #: (see `_descriptor_refusal`).
-DESCRIPTOR_PATHS = ("/proc/self/fd/", "/dev/fd/")
+#:
+#: EVERY alias the kernel offers, not the two that are obvious: the THREAD's
+#: own descriptor table (`/proc/thread-self/fd/`) is a different table from
+#: the process's, `/dev/fd/` is the compatibility link, and the three standard
+#: streams are descriptors under another name.
+DESCRIPTOR_PREFIXES = (
+    "/proc/self/fd/",
+    "/proc/thread-self/fd/",
+    "/dev/fd/",
+)
+
+#: The standard streams: descriptors under another name.
+DESCRIPTOR_NAMES = ("/dev/stdin", "/dev/stdout", "/dev/stderr")
+
+#: How many symlinks a name may point through before the answer is "no".
+SYMLINK_HOPS = 8
+
+
+def _is_another_process_descriptor(path: str) -> bool:
+    """Whether the path names a descriptor of ANOTHER process.
+
+    `/proc/<pid>/fd/<n>` is the same magic link as `/proc/self/fd/<n>`, for
+    somebody else — and it is refused for the same reason.
+    """
+    parts = path.split("/")
+    return len(parts) == 5 and parts[1] == "proc" and parts[3] == "fd" and parts[2].isdigit()
+
+
+def _link_target(path: str) -> str | None:
+    """The TEXT a symlink points at, or None when the path is not one.
+
+    `os.readlink` answers with the target as it was written, and that is the
+    only answer worth having: resolving the link would answer with the file
+    the descriptor holds, which is the very thing that must not be mistaken
+    for a path.
+    """
+    try:
+        return os.readlink(path)
+    except OSError:
+        return None
 
 
 def is_a_descriptor(program: str) -> bool:
-    """Whether the program is named by a DESCRIPTOR, not by a path."""
-    return any(program.startswith(prefix) for prefix in DESCRIPTOR_PATHS)
+    """Whether the program is named by a DESCRIPTOR, not by a path.
+
+    THE NAME IS THE EVIDENCE — the path as it was written, and the text of the
+    symlinks it points through. `Path.resolve()` is NOT the answer: the
+    kernel's magic links in `/proc/<pid>/fd/N` resolve to the FILE the
+    descriptor holds, so resolving one turns `/proc/self/fd/3` into
+    `/usr/bin/something` — a path that looks innocent and names a descriptor
+    all the same. So the text is read, and a symlink's own target is read as
+    text too.
+    """
+    path = program
+    for _ in range(SYMLINK_HOPS):
+        if any(path.startswith(prefix) for prefix in DESCRIPTOR_PREFIXES):
+            return True
+        if path in DESCRIPTOR_NAMES:
+            return True
+        if _is_another_process_descriptor(path):
+            return True
+        target = _link_target(path)
+        if target is None:
+            return False
+        path = target if os.path.isabs(target) else str(Path(path).parent / target)
+    return False
 
 
 def _version_order(path: Path, installs: Path) -> tuple:
@@ -166,6 +226,7 @@ class Launcher:
         limits: HostLimits | None = None,
         scope: Callable[[], bool] | None = None,
         admission: Callable[[], str] | None = None,
+        session_id: systemd.SessionId | None = None,
     ):
         self.cfg = cfg
         self.accounts = accounts
@@ -211,6 +272,10 @@ class Launcher:
         self.reservation: str = heavy.RESERVATION_ABSENT
         #: The unit the session runs in, or "" when it runs in none.
         self.unit: str = ""
+        #: THE NAME OF THIS SESSION. The client may name it (`run --session`),
+        #: and when it does not, one is minted here: unique, and never reused,
+        #: so the only thing that answers to it is this session.
+        self.session: systemd.SessionId = session_id or systemd.SessionId.mint()
 
     def _writable(self) -> list[Path]:
         """The trees this launch may write: the plan's, or — without a plan —
@@ -1210,7 +1275,7 @@ class Launcher:
                 "keeps it across sessions; a desktop login is NOT the answer, because the agent is "
                 "a system account and must not have an interactive session"
             )
-        self.unit = systemd.unit_name(os.getpid())
+        self.unit = systemd.unit_name(self.session)
         return systemd.scope_argv(self.unit, properties, command)
 
     def _agent_uid(self) -> int:
@@ -1254,15 +1319,15 @@ class Launcher:
 
         The scope lives in the AGENT's own user manager, so the developer's
         `systemctl --user` cannot stop it — a manager answers one user. The
-        SUPPORTED way to stop a session is `agent-account session <pid>
+        SUPPORTED way to stop a session is `agent-account session <id>
         --stop`: it asks that manager the way the manager answers, and it
         reports whether the tree is really gone afterwards — which a raw
         `systemctl stop` cannot.
 
-        The pid is this process's own, and the scope is named after it, so
-        the caller can name the session it started without parsing anything.
+        The id is this session's own name, and the launch prints it, so the
+        caller can name the session it started without parsing anything.
         """
-        return f"{SELF_NAME} session {os.getpid()} --stop"
+        return f"{SELF_NAME} session {self.session.value} --stop"
 
     def _cwd(self) -> Path | None:
         """Where the developer was, when that is still knowable.
@@ -1290,6 +1355,10 @@ class Launcher:
             "(mount namespace: the developer's home is hidden, the approved trees are bound)"
         )
         if self.unit:
+            # The session's NAME, on a line of its own: a client that has to
+            # cancel this session later must not have to parse the report
+            # around it to find the id.
+            eprint(f"{SELF_NAME}: session: {self.session.value}")
             limits = ", ".join(f"{name}={value}" for name, value in self.limits.systemd_properties()) if self.limits else ""
             eprint(
                 f"{SELF_NAME}: systemd scope: {systemd.scope_name(self.unit)} "

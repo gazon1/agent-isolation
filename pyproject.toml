@@ -71,7 +71,19 @@ python_files = ["test_*.py"]
 # `support.builders` are importable from every test module. This is pytest's
 # own path setting, not a `sys.path.insert` in a test file.
 pythonpath = ["tests"]
-addopts = "-ra"
+# `--strict-config` and `--strict-markers` make a typo in this file, or a
+# marker nobody registered, a FAILURE instead of a silent no-op. `-ra` prints
+# the reasons of the skips, so an opt-in gate that is closed says why.
+addopts = "--strict-config --strict-markers -ra"
+# The suites that need something this machine may not have, marked so they can
+# be selected — and skipped — by name. Each one is opt-in by an environment
+# variable of its own; the marker says WHICH kind of host a case needs.
+markers = [
+    "vm: needs a booted guest under KVM (opt-in: AGENT_ISOLATION_VM_TEST=1)",
+    "container: needs a container runtime (opt-in: AGENT_ISOLATION_CONTAINER_TEST=1)",
+    "integration: runs against the live host, not against a fake (opt-in: its own variable)",
+    "slow: takes minutes rather than seconds",
+]
 
 [tool.ruff]
 line-length = 120

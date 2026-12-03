@@ -36,6 +36,7 @@ import pathlib
 import shlex
 import subprocess
 import time
+import uuid
 
 import pytest
 import vm_harness
@@ -52,6 +53,24 @@ WORKTREE = '/srv/agent-work/wt'
 #: of THIS release, and the tests measure them.
 HEAVY_RELEASE = ('https://github.com/mokevnin/heavy/releases/download/v0.1.2/'
                  'heavy-x86_64-unknown-linux-gnu.tar.xz')
+
+#: The SHA-256 of that asset, MEASURED on this host from two downloads of it.
+#:
+#: The version alone pins nothing about the BYTES: a release asset can be
+#: replaced, and the old URL keeps serving the new file. So the digest is
+#: pinned too, and it is checked against a ROOT-OWNED COPY of the download,
+#: before anything is extracted — the bytes that are verified are the bytes
+#: that are unpacked, and a file the builder can rewrite between the two steps
+#: cannot get in between them.
+HEAVY_SHA256 = '93929e20003a47b77a9c3bdd29a57cbeff85a90af536db8fbd8a1ae63e5cc0ca'
+
+#: Where the verified archive lives: root-owned, and outside the builder's
+#: reach.
+HEAVY_ARCHIVE = '/usr/local/src/heavy.tar.xz'
+
+
+#: The suite runs on a booted guest, so it is marked as such and opted into.
+pytestmark = pytest.mark.vm
 
 
 def _opt_in() -> str:
@@ -712,23 +731,49 @@ def _script(vm: vm_harness.VM, script: str, timeout: int = 300) -> subprocess.Co
     return vm.ssh('sh', '-c', script, check=False, timeout=timeout)
 
 
-def _start(vm: vm_harness.VM, wt: str, *command: str) -> str:
-    """A session started in the BACKGROUND, and the pid that names it.
+def _start(vm: vm_harness.VM, wt: str, *command: str) -> tuple[str, str]:
+    """A session started in the BACKGROUND, the id that names it, and its pid.
 
-    The handle is the pid of the `run` process the client started, so the
-    background job is a SIMPLE command: a compound one would fork a subshell
-    and hand back the subshell's pid, which names no scope at all.
+    The client NAMES the session — `run --session ID` — so the id is known
+    BEFORE the launch and is what the client will use to ask about the
+    session and to stop it. The pid of the launcher comes back too, because a
+    case needs to kill it: the command is a SIMPLE one, since a compound one
+    would fork a subshell and hand back the subshell's pid, which names no
+    scope at all.
     """
+    session = uuid.uuid4().hex
     argv = ' '.join(shlex.quote(part) for part in command)
     script = (
         f'cd {shlex.quote(wt)}\n'
-        f'nohup {BIN} run --project {shlex.quote(wt)} -- {argv} >/dev/null 2>&1 &\n'
+        f'nohup {BIN} run --project {shlex.quote(wt)} --session {session} -- {argv} >/dev/null 2>&1 &\n'
         'echo $!\n'
     )
     result = _script(vm, script)
     pid = result.stdout.strip().splitlines()[-1].strip()
     assert pid.isdigit(), f'the background launch did not report a pid: {result.stdout}{result.stderr}'
-    return pid
+    return session, pid
+
+
+def _state(vm: vm_harness.VM, session: str) -> str:
+    """The state of one session, as the verb reports it."""
+    return _script(vm, f'{BIN} session {session}').stdout.strip()
+
+
+def _wait_state(vm: vm_harness.VM, session: str, wanted: str, tries: int = 30) -> str:
+    """The state of the session, asked again until it is `wanted`.
+
+    The scope is created DURING the launch, so the first moments answer
+    `unknown` — and a client that reads that as "stopped" would report a
+    cleanup that never happened. The client asks again, and that is the whole
+    of the contract's timing rule.
+    """
+    state = ''
+    for _ in range(tries):
+        state = _state(vm, session)
+        if state == wanted:
+            return state
+        time.sleep(0.5)
+    return state
 
 
 def _alive(vm: vm_harness.VM, pid: str) -> bool:
@@ -749,24 +794,6 @@ def _wait_gone(vm: vm_harness.VM, pid: str, tries: int = 30) -> bool:
             return True
         time.sleep(0.5)
     return False
-
-
-def _wait_running(vm: vm_harness.VM, pid: str, tries: int = 30) -> str:
-    """The state of the session, asked again until it is `running`.
-
-    The scope is created DURING the launch, so the first moments answer
-    `unknown` — and a client that reads that as "stopped" would report a
-    cleanup that never happened. The client asks again, and that is the whole
-    of the contract's timing rule.
-    """
-    state = ""
-    for _ in range(tries):
-        result = _script(vm, f'{BIN} session {pid}')
-        state = result.stdout.strip()
-        if state == 'running':
-            return state
-        time.sleep(0.5)
-    return state
 
 
 def _wait_for(vm: vm_harness.VM, pattern: str, tries: int = 30) -> str:
@@ -801,15 +828,98 @@ def host(vm):
     # its own, and a host that counts heavy builds without one counts
     # nothing — so the launcher refuses every launch. The release is pinned,
     # because the pool's semantics are the ones of THIS version.
-    vm.ssh('sh', '-c', f'curl -sSL {HEAVY_RELEASE} | sudo tar -xJ -C /usr/local/bin '
-           '--strip-components=1 heavy-x86_64-unknown-linux-gnu/heavy', timeout=900)
+    #
+    # AND THE BYTES ARE PINNED TOO. The download happens as the builder, into
+    # a file of the builder's own; the copy that is unpacked is root-owned;
+    # and the digest is checked against THAT copy — so the bytes that are
+    # verified are the bytes that are installed, and a file the builder can
+    # rewrite in between cannot slip a different archive through.
+    vm.ssh('curl', '-sSL', '--fail', '-o', '/tmp/heavy.tar.xz', HEAVY_RELEASE, timeout=900)
+    vm.ssh('sudo', 'install', '-D', '-o', 'root', '-g', 'root', '-m', '0644',
+           '/tmp/heavy.tar.xz', HEAVY_ARCHIVE, timeout=900)
+    digest = vm.ssh('sudo', 'sha256sum', HEAVY_ARCHIVE).stdout.split()[0]
+    assert digest == HEAVY_SHA256, (
+        f'the heavy asset does not hash to the pinned digest: {digest} != {HEAVY_SHA256}'
+    )
+    vm.ssh('sudo', 'tar', '-xJ', '-f', HEAVY_ARCHIVE, '-C', '/usr/local/bin',
+           '--strip-components=1', 'heavy-x86_64-unknown-linux-gnu/heavy', timeout=900)
     vm.ssh('sudo', 'chown', 'root:root', '/usr/local/bin/heavy')
     vm.ssh('sudo', 'chmod', '0755', '/usr/local/bin/heavy')
+    # The INSTALLED file is what the launcher will run, so it is checked as
+    # an installed file: it is there, it is executable, and it answers.
+    assert vm.ssh('sudo', 'test', '-x', '/usr/local/bin/heavy', check=False).returncode == 0, (
+        'the heavy binary was not installed as an executable'
+    )
+    version = vm.ssh('/usr/local/bin/heavy', '--version', check=False)
+    assert version.returncode == 0, version.stdout + version.stderr
     # The scope lives in the AGENT's own user manager, and a system account
     # has none of its own until lingering is enabled — the launcher refuses
     # a launch it cannot track as a unit, and says so.
     vm.ssh('sudo', 'loginctl', 'enable-linger', 'agent', check=False)
     return vm, wt
+
+
+class Sessions:
+    """The sessions one case started, and the descendants it noticed.
+
+    The registry is what the teardown walks: every session the case started
+    is stopped, every descendant it noticed is checked, and neither replaces
+    the failure the case already has.
+    """
+
+    def __init__(self, vm: vm_harness.VM, wt: str):
+        self.vm = vm
+        self.wt = wt
+        self.started: list[str] = []
+        self.descendants: dict[str, list[str]] = {}
+
+    def start(self, *command: str) -> tuple[str, str]:
+        """Start a session, and remember it."""
+        session, pid = _start(self.vm, self.wt, *command)
+        self.started.append(session)
+        return session, pid
+
+    def watch(self, session: str, pid: str) -> None:
+        """Remember a descendant, so the teardown can check that it is gone."""
+        self.descendants.setdefault(session, []).append(pid)
+
+
+@pytest.fixture
+def sessions(host, request):
+    """The sessions of one case — and the cleanup that ends them.
+
+    A case that starts a session and fails halfway through would leave that
+    session running in the guest, and the next case would inherit it: the
+    guest is shared, so a leftover scope is a leftover workload for everybody
+    after it.
+
+    So the teardown stops every session the case registered, waits for the
+    stop to be CONFIRMED, and re-checks the descendants the case noticed. A
+    cleanup that fails is reported only when the case itself passed: the
+    error a case already has is the one worth reading, and a second failure
+    must not replace it.
+    """
+    vm, wt = host
+    registry = Sessions(vm, wt)
+    yield registry
+    failures: list[str] = []
+    for session in registry.started:
+        try:
+            state = _state(vm, session)
+            if state == 'running':
+                stopped = _script(vm, f'{BIN} session {session} --stop')
+                if stopped.stdout.strip() != 'stopped':
+                    failures.append(f'session {session} is {stopped.stdout.strip()!r}, not stopped')
+            elif state not in ('stopped', 'unknown'):
+                failures.append(f'session {session} is {state!r}')
+        except Exception as error:  # a cleanup must not hide the case's own error
+            failures.append(f'session {session}: {error}')
+        for pid in registry.descendants.get(session, ()):
+            if not _wait_gone(vm, pid):
+                failures.append(f'the descendant {pid} of session {session} outlived the scope')
+    report = getattr(request.node, 'agent_isolation_report', None)
+    if failures and not (report is not None and report.failed):
+        raise AssertionError('; '.join(failures))
 
 
 class TestTheProcessRunnerContract:
@@ -834,14 +944,66 @@ class TestTheProcessRunnerContract:
                               f'-- /bin/sh -c {shlex.quote("exit 7")}')
         assert result.returncode == 7, f'{result.stdout}{result.stderr}'
 
-    def test_a_refusal_before_the_hand_over_is_the_launchers_own(self, host):
+    @pytest.mark.parametrize(
+        'alias',
+        (
+            '/proc/self/fd/3',
+            '/proc/thread-self/fd/3',
+            '/dev/fd/3',
+            '/dev/stdin',
+            '/dev/stdout',
+            '/dev/stderr',
+        ),
+    )
+    def test_a_refusal_before_the_hand_over_is_the_launchers_own(self, host, alias):
         """A startup failure is exit 2 with a named cause, and nothing is left
-        running — the refusal happens before the scope and the sandbox exist."""
+        running — the refusal happens before the scope and the sandbox exist.
+
+        EVERY alias counts, not the obvious one: the thread's own descriptor
+        table, the `/dev/fd` link, and the three standard streams — which are
+        descriptors under another name.
+        """
         vm, wt = host
         result = _script(vm, f'cd {shlex.quote(wt)} && {BIN} run --project {shlex.quote(wt)} '
-                              f'-- /proc/self/fd/3')
+                              f'-- {alias}')
         assert result.returncode == 2, f'{result.stdout}{result.stderr}'
         assert 'is a descriptor' in result.stderr, result.stderr
+
+    def test_a_symlink_to_a_descriptor_is_refused(self, host):
+        """The name is what is examined, and a symlink's OWN target is part of
+        the name: a link to a descriptor is a descriptor, whatever the link
+        itself is called.
+
+        `Path.resolve()` would not catch it: the kernel's magic links resolve
+        to the FILE the descriptor holds, so resolving one turns
+        `/proc/self/fd/3` into an innocent-looking path.
+        """
+        vm, wt = host
+        alias = '/tmp/heavy-alias'
+        vm.ssh('ln', '-sf', '/proc/self/fd/3', alias)
+        result = _script(vm, f'cd {shlex.quote(wt)} && {BIN} run --project {shlex.quote(wt)} '
+                              f'-- {alias}')
+        assert result.returncode == 2, f'{result.stdout}{result.stderr}'
+        assert 'is a descriptor' in result.stderr, result.stderr
+
+    def test_the_launch_reports_the_session_it_owns(self, host):
+        """The launch SAYS which session it is: the id on a line of its own,
+        and the scope named after it — so a client that has to cancel the
+        session later does not have to parse the report around it."""
+        vm, wt = host
+        named = '0123456789abcdef0123456789abcdef'
+        result = _script(vm, f'cd {shlex.quote(wt)} && {BIN} run --project {shlex.quote(wt)} '
+                              f'--session {named} -- /usr/bin/sleep 1')
+        assert f'agent-account: session: {named}' in result.stderr, result.stderr
+        assert f'agent-session-{named}.scope' in result.stderr, result.stderr
+
+    def test_a_name_that_is_not_a_session_id_is_refused(self, host):
+        """The name is checked before anything is asked of the manager: a
+        handle that could never be a scope is refused, not guessed at."""
+        vm, _ = host
+        result = _script(vm, f'{BIN} session 4242')
+        assert result.returncode == 2, f'{result.stdout}{result.stderr}'
+        assert 'is not a session id' in result.stderr, result.stderr
 
     def test_the_stdio_is_transparent(self, host):
         """The command's own stdin reaches it and its own stdout and stderr
@@ -857,33 +1019,34 @@ class TestTheProcessRunnerContract:
         assert result.stdout.strip() == 'from-stdin', f'{result.stdout}{result.stderr}'
         assert 'to-stderr' in result.stderr, result.stderr
 
-    def test_a_cancelled_session_is_confirmed_stopped(self, host):
+    def test_a_cancelled_session_is_confirmed_stopped(self, sessions):
         """The cancellation ends the tree as a unit, and the verb says so
         only when the state AFTER the stop agrees."""
-        vm, wt = host
-        pid = _start(vm, wt, '/usr/bin/sleep', '300')
-        assert _wait_running(vm, pid) == 'running', 'the session never reached its scope'
-        stopped = _script(vm, f'{BIN} session {pid} --stop')
+        vm = sessions.vm
+        session, pid = sessions.start('/usr/bin/sleep', '300')
+        assert _wait_state(vm, session, 'running') == 'running', 'the session never reached its scope'
+        stopped = _script(vm, f'{BIN} session {session} --stop')
         assert stopped.stdout.strip() == 'stopped', f'{stopped.stdout}{stopped.stderr}'
         assert stopped.returncode == 0, stopped.stderr
         assert _wait_gone(vm, pid), 'the launcher process is still there after the stop'
 
-    def test_a_child_that_changed_its_process_group_dies_with_the_scope(self, host):
+    def test_a_child_that_changed_its_process_group_dies_with_the_scope(self, sessions):
         """The scope holds the CGROUP, so a descendant that made a POSIX
         session of its own is still in it — and dies with it."""
-        vm, wt = host
-        pid = _start(vm, wt, '/bin/sh', '-c',
-                     'setsid /usr/bin/sleep 311 >/dev/null 2>&1 & sleep 300')
+        vm = sessions.vm
+        session, _ = sessions.start('/bin/sh', '-c',
+                                     'setsid /usr/bin/sleep 311 >/dev/null 2>&1 & sleep 300')
         child = _wait_for(vm, '^/usr/bin/sleep 311')
         assert child, 'the descendant that changed its session is not there'
+        sessions.watch(session, child)
         # It really did make a session of its own: its session id is its pid.
         sid = _script(vm, f'ps -o sid= -p {child}').stdout.strip()
         assert sid == child, f'the descendant is not a session leader (sid {sid})'
-        stopped = _script(vm, f'{BIN} session {pid} --stop')
+        stopped = _script(vm, f'{BIN} session {session} --stop')
         assert stopped.stdout.strip() == 'stopped', f'{stopped.stdout}{stopped.stderr}'
         assert _wait_gone(vm, child), 'the descendant outlived the scope it was in'
 
-    def test_a_descendant_that_outlives_the_launcher_is_still_reported_running(self, host):
+    def test_a_descendant_that_outlives_the_launcher_is_still_reported_running(self, sessions):
         """A client must not treat a surviving descendant as a completed run.
 
         The launcher is killed outright — the way a supervisor that gives up
@@ -891,17 +1054,18 @@ class TestTheProcessRunnerContract:
         alive. The scope is the authority on the session, and it says the
         session is STILL RUNNING.
         """
-        vm, wt = host
-        pid = _start(vm, wt, '/bin/sh', '-c',
-                     'setsid /usr/bin/sleep 312 >/dev/null 2>&1 & sleep 300')
+        vm = sessions.vm
+        session, pid = sessions.start('/bin/sh', '-c',
+                                      'setsid /usr/bin/sleep 312 >/dev/null 2>&1 & sleep 300')
         child = _wait_for(vm, '^/usr/bin/sleep 312')
         assert child, 'the descendant that changed its session is not there'
+        sessions.watch(session, child)
         _script(vm, f'kill -9 {pid}')
         assert _wait_gone(vm, pid), 'the launcher survived the kill'
         assert _alive(vm, child), 'the descendant did not outlive the launcher'
-        state = _script(vm, f'{BIN} session {pid}')
+        state = _script(vm, f'{BIN} session {session}')
         assert state.stdout.strip() == 'running', f'{state.stdout}{state.stderr}'
         # And the stop ends it, the surviving descendant included.
-        stopped = _script(vm, f'{BIN} session {pid} --stop')
+        stopped = _script(vm, f'{BIN} session {session} --stop')
         assert stopped.stdout.strip() == 'stopped', f'{stopped.stdout}{stopped.stderr}'
         assert _wait_gone(vm, child), 'the descendant outlived the scope it was in'

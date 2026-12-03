@@ -255,9 +255,11 @@ class TestTheScope:
         assert '--wait' not in argv, argv
         assert '--remain-after-exit' not in argv, argv
 
-    def test_the_unit_name_carries_the_pid(self):
-        """Two agent sessions may run at once, and a unit name is unique."""
-        assert systemd.unit_name(4242) == 'agent-session-4242'
+    def test_the_unit_name_carries_the_session_id(self):
+        """Two agent sessions may run at once, and a unit name is unique — so
+        the name carries the session's own id."""
+        session = systemd.SessionId('0123456789abcdef0123456789abcdef')
+        assert systemd.unit_name(session) == 'agent-session-0123456789abcdef0123456789abcdef'
 
 
 class TestTheHierarchy:
@@ -360,14 +362,14 @@ class TestTheLaunch:
 
         So the scope is named with its suffix where it is reported, and the
         SUPPORTED way to stop a session names the session by the handle the
-        caller already has — the pid — instead of making the caller compose a
-        raw `sudo … systemctl` line (agent-isolation #66).
+        caller already has — the session id — instead of making the caller
+        compose a raw `sudo … systemctl` line (agent-isolation #66).
         """
         launcher = build_launcher(tree.context(), scope=lambda: True, execvp=lambda name, argv: None)
         launcher.run(('true',))
         err = capsys.readouterr().err
         assert f'{launcher.unit}.scope' in err, err
-        assert f'session {os.getpid()} --stop' in err, err
+        assert f'session {launcher.session.value} --stop' in err, err
         assert 'systemctl --user stop ' not in err, err
 
     def test_the_scope_is_reported_before_the_handover(self, tree, capsys, unified):

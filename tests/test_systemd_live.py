@@ -105,7 +105,10 @@ def _skip_reason() -> str:
 #: at import: the manager does not appear or disappear mid-run.
 SKIP_REASON = _skip_reason()
 
-pytestmark = pytest.mark.skipif(bool(SKIP_REASON), reason=SKIP_REASON or 'live systemd suite')
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(bool(SKIP_REASON), reason=SKIP_REASON or 'live systemd suite'),
+]
 
 
 def _run(argv):

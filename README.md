@@ -732,7 +732,7 @@ A descendant cannot climb out of that either: the agent holds no sudo rule at al
 | the admission step | between the environment and the namespace, the launch is re-checked **as the agent** — a refusal here (exit code `2`) happens before the sandbox exists, so nothing of the session is left behind: see [The commitment is made INSIDE the transition](#the-commitment-is-made-inside-the-transition) |
 | failure after the hand-over | `sudo` is running, so its own message and exit code are the honest answer; the tool does not translate them |
 | termination | `SIGINT`/`SIGTERM` reach the foreground process group, so the agent's own processes die with it; `sudo` exits when the command exits |
-| the process tree as a unit | the whole session is one systemd scope (`agent-session-<pid>.scope`) in the **agent's own** user manager, and `agent-account session <pid> --stop` terminates the tree as a unit — and reports whether the tree is really gone afterwards. A host that cannot hold a scope is refused, limits or not — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
+| the process tree as a unit | the whole session is one systemd scope (`agent-session-<id>.scope`) in the **agent's own** user manager, and `agent-account session <id> --stop` terminates the tree as a unit — and reports whether the tree is really gone afterwards. A host that cannot hold a scope is refused, limits or not — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
 | cleanup | nothing to clean up: no state file, no lock, no daemon. `run` holds no lock and writes nothing |
 | restart | the **caller** owns the restart. The tool never respawns anything: a supervisor that wants a restart policy runs `agent-account run` again |
 
@@ -748,6 +748,7 @@ Nothing in it opens a second way in: `run` stays the only supported transition.
 | What | The contract |
 |---|---|
 | the command | an **argv vector**: `agent-account run --project DIR -- CMD [ARGS...]`. No shell is involved, so nothing is word-split, globbed or interpreted; a client that wants a shell asks for one by name (`-- /bin/sh -c '…'`) |
+| the session | `--session ID` names the session: 32 lowercase hexadecimal characters, which the client may mint itself (`uuid4().hex`) or let the launcher mint. The launcher prints the id on a line of its own — `agent-account: session: <id>` — so a client that did not name the session still learns the name. The id is the ONLY handle the client needs afterwards |
 | the project | `--project DIR` names the ONE authorized worktree the launch is for. It is the tree the manifest is resolved against, and the launch refuses a project the host policy does not authorize (exit `2`) |
 | the working directory | the effective cwd is the **caller's own directory when it is inside a tree this launch may write**, the first such tree otherwise, and `/` when there is none. A client that selects a project therefore starts the launch **with its working directory inside that project**: the cwd is then the project's own path, and it is visible inside the namespace **at that same path**, because the project tree is bound there. MEASURED on this host: `run --project /tmp/probe-wt -- pwd` from `/tmp` printed `/tmp/probe-wt`, and from `/tmp/probe-wt/sub` printed `/tmp/probe-wt/sub` — with the project's own files listed inside the namespace |
 | the environment | the launcher **builds** the environment — `env -i` plus the names the host policy fixes — and the command inherits that. There is deliberately **no** environment passthrough: a client cannot add a variable, and a token in the caller's shell cannot reach a descendant |
@@ -770,9 +771,9 @@ Nothing in it opens a second way in: `run` stays the only supported transition.
 
 ### Cancellation: the scope is the authority
 
-The session's whole process tree is one systemd **scope** — `agent-session-<pid>.scope` —
-in the **agent's own** user manager, where `<pid>` is the pid of the `run` process the
-client started. The scope holds the **cgroup**, so the cancellation reaches every
+The session's whole process tree is one systemd **scope** — `agent-session-<id>.scope` —
+in the **agent's own** user manager, where `<id>` is the session id the client named (or
+the launcher minted). The scope holds the **cgroup**, so the cancellation reaches every
 descendant: a descendant that made a new POSIX session of its own (`setsid`) is still in
 the cgroup and dies with it. A POSIX process group is not enough — the launcher hands over
 to a child that may have left the group, and a group would leave that child running.
@@ -780,8 +781,8 @@ to a child that may have left the group, and a group would leave that child runn
 The client asks through the supported verb:
 
 ```console
-$ agent-account session <pid>          # -> running | stopped | unknown
-$ agent-account session <pid> --stop   # stops the scope, then reports the state AFTER
+$ agent-account session <id>          # -> running | stopped | unknown
+$ agent-account session <id> --stop   # stops the scope, then reports the state AFTER
 ```
 
 `--stop` exits `0` **only** when the cleanup is confirmed: the scope is gone, so nothing
@@ -793,21 +794,26 @@ and never a success.
 **THE SCOPE IS CREATED DURING THE LAUNCH**, so the first moments of a session answer
 `unknown`: the launch is running and its scope does not exist yet — MEASURED on this
 host: 0.77 s between the start of the launch and the scope's existence. A scope that is
-not there yet is not a session that is **gone**, so while the launch's own process is
-alive the answer is `unknown` and the client asks again. That is the whole of the
-timing rule, and it is a rule because the other answer would be a lie: `stopped` is
-the word that means "the tree is gone", and a client that read `unknown` as `stopped`
-would report a cleanup that never happened.
+not there yet is not a session that is **gone**, so the answer is `unknown` and the
+client asks again. That is the whole of the timing rule, and it is a rule because the
+other answer would be a lie: `stopped` is the word that means "the tree is gone", and a
+client that read `unknown` as `stopped` would report a cleanup that never happened.
 
-The pid is the client's own child pid — the process it started. A client that wraps the
-launcher in a process of its own (a shell, `uv run`, a supervisor) must use the pid of
-the `run` process itself, not the wrapper's: MEASURED on this host, `uv run agent-account …`
-and `.venv/bin/agent-account …` are two different pids, and only the latter names the
-scope.
+The scope that is not there is told from the scope that is gone by the **agent's own
+journal**: it remembers the scope that was started (`Started agent-session-<id>.scope`)
+and says nothing about a name that never was. A scope the journal remembers and the
+manager no longer holds is `stopped`; a scope the journal does not remember is
+`unknown`, because it may simply not exist yet.
+
+The **session id** is the client's handle, and the launcher prints it on a line of its
+own — `agent-account: session: <id>` — so a client that wraps the launcher in a process
+of its own (a shell, `uv run`, a supervisor) has the name without parsing the report
+around it. The pid is not the handle: it is the launcher's own pid, and a client that
+took the pid of a wrapper instead would name nothing at all.
 
 **The launcher's exit is not the session's end**, and the scope is what says so. MEASURED on
 this host: a launcher killed outright (`SIGKILL`) left a descendant that had made a
-POSIX session of its own alive, the scope was still `active`, and `session <pid>` said
+POSIX session of its own alive, the scope was still `active`, and `session <id>` said
 `running` — a client that reads the launcher's exit as "the run is over" would be wrong
 about a process that is still there. The stop is what ends it, and it ends the descendant
 too.
@@ -840,16 +846,23 @@ command such as `run -- ./gradlew build` is unchanged.
 - no arbitrary environment passthrough, and no manifest that can pass raw paths, bubblewrap
   arguments or systemd properties: a manifest names host-approved capabilities, and the
   root-owned host policy is what decides.
-- no unit names and no systemd properties: the client names a **pid** and nothing else, so
-  it cannot widen a scope or set a limit it was never granted.
+- no unit names and no systemd properties: the client names a **session id** and nothing
+  else, so it cannot widen a scope or set a limit it was never granted.
 
-### The known limit: a pid is a name, not a token
+### The handle is an id, not a pid
 
-The scope is named after a pid, and pids are reused. Once a session is gone its scope name
-is free, and a later session with the same pid takes it. So `session <pid>` answers about
-*some* scope with that name, and the client that cares keeps the pid it started with
-rather than looking one up later. This is a known limit of naming a session after a pid,
-not something the tool hides.
+A pid is a name the kernel hands out again, so a session named after a pid could be
+stopped through a handle that has come to mean a **different** session. The scope is
+named after the session id instead — 32 lowercase hexadecimal characters, minted once
+and never reused — so the only thing that answers to an id is the session that was given
+it. The pid is not lost by this: it stays in the launch's report as **diagnostic**
+information about where the session came from, and it is simply not what the client
+names.
+
+The limit that is left is the obvious one: there is **no lookup**. An id a client did
+not write down cannot be asked about later — the tool keeps no registry of sessions, and
+that is deliberate: a registry is state that outlives the session, and `run` writes
+nothing.
 
 ## Filesystem visibility
 
@@ -1621,7 +1634,8 @@ systemd scope** in the **agent's own** user manager:
 ```console
 $ agent-account run --project ~/work/wt1 -- ./gradlew build
 agent-account: filesystem isolation: bubblewrap (mount namespace: the developer's home is hidden, the approved trees are bound)
-agent-account: systemd scope: agent-session-12345.scope (the agent's process tree is one unit, in agent's own user manager; stop it with `agent-account session 12345 --stop`) — limits: CPUQuota=50%, MemoryHigh=512M, MemoryMax=1G, MemorySwapMax=0, TasksMax=64
+agent-account: session: 9f2c1d4b7a6e5f3081b2c3d4e5f60718
+agent-account: systemd scope: agent-session-9f2c1d4b7a6e5f3081b2c3d4e5f60718.scope (the agent's process tree is one unit, in agent's own user manager; stop it with `agent-account session 9f2c1d4b7a6e5f3081b2c3d4e5f60718 --stop`) — limits: CPUQuota=50%, MemoryHigh=512M, MemoryMax=1G, MemorySwapMax=0, TasksMax=64
 ```
 
 **Why the AGENT's manager and not the developer's.** A manager belongs to ONE user and answers
@@ -1634,7 +1648,7 @@ scope systemd gives a process that changed its uid
 
 So the scope is created **by the agent**, inside the very `sudo` transition the launch already
 performs, with the agent's runtime directory (`/run/user/<uid>`) in the environment. Then the
-scope's cgroup is `…/user@1001.service/app.slice/agent-session-<pid>.scope`, and the kernel
+scope's cgroup is `…/user@1001.service/app.slice/agent-session-<id>.scope`, and the kernel
 holds `memory.max=536870912` and `pids.max=64` for the agent's tree — the limits are on the
 tree the agent really runs in.
 
@@ -1670,7 +1684,7 @@ there.
 | What if the agent's manager is not there? | **A refusal in `run`, and UNVERIFIED in `check`.** The launch asks the agent's manager directly — the socket it listens on, or the `user@.service` template systemd would start it from — and if there is none, the launch refuses: a tree that nothing owns is a tree whose processes outlive the session. `check` cannot ask a manager that is not there, so it answers **UNVERIFIED** and exits `3`: the boundary was not examined, and that is not a pass and not a failure |
 | A mark is not a proof — what if the socket is **stale**? | The manager is **asked**, and its answer is what counts. A socket left behind by a manager that is gone looks exactly like a live one, so the mark proves nothing and is not consulted: `check` creates a scope in the manager it addressed, reads the cgroup back, and the scope is gone. Asking is free of side effects — the scope is created, the cgroup is read, the scope is gone — and it is the same question the launcher asks |
 | Is there a fallback to another manager? | **No.** A check that answered about a manager the launch will never reach certifies a launch that cannot start: the launch reaches the **agent's** manager, and if that one is gone the launch refuses. There is exactly one manager the launch will reach, and it is the only one the check may ask |
-| How is the scope stopped? | **As the agent.** The developer's own `systemctl --user` cannot stop it — a manager answers one user. The supported verb is `agent-account session <pid> --stop`: it performs the transition the launch itself uses (as the agent, with `XDG_RUNTIME_DIR=/run/user/<uid>`), so it needs no rule of its own, and it confirms the state **after** the stop rather than trusting the stop's own exit code — it prints `stopped` and exits `0` only once the unit is really gone, and `unknown` and exits `3` otherwise. MEASURED on this host: stopping it takes the whole tree with it, descendants included |
+| How is the scope stopped? | **As the agent.** The developer's own `systemctl --user` cannot stop it — a manager answers one user. The supported verb is `agent-account session <id> --stop`: it performs the transition the launch itself uses (as the agent, with `XDG_RUNTIME_DIR=/run/user/<uid>`), so it needs no rule of its own, and it confirms the state **after** the stop rather than trusting the stop's own exit code — it prints `stopped` and exits `0` only once the unit is really gone, and `unknown` and exits `3` otherwise. MEASURED on this host: stopping it takes the whole tree with it, descendants included |
 | Is the check's question the launcher's question? | **Yes, and it is the same predicate.** Both ask for the tool that creates the scope — at the absolute path `/usr/bin/systemd-run`, never whatever a `PATH` would resolve to — **and** the manager that would hold it. A socket on its own is not enough: a host that has the manager but no `systemd-run` cannot hold a scope, and `check` must not certify a host whose `run` refuses. The scope the check creates is created **the way the launch creates it** — as the agent, in the agent's manager, with the agent's runtime directory — and only the command inside it differs: a reader instead of the agent's work |
 
 ### The limits are not a boundary between agents
@@ -1901,7 +1915,7 @@ agent-account [OPTIONS] check    [ROOTS...]
 agent-account [OPTIONS] plan --project DIR
 agent-account [OPTIONS] run -- COMMAND [ARGS...]
 agent-account [OPTIONS] heavy -- COMMAND [ARGS...]
-agent-account [OPTIONS] session PID [--stop]
+agent-account [OPTIONS] session ID [--stop]
 agent-account [OPTIONS] rollback [ROOTS...]
 ```
 
@@ -1921,8 +1935,9 @@ Exit codes: `0` every invariant holds **and** every security boundary was verifi
 `1` at least one invariant does not hold, `2` usage or error, `3` nothing failed but at
 least one security boundary could not be examined — so the host is **not** certified.
 
-`session PID` is the lifecycle of a launched session: the pid is the one the caller started,
-and the scope is named after it. It prints ONE word — `running`, `stopped` or `unknown` — and
+`session ID` is the lifecycle of a launched session: the id is the one the caller named
+(`run --session ID`), or the one the launcher minted and printed
+(`agent-account: session: <id>`). It prints ONE word — `running`, `stopped` or `unknown` — and
 `unknown` is never `stopped`, so the verb exits `3` when it could not tell — which includes
 the first moments of a launch, whose scope is created during it. With `--stop` it
 stops the scope FIRST and reports the state **after** the stop, so the exit code is `0` only

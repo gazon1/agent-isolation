@@ -35,7 +35,7 @@ from .provision import Provisioner
 from .rollback import Rollback
 from .runner import Runner
 from .state import StateStore
-from .systemd import Scopes
+from .systemd import Scopes, SessionId
 
 
 @dataclass
@@ -305,6 +305,7 @@ def launcher(
     environ: Mapping[str, str],
     plan: ExecutionPlan | None = None,
     runner: Runner | None = None,
+    session: SessionId | None = None,
 ) -> Launcher:
     """The launcher, with the `Git` it needs to find a worktree's boundary.
 
@@ -330,12 +331,19 @@ def launcher(
         plan,
         git(deps, cfg, runner if runner is not None else deps.runner_factory(cfg.dry_run)),
         limits=limits,
+        session_id=session,
     )
 
 
-def scopes(deps: Deps, cfg: Config, runner: Runner) -> Scopes:
-    """The launched sessions' scopes, and the two questions asked about them."""
-    return Scopes(cfg, deps.accounts, runner)
+def scopes(deps: Deps, agent_user: str, runner: Runner) -> Scopes:
+    """The launched sessions' scopes, and the two questions asked about them.
+
+    The LIFECYCLE NEEDS NO CONFIGURATION. A scope lives in the agent's own
+    manager, so all it takes is which account that is and how to ask it — not
+    the provisioning settings, the toolchain roots or the SDK: an environment
+    variable about an SDK has nothing to say about stopping a session.
+    """
+    return Scopes(agent_user, deps.accounts, runner)
 
 
 def pool(deps: Deps, cfg: Config, environ: Mapping[str, str]) -> Pool:

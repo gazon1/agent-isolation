@@ -45,7 +45,13 @@ class TestArchitecture:
         # kind of wiring. The CONTRACT it keeps is written down in README.md
         # ("The external process-runner contract"), so the prose that
         # documents it does not have to live here as well.
-        assert len(source.splitlines()) < 425, 'the CLI stays a thin layer'
+        #
+        # And it grew again for the session ID (the `--session` option, the id
+        # the `run` verb validates before the launch, and the wiring that
+        # passes it to the launcher): a Click option, a check, a call into
+        # bootstrap. Not one line of application logic — which is what this
+        # bound is for, and what the checks below look at.
+        assert len(source.splitlines()) < 435, 'the CLI stays a thin layer'
         assert 'class Refusal(click.ClickException)' in code, 'the one Click error type'
         assert 'bootstrap.' in code, 'the service comes from the composition root'
         # No application implementation: no subprocess, no state file, no ACL entry.

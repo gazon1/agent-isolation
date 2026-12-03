@@ -302,6 +302,53 @@ class TestTheDescriptor:
         with pytest.raises(AgentAccountError, match='is a descriptor'):
             launcher.command(('/proc/self/fd/3',))
 
+    @pytest.mark.parametrize(
+        'alias',
+        (
+            '/proc/self/fd/3',
+            '/proc/thread-self/fd/3',
+            '/dev/fd/3',
+            '/dev/stdin',
+            '/dev/stdout',
+            '/dev/stderr',
+        ),
+    )
+    def test_every_alias_of_a_descriptor_is_refused(self, tree, alias):
+        """EVERY alias the kernel offers, not the two that are obvious: the
+        THREAD's own descriptor table, the `/dev/fd` link, and the three
+        standard streams — which are descriptors under another name."""
+        launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError, match='is a descriptor'):
+            launcher.command((alias,))
+
+    def test_a_symlink_to_a_descriptor_is_refused(self, tree, tmp_path):
+        """The NAME is the evidence, and a symlink's own target is part of the
+        name: a link to a descriptor is a descriptor, whatever the link is
+        called."""
+        alias = tmp_path / 'tool'
+        alias.symlink_to('/proc/self/fd/3')
+        launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError, match='is a descriptor'):
+            launcher.command((str(alias),))
+
+    def test_resolving_the_name_would_not_have_caught_it(self, tree, tmp_path):
+        """Path.resolve() is NOT the answer, and this is why: the kernel's
+        magic links resolve to the FILE the descriptor holds, so resolving one
+        turns a descriptor into an innocent-looking path — and a check built
+        on resolve() would let the descriptor through."""
+        payload = tmp_path / 'payload'
+        payload.write_text('not a tool', encoding='utf-8')
+        handle = os.open(payload, os.O_RDONLY)
+        try:
+            alias = tmp_path / 'tool'
+            alias.symlink_to(f'/proc/self/fd/{handle}')
+            assert str(alias.resolve()) == str(payload), str(alias.resolve())
+            launcher = build_launcher(tree.context())
+            with pytest.raises(AgentAccountError, match='is a descriptor'):
+                launcher.command((str(alias),))
+        finally:
+            os.close(handle)
+
     def test_the_refusal_names_the_alternative(self, tree):
         """The immutable path under the root-owned shared toolchain is the
         way to ask for an executable the agent cannot change."""

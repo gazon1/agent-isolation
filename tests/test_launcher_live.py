@@ -226,6 +226,10 @@ def _skipped_or_failed(reasons):
     pytest.skip(message)
 
 
+#: The suite runs against the LIVE host — the real sudo, the real account,
+#: the real user manager — so it is marked as such and opted into.
+pytestmark = pytest.mark.integration
+
 if os.environ.get(OPT_IN) not in ('1', 'true', 'yes'):
     pytest.skip(
         f'set {OPT_IN}=1 to run the live launcher suite '
