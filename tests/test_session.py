@@ -24,7 +24,7 @@ import pytest
 
 from agent_isolation import heavy, session
 from agent_isolation.errors import AgentAccountError
-from agent_isolation.launcher import SYMLINK_HOPS, Launcher
+from agent_isolation.launcher import Launcher
 from agent_isolation.namespace import BWRAP
 from support.builders import build_launcher
 
@@ -349,38 +349,61 @@ class TestTheDescriptor:
         finally:
             os.close(handle)
 
-    def _chain(self, tmp_path, links: int, target: str) -> str:
+    def _chain(self, tmp_path: Path, links: int, target: str) -> str:
         """A name that points through `links` symlinks and ends at `target`."""
         for index in range(links - 1):
             (tmp_path / f'link{index}').symlink_to(str(tmp_path / f'link{index + 1}'))
         (tmp_path / f'link{links - 1}').symlink_to(target)
         return str(tmp_path / 'link0')
 
-    @pytest.mark.parametrize(
-        'links',
-        (SYMLINK_HOPS - 1, SYMLINK_HOPS, SYMLINK_HOPS + 1, SYMLINK_HOPS + 4),
-    )
-    def test_a_chain_of_symlinks_to_a_descriptor_is_refused(self, tree, tmp_path, links):
-        """A name that points through symlinks is a descriptor when the chain
-        ENDS at one — and a chain that is as long as the budget allows was
-        never read to its end, so it is refused too.
+    def test_a_name_that_goes_through_a_symlink_and_back_is_refused(self, tree, tmp_path):
+        """A `..` is NOT a lexical operation: the kernel follows the symlink
+        FIRST and applies the `..` to the directory it got.
 
-        The limit FAILS CLOSED: a name that was not examined is not known not
-        to be a descriptor, and "not known" is not "no".
+        So `link -> /proc/self/fd` and the name `link/../fd/66` resolves to
+        `/proc/self/fd/66` — a descriptor — while the TEXT says
+        `fd/66`. A check that normalizes the text answers about a path the
+        kernel never resolves, and the descriptor walks in.
         """
-        alias = self._chain(tmp_path, links, '/proc/self/fd/3')
+        alias = tmp_path / 'link'
+        alias.symlink_to('/proc/self/fd')
+        launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError, match='is a descriptor'):
+            launcher.command((f'{alias}/../fd/1',))
+
+    def test_a_symlink_to_the_process_itself_still_names_a_descriptor(self, tree, tmp_path):
+        """A link to `/proc/self` is a link to the process's own directory,
+        and the path under it reaches the process's own descriptor table."""
+        alias = tmp_path / 'self'
+        alias.symlink_to('/proc/self')
+        launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError, match='is a descriptor'):
+            launcher.command((f'{alias}/fd/1',))
+
+    def test_a_chain_of_symlinks_to_a_descriptor_is_refused(self, tree, tmp_path):
+        """A name that points through symlinks is a descriptor when the chain
+        ENDS at one — and the KERNEL reads the chain, so the length of it
+        does not matter."""
+        alias = self._chain(tmp_path, 3, '/proc/self/fd/1')
         launcher = build_launcher(tree.context())
         with pytest.raises(AgentAccountError, match='is a descriptor'):
             launcher.command((alias,))
 
-    def test_a_chain_at_the_limit_is_refused_even_without_a_descriptor(self, tree, tmp_path):
-        """The refusal is about the chain, not about the descriptor: a name
-        the checker could not read to its end is refused whatever it ends
-        at."""
-        alias = self._chain(tmp_path, SYMLINK_HOPS, '/usr/bin/make')
+    def test_a_chain_longer_than_the_kernel_reads_is_refused(self, tree, tmp_path):
+        """A chain the kernel itself gives up on is refused: the name was not
+        read to its end, and "not known" is not "known not to be"."""
+        alias = self._chain(tmp_path, 60, '/usr/bin/make')
         launcher = build_launcher(tree.context())
         with pytest.raises(AgentAccountError, match='is a descriptor'):
             launcher.command((alias,))
+
+    def test_a_symlink_to_a_directory_is_not_a_descriptor(self, tree, tmp_path):
+        """The refusal is about the DESCRIPTOR, not about the symlink: a link
+        to a directory names a directory."""
+        alias = tmp_path / 'dir'
+        alias.symlink_to('/usr/bin')
+        launcher = build_launcher(tree.context())
+        assert launcher.command((str(alias),))[-1] == str(alias)
 
     @pytest.mark.parametrize(
         'alias',
@@ -392,13 +415,20 @@ class TestTheDescriptor:
             '/dev/./stdout',
         ),
     )
-    def test_a_name_that_normalizes_to_a_descriptor_is_refused(self, tree, alias):
-        """`.`, `..` and a repeated `/` name the same path, so the check
-        normalizes the TEXT: a descriptor spelled differently is the same
-        descriptor."""
+    def test_a_name_the_kernel_resolves_as_a_descriptor_is_refused(self, tree, alias):
+        """`.`, `..` and a repeated `/` name the same path, and it is the
+        KERNEL that resolves it — so a descriptor spelled differently is the
+        same descriptor."""
         launcher = build_launcher(tree.context())
         with pytest.raises(AgentAccountError, match='is a descriptor'):
             launcher.command((alias,))
+
+    def test_an_ordinary_relative_command_is_not_a_descriptor(self, tree):
+        """An ordinary command is not a descriptor, and the refusal does not
+        reach it: `./gradlew` is a path the developer wrote."""
+        launcher = build_launcher(tree.context())
+        assert launcher.command(('./gradlew',))[-1] == './gradlew'
+        assert launcher.command(('make',))[-1] == 'make'
 
     def test_the_refusal_names_the_alternative(self, tree):
         """The immutable path under the root-owned shared toolchain is the

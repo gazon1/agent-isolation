@@ -359,9 +359,10 @@ def session(deps: bootstrap.Deps, session_id: str, stop_it: bool, agent_user: st
 
     `run` puts the whole session in ONE systemd scope in the AGENT's own user
     manager, and that scope is the authority on whether the session's process
-    tree is still there. The ID names that session: the launcher mints it,
-    prints it, and never reuses it — and it is never a process id, because
-    the kernel hands pids out again.
+    tree is still there. The ID names that session: the launcher mints it
+    and prints it. The ID is PRACTICALLY UNIQUE — `uuid4` is random, not a
+    proof — and it is never a process id, because the kernel hands pids out
+    again.
 
     Prints ONE word — `running`, `stopped` or `unknown` — and `unknown` is
     never `stopped`, so it exits 3. With `--stop` the scope is stopped

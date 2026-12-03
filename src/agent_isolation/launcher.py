@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -54,9 +56,6 @@ DESCRIPTOR_PREFIXES = (
 #: The standard streams: descriptors under another name.
 DESCRIPTOR_NAMES = ("/dev/stdin", "/dev/stdout", "/dev/stderr")
 
-#: How many symlinks a name may point through before the answer is "no".
-SYMLINK_HOPS = 8
-
 
 def _is_another_process_descriptor(path: str) -> bool:
     """Whether the path names a descriptor of ANOTHER process.
@@ -68,22 +67,15 @@ def _is_another_process_descriptor(path: str) -> bool:
     return len(parts) == 5 and parts[1] == "proc" and parts[3] == "fd" and parts[2].isdigit()
 
 
-def _link_target(path: str) -> str | None:
-    """The TEXT a symlink points at, or None when the path is not one.
-
-    `os.readlink` answers with the target as it was written, and that is the
-    only answer worth having: resolving the link would answer with the file
-    the descriptor holds, which is the very thing that must not be mistaken
-    for a path.
-    """
-    try:
-        return os.readlink(path)
-    except OSError:
-        return None
-
-
 def _names_a_descriptor(path: str) -> bool:
-    """Whether the TEXT of a path names a descriptor."""
+    """Whether the TEXT of a path names a descriptor — as it was written.
+
+    The text is not normalized: a lexical normalization cannot follow the
+    kernel's own order (a symlink first, the `..` after it), so it would
+    answer about a path the kernel never resolves. The kernel does that
+    part (see `is_a_descriptor`); these are the names the kernel's magic
+    links are named by, and they are refused as they are written.
+    """
     if any(path.startswith(prefix) for prefix in DESCRIPTOR_PREFIXES):
         return True
     if path in DESCRIPTOR_NAMES:
@@ -91,59 +83,83 @@ def _names_a_descriptor(path: str) -> bool:
     return _is_another_process_descriptor(path)
 
 
-def _normalized(path: str) -> str:
-    """The path as the kernel reads it, TEXTUALLY.
+#: The kernel's own path resolution, and the flag that refuses the magic
+#: links. `openat2` is Linux 5.6; an older kernel answers `ENOSYS` — and a
+#: kernel that cannot answer is a kernel that cannot be checked, so the
+#: launch is refused rather than allowed.
+SYS_OPENAT2 = 437
+AT_FDCWD = -100
+O_PATH = 0o10000000
+O_CLOEXEC = 0o2000000
+RESOLVE_NO_MAGICLINKS = 0x02
 
-    `.`, `..` and a repeated `/` all name the same path, so a check that
-    compares TEXT has to normalize TEXT: `/proc//self/fd/3` and
-    `/proc/self/./fd/3` name a descriptor as much as `/proc/self/fd/3`
-    does, and a check that does not see that lets a descriptor through.
 
-    The normalization is textual on purpose. `Path.resolve()` would ask the
-    filesystem, and what it answers for the kernel's magic links is the FILE
-    the descriptor holds — the very thing that must not be mistaken for a
-    path.
+class _OpenHow(ctypes.Structure):
+    """The kernel's `struct open_how`: what to open, and how to resolve it."""
+
+    _fields_ = (
+        ("flags", ctypes.c_uint64),
+        ("mode", ctypes.c_uint64),
+        ("resolve", ctypes.c_uint64),
+    )
+
+
+#: The C library, for the one syscall Python does not wrap.
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_LIBC.syscall.restype = ctypes.c_long
+_LIBC.syscall.argtypes = (
+    ctypes.c_long,
+    ctypes.c_int,
+    ctypes.c_char_p,
+    ctypes.POINTER(_OpenHow),
+    ctypes.c_size_t,
+)
+
+
+def _kernel_answer(path: str) -> int:
+    """What the kernel says about the path: 0 when it resolved it, else errno.
+
+    `ELOOP` is the answer that matters: the path cannot be resolved without
+    traversing a magic link, so it names a descriptor. `ENOENT` means there
+    is no such path — and that is not a descriptor. Anything else means the
+    kernel could not TELL, which is not the same as "no".
     """
-    absolute = path.startswith("/")
-    parts: list[str] = []
-    for part in path.split("/"):
-        if part in ("", "."):
-            continue
-        if part == "..":
-            if parts and parts[-1] != "..":
-                parts.pop()
-            elif not absolute:
-                parts.append("..")
-            continue
-        parts.append(part)
-    return "/" + "/".join(parts) if absolute else "/".join(parts)
+    how = _OpenHow(O_PATH | O_CLOEXEC, 0, RESOLVE_NO_MAGICLINKS)
+    ctypes.set_errno(0)
+    fd = _LIBC.syscall(
+        SYS_OPENAT2, AT_FDCWD, path.encode(), ctypes.byref(how), ctypes.sizeof(how)
+    )
+    if fd >= 0:
+        os.close(fd)
+        return 0
+    return ctypes.get_errno()
 
 
 def is_a_descriptor(program: str) -> bool:
     """Whether the program is named by a DESCRIPTOR, not by a path.
 
-    THE NAME IS THE EVIDENCE — the path as it was written, NORMALIZED as
-    text, and the text of the symlinks it points through. `Path.resolve()`
-    is NOT the answer: the kernel's magic links in `/proc/<pid>/fd/N`
-    resolve to the FILE the descriptor holds, so resolving one turns
-    `/proc/self/fd/3` into `/usr/bin/something` — a path that looks
-    innocent and names a descriptor all the same. So the text is read, and a
-    symlink's own target is read as text too.
+    THE KERNEL IS THE RESOLVER. A name is a descriptor when the kernel
+    cannot resolve it without traversing a magic link, and `openat2` with
+    `RESOLVE_NO_MAGICLINKS` asks exactly that. The kernel resolves a path
+    the way the kernel does — a symlink FIRST, and the `..` after it — and
+    a LEXICAL normalization does not: with `link -> /proc/self/fd` the name
+    `link/../fd/66` resolves to `/proc/self/fd/66`, while the text says
+    `fd/66` — and the text is not what the kernel resolves.
 
-    THE HOP LIMIT FAILS CLOSED. A name that points through as many symlinks
-    as the budget allows was never examined to its end, so it cannot be
-    cleared: the answer is a REFUSAL, not "no" — a name that was not read
-    must not be let through.
+    TWO ANSWERS ARE ENOUGH. The documented names are refused by their TEXT
+    (`/proc/self/fd/3`, `/dev/stdin`, `/proc/<pid>/fd/<n>`), and the kernel
+    settles everything else: a name that resolves cleanly is a path, and a
+    name that resolves through a magic link is a descriptor.
+
+    AND WHAT THE KERNEL CANNOT ANSWER IS NOT "NO". A path that does not
+    exist is not a descriptor — but a path the kernel could not even look
+    at (no permission, no `openat2` on this kernel) is REFUSED: "not known"
+    is not "known not to be".
     """
-    path = _normalized(program)
-    for _ in range(SYMLINK_HOPS):
-        if _names_a_descriptor(path):
-            return True
-        target = _link_target(path)
-        if target is None:
-            return False
-        path = _normalized(target if os.path.isabs(target) else str(Path(path).parent / target))
-    return True
+    if _names_a_descriptor(program):
+        return True
+    answer = _kernel_answer(program)
+    return answer not in (0, errno.ENOENT, errno.ENOTDIR)
 
 
 def _version_order(path: Path, installs: Path) -> tuple:

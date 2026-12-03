@@ -807,6 +807,13 @@ and says nothing about a name that never was. A scope the journal remembers and 
 manager no longer holds is `stopped`; a scope the journal does not remember is
 `unknown`, because it may simply not exist yet.
 
+**Only `not-found` is the journal's business.** `LoadState=loaded` is read for the
+state of the scope itself; any other load state (`error`, `bad-setting`, `masked`), a
+missing property or an answer that cannot be read is `unknown`, even when the scope
+existed before. A journal line proves that a scope *once ran* — it does not prove that
+today's answer means the tree ended normally, so a manager that says `error` is never
+read as `stopped`.
+
 The **session id** is the client's handle, and the launcher prints it on a line of its
 own — `agent-account: session: <id>` — so a client that wraps the launcher in a process
 of its own (a shell, `uv run`, a supervisor) has the name without parsing the report
@@ -835,15 +842,19 @@ $ agent-account run -- /proc/self/fd/3
 agent-account: /proc/self/fd/3 is a descriptor, and this launcher does not carry descriptors: sudo closes what it does not need, and the namespace is built behind it — so the descriptor would name something else by the time the command ran. Run the tool by its absolute path under the root-owned shared toolchain instead.
 ```
 
-The name is read as TEXT, and normalized as text: `.`, `..` and a repeated `/` name the same
-path, so `/proc//self/fd/3` and `/proc/self/./fd/3` are refused exactly as `/proc/self/fd/3` is.
-The normalization is textual on purpose — `Path.resolve()` would ask the filesystem, and what
-it answers for the kernel's magic links is the FILE the descriptor holds, which is the
-very thing that must not be mistaken for a path.
+The name is also asked of the **kernel**: the launcher resolves it with `openat2()` and
+`RESOLVE_NO_MAGICLINKS`, so the path is walked the way the command will walk it. A
+name that reaches `/proc/self/fd` through a symlink is refused, and so is a name that
+reaches it the long way round — a link to `/proc/self/fd` followed by `../fd/66` is a
+descriptor, and no textual normalization may call it an ordinary path. The plain
+spellings (`/proc//self/fd/3`, `/proc/self/./fd/3`) are caught by the TEXT of the
+name as well, because the kernel's own answer to a magic link is the FILE behind the
+descriptor, not the name that spelled it.
 
-A name that points through more symlinks than the check reads is refused too: it was
-never read to its end, and a name that was not read is not known **not** to be a
-descriptor. The limit fails CLOSED.
+Where the kernel cannot answer — the syscall is not there, or the path is refused
+before it can be walked — the launcher **refuses**. "I could not ask" is not "no": a
+name that was not resolved is not known **not** to be a descriptor, so the check fails
+CLOSED.
 
 The alternative is named, and it is the honest one: a client that needs an executable it
 can trust runs it **by absolute path under the root-owned shared toolchain**

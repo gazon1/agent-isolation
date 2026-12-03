@@ -644,12 +644,23 @@ def parse_state(rc: int, out: str, existed: bool = False) -> str:
     A CONTRADICTION IS UNKNOWN, TOO. A unit that claims to be `active` while
     its cgroup holds nothing is a unit whose answer cannot be believed, and
     a belief that cannot be believed is not a proof of anything.
+
+    ONLY `not-found` IS THE JOURNAL'S BUSINESS. The journal remembers whether
+    a scope EVER existed, and that is the only question a missing scope
+    raises. Any OTHER load state — `error`, `bad-setting`, `masked` — says
+    the unit is BROKEN, not that it is finished: a scope that failed to load
+    was never a running session, and calling it stopped would report a
+    cleanup that nobody asked for. And an answer with no `LoadState` at all
+    is an answer that could not be read, so it is `unknown` like any other.
     """
     if rc != 0:
         return STATE_UNKNOWN
     properties = _properties(out)
-    if properties.get("LoadState") != "loaded":
+    load_state = properties.get("LoadState")
+    if load_state == "not-found":
         return STATE_STOPPED if existed else STATE_UNKNOWN
+    if load_state != "loaded":
+        return STATE_UNKNOWN
     active = properties.get("ActiveState")
     tasks = properties.get("TasksCurrent")
     if tasks is not None and tasks.isdigit():
@@ -725,7 +736,10 @@ class Scopes:
         result = self._ask(scope_show_argv(unit))
         if result.rc != 0:
             return STATE_UNKNOWN
-        gone = _properties(result.out).get("LoadState") != "loaded"
+        # The journal is asked about a scope that is NOT THERE, and only
+        # about a scope that is not there because it was never loaded:
+        # `not-found` is the one load state that says "there is no unit".
+        gone = _properties(result.out).get("LoadState") == "not-found"
         return parse_state(result.rc, result.out, existed=self._existed(unit) if gone else False)
 
     def stop(self, session: SessionId) -> str:

@@ -33,6 +33,7 @@ Without that variable every case skips, so `pytest` stays fast and offline.
 
 import os
 import pathlib
+import re
 import shlex
 import subprocess
 import time
@@ -750,7 +751,18 @@ def _start(vm: vm_harness.VM, wt: str, *command: str) -> tuple[str, str]:
     result = _script(vm, script)
     pid = result.stdout.strip().splitlines()[-1].strip()
     assert pid.isdigit(), f'the background launch did not report a pid: {result.stdout}{result.stderr}'
-    return _session_id(vm, report), pid
+    try:
+        session = _session_id(vm, report)
+    except AssertionError as error:
+        # A launch whose id never came is a launch NOBODY CAN NAME — and
+        # nobody can stop. So the launcher is stopped here, and the report
+        # is read out: the guest keeps neither a running session nor a
+        # silent one.
+        _script(vm, f'kill {pid} 2>/dev/null || true')
+        raise AssertionError(
+            f'{error}\nthe launcher {pid} was stopped, so the guest keeps no unnamed session'
+        ) from error
+    return session, pid
 
 
 def _session_id(vm: vm_harness.VM, report: str, tries: int = 30) -> str:
@@ -762,8 +774,15 @@ def _session_id(vm: vm_harness.VM, report: str, tries: int = 30) -> str:
     """
     found = None
     for _ in range(tries):
-        found = _script(vm, f"grep -Eo 'agent-account: session: [0-9a-f]{{32}}' {report} | head -1")
-        session = found.stdout.strip().split(' ')[-1] if found.stdout.strip() else ''
+        # The id is on a line of its own, and the scope is named after it —
+        # so a report that lost the first line still carries the id.
+        found = _script(
+            vm,
+            f"grep -Eo 'agent-account: session: [0-9a-f]{{32}}|agent-session-[0-9a-f]{{32}}\\.scope' "
+            f"{report} | head -1",
+        )
+        line = found.stdout.strip()
+        session = re.search(r'[0-9a-f]{32}', line).group(0) if line else ''
         if session:
             return session
         time.sleep(0.5)

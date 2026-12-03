@@ -90,14 +90,15 @@ class Answers(FakeRunner):
 
 
 class TestTheName:
-    """The name of a session: unique, and never a process id."""
+    """The name of a session: practically unique, and never a process id."""
 
     def test_a_minted_id_is_a_session_id(self):
         assert systemd.is_session_id(systemd.SessionId.mint().value)
 
-    def test_two_sessions_never_share_a_name(self):
-        """A pid is a name the kernel hands out again; an id is not. Two
-        launches at the same time get two names, and neither is reused."""
+    def test_two_sessions_do_not_share_a_name(self):
+        """A pid is a name the kernel hands out again; an id is not — it is
+        PRACTICALLY unique, which is what a sample can show: a collision is
+        extremely unlikely, and this test says no more than that."""
         minted = {systemd.SessionId.mint() for _ in range(100)}
         assert len(minted) == 100
 
@@ -179,6 +180,28 @@ class TestTheState:
     )
     def test_the_answer_is_read_as_it_is_printed(self, answer, expected):
         assert systemd.parse_state(0, answer) == expected
+
+    @pytest.mark.parametrize(
+        'answer',
+        (
+            # A scope that FAILED to load is broken, not finished: the
+            # journal remembers that it was started, and that is not a
+            # proof that it is gone.
+            'LoadState=error\nActiveState=inactive\nControlGroup=\n',
+            'LoadState=bad-setting\nActiveState=inactive\nControlGroup=\n',
+            'LoadState=masked\nActiveState=inactive\nControlGroup=\n',
+            # An answer with no LoadState at all is an answer that could
+            # not be read.
+            'ActiveState=inactive\nControlGroup=\n',
+            '',
+        ),
+    )
+    def test_a_scope_that_did_not_load_is_unknown(self, answer):
+        """ONLY `not-found` is the journal's business. Every other load
+        state says the unit is BROKEN, and a broken unit that the journal
+        remembers is not a session that was cleanly stopped — so it is
+        `unknown`, never `stopped`."""
+        assert systemd.parse_state(0, answer, existed=True) == systemd.STATE_UNKNOWN
 
     def test_a_scope_the_journal_remembers_is_stopped(self):
         """The scope is created DURING the launch, so a scope that is not
