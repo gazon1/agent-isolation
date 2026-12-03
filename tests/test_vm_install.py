@@ -697,3 +697,435 @@ exit 3
             'no agent account exists at all — this case cannot judge whether '
             'uninstall removed it'
         )
+# -- the host lifecycle (issue #11) ----------------------------------------
+
+STATE_DIR = '/var/lib/agent-account'
+STATE_FILE = f'{STATE_DIR}/state.json'
+SNAPSHOT_DIR = f'{STATE_DIR}/acl'
+#: Where a stand-in for the shared-pool tool goes: a directory the agent can
+#: execute from, because the PATH the launcher builds for the agent includes it.
+HEAVY_STANDIN = '/usr/local/bin/heavy'
+
+
+def acl_dump(vm, path: str) -> str:
+    """The ACL state of a tree, as the kernel reports it.
+
+    The baseline material of a rollback: the same command before and after, so
+    the comparison is between two readings of the host and not between two
+    readings of the tool's own journal.
+    """
+    return vm.ssh('sudo', 'getfacl', '-R', '-p', path).stdout
+
+
+def where_two_dumps_differ(before: str, after: str) -> str:
+    """The first line where two ACL dumps disagree, so a failure says WHERE."""
+    before_lines, after_lines = before.splitlines(), after.splitlines()
+    for number, (left, right) in enumerate(zip(before_lines, after_lines, strict=False), start=1):
+        if left != right:
+            return f'line {number}:\n  before: {left}\n  after:  {right}'
+    if len(before_lines) != len(after_lines):
+        return f'one dump has {len(before_lines)} lines, the other has {len(after_lines)}'
+    return 'the dumps differ only in their last line'
+
+
+def the_agent_uid(vm) -> str:
+    """The uid the agent account was given, read from the HOST."""
+    record = guest_text(vm, 'getent', 'passwd', 'agent', check=False).strip()
+    assert record, 'the guest has no agent account'
+    return record.split(':')[2].strip()
+
+
+def start_the_agent_manager(vm, uid: str) -> None:
+    """Give the agent a user manager, the way a host with an agent session has one.
+
+    The launcher creates a systemd scope in the agent's OWN user manager, so a
+    host where that manager was never started has no scope to create. MEASURED
+    on the guest: without the manager the scope probe FAILS and 'check' exits
+    1; with it, the same host exits 0.
+    """
+    vm.ssh('sudo', 'loginctl', 'enable-linger', 'agent', check=False)
+    started = vm.ssh('sudo', 'systemctl', 'start', f'user@{uid}.service',
+                     check=False, timeout=300)
+    assert started.returncode == 0, f'the agent has no user manager: {started.stderr}'
+
+
+def stop_the_agent_manager(vm) -> None:
+    """Stop the agent's own user manager, if it is running.
+
+    The manager runs AS the agent, so the host looks like "the agent is
+    running" and a rollback refuses to touch it. The lifecycle needs both: the
+    manager RUNNING for the scope the launcher creates, and it STOPPED for the
+    rollback.
+    """
+    record = guest_text(vm, 'getent', 'passwd', 'agent', check=False).strip()
+    if not record:
+        return
+    uid = record.split(':')[2].strip()
+    vm.ssh('sudo', 'systemctl', 'stop', f'user@{uid}.service', check=False, timeout=300)
+    vm.ssh('sudo', 'loginctl', 'disable-linger', 'agent', check=False)
+
+
+def install_a_heavy_standin(vm) -> None:
+    """A stand-in for the shared-pool tool, where the agent can run it.
+
+    The guest has no 'heavy' — it is the developer's own tool, not this
+    repository's — and the launcher refuses a host whose agent could never
+    take a slot of the shared budget. The stand-in is NOT that tool: it proves
+    the HAND-OFF, and nothing at all about the budget.
+    """
+    vm.ssh('sudo', 'sh', '-c',
+           "printf '#!/bin/sh\\necho stand-in-heavy\\nexit 0\\n' > " + HEAVY_STANDIN
+           + ' && chmod 0755 ' + HEAVY_STANDIN)
+
+
+def remove_a_heavy_standin(vm) -> None:
+    vm.ssh('sudo', 'rm', '-f', HEAVY_STANDIN, check=False)
+
+
+def reset_the_host(vm) -> None:
+    """The host as it was before anybody provisioned it.
+
+    The tool's own rollback is the way back and it is tried FIRST: it is the
+    thing that restores the ACLs from its snapshots and clears the journal it
+    wrote. But it keeps an account it ADOPTED -- one it did not create, so it
+    will not remove it -- and an earlier case in this module can leave exactly
+    that behind. The host operator can remove it, so this does: a case may not
+    inherit the state of another one.
+    """
+    stop_the_agent_manager(vm)
+    vm.ssh(BIN, 'rollback', '--dev', BUILDER, WORKTREE, check=False, timeout=900)
+    record = guest_text(vm, 'getent', 'passwd', 'agent', check=False).strip()
+    if record:
+        private = record.split(':')[3].strip()
+        vm.ssh('sudo', 'rm', '-f', '/etc/sudoers.d/50-agent-account', check=False)
+        vm.ssh('sudo', 'userdel', '-r', 'agent', check=False)
+        if private:
+            vm.ssh('sudo', 'groupdel', private, check=False)
+    vm.ssh('sudo', 'groupdel', 'agent-dev', check=False)
+    vm.ssh('sudo', 'rm', '-rf', STATE_DIR, check=False)
+    vm.ssh('sudo', 'rm', '-rf', '/home/agent', check=False)
+
+
+def run_as_the_developer(vm, worktree_path: str, *command: str) -> subprocess.CompletedProcess:
+    """The documented launch, from inside the worktree.
+
+    The developer's own directory is where the work is, and the launcher binds
+    the tree the caller stands in -- so the worktree has to be the working
+    directory, exactly as an operator would have it.
+    """
+    quoted = ' '.join(shlex.quote(part) for part in command)
+    return vm.ssh(
+        'sh', '-c',
+        f'cd {shlex.quote(worktree_path)} && sudo -u {BUILDER} {BIN} run --dev {BUILDER} -- {quoted}',
+        check=False,
+    )
+
+
+class TestVMHostLifecycle:
+    """The lifecycle, end to end on the disposable guest.
+
+    The unit suite covers every phase in isolation; what only a real host can
+    answer is whether the phases hold TOGETHER -- a fresh provision, an
+    idempotent re-apply, the verdict, the launcher's hand-off, git inside an
+    authorized worktree, and a rollback that puts the host back the way it was.
+
+    Every case prepares its own host (no journal, no account, a worktree of its
+    own), so each one passes when it is selected alone.
+    """
+
+    def _fresh_host(self, ready):
+        """A host with no journal, no account, and a worktree of its own."""
+        reset_the_host(ready)
+        wt = worktree(ready)
+        assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
+            'the guest still has an agent account, so this case did not start '
+            'from the host it prepared'
+        )
+        assert ready.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode != 0, (
+            'the guest still has a journal, so this case did not start from the '
+            'host it prepared'
+        )
+        assert ready.ssh('sudo', 'test', '-e', '/etc/sudoers.d/50-agent-account', check=False).returncode != 0, (
+            'the guest still has the sudoers drop-in, so this case did not start '
+            'from the host it prepared'
+        )
+        assert ready.ssh('getent', 'group', 'agent-dev', check=False).returncode != 0, (
+            'the guest still has the seam group, so this case did not start from '
+            'the host it prepared'
+        )
+        return wt
+
+    def test_the_lifecycle_from_a_fresh_host_to_a_verified_one(self, ready):
+        """Provision, re-apply, check, launch, and work with git -- in that order.
+
+        The re-apply is the part that has no unit case worth the name: it runs
+        the whole apply against a host that is ALREADY provisioned, and the
+        host has to come out the way it went in.
+        """
+        wt = self._fresh_host(ready)
+
+        applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+
+        uid = the_agent_uid(ready)
+        assert uid.isdigit(), f'the agent account has no uid: {uid!r}'
+        # The members field of a group record is comma separated.
+        members = [name.strip() for name in
+                   guest_text(ready, 'getent', 'group', 'agent-dev').split(':')[3].split(',')]
+        assert BUILDER in members and 'agent' in members, f'the seam group is {members!r}'
+
+        # The SECOND apply: the same host, the same answer, and nothing moved.
+        #
+        # It runs BEFORE the agent's user manager starts: the manager runs as
+        # the agent, and the tool refuses to change the shared pool under a
+        # running agent session (MEASURED: "the agent's account (agent) has
+        # running processes").
+        before = acl_dump(ready, wt)
+        again = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert again.returncode == 0, again.stdout + again.stderr
+        after = acl_dump(ready, wt)
+        assert after == before, ('the second apply changed the ACL state:\n'
+                                  + where_two_dumps_differ(before, after))
+
+        # The agent needs a user manager: the launcher's scope lives in it.
+        start_the_agent_manager(ready, uid)
+
+        # The verdict, from the developer's own session.
+        checked = ready.ssh(BIN, 'check', '--dev', BUILDER, wt, check=False, timeout=600)
+        assert checked.returncode == 0, f'{checked.stdout}\n{checked.stderr}'
+        assert 'every invariant holds' in checked.stdout
+
+        # The hand-off. First the refusal a host without the pool tool gives:
+        # the agent could never take a slot of the shared budget, so the
+        # launcher refuses instead of launching an uncounted agent.
+        refused = run_as_the_developer(ready, wt, 'id', '-u')
+        assert refused.returncode != 0, 'the launch was not refused on a host with no heavy'
+        assert 'heavy' in refused.stdout + refused.stderr, refused.stdout + refused.stderr
+
+        install_a_heavy_standin(ready)
+        try:
+            launched = run_as_the_developer(ready, wt, 'id', '-u')
+            assert launched.returncode == 0, launched.stdout + launched.stderr
+            first = next((line.strip() for line in launched.stdout.splitlines() if line.strip()), '')
+            assert first == uid, f'the launch produced another identity: {launched.stdout!r}'
+
+            # Git, inside the authorized worktree, as the agent. The reads work
+            # (git's own ownership guard does not turn them into a refusal), and
+            # what the agent WRITES lands in the developer's repository.
+            read = run_as_the_developer(ready, wt, 'git', 'status', '--porcelain')
+            assert read.returncode == 0, read.stdout + read.stderr
+            written = run_as_the_developer(
+                ready, wt, 'sh', '-c', 'printf hello | git hash-object -w --stdin')
+            assert written.returncode == 0, written.stdout + written.stderr
+            sha = written.stdout.strip().splitlines()[0]
+            seen = ready.ssh('git', '-C', wt, 'cat-file', '-t', sha, check=False)
+            assert seen.returncode == 0 and seen.stdout.strip() == 'blob', (
+                f'the object the agent wrote is not in the developer repository: '
+                f'{seen.stdout}{seen.stderr}'
+            )
+        finally:
+            remove_a_heavy_standin(ready)
+            stop_the_agent_manager(ready)
+
+    def test_a_rollback_restores_the_acl_state_it_captured(self, ready):
+        """The baseline comparison: the ACL state before apply, and after rollback.
+
+        The rollback is only worth anything if it puts the host BACK. So the
+        evidence is a reading of the host taken before anything was provisioned
+        and a reading taken after the rollback -- not a reading of the journal.
+        """
+        wt = self._fresh_host(ready)
+
+        # What the tool did NOT create, and must not touch: a sudoers file of
+        # somebody else's and a file in the worktree. The rollback removes
+        # what the JOURNAL says it created -- so these have to survive it.
+        unrelated_sudoers = '/etc/sudoers.d/99-not-ours'
+        ready.ssh('sudo', 'sh', '-c',
+                  f"printf '# a file this tool did not write\\n' > {unrelated_sudoers}"
+                  ' && chmod 0440 ' + unrelated_sudoers)
+        keep = f'{wt}/keep-me'
+        ready.ssh('sh', '-c', f'printf keep > {keep} && chmod 0600 {keep}')
+        listing = guest_text(ready, 'sudo', 'ls', '/etc/sudoers.d')
+        assert unrelated_sudoers.split('/')[-1] in listing, (
+            f'the fixture file was never created: {listing}'
+        )
+
+        before = acl_dump(ready, wt)
+
+        applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        granted = acl_dump(ready, wt)
+        assert granted != before, 'the apply granted nothing, so this case proves nothing'
+        rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+        after_rollback = guest_text(ready, 'sudo', 'ls', '/etc/sudoers.d')
+        after = acl_dump(ready, wt)
+        assert after == before, ('the rollback did not restore the ACL state:\n'
+                                 + where_two_dumps_differ(before, after))
+
+        # And it removed only what this tool created: the account, the group,
+        # the journal and its own sudoers drop-in are gone; the worktree, its
+        # git data and the file this tool never wrote are untouched.
+        assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
+            'the rollback left the account it created behind'
+        )
+        assert ready.ssh('getent', 'group', 'agent-dev', check=False).returncode != 0, (
+            'the rollback left the group it created behind'
+        )
+        assert ready.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode != 0, (
+            'the rollback left the journal behind'
+        )
+        assert ready.ssh('sudo', 'test', '-e', '/etc/sudoers.d/50-agent-account', check=False).returncode != 0, (
+            'the rollback left the sudoers drop-in it wrote behind'
+        )
+        assert ready.ssh('sudo', 'test', '-e', unrelated_sudoers, check=False).returncode == 0, (
+            'the rollback removed a sudoers file it did not write:\n'
+            f'before: {listing}\nafter the rollback: {after_rollback}'
+        )
+        assert ready.ssh('sudo', 'test', '-e', keep, check=False).returncode == 0, (
+            'the rollback removed a file in the worktree it did not write'
+        )
+        assert ready.ssh('test', '-d', wt, check=False).returncode == 0, (
+            'the rollback removed the worktree'
+        )
+        assert guest_text(ready, 'git', '-C', wt, 'log', '--oneline', check=False).strip() != '', (
+            "the rollback removed the repository's history"
+        )
+
+    def test_a_failure_at_the_acl_phase_leaves_a_journal_a_rollback_can_use(self, ready):
+        """The externally visible mutation boundary, failed on purpose.
+
+        The object store is made immutable, so the ACL phase cannot write to
+        it: the playbook fails, the apply fails, and the host is HALF
+        provisioned -- the account exists, the journal exists, and the grants
+        never landed.
+
+        What must survive is the recovery data: the journal and its snapshots,
+        so a later rollback can put the host back.
+        """
+        wt = self._fresh_host(ready)
+        before = acl_dump(ready, wt)
+        objects = f'{wt}/.git/objects'
+
+        ready.ssh('sudo', 'chattr', '+i', objects, check=False)
+        try:
+            applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+            assert applied.returncode != 0, 'the apply succeeded on an immutable object store'
+            assert 'playbook failed' in applied.stdout + applied.stderr, applied.stdout + applied.stderr
+
+            # The recovery data is there: the journal and the ACL snapshots.
+            assert ready.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode == 0, (
+                'the failed apply left no journal, so there is nothing to roll back from'
+            )
+            assert ready.ssh('sudo', 'ls', SNAPSHOT_DIR, check=False).stdout.strip() != '', (
+                'the failed apply left no ACL snapshot behind'
+            )
+            # And the account the identity phase created: the host IS half provisioned.
+            assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode == 0, (
+                'the failed apply left no half-provisioned host to recover from'
+            )
+        finally:
+            ready.ssh('sudo', 'chattr', '-i', objects, check=False)
+
+        # The recovery: the rollback reads that journal and puts the host back.
+        rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+        after = acl_dump(ready, wt)
+        assert after == before, ('the rollback did not restore the ACL state:\n'
+                                 + where_two_dumps_differ(before, after))
+        assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
+            'the rollback left the half-created account behind'
+        )
+        assert ready.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode != 0, (
+            'the rollback left the journal behind'
+        )
+
+    def test_a_rollback_that_cannot_finish_keeps_the_journal(self, ready):
+        """A rollback that cannot put the ACL back is INCOMPLETE, and says so.
+
+        The grant lands on the object store, and then the object store is made
+        immutable: the restore cannot rewrite the ACL it has to take away. So
+        the rollback fails -- and it keeps the journal, because a rollback that
+        destroys the recovery data leaves the next attempt with nothing to
+        work from.
+        """
+        wt = self._fresh_host(ready)
+        before = acl_dump(ready, wt)
+        objects = f'{wt}/.git/objects'
+
+        applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        granted = acl_dump(ready, wt)
+        assert granted != before, 'the apply granted nothing, so this case proves nothing'
+
+        ready.ssh('sudo', 'chattr', '+i', objects, check=False)
+        try:
+            blocked = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+            assert blocked.returncode != 0, 'the rollback reported success on an immutable object store'
+            assert ready.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode == 0, (
+                'the incomplete rollback destroyed the journal, so a retry has nothing to work from'
+            )
+        finally:
+            ready.ssh('sudo', 'chattr', '-i', objects, check=False)
+
+        # The retry: the journal is still there, and it finishes the job.
+        retried = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert retried.returncode == 0, retried.stdout + retried.stderr
+        after = acl_dump(ready, wt)
+        assert after == before, ('the retried rollback did not restore the ACL state:\n'
+                                 + where_two_dumps_differ(before, after))
+        assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
+            'the retried rollback left the account behind'
+        )
+        assert ready.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode != 0, (
+            'the retried rollback left the journal behind'
+        )
+
+    def test_a_verdict_that_cannot_be_taken_is_not_a_verdict(self, ready):
+        """A caller who cannot read the agent's sudo rules gets NO verdict.
+
+        The documented developer holds ONE narrow rule
+        (dev ALL=(agent) NOPASSWD: /usr/bin/env) and cannot list the agent's
+        policy -- so the sudo-rules probe cannot answer, the report says
+        UNVERIFIED and the exit code is 3. The wording must not say the
+        invariants hold: a probe that could not answer is not a passing probe.
+        """
+        dev = 'narrowdev'
+        reset_the_host(ready)
+        ready.ssh('sudo', 'sh', '-c',
+                  f'id {dev} >/dev/null 2>&1 || useradd -m -s /bin/bash {dev}')
+        wt = '/srv/agent-work/wt'
+        ready.ssh('sudo', 'rm', '-rf', '/srv/agent-work', check=False)
+        ready.ssh('sudo', 'install', '-d', '-m', '0755', '-o', dev, '-g', dev, '/srv/agent-work')
+        ready.ssh('sudo', '-u', dev, 'git', 'init', '-q', wt)
+        ready.ssh('sudo', '-u', dev, 'git', '-C', wt, 'config', 'user.email', 'a@b')
+        ready.ssh('sudo', '-u', dev, 'git', '-C', wt, 'config', 'user.name', 'a')
+        ready.ssh('sudo', '-u', dev, 'sh', '-c',
+                  f'echo x > {wt}/f && git -C {wt} add f && git -C {wt} commit -qm one')
+
+        applied = ready.ssh(BIN, 'apply', '--dev', dev, wt, check=False, timeout=900)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        # The rule the tool wrote is the narrow one, so the premise holds.
+        dropin = guest_text(ready, 'sudo', 'cat', '/etc/sudoers.d/50-agent-account')
+        assert f'{dev} ALL=(agent) NOPASSWD: /usr/bin/env' in dropin, dropin
+
+        start_the_agent_manager(ready, the_agent_uid(ready))
+        try:
+            unprivileged = ready.ssh('sudo', '-u', dev, BIN, 'check', '--dev', dev, wt,
+                                     check=False, timeout=600)
+            assert unprivileged.returncode == 3, (
+                'a check that could not examine a boundary did not report it:\n'
+                + unprivileged.stdout + unprivileged.stderr
+            )
+            assert 'every invariant holds' not in unprivileged.stdout, unprivileged.stdout
+            assert 'UNVERIFIED' in unprivileged.stdout, unprivileged.stdout
+
+            # With root the same host is a verdict, and the verdict is a pass.
+            rooted = ready.ssh('sudo', BIN, 'check', '--dev', dev, wt, check=False, timeout=600)
+            assert rooted.returncode == 0, f'{rooted.stdout}\n{rooted.stderr}'
+            assert 'every invariant holds' in rooted.stdout
+        finally:
+            stop_the_agent_manager(ready)
+            # The host goes back the way it was: the drop-in and the account
+            # this case created are gone.
+            ready.ssh(BIN, 'rollback', '--dev', dev, wt, check=False, timeout=900)

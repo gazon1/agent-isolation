@@ -1904,6 +1904,14 @@ for an unprivileged user, no build artifact is root-owned, `apply`/`check` succe
 the installed tool, an upgrade leaves no staging directory behind, a failed upgrade leaves
 the previous tree working, and `--uninstall` removes code without touching the account.
 
+The **host lifecycle** — a fresh provision, an idempotent re-apply, `check`, the
+launcher's hand-off, git inside an authorized worktree, a rollback that restores the ACL
+state it captured, a failure that leaves a host half-provisioned, a rollback that cannot
+finish and keeps its journal, and a verdict that could not be taken — is verified on the
+same guest, in `tests/test_vm_install.py::TestVMHostLifecycle`. The procedure those cases
+follow, the evidence labels and the phase matrix are in
+**[docs/verification.md](docs/verification.md)**.
+
 ## Layout
 
 ```
@@ -1947,6 +1955,8 @@ tests/test_container_install.py  install.sh end to end in a container (opt-in, f
 tests/test_vm_install.py      install.sh end to end on a booted VM (opt-in, authoritative)
 tests/test_launcher_live.py   the production launcher's hand-off on a real host (opt-in)
 tests/vm_harness.py           the cloud-init/KVM harness that suite uses
+docs/verification.md          how the claims are proven on a host: the evidence labels, the
+                              procedure, the phase matrix and the recorded evidence
 install.sh                    the root-owned install
 ```
 
