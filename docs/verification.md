@@ -34,7 +34,7 @@ Ansible is another test.
 
 | What | Value |
 |---|---|
-| Commit | `4ffb7a9e6d2f66868453fe4fa879dbc88aa7b295` (the recorded run was on this commit, with the lifecycle cases of §4 and this file on top of it, uncommitted) |
+| Commit | `135b285cb37b0fa11caffbf300977cb6fcb99a6a` — the recorded runs of §5 were made on this commit, with the lifecycle cases of §4 and this file in it. The commit that records those results is the one after it, and differs from it only in this row and in §5 |
 | Image | `Fedora-Cloud-Base-Generic-43-1.6.x86_64.qcow2` (sha256 `846574c8a97cd2d8dc1f231062d73107cc85cbbbda56335e264a46e3a6c8ab2f`) |
 | Distro | `Fedora Linux 43 (Cloud)` |
 | Kernel | `6.17.1-300.fc43.x86_64` |
@@ -400,7 +400,7 @@ in every time the procedure is run; an empty table is an unverified procedure.
 | # | Step | Verdict observed | Layer |
 |---|---|---|---|
 | 1 | install | `Installed:`; the tree is root-owned and not group/world writable | `VM` |
-| 2 | baseline captured | `getfacl -R -p` of the worktree, before anything was provisioned | `manual-host` |
+| 2 | baseline captured | the ACL dump of the worktree, taken before anything was provisioned and compared with the one taken after the rollback | `VM` |
 | 3 | fresh provisioning | exit 0; `=== done; verify with: …`; the agent got uid 1001, the group agent-dev holds fedora and agent | `VM` |
 | 4 | idempotent re-apply | exit 0; the ACL dump is byte for byte the one before it | `VM` |
 | 5 | check (unprivileged / root) | exit 0 and `every invariant holds` as the developer; exit 3 with `UNVERIFIED agent's sudo rights UNVERIFIED (needs root)` as the narrow-rule developer; exit 0 as root | `VM` |
@@ -409,6 +409,9 @@ in every time the procedure is run; an empty table is an unverified procedure.
 | 8 | rollback | exit 0 and `=== rolled back; the worktrees, their branches and their git data were not touched ===` | `VM` |
 | 9 | baseline restored | the ACL dump after the rollback is identical to the one of step 2; the account, the group, the sudoers drop-in and the journal are gone; the worktree, its history, and everything the tool did not create are not — the latter compared by content, owner, group and mode, not by existence | `VM` |
 | 10 | failure injection and retry | the apply exits 2 in the ACL phase and leaves the journal, the snapshots and the account; the rollback that cannot restore exits non-zero and KEEPS the journal; the retry exits 0 and the host is back to the baseline of step 2 | `VM` |
+
+No `manual-host` result is recorded yet: the procedure of §3 has not been
+run by hand on a host, so every row of this table is `VM`.
 
 The `VM` rows are automated: the cases in
 `tests/test_vm_install.py::TestVMHostLifecycle` are §3 and §4 of this file as
@@ -436,8 +439,9 @@ evidence either way — so they are recorded here with what was observed:
 | `TestVMInstall::test_a_sigkill_during_apply_leaves_a_journal_rollback_can_use` | the journal held `user=None` when the kill landed: the account is created INSIDE the identity playbook and the journal records the ownership claim AFTER it, and the interruption fell into that window | `VM` |
 
 These four cases are untouched by this work — the change to
-`tests/test_vm_install.py` only ADDS a class after them — and they fail the
-same way on the unmodified commit of §2. They are gaps of this environment
+`tests/test_vm_install.py` only ADDS a class after them and the reset it
+uses — and they fail the same way on the base commit
+`4ffb7a9e6d2f66868453fe4fa879dbc88aa7b295`. They are gaps of this environment
 and of the guest suite, not of the lifecycle this file verifies, and this
 file does not claim them.
 
@@ -445,9 +449,10 @@ The recorded runs, for the record:
 
 | Run | Result |
 |---|---|
-| `tests/test_vm_install.py` with the lifecycle cases (18 cases, 6m53s) | 14 passed, 4 failed — the four above; the five cases of `TestVMHostLifecycle` are among the fourteen, alone and in the full suite |
-| the same file with the lifecycle class removed, i.e. the unmodified commit of §2 (13 cases, 5m51s) | 9 passed, 4 failed — the same four |
-| `pytest -q` (the unprivileged suite) | 1321 passed, 45 skipped — the five lifecycle cases are among the skips until `AGENT_ISOLATION_VM_TEST=1` is set |
+| `pytest tests/test_vm_install.py -k TestVMHostLifecycle` (the five cases alone), on the commit of §2 | 5 passed, 13 deselected (4m21s) — the recorded run of this section |
+| `pytest tests/test_vm_install.py` (the whole file, 18 cases), on the commit of §2 | 14 passed, 4 failed (9m23s) — the four above; the five cases of `TestVMHostLifecycle` are among the fourteen, alone and in the full suite |
+| `pytest -q` (the unprivileged suite), on the commit of §2 | 1321 passed, 45 skipped — the five lifecycle cases are among the skips until `AGENT_ISOLATION_VM_TEST=1` is set |
+| the same VM file with the lifecycle class removed, i.e. the base commit `4ffb7a9e6d2f66868453fe4fa879dbc88aa7b295` (13 cases, 5m51s) | 9 passed, 4 failed — the same four |
 
 
 ## 6. What is NOT evidence
