@@ -72,6 +72,7 @@ def vm():
     booted = vm_harness.VM().start()
     try:
         _prepare_guest(booted)
+        booted.pristine = the_pristine_resources(booted)
         yield booted
     finally:
         booted.stop()
@@ -914,18 +915,19 @@ def rollback_provisioning(vm, claimed: dict[str, str] | None = None) -> None:
         claimed = the_journal_says(vm)
     if claimed is None:
         return
-    # An account this tool ADOPTED is one it will not remove, and an adopted
-    # account whose password was never locked has no baseline in the journal
-    # -- so the rollback can never restore its password state and keeps the
-    # journal for it. The operator takes the adopted account away; then the
-    # tool's own rollback finishes and destroys the journal ITSELF. The
-    # journal is never deleted here.
-    if claimed.get('passwd') == 'None' and vm.ssh(
-        'getent', 'passwd', 'agent', check=False
-    ).returncode == 0:
+    # An account the tool will NOT remove is one it ADOPTED -- or one no
+    # journal claims, because a hard kill can leave the record incomplete.
+    # The tool keeps such an account, and a rollback that has no password
+    # baseline to restore cannot finish while it is there either: the
+    # operator takes the account away, and that removal is CHECKED -- the
+    # account has to be gone afterwards, or the rollback cannot finish and
+    # the case says so. The journal is never deleted here.
+    if vm.ssh('getent', 'passwd', 'agent', check=False).returncode == 0 and (
+        claimed.get('user') != 'created' or claimed.get('passwd') == 'None'
+    ):
         taken = vm.ssh('sudo', 'userdel', '-r', 'agent', check=False)
         assert vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
-            'the adopted account could not be taken away, so the rollback cannot finish:\n'
+            'the account could not be taken away, so the rollback cannot finish:\n'
             + taken.stdout + taken.stderr
         )
     rolled = vm.ssh(BIN, 'rollback', '--dev', BUILDER, WORKTREE, check=False, timeout=900)
@@ -938,15 +940,54 @@ def rollback_provisioning(vm, claimed: dict[str, str] | None = None) -> None:
     )
 
 
-#: The resources the tool works with, and the key its journal claims each of
-#: them under: the journal is what says whether the tool CREATED a resource
-#: or only found it there.
+#: The resources the tool works with, the key its journal claims each of them
+#: under, how to see that it is there, and how to take it away. The journal is
+#: what says whether the tool CREATED a resource or only found it there.
 THE_TOOLS_RESOURCES = (
-    ('the agent account', 'user', ('getent', 'passwd', 'agent')),
-    ('the seam group', 'group', ('getent', 'group', 'agent-dev')),
-    ("the agent's private group", 'own-group', ('getent', 'group', 'agent')),
-    ('the sudoers drop-in', 'sudoers', ('sudo', 'test', '-e', '/etc/sudoers.d/50-agent-account')),
+    ('the agent account', 'user', ('getent', 'passwd', 'agent'), ('sudo', 'userdel', '-r', 'agent')),
+    ('the seam group', 'group', ('getent', 'group', 'agent-dev'), ('sudo', 'groupdel', 'agent-dev')),
+    ("the agent's private group", 'own-group', ('getent', 'group', 'agent'), ('sudo', 'groupdel', 'agent')),
+    ('the sudoers drop-in', 'sudoers', ('sudo', 'test', '-e', '/etc/sudoers.d/50-agent-account'),
+     ('sudo', 'rm', '-f', '/etc/sudoers.d/50-agent-account')),
 )
+
+
+def the_pristine_resources(vm) -> dict[str, bool]:
+    """Which of the tool's resources the guest had BEFORE any case ran.
+
+    The guest is booted for the module and nothing but this suite touches it,
+    so this is the ORIGINAL state of the things the tool works with. A
+    resource that is here now and was not here then was made by this run --
+    and here the tool's own playbook is the only thing that makes them. That
+    is what proves a leftover is OURS to take away, and what says that a
+    resource the guest carried from the start is NOT ours.
+    """
+    return {key: vm.ssh(*argv, check=False).returncode == 0
+            for _what, key, argv, _remove in THE_TOOLS_RESOURCES}
+
+
+def take_the_group(vm, name: str) -> None:
+    """A group of ours, gone -- its members first, or groupdel refuses."""
+    entry = guest_text(vm, 'getent', 'group', name, check=False).strip()
+    members = entry.split(':')[3].split(',') if entry.count(':') >= 3 else []
+    for member in members:
+        if member:
+            vm.ssh('sudo', 'gpasswd', '-d', member, name, check=False)
+    vm.ssh('sudo', 'groupdel', name, check=False)
+
+
+def take_the_resource(vm, what: str, key: str, argv: tuple[str, ...], remove: tuple[str, ...]) -> None:
+    """One of the tool's own resources, gone -- and CHECKED to be gone.
+
+    A removal whose result is part of the contract is never hidden behind
+    check=False: the resource is looked for afterwards, and its being there
+    is the failure.
+    """
+    if key in ('group', 'own-group'):
+        take_the_group(vm, 'agent-dev' if key == 'group' else 'agent')
+    else:
+        vm.ssh(*remove, check=False)
+    assert vm.ssh(*argv, check=False).returncode != 0, f'{what} could not be taken away'
 
 
 def reset_disposable_guest(vm) -> None:
@@ -956,9 +997,13 @@ def reset_disposable_guest(vm) -> None:
     checks that it is GONE: a survivor means the rollback did not do its
     job, so the case stops there and the state is KEPT for the diagnosis.
 
-    What the tool ADOPTED was on the host BEFORE the provisioning: it is
-    not ours to remove, so it is left where it is and reported. The same
-    goes for a resource that nothing claims at all.
+    What the tool ADOPTED was on the host BEFORE the provisioning, so the
+    journal does not claim it -- and the ORIGINAL state of the guest says
+    whether it was there before this run at all. A resource that was not on
+    the pristine guest was made by this run, by the tool's own playbook: it
+    is OURS, the fixture takes it away, and the removal is checked. A
+    resource the guest carried from the start is NOT ours: it is left where
+    it is and reported.
 
     The journal and the snapshots are NOT removed here: they are the
     recovery data of a rollback that did not finish, and the tool destroys
@@ -968,27 +1013,29 @@ def reset_disposable_guest(vm) -> None:
     claimed = the_journal_says(vm)
     rollback_provisioning(vm, claimed)
 
-    violations, not_ours = [], []
-    for what, key, argv in THE_TOOLS_RESOURCES:
+    violations, ours, theirs = [], [], []
+    for what, key, argv, remove in THE_TOOLS_RESOURCES:
         if vm.ssh(*argv, check=False).returncode != 0:
             continue
         how = (claimed or {}).get(key)
         if how == 'created':
-            violations.append(f'{what}: the tool created it and its rollback left it behind')
-        elif how == 'adopted':
-            not_ours.append(f'{what}: the tool only adopted it, so it is not ours to remove')
+            violations.append(f'{what}: the tool created it and its own rollback left it behind')
+        elif vm.pristine.get(key):
+            theirs.append(f'{what}: it was on the guest before this run, so it is not ours to remove')
         else:
-            not_ours.append(f'{what}: nothing claims it, so it is not ours to remove')
+            ours.append((what, key, argv, remove))
     assert not violations, (
         'the rollback did not remove what the tool created:\n  '
         + '\n  '.join(violations)
         + '\nthe state is left as it is: look at it before running this again'
     )
-    assert not not_ours, (
-        'these are on the host and they are not ours to remove:\n  '
-        + '\n  '.join(not_ours)
+    assert not theirs, (
+        'these are on the guest and they are not ours to remove:\n  '
+        + '\n  '.join(theirs)
         + '\nthe state is left as it is: take them away by hand'
     )
+    for what, key, argv, remove in ours:
+        take_the_resource(vm, what, key, argv, remove)
 
 
 def run_as_the_developer(vm, worktree_path: str, *command: str) -> subprocess.CompletedProcess:
