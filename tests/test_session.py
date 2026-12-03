@@ -356,7 +356,10 @@ class TestTheDescriptor:
         (tmp_path / f'link{links - 1}').symlink_to(target)
         return str(tmp_path / 'link0')
 
-    @pytest.mark.parametrize('links', (SYMLINK_HOPS - 1, SYMLINK_HOPS, SYMLINK_HOPS + 1))
+    @pytest.mark.parametrize(
+        'links',
+        (SYMLINK_HOPS - 1, SYMLINK_HOPS, SYMLINK_HOPS + 1, SYMLINK_HOPS + 4),
+    )
     def test_a_chain_of_symlinks_to_a_descriptor_is_refused(self, tree, tmp_path, links):
         """A name that points through symlinks is a descriptor when the chain
         ENDS at one — and a chain that is as long as the budget allows was

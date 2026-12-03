@@ -296,6 +296,35 @@ class TestTheSessionLifecycle:
         })
         assert scopes.stop(systemd.SessionId(ID)) == systemd.STATE_RUNNING
 
+    @pytest.mark.parametrize(
+        'stop_rc,after,expected',
+        (
+            (0, 'stopped', systemd.STATE_STOPPED),
+            (0, 'running', systemd.STATE_RUNNING),
+            (0, 'unknown', systemd.STATE_UNKNOWN),
+            (1, 'unknown', systemd.STATE_UNKNOWN),
+        ),
+    )
+    def test_only_the_state_after_the_stop_decides_the_answer(self, tree, stop_rc, after, expected):
+        """THE MATRIX of the stop, in one test.
+
+        Whatever the scope said BEFORE the stop, only the state AFTER it
+        decides the answer: a row that said `running` before and a row that
+        said `stopped` before behave the same, because a memory is not a
+        proof. So the six rows of the table collapse into four here, and a
+        stop that could not be confirmed is `unknown` -- never `stopped`.
+        """
+        after_answer = {
+            'stopped': Result(0, loaded(tasks=0, active='inactive'), ''),
+            'running': Result(0, loaded(tasks=2), ''),
+            'unknown': Result(1, '', 'Failed to connect to bus'),
+        }[after]
+        scopes, _ = self._scopes(tree, {
+            tuple(show(ID)): [after_answer],
+            tuple(stop(ID)): [Result(stop_rc, '', '')],
+        })
+        assert scopes.stop(systemd.SessionId(ID)) == expected
+
     def test_stopping_one_session_leaves_another_alone(self, tree):
         """A handle names ONE session: the stop names the scope of that
         session and no other, so a second session keeps running."""
