@@ -31,6 +31,7 @@ Opt-in by design — it needs KVM, ~600 MB of image, and a few minutes:
 Without that variable every case skips, so `pytest` stays fast and offline.
 """
 
+import json
 import os
 import pathlib
 import shlex
@@ -864,42 +865,36 @@ def assert_guest_clean(vm) -> None:
         )
 
 
-def the_private_group(vm, gid: str) -> str:
-    """The NAME of a group, given its gid -- and only if the agent owns it.
+def the_journal_says(vm) -> dict[str, str] | None:
+    """What the tool's own journal says it CREATED -- and what it ADOPTED.
 
-    The fourth field of a passwd record is the GID, not the name, and
-    'groupdel' takes a name.
+    The journal is the only record that tells the two apart, and that
+    difference is the whole question here: what the tool created is ours to
+    require gone, and what it adopted was on the host BEFORE the
+    provisioning -- it is not ours to remove at all.
+
+    None when there is no journal: nothing was provisioned, so nothing is
+    claimed. A journal that is there and cannot be READ is an error and not
+    an absence: it is not read as "nothing was claimed".
     """
-    record = guest_text(vm, 'getent', 'group', gid, check=False).strip()
-    if not record:
-        return ''
-    fields = record.split(':')
-    name = fields[0]
-    members = fields[3] if len(fields) > 3 else ''
-    assert 'agent' in members.split(','), (
-        f'group {gid} ({name}) is not the agent\'s private group: {record!r}'
-    )
-    return name
+    if vm.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode != 0:
+        return None
+    raw = guest_text(vm, 'sudo', 'cat', STATE_FILE, check=False)
+    try:
+        journal = json.loads(raw)
+    except ValueError as error:
+        raise AssertionError(
+            f'the journal at {STATE_FILE} could not be read, so what the tool owns is '
+            f'unknown: {error}'
+        ) from error
+    claimed = dict(journal.get('owned') or {})
+    sudoers = journal.get('sudoers') or {}
+    claimed['sudoers'] = sudoers.get('ownership') or claimed.get('sudoers', 'none')
+    claimed['passwd'] = str(journal.get('passwd'))
+    return claimed
 
 
-def the_journal_can_restore_the_password(vm) -> bool:
-    """Does the journal hold the password baseline the rollback needs?
-
-    Without it the rollback can not restore the password state of an account
-    it ADOPTED, so it keeps the journal for it and reports the rollback as
-    incomplete (MEASURED: "the journal for agent records no password
-    baseline — the password state cannot be restored"). The account then has
-    to go before the rollback can finish.
-    """
-    probe = ('from agent_isolation.state import StateStore; '
-             f's = StateStore("{STATE_DIR}").load(); '
-             'print("passwd=" + str(s.passwd))')
-    journal = guest_text(vm, 'sudo', f'{LIB}/agent-isolation/bin/python', '-I', '-c',
-                         probe, check=False)
-    return 'passwd=None' not in journal
-
-
-def rollback_provisioning(vm) -> None:
+def rollback_provisioning(vm, claimed: dict[str, str] | None = None) -> None:
     """The way back -- through the tool itself, and only through the tool.
 
     The tool's own rollback restores the ACLs from its snapshots and destroys
@@ -911,9 +906,13 @@ def rollback_provisioning(vm) -> None:
     The tool keeps an account it ADOPTED -- one it did not create, so it
     will not remove it -- and an earlier case in this module can leave
     exactly that behind. The host operator can remove it, so this does: a
-    case may not inherit the state of another one.
+    case may not inherit the state of another one. That removal is CHECKED:
+    the account has to be gone afterwards, or the rollback cannot finish and
+    the case says so.
     """
-    if vm.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode != 0:
+    if claimed is None:
+        claimed = the_journal_says(vm)
+    if claimed is None:
         return
     # An account this tool ADOPTED is one it will not remove, and an adopted
     # account whose password was never locked has no baseline in the journal
@@ -921,8 +920,14 @@ def rollback_provisioning(vm) -> None:
     # journal for it. The operator takes the adopted account away; then the
     # tool's own rollback finishes and destroys the journal ITSELF. The
     # journal is never deleted here.
-    if not the_journal_can_restore_the_password(vm):
-        vm.ssh('sudo', 'userdel', '-r', 'agent', check=False)
+    if claimed.get('passwd') == 'None' and vm.ssh(
+        'getent', 'passwd', 'agent', check=False
+    ).returncode == 0:
+        taken = vm.ssh('sudo', 'userdel', '-r', 'agent', check=False)
+        assert vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
+            'the adopted account could not be taken away, so the rollback cannot finish:\n'
+            + taken.stdout + taken.stderr
+        )
     rolled = vm.ssh(BIN, 'rollback', '--dev', BUILDER, WORKTREE, check=False, timeout=900)
     assert rolled.returncode == 0, (
         'the rollback did not finish, so the recovery data is still needed '
@@ -933,50 +938,57 @@ def rollback_provisioning(vm) -> None:
     )
 
 
-def reset_disposable_guest(vm) -> None:
-    """The guest back to its pristine state -- this is NOT the tool's rollback.
+#: The resources the tool works with, and the key its journal claims each of
+#: them under: the journal is what says whether the tool CREATED a resource
+#: or only found it there.
+THE_TOOLS_RESOURCES = (
+    ('the agent account', 'user', ('getent', 'passwd', 'agent')),
+    ('the seam group', 'group', ('getent', 'group', 'agent-dev')),
+    ("the agent's private group", 'own-group', ('getent', 'group', 'agent')),
+    ('the sudoers drop-in', 'sudoers', ('sudo', 'test', '-e', '/etc/sudoers.d/50-agent-account')),
+)
 
-    The assumption this makes: the guest belongs to this suite and to nothing
-    else, so what a case left behind is ours to remove. What is removed is
-    checked first: the sudoers drop-in has to be the tool's own, the orphaned
-    group has to hold nobody but the agent. The journal and the snapshots are
-    NOT removed here -- they are the recovery data of a rollback that did not
-    finish, and the tool destroys them itself.
+
+def reset_disposable_guest(vm) -> None:
+    """The guest back to its pristine state -- and only what is PROVEN ours.
+
+    The tool's own rollback is what removes what the tool created, and this
+    checks that it is GONE: a survivor means the rollback did not do its
+    job, so the case stops there and the state is KEPT for the diagnosis.
+
+    What the tool ADOPTED was on the host BEFORE the provisioning: it is
+    not ours to remove, so it is left where it is and reported. The same
+    goes for a resource that nothing claims at all.
+
+    The journal and the snapshots are NOT removed here: they are the
+    recovery data of a rollback that did not finish, and the tool destroys
+    them itself.
     """
     stop_the_agent_manager(vm)
-    rollback_provisioning(vm)
-    record = guest_text(vm, 'getent', 'passwd', 'agent', check=False).strip()
-    home = ''
-    if record:
-        fields = record.split(':')
-        # The fourth field of the passwd record is the GID; the NAME of the
-        # group is what 'groupdel' takes.
-        private = the_private_group(vm, fields[3].strip())
-        home = fields[5].strip()
-        dropin = guest_text(vm, 'sudo', 'cat', '/etc/sudoers.d/50-agent-account', check=False)
-        assert not dropin or 'agent' in dropin, (
-            f"the sudoers drop-in is not the tool's own: {dropin!r}"
-        )
-        vm.ssh('sudo', 'rm', '-f', '/etc/sudoers.d/50-agent-account', check=False)
-        vm.ssh('sudo', 'userdel', '-r', 'agent', check=False)
-        if private:
-            vm.ssh('sudo', 'groupdel', private, check=False)
-    vm.ssh('sudo', 'groupdel', 'agent-dev', check=False)
-    # The private group can OUTLIVE the account: a rollback that removed the
-    # account may leave the group behind, and an orphaned group is exactly
-    # what the next provisioning would adopt. It goes only when it is the
-    # agent's own and nobody else's.
-    orphan = guest_text(vm, 'getent', 'group', 'agent', check=False).strip()
-    if orphan:
-        fields = orphan.split(':')
-        members = fields[3] if len(fields) > 3 else ''
-        assert members in ('', 'agent'), (
-            f"the group 'agent' has members the tool did not put there: {orphan!r}"
-        )
-        vm.ssh('sudo', 'groupdel', 'agent', check=False)
-    # The home of the account, when it is the one the tool made.
-    if home in ('', '/home/agent'):
-        vm.ssh('sudo', 'rm', '-rf', '/home/agent', check=False)
+    claimed = the_journal_says(vm)
+    rollback_provisioning(vm, claimed)
+
+    violations, not_ours = [], []
+    for what, key, argv in THE_TOOLS_RESOURCES:
+        if vm.ssh(*argv, check=False).returncode != 0:
+            continue
+        how = (claimed or {}).get(key)
+        if how == 'created':
+            violations.append(f'{what}: the tool created it and its rollback left it behind')
+        elif how == 'adopted':
+            not_ours.append(f'{what}: the tool only adopted it, so it is not ours to remove')
+        else:
+            not_ours.append(f'{what}: nothing claims it, so it is not ours to remove')
+    assert not violations, (
+        'the rollback did not remove what the tool created:\n  '
+        + '\n  '.join(violations)
+        + '\nthe state is left as it is: look at it before running this again'
+    )
+    assert not not_ours, (
+        'these are on the host and they are not ours to remove:\n  '
+        + '\n  '.join(not_ours)
+        + '\nthe state is left as it is: take them away by hand'
+    )
 
 
 def run_as_the_developer(vm, worktree_path: str, *command: str) -> subprocess.CompletedProcess:

@@ -79,7 +79,7 @@ Every step below has two forms, and they are NOT the same thing:
 
 | Step | Manual procedure | Automated equivalent | What the automated case asserts |
 |---|---|---|---|
-| 2 | `getfacl -R -p <worktree> > /tmp/acl.before` | `acl_dump()` in the case | the ACL dump of the worktree, kept in memory and compared with the one taken after the rollback |
+| 2 | `getfacl -R -p <worktree> > /tmp/acl.before`, and the values of the control objects recorded in step 0 | `acl_dump()` and `HostBaseline.capture()` in the case | the ACL dump of the worktree, and the content, owner, group and mode of the control objects, kept in memory and compared with the ones taken after the rollback |
 | 3 | `agent-account apply` | `test_the_lifecycle_from_a_fresh_host_to_a_verified_one` | exit 0, the uid of the agent, and the membership of the seam group |
 | 4 | `apply` again, `diff` the two dumps | the same case | the ACL dump after the second apply is byte for byte the one before it |
 | 5 | `loginctl enable-linger`, `systemctl start user@<uid>`, `check` | the same case, and `test_a_verdict_that_cannot_be_taken_is_not_a_verdict` | exit 0 and `every invariant holds` as the developer; exit 3 and `UNVERIFIED` for the caller that cannot read the agent's sudo rules — a full sudoer gets exit 0, only the narrow-rule developer gets exit 3 |
@@ -102,6 +102,40 @@ $ git init -q /srv/agent-work/wt
 $ git -C /srv/agent-work/wt config user.email a@b
 $ git -C /srv/agent-work/wt config user.name a
 ```
+
+The CONTROL OBJECTS go on the host before anything is provisioned: they are
+what the tool did NOT write, and they have to survive the rollback (step 8)
+untouched. The sudoers one is a comment — a RULE would change what `sudo`
+does on the host, and this procedure is about the rollback, not about the
+policy:
+
+```console
+$ printf '# a file this tool did not write\n' | sudo tee /etc/sudoers.d/99-not-ours > /dev/null
+$ sudo chown root:root /etc/sudoers.d/99-not-ours
+$ sudo chmod 0440 /etc/sudoers.d/99-not-ours
+$ printf 'keep me\n' > /srv/agent-work/wt/keep-me
+$ chmod 0600 /srv/agent-work/wt/keep-me
+```
+
+Their ORIGINAL values are recorded now — the content, the owner, the group and
+the mode — because step 9 compares the host against them, and there is
+nothing to compare against if they were not written down:
+
+```console
+$ sudo stat -c '%U %G %a' /etc/sudoers.d/99-not-ours | sudo tee /tmp/99-not-ours.meta
+root root 440
+$ sudo cat /etc/sudoers.d/99-not-ours | sudo tee /tmp/99-not-ours.content
+# a file this tool did not write
+$ stat -c '%U %G %a' /srv/agent-work/wt/keep-me | tee /tmp/keep-me.meta
+fedora fedora 600
+$ cat /srv/agent-work/wt/keep-me | tee /tmp/keep-me.content
+keep me
+```
+
+The owner and the group of `keep-me` are the operator's own; the sudoers
+sentinel is root:root and 0440, because `sudo` reads that directory and an
+ordinary user cannot even look into `/etc/sudoers.d` — every command that
+touches it below is run with `sudo`.
 
 ### 1. Install
 
@@ -130,6 +164,9 @@ In the automated equivalent the dump is not written to a file: the case keeps
 it in memory (`acl_dump()`) and compares it with the dump taken after the
 rollback. Same reading of the host, same comparison — the file is only what
 a human needs to do it by hand.
+
+The control objects of step 0 are part of the baseline as well: their values
+were written down in step 0, and step 9 compares the host against them.
 
 ### 3. Fresh provisioning
 
@@ -311,20 +348,36 @@ alone — an ADOPTED account survives the rollback (`unit` and `VM`).
 
 ```console
 $ sudo getfacl -R -p /srv/agent-work/wt | diff - /tmp/acl.before
-$ getent passwd agent || echo 'the account is gone'
-$ ls /etc/sudoers.d/50-agent-account || echo 'the drop-in is gone'
-$ ls /var/lib/agent-account/state.json || echo 'the journal is gone'
 ```
 
-The control files — the ones the tool did NOT write — are compared by
-CONTENT and by ownership, not by existence: a rollback that rewrote a file it
-had no business touching would pass an existence check:
+The tool's own resources must be GONE, and the check has to tell an ABSENCE
+from a REFUSAL TO LOOK: `ls … || echo 'gone'` prints the same thing when
+the file is not there and when the listing was denied, so a check that cannot
+answer would read as a proof. The check is therefore `sudo test -e` and its
+RETURN CODE, read explicitly — and `sudo` itself is checked once, so a
+`sudo` that cannot run at all is never read as "the file is not there":
 
 ```console
-$ stat -c '%U %G %a' /etc/sudoers.d/99-not-ours
-$ cat /etc/sudoers.d/99-not-ours
-$ stat -c '%U %G %a' /srv/agent-work/wt/keep-me
-$ cat /srv/agent-work/wt/keep-me
+$ sudo -n true; echo "exit: $?"                              # 0 — sudo works
+$ sudo test -e /etc/sudoers.d/50-agent-account; echo "exit: $?"   # 1 — the drop-in is gone
+$ sudo test -e /var/lib/agent-account/state.json; echo "exit: $?" # 1 — the journal is gone
+$ getent passwd agent; echo "exit: $?"                        # 2 — the account is gone
+$ getent group agent-dev; echo "exit: $?"                     # 2 — the seam group is gone
+```
+
+Verdict: every `sudo test -e` answers 1 and every `getent` answers 2.
+
+The control objects — the ones the tool did NOT write — are compared by
+CONTENT and by ownership, not by existence: a rollback that rewrote a file it
+had no business touching would pass an existence check. The values recorded
+in step 0 are the ones to compare against, and `diff` prints nothing when
+they are the same:
+
+```console
+$ sudo stat -c '%U %G %a' /etc/sudoers.d/99-not-ours | diff - /tmp/99-not-ours.meta
+$ sudo cat /etc/sudoers.d/99-not-ours | diff - /tmp/99-not-ours.content
+$ stat -c '%U %G %a' /srv/agent-work/wt/keep-me | diff - /tmp/keep-me.meta
+$ cat /srv/agent-work/wt/keep-me | diff - /tmp/keep-me.content
 ```
 
 Verdict: `diff` prints nothing; the account, the group, the sudoers drop-in
@@ -336,8 +389,8 @@ create":
 
 - the ACL state of the test worktree;
 - the agent account and the seam group;
-- one sudoers drop-in of somebody else's;
-- one file in the worktree;
+- the sudoers drop-in of step 0, which the tool did not write;
+- the file in the worktree of step 0;
 - and, after the rollback, the ABSENCE of the tool's own resources.
 
 Proves: the rollback restored the captured ACL state AND removed only the
@@ -360,9 +413,9 @@ is there:
 ```console
 $ sudo chattr +i /srv/agent-work/wt/.git/objects
 $ sudo agent-account apply --dev "$USER" /srv/agent-work/wt   # fails in the ACL phase
-$ ls -l /var/lib/agent-account/state.json                      # the journal is there
-$ ls /var/lib/agent-account/acl                                # the snapshots are there
-$ getent passwd agent                                          # the account is there
+$ sudo test -e /var/lib/agent-account/state.json; echo "exit: $?"  # 0 — the journal is there
+$ sudo ls -l /var/lib/agent-account/acl                            # the snapshots are there
+$ getent passwd agent; echo "exit: $?"                              # 0 — the account is there
 $ sudo chattr -i /srv/agent-work/wt/.git/objects
 $ sudo agent-account rollback --dev "$USER" /srv/agent-work/wt # recovers
 ```
@@ -379,7 +432,7 @@ to take away.
 $ sudo agent-account apply --dev "$USER" /srv/agent-work/wt    # succeeds
 $ sudo chattr +i /srv/agent-work/wt/.git/objects
 $ sudo agent-account rollback --dev "$USER" /srv/agent-work/wt # exits non-zero
-$ ls /var/lib/agent-account/state.json                         # STILL there
+$ sudo test -e /var/lib/agent-account/state.json; echo "exit: $?"   # 0 — STILL there
 $ sudo chattr -i /srv/agent-work/wt/.git/objects
 $ sudo agent-account rollback --dev "$USER" /srv/agent-work/wt # the retry finishes
 ```
