@@ -150,7 +150,7 @@ from pathlib import Path
 
 import click
 
-from . import bootstrap
+from . import bootstrap, systemd
 from .accounts import require_boundary, require_unprivileged_uid
 from .config import DEFAULT_SHARED_ROOT
 from .errors import SELF_NAME, AgentAccountError
@@ -338,6 +338,36 @@ def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, **
     require_unprivileged_uid(cfg, deps.accounts)
     require_boundary(cfg, deps.accounts, runner)
     bootstrap.launcher(deps, cfg, os.environ, plan, runner).run(command)
+
+
+@cli.command()
+@agent_options
+@click.argument("pid", type=int)
+@click.option("--stop", "stop_it", is_flag=True, help="Stop the session's scope before reporting.")
+@click.pass_obj
+def session(deps: bootstrap.Deps, pid: int, stop_it: bool, **identity: object) -> None:
+    """The lifecycle of a launched session: session PID [--stop]
+
+    `run` puts the whole session in ONE systemd scope in the AGENT's own user
+    manager, and that scope is the authority on whether the session's process
+    tree is still there. PID is the pid of the `run` process the caller
+    started — the scope is named after it.
+
+    Prints ONE word — `running`, `stopped` or `unknown` — and `unknown` is
+    never `stopped`, so it exits 3. With `--stop` the scope is stopped
+    FIRST, and the state AFTER the stop is what is reported: the exit code is
+    0 only when the cleanup is CONFIRMED.
+
+    The contract this verb keeps is written down in README.md ("The external
+    process-runner contract").
+    """
+    built = bootstrap.build_config(deps, roots=(), needs_ansible=False, **identity)
+    cfg, runner = built.config, built.runner
+    scopes = bootstrap.scopes(deps, cfg, runner)
+    state = scopes.stop(pid) if stop_it else scopes.state(pid)
+    click.echo(state)
+    if state == systemd.STATE_UNKNOWN or (stop_it and state != systemd.STATE_STOPPED):
+        click.get_current_context().exit(3)
 
 
 @cli.command(context_settings={"ignore_unknown_options": True, "allow_interspersed_args": False})

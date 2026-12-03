@@ -35,6 +35,18 @@ from .state import lock_path
 #: `_reserved_setting_refusal`).
 RESERVED_SETTINGS = frozenset({"HEAVY_DIR", "HEAVY_POOL", "HEAVY_SLOTS", "HEAVY_HELD"})
 
+#: The paths that name a DESCRIPTOR rather than a file.
+#:
+#: The caller's `execFd` guarantee cannot be assumed to survive sudo, `env -i`,
+#: the admission step and bubblewrap, so a program named this way is refused
+#: (see `_descriptor_refusal`).
+DESCRIPTOR_PATHS = ("/proc/self/fd/", "/dev/fd/")
+
+
+def is_a_descriptor(program: str) -> bool:
+    """Whether the program is named by a DESCRIPTOR, not by a path."""
+    return any(program.startswith(prefix) for prefix in DESCRIPTOR_PATHS)
+
 
 def _version_order(path: Path, installs: Path) -> tuple:
     """A tool version path, ordered NEWEST FIRST — the order a `PATH` needs.
@@ -260,6 +272,32 @@ class Launcher:
             "one the agent cannot have. Drop the device from the host policy, or make the node "
             "openable read/write by the agent on this host — with the mode bits, or with a POSIX "
             "ACL entry for the agent (`setfacl -m u:agent:rw <node>`)."
+        )
+
+    def _descriptor_refusal(self, argv: Sequence[str]) -> str:
+        """Why a command that is a DESCRIPTOR is refused, or "".
+
+        A caller may open the executable it means to run and exec THAT
+        descriptor, so the inode is pinned even when the path is swapped.
+        The guarantee does not survive this launcher: `sudo` closes the
+        descriptors it does not need, `env -i` rebuilds the environment,
+        and the admission step and bubblewrap are two more boundaries
+        between the caller and the command.
+
+        Preserving a documented allowlist end to end would mean four
+        boundaries to keep and to test, so the contract REFUSES the
+        descriptor instead of pretending to keep it. The alternative is
+        named: the tool is run by its absolute path under the root-owned
+        shared toolchain, which the agent cannot change.
+        """
+        program = argv[0]
+        if not is_a_descriptor(program):
+            return ""
+        return (
+            f"{program} is a descriptor, and this launcher does not carry descriptors: sudo "
+            "closes what it does not need, and the namespace is built behind it — so the "
+            "descriptor would name something else by the time the command ran. Run the tool by "
+            "its absolute path under the root-owned shared toolchain instead."
         )
 
     def _agent_identity(self) -> tuple[int, frozenset[int]] | None:
@@ -930,6 +968,11 @@ class Launcher:
     def command(self, argv: Sequence[str]) -> list[str]:
         if not argv:
             raise AgentAccountError(f"run needs a command: {SELF_NAME} run -- <cmd> [args...]")
+        # A DESCRIPTOR is refused before anything is built: there is no scope
+        # yet and no process, so the refusal leaves nothing behind.
+        descriptor_reason = self._descriptor_refusal(argv)
+        if descriptor_reason:
+            raise AgentAccountError(descriptor_reason)
         cfg = self.cfg
         home = agent_home(self.cfg, self.accounts)
         common_dirs = self._common_dirs()
@@ -1211,15 +1254,15 @@ class Launcher:
 
         The scope lives in the AGENT's own user manager, so the developer's
         `systemctl --user` cannot stop it — a manager answers one user. The
-        command is the transition the launch itself uses, so it needs no rule
-        of its own: `sudo --user=<agent> -- /usr/bin/env …` is what the
-        sudoers rule already allows.
+        SUPPORTED way to stop a session is `agent-account session <pid>
+        --stop`: it asks that manager the way the manager answers, and it
+        reports whether the tree is really gone afterwards — which a raw
+        `systemctl stop` cannot.
+
+        The pid is this process's own, and the scope is named after it, so
+        the caller can name the session it started without parsing anything.
         """
-        return (
-            f"sudo --user={self.cfg.agent_user} -- /usr/bin/env -i "
-            f"XDG_RUNTIME_DIR={self._agent_runtime_dir()} systemctl --user stop "
-            f"{systemd.scope_name(self.unit)}"
-        )
+        return f"{SELF_NAME} session {os.getpid()} --stop"
 
     def _cwd(self) -> Path | None:
         """Where the developer was, when that is still knowable.

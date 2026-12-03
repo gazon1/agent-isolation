@@ -291,6 +291,30 @@ class TestTheTransition:
             launcher.command(('make',))
 
 
+class TestTheDescriptor:
+    """A command that is a DESCRIPTOR is refused, not carried."""
+
+    def test_a_descriptor_is_refused(self, tree):
+        """The caller's `execFd` guarantee cannot survive sudo, `env -i`,
+        the admission step and bubblewrap — so the launcher refuses instead
+        of pretending to keep it."""
+        launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError, match='is a descriptor'):
+            launcher.command(('/proc/self/fd/3',))
+
+    def test_the_refusal_names_the_alternative(self, tree):
+        """The immutable path under the root-owned shared toolchain is the
+        way to ask for an executable the agent cannot change."""
+        launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError, match='shared toolchain'):
+            launcher.command(('/dev/fd/3',))
+
+    def test_an_ordinary_command_is_not_a_descriptor(self, tree):
+        """The refusal is about the DESCRIPTOR, not about the path."""
+        command = build_launcher(tree.context()).command(('make',))
+        assert command[-1] == 'make', command
+
+
 class TestTheInstalledTool:
     """Whether the AGENT can run the step at all."""
 

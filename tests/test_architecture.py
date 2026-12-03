@@ -39,7 +39,13 @@ class TestArchitecture:
         # success the host does not have — a translation of a verdict, not a
         # new decision, and the reason for it is documentation of a behavior
         # the docstring names.
-        assert len(source.splitlines()) < 400, 'the CLI stays a thin layer'
+        #
+        # It grew again for the `session` verb (a Click command, a call into
+        # bootstrap, a print and the exit code the state maps to) — the same
+        # kind of wiring. The CONTRACT it keeps is written down in README.md
+        # ("The external process-runner contract"), so the prose that
+        # documents it does not have to live here as well.
+        assert len(source.splitlines()) < 425, 'the CLI stays a thin layer'
         assert 'class Refusal(click.ClickException)' in code, 'the one Click error type'
         assert 'bootstrap.' in code, 'the service comes from the composition root'
         # No application implementation: no subprocess, no state file, no ACL entry.

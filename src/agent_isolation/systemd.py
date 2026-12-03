@@ -73,7 +73,10 @@ from collections.abc import Sequence
 from decimal import Decimal
 from pathlib import Path
 
-from .config import QUOTA_PERIOD_US, systemd_size_bytes
+from .accounts import SystemAccounts
+from .config import QUOTA_PERIOD_US, SUDO_COMMAND, Config, systemd_size_bytes
+from .errors import AgentAccountError
+from .runner import Result, Runner
 
 #: The host's own tool. Absolute on purpose: it is the HOST's systemd, never
 #: whatever the agent's PATH would resolve to.
@@ -460,3 +463,157 @@ PROBE = (
 def probe_command() -> list[str]:
     """The command that reports the cgroup limits of the scope it runs in."""
     return [sys.executable, "-c", PROBE]
+
+
+#: The host's own `systemctl`. Absolute, for the same reason `SYSTEMD_RUN` is.
+SYSTEMCTL = "/usr/bin/systemctl"
+
+#: The three answers the lifecycle of a session can have.
+#:
+#: `running` is the session's tree still held by its scope; `stopped` is the
+#: scope GONE or inactive, so nothing of that session is left running; and
+#: `unknown` is "could not be told" — which is NOT `stopped`, and never a
+#: success.
+STATE_RUNNING = "running"
+STATE_STOPPED = "stopped"
+STATE_UNKNOWN = "unknown"
+
+
+def scope_show_argv(unit: str) -> list[str]:
+    """The `systemctl` arguments that report the scope's state.
+
+    The three properties are the whole answer, and each one is asked for by
+    name: `LoadState=not-found` means the unit is GONE, `ActiveState` says
+    whether it still holds a tree, and `ControlGroup` is empty exactly when
+    the kernel has no cgroup for it any more.
+    """
+    return [
+        SYSTEMCTL, "--user", "show", scope_name(unit),
+        "--property=LoadState", "--property=ActiveState", "--property=ControlGroup",
+    ]
+
+
+def scope_stop_argv(unit: str) -> list[str]:
+    """The `systemctl` arguments that stop the scope — and with it the tree.
+
+    A scope is stopped as a UNIT: systemd signals every process in the
+    scope's cgroup, so a descendant that made a new POSIX session of its own
+    is still in that cgroup and still dies. The cgroup is the tree; the
+    POSIX session is not.
+    """
+    return [SYSTEMCTL, "--user", "stop", scope_name(unit)]
+
+
+def manager_argv(uid: int, agent_user: str, argv: Sequence[str]) -> list[str]:
+    """The argv that asks the AGENT's own user manager, from the developer's side.
+
+    A manager answers ONE user, so the question has to be asked INSIDE the
+    transition into that user: `sudo --user=<agent> -- env -i
+    XDG_RUNTIME_DIR=/run/user/<uid> systemctl --user ...`. The runtime
+    directory is where that manager's bus is, and `env -i` keeps the caller's
+    environment out of the question.
+    """
+    return [
+        "sudo", "--non-interactive", f"--user={agent_user}", "--",
+        SUDO_COMMAND, "-i",
+        f"XDG_RUNTIME_DIR={agent_runtime_dir(uid)}",
+        *argv,
+    ]
+
+
+def parse_state(rc: int, out: str, alive: bool = False) -> str:
+    """What the manager's answer means: running, stopped, or unknown.
+
+    `not-found` is a STOPPED answer and not a missing one: the unit is gone,
+    so nothing of that session is running. An answer that could not be
+    obtained at all — the manager unreachable, the transition refused — is
+    UNKNOWN, and unknown is never `stopped`.
+
+    EXCEPT WHILE THE HANDLE IS STILL ALIVE: the scope is created during the
+    launch, so there is a moment when the launch is running and its scope has
+    not been created yet — MEASURED on this host: 0.77 s between the start of
+    the launch and the scope's existence. A scope that is not there yet is not
+    a session that is GONE, so it is UNKNOWN while the handle lives, and a
+    client that asks again is told the truth.
+    """
+    if rc != 0:
+        return STATE_UNKNOWN
+    properties: dict[str, str] = {}
+    for line in out.splitlines():
+        name, _, value = line.partition("=")
+        properties[name.strip()] = value.strip()
+    if properties.get("LoadState") == "not-found":
+        return STATE_UNKNOWN if alive else STATE_STOPPED
+    active = properties.get("ActiveState")
+    if active in ("inactive", "failed"):
+        return STATE_STOPPED
+    if active in ("active", "activating", "deactivating", "reloading"):
+        return STATE_RUNNING
+    return STATE_UNKNOWN
+
+
+class Scopes:
+    """The lifecycle of a launched session, asked through the AGENT's manager.
+
+    The scope is the unit that holds the session's whole process tree, so it
+    is also the authority on whether that tree is still there. Two questions
+    are asked of it: is the session still running, and may it be stopped.
+
+    THE HANDLE IS THE PID OF THE LAUNCH. `run` puts the session in the scope
+    `agent-session-<pid>.scope`, where the pid is the process the caller
+    spawned — the one that becomes `sudo`, then the namespace, then the
+    agent's command. The caller knows that pid already: it is the child it
+    started.
+
+    NO PROPERTY IS PASSED IN. The caller names a session, never a unit
+    property, a manager or a limit: a stop that could set a limit, or widen a
+    scope, would be a way to change the policy the launch promised.
+    """
+
+    def __init__(self, cfg: Config, accounts: SystemAccounts, runner: Runner):
+        self.cfg = cfg
+        self.accounts = accounts
+        self.runner = runner
+
+    def unit(self, pid: int) -> str:
+        """The scope a launch with this pid runs in."""
+        if pid <= 0:
+            raise AgentAccountError(f"{pid} is not a process id, so it names no session")
+        return unit_name(pid)
+
+    def _uid(self) -> int:
+        entry = self.accounts.passwd(self.cfg.agent_user)
+        if entry is None:
+            raise AgentAccountError(
+                f"the {self.cfg.agent_user} account is not on this host, so its sessions have no "
+                "scope to ask about — run `apply` first"
+            )
+        return entry.uid
+
+    def _ask(self, argv: Sequence[str]) -> Result:
+        """Ask the agent's own user manager, from the developer's side."""
+        return self.runner.capture(*manager_argv(self._uid(), self.cfg.agent_user, argv))
+
+    def _alive(self, pid: int) -> bool:
+        """Whether the HANDLE is still a process.
+
+        The handle is the pid of the launch, and the launch is the process that
+        creates the scope: while it lives, a scope that is not there yet is a
+        session that has not reached its scope — not one that is gone.
+        """
+        return Path(f"/proc/{pid}").is_dir()
+
+    def state(self, pid: int) -> str:
+        """Whether the session is still running: running, stopped, or unknown."""
+        result = self._ask(scope_show_argv(self.unit(pid)))
+        return parse_state(result.rc, result.out, alive=self._alive(pid))
+
+    def stop(self, pid: int) -> str:
+        """Stop the session's scope, and report what the manager says after.
+
+        The stop's OWN answer is not the answer: the question that matters is
+        whether the tree is gone, and that is asked again afterwards. A stop
+        that failed leaves the scope running, and the report says so.
+        """
+        self._ask(scope_stop_argv(self.unit(pid)))
+        return self.state(pid)

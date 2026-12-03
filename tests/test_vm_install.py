@@ -48,6 +48,10 @@ GUEST_SOURCE = f'/home/{BUILDER}/agent-isolation'
 LIB = '/usr/local/lib/agent-isolation'
 BIN = '/usr/local/bin/agent-account'
 WORKTREE = '/srv/agent-work/wt'
+#: The `heavy` the guest runs, pinned: the shared pool's semantics are the ones
+#: of THIS release, and the tests measure them.
+HEAVY_RELEASE = ('https://github.com/mokevnin/heavy/releases/download/v0.1.2/'
+                 'heavy-x86_64-unknown-linux-gnu.tar.xz')
 
 
 def _opt_in() -> str:
@@ -697,3 +701,207 @@ exit 3
             'no agent account exists at all — this case cannot judge whether '
             'uninstall removed it'
         )
+
+
+def _script(vm: vm_harness.VM, script: str, timeout: int = 300) -> subprocess.CompletedProcess:
+    """A shell script in the guest, as the builder.
+
+    The harness joins and QUOTES the arguments, so the script arrives as ONE
+    argument of `sh -c` and the shell that runs it is the guest's own.
+    """
+    return vm.ssh('sh', '-c', script, check=False, timeout=timeout)
+
+
+def _start(vm: vm_harness.VM, wt: str, *command: str) -> str:
+    """A session started in the BACKGROUND, and the pid that names it.
+
+    The handle is the pid of the `run` process the client started, so the
+    background job is a SIMPLE command: a compound one would fork a subshell
+    and hand back the subshell's pid, which names no scope at all.
+    """
+    argv = ' '.join(shlex.quote(part) for part in command)
+    script = (
+        f'cd {shlex.quote(wt)}\n'
+        f'nohup {BIN} run --project {shlex.quote(wt)} -- {argv} >/dev/null 2>&1 &\n'
+        'echo $!\n'
+    )
+    result = _script(vm, script)
+    pid = result.stdout.strip().splitlines()[-1].strip()
+    assert pid.isdigit(), f'the background launch did not report a pid: {result.stdout}{result.stderr}'
+    return pid
+
+
+def _alive(vm: vm_harness.VM, pid: str) -> bool:
+    """Whether the pid is there, asked of /proc and not of `kill`.
+
+    `kill -0` answers "no such process" and "not yours" with the same exit
+    code, and the session runs as the AGENT — so the caller cannot signal it
+    and `kill -0` would report "gone" for a process that is very much there.
+    """
+    result = _script(vm, f'test -e /proc/{pid} && echo alive || echo gone')
+    return result.stdout.strip() == 'alive'
+
+
+def _wait_gone(vm: vm_harness.VM, pid: str, tries: int = 30) -> bool:
+    """Whether the pid goes away — a stop is asynchronous, so it is waited for."""
+    for _ in range(tries):
+        if not _alive(vm, pid):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def _wait_running(vm: vm_harness.VM, pid: str, tries: int = 30) -> str:
+    """The state of the session, asked again until it is `running`.
+
+    The scope is created DURING the launch, so the first moments answer
+    `unknown` — and a client that reads that as "stopped" would report a
+    cleanup that never happened. The client asks again, and that is the whole
+    of the contract's timing rule.
+    """
+    state = ""
+    for _ in range(tries):
+        result = _script(vm, f'{BIN} session {pid}')
+        state = result.stdout.strip()
+        if state == 'running':
+            return state
+        time.sleep(0.5)
+    return state
+
+
+def _wait_for(vm: vm_harness.VM, pattern: str, tries: int = 30) -> str:
+    """The pid of the process whose command line matches, or "".
+
+    A descendant takes a moment to appear, so the client looks again rather
+    than concluding that it is not there.
+    """
+    for _ in range(tries):
+        found = _script(vm, f"pgrep -f '{pattern}'").stdout.strip().splitlines()
+        if found:
+            return found[0].strip()
+        time.sleep(0.5)
+    return ""
+
+
+@pytest.fixture(scope='module')
+def host(vm):
+    """A guest with the installed tool, a provisioned account and a worktree.
+
+    Module-scoped, because an `apply` takes a minute and the cases below
+    all ask the same host the same questions. The GUEST is shared anyway,
+    and so is its state — the cases do not write to the worktree.
+    """
+    if vm.ssh('test', '-x', BIN, check=False).returncode != 0:
+        installed = install(vm)
+        assert 'Installed:' in installed.stdout, installed.stdout + installed.stderr
+    wt = worktree(vm)
+    applied = vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    # A `heavy` the agent can run: the guest has no shared pool tooling of
+    # its own, and a host that counts heavy builds without one counts
+    # nothing — so the launcher refuses every launch. The release is pinned,
+    # because the pool's semantics are the ones of THIS version.
+    vm.ssh('sh', '-c', f'curl -sSL {HEAVY_RELEASE} | sudo tar -xJ -C /usr/local/bin '
+           '--strip-components=1 heavy-x86_64-unknown-linux-gnu/heavy', timeout=900)
+    vm.ssh('sudo', 'chown', 'root:root', '/usr/local/bin/heavy')
+    vm.ssh('sudo', 'chmod', '0755', '/usr/local/bin/heavy')
+    # The scope lives in the AGENT's own user manager, and a system account
+    # has none of its own until lingering is enabled — the launcher refuses
+    # a launch it cannot track as a unit, and says so.
+    vm.ssh('sudo', 'loginctl', 'enable-linger', 'agent', check=False)
+    return vm, wt
+
+
+class TestTheProcessRunnerContract:
+    """The contract an external client relies on, against the INSTALLED launcher.
+
+    Issue #66 asks for the contract to be VERIFIED, not only written down: a
+    client has to be able to launch an argv vector in one authorized project,
+    see the command's own exit status and its stdio, cancel the session, and
+    KNOW that the cleanup is confirmed. These cases run the installed console
+    script in a guest with a provisioned host and ask exactly those questions.
+
+    They live next to the install suite because the GUEST is shared (booting
+    one costs minutes) and the launcher under test is the INSTALLED one, not
+    the checkout.
+    """
+
+    def test_the_exit_status_is_the_commands_own(self, host):
+        """The launcher does not translate it: the client sees what the
+        command returned."""
+        vm, wt = host
+        result = _script(vm, f'cd {shlex.quote(wt)} && {BIN} run --project {shlex.quote(wt)} '
+                              f'-- /bin/sh -c {shlex.quote("exit 7")}')
+        assert result.returncode == 7, f'{result.stdout}{result.stderr}'
+
+    def test_a_refusal_before_the_hand_over_is_the_launchers_own(self, host):
+        """A startup failure is exit 2 with a named cause, and nothing is left
+        running — the refusal happens before the scope and the sandbox exist."""
+        vm, wt = host
+        result = _script(vm, f'cd {shlex.quote(wt)} && {BIN} run --project {shlex.quote(wt)} '
+                              f'-- /proc/self/fd/3')
+        assert result.returncode == 2, f'{result.stdout}{result.stderr}'
+        assert 'is a descriptor' in result.stderr, result.stderr
+
+    def test_the_stdio_is_transparent(self, host):
+        """The command's own stdin reaches it and its own stdout and stderr
+        come back — and the launcher's own lines are on stderr, so a client
+        that reads stdout reads the command's stdout and nothing else."""
+        vm, wt = host
+        script = (
+            f'cd {shlex.quote(wt)} && printf "from-stdin\\n" | '
+            f'{BIN} run --project {shlex.quote(wt)} -- /bin/sh -c '
+            f'{shlex.quote("/bin/cat; echo to-stderr >&2")}'
+        )
+        result = _script(vm, script)
+        assert result.stdout.strip() == 'from-stdin', f'{result.stdout}{result.stderr}'
+        assert 'to-stderr' in result.stderr, result.stderr
+
+    def test_a_cancelled_session_is_confirmed_stopped(self, host):
+        """The cancellation ends the tree as a unit, and the verb says so
+        only when the state AFTER the stop agrees."""
+        vm, wt = host
+        pid = _start(vm, wt, '/usr/bin/sleep', '300')
+        assert _wait_running(vm, pid) == 'running', 'the session never reached its scope'
+        stopped = _script(vm, f'{BIN} session {pid} --stop')
+        assert stopped.stdout.strip() == 'stopped', f'{stopped.stdout}{stopped.stderr}'
+        assert stopped.returncode == 0, stopped.stderr
+        assert _wait_gone(vm, pid), 'the launcher process is still there after the stop'
+
+    def test_a_child_that_changed_its_process_group_dies_with_the_scope(self, host):
+        """The scope holds the CGROUP, so a descendant that made a POSIX
+        session of its own is still in it — and dies with it."""
+        vm, wt = host
+        pid = _start(vm, wt, '/bin/sh', '-c',
+                     'setsid /usr/bin/sleep 311 >/dev/null 2>&1 & sleep 300')
+        child = _wait_for(vm, '^/usr/bin/sleep 311')
+        assert child, 'the descendant that changed its session is not there'
+        # It really did make a session of its own: its session id is its pid.
+        sid = _script(vm, f'ps -o sid= -p {child}').stdout.strip()
+        assert sid == child, f'the descendant is not a session leader (sid {sid})'
+        stopped = _script(vm, f'{BIN} session {pid} --stop')
+        assert stopped.stdout.strip() == 'stopped', f'{stopped.stdout}{stopped.stderr}'
+        assert _wait_gone(vm, child), 'the descendant outlived the scope it was in'
+
+    def test_a_descendant_that_outlives_the_launcher_is_still_reported_running(self, host):
+        """A client must not treat a surviving descendant as a completed run.
+
+        The launcher is killed outright — the way a supervisor that gives up
+        would — and the descendant that made its own POSIX session stays
+        alive. The scope is the authority on the session, and it says the
+        session is STILL RUNNING.
+        """
+        vm, wt = host
+        pid = _start(vm, wt, '/bin/sh', '-c',
+                     'setsid /usr/bin/sleep 312 >/dev/null 2>&1 & sleep 300')
+        child = _wait_for(vm, '^/usr/bin/sleep 312')
+        assert child, 'the descendant that changed its session is not there'
+        _script(vm, f'kill -9 {pid}')
+        assert _wait_gone(vm, pid), 'the launcher survived the kill'
+        assert _alive(vm, child), 'the descendant did not outlive the launcher'
+        state = _script(vm, f'{BIN} session {pid}')
+        assert state.stdout.strip() == 'running', f'{state.stdout}{state.stderr}'
+        # And the stop ends it, the surviving descendant included.
+        stopped = _script(vm, f'{BIN} session {pid} --stop')
+        assert stopped.stdout.strip() == 'stopped', f'{stopped.stdout}{stopped.stderr}'
+        assert _wait_gone(vm, child), 'the descendant outlived the scope it was in'

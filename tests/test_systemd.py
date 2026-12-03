@@ -356,12 +356,19 @@ class TestTheLaunch:
     def test_the_stopping_instruction_names_the_scope(self, tree, capsys):
         """MEASURED on this host: `systemctl --user stop agent-session-999999`
         answers "Failed to stop agent-session-999999.service" — a bare name is
-        resolved as a SERVICE, and the unit is a scope."""
+        resolved as a SERVICE, and the unit is a scope.
+
+        So the scope is named with its suffix where it is reported, and the
+        SUPPORTED way to stop a session names the session by the handle the
+        caller already has — the pid — instead of making the caller compose a
+        raw `sudo … systemctl` line (agent-isolation #66).
+        """
         launcher = build_launcher(tree.context(), scope=lambda: True, execvp=lambda name, argv: None)
         launcher.run(('true',))
         err = capsys.readouterr().err
         assert f'{launcher.unit}.scope' in err, err
-        assert 'systemctl --user stop ' in err, err
+        assert f'session {os.getpid()} --stop' in err, err
+        assert 'systemctl --user stop ' not in err, err
 
     def test_the_scope_is_reported_before_the_handover(self, tree, capsys, unified):
         launcher = build_launcher(

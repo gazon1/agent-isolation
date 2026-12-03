@@ -35,6 +35,7 @@ from .provision import Provisioner
 from .rollback import Rollback
 from .runner import Runner
 from .state import StateStore
+from .systemd import Scopes
 
 
 @dataclass
@@ -330,6 +331,11 @@ def launcher(
         git(deps, cfg, runner if runner is not None else deps.runner_factory(cfg.dry_run)),
         limits=limits,
     )
+
+
+def scopes(deps: Deps, cfg: Config, runner: Runner) -> Scopes:
+    """The launched sessions' scopes, and the two questions asked about them."""
+    return Scopes(cfg, deps.accounts, runner)
 
 
 def pool(deps: Deps, cfg: Config, environ: Mapping[str, str]) -> Pool:
