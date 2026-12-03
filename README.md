@@ -1957,6 +1957,8 @@ tests/test_launcher_live.py   the production launcher's hand-off on a real host 
 tests/vm_harness.py           the cloud-init/KVM harness that suite uses
 docs/verification.md          how the claims are proven on a host: the evidence labels, the
                               procedure, the phase matrix and the recorded evidence
+docs/verification-records/    the dated record of a run: the environment, the observed verdicts
+                              and what the run did not prove
 install.sh                    the root-owned install
 ```
 
