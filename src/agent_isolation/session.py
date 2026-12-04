@@ -286,7 +286,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     return CANNOT_EXECUTE_EXIT  # pragma: no cover - execv does not return
 
 
-def _parse(argv: Sequence[str] | None) -> tuple[Path, Path, Decision, list[str]]:
+def _parse(argv: Sequence[str] | None) -> Step:
     """The step's own arguments: what to check, and what to hand over.
 
     Parsed by hand, because the step is run by the agent and the agent's

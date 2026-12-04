@@ -66,6 +66,13 @@ HEAVY_RELEASE = ('https://github.com/mokevnin/heavy/releases/download/v0.1.2/'
 #: cannot get in between them.
 HEAVY_SHA256 = '93929e20003a47b77a9c3bdd29a57cbeff85a90af536db8fbd8a1ae63e5cc0ca'
 
+#: The SHA-256 of the `heavy` BINARY inside that archive -- the file the guest
+#: runs. The archive is pinned, so its member is pinned too, and an installed
+#: `heavy` is trusted only when it hashes to this: a file that is merely THERE
+#: -- left by an earlier run, or put there by something else -- is not the
+#: release the shared pool's semantics are measured against.
+HEAVY_BINARY_SHA256 = '333f726f7c8156383b02f289f32f528ddae11cb0df9aefa2c8482ba2dd132baa'
+
 #: Where the verified archive lives: root-owned, and outside the builder's
 #: reach.
 HEAVY_ARCHIVE = '/usr/local/src/heavy.tar.xz'
@@ -235,6 +242,10 @@ def install_heavy(vm) -> None:
            '--strip-components=1', 'heavy-x86_64-unknown-linux-gnu/heavy', timeout=900)
     vm.ssh('sudo', 'chown', 'root:root', '/usr/local/bin/heavy')
     vm.ssh('sudo', 'chmod', '0755', '/usr/local/bin/heavy')
+    installed = vm.ssh('sudo', 'sha256sum', '/usr/local/bin/heavy').stdout.split()
+    assert installed and installed[0] == HEAVY_BINARY_SHA256, (
+        f'the installed heavy is not the pinned binary: {installed} != {HEAVY_BINARY_SHA256}'
+    )
     # The INSTALLED file is what the launcher will run, so it is checked as
     # an installed file: it is there, it is executable, and it answers.
     assert vm.ssh('sudo', 'test', '-x', '/usr/local/bin/heavy', check=False).returncode == 0, (
@@ -252,9 +263,22 @@ def heavy(vm):
     and a host that counts heavy builds without a `heavy` to count them
     refuses every launch. The download is the slow part, so it happens once.
     """
-    if vm.ssh('sudo', 'test', '-x', '/usr/local/bin/heavy', check=False).returncode != 0:
+    if not _the_installed_heavy_is_the_pinned_one(vm):
         install_heavy(vm)
     return vm
+
+
+def _the_installed_heavy_is_the_pinned_one(vm) -> bool:
+    """The installed `heavy` is the pinned release -- its own bytes say so.
+
+    A `heavy` that is merely THERE is not trusted: it may be another version,
+    or a file that something else left in the guest. The suite measures the
+    shared pool's semantics, and those are the semantics of THIS release.
+    """
+    if vm.ssh('sudo', 'test', '-x', '/usr/local/bin/heavy', check=False).returncode != 0:
+        return False
+    digest = vm.ssh('sudo', 'sha256sum', '/usr/local/bin/heavy', check=False).stdout.split()
+    return bool(digest) and digest[0] == HEAVY_BINARY_SHA256
 
 
 class TestVMInstall:
