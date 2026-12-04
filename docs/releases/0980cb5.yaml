@@ -17,7 +17,7 @@ candidate:
 # product; this is the version of the tests that judged it. Both suite logs
 # carry the line "release evidence: verification_commit=<this commit> tree=clean",
 # so the logs prove which harness judged the candidate.
-verification_commit: "ffd22b43433b472ebf3993341f39c58cbf8086eb"
+verification_commit: "23bbb72dc19839ed1008d21e26218a6129e88552"
 
 environment:
   host_os: "Fedora Linux 44 (Workstation Edition)"
@@ -34,7 +34,7 @@ suites:
       distribution: "Fedora release 45 (Forty Five), Container Image"
       versions: "Python 3.15.2, ansible-core 2.22.0"
     date: "2026-12-04"
-    duration_seconds: 872
+    duration_seconds: 474
     log: "logs/0980cb5-container.txt"
 
   vm:
@@ -45,7 +45,7 @@ suites:
       distribution: "Fedora Linux 43 (Cloud Edition)"
       versions: "guest kernel 6.17.1-300.fc43.x86_64, image sha256 846574c8a97cd2d8dc1f231062d73107cc85cbbbda56335e264a46e3a6c8ab2f"
     date: "2026-12-04"
-    duration_seconds: 605
+    duration_seconds: 357
     log: "logs/0980cb5-vm.txt"
 
   process_runner:
@@ -66,18 +66,18 @@ baseline:
     - "tests/test_vm_install.py::TestVMInstall::test_a_sigkill_during_apply_leaves_a_journal_rollback_can_use"
   note: >-
     The same four cases fail on the unmodified base commit. The run was made in a
-    separate checkout that holds the baseline product and the SAME harness as the
-    candidate run: the baseline product is the tree of commit 4ffb7a9, and the
-    harness is the tree of commit ffd22b4, both in one commit. The log says so
-    itself - "release evidence: baseline_commit=4ffb7a9... verification_commit=
-    daaad04... tree=clean" - and the gate asks git about both: between the
-    baseline and that checkout no product changed, and between that checkout and
-    the harness no test changed. The checkout is reachable as the tag
-    baseline/4ffb7a9, so a reviewer can resolve it. This shows the failures are
-    not new in this candidate; it does not make them a pass. Their cause is the
-    guest's systemd user-scope setup over SSH ("Failed to connect to user scope
-    bus via local transport") and the fixture developer not being in the group
-    that owns the shared heavy pool ("Permission denied" on
+    separate checkout at commit 92f63f61b8107fc4ab958d2fb8b21f4e711c9602 - the
+    harness commit that holds the same tests and the same product as the candidate
+    run - with AGENT_ISOLATION_BASELINE_COMMIT=4ffb7a9... The log says so itself:
+    "release evidence: baseline_commit=4ffb7a9... verification_commit=92f63f6...
+    tree=clean". The gate asks git about the three commits, and they form one
+    chain: 4ffb7a9 is an ancestor of 92f63f6, and 92f63f6 is an ancestor of the
+    harness 23bbb72. Between the baseline and that checkout no product changed,
+    and between that checkout and the harness no test changed. This shows the
+    failures are not new in this candidate; it does not make them a pass. Their
+    cause is the guest's systemd user-scope setup over SSH ("Failed to connect to
+    user scope bus via local transport") and the fixture developer not being in
+    the group that owns the shared heavy pool ("Permission denied" on
     /var/lib/agent-account/heavy/default).
 
 release:
@@ -98,5 +98,6 @@ notes: >-
   produced them, so the claim about the harness is checked against the logs and
   not only declared here. The baseline log was produced in a separate clean
   checkout of the same host; it names the baseline it reproduces and the
-  checkout it ran in, so the gate can check that this run really tested the
-  baseline product with this harness.
+  checkout it ran in, and the gate checks that this run really tested the
+  baseline product with this harness - by asking git about the history of the
+  three commits, not only about what they hold.
