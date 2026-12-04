@@ -709,6 +709,131 @@ SNAPSHOT_DIR = f'{STATE_DIR}/acl'
 #: execute from, because the PATH the launcher builds for the agent includes it.
 HEAVY_STANDIN = '/usr/local/bin/heavy'
 
+#: The three answers a check about a resource can give.
+PRESENT = 'present'
+ABSENT = 'absent'
+UNVERIFIED = 'unverified'
+
+
+@dataclass(frozen=True)
+class Resource:
+    """What one check found about one resource.
+
+    The state is PRESENT, ABSENT or UNVERIFIED -- a check that could not
+    answer is NOT an absence -- and the record is what the host said when
+    the resource was there.
+    """
+
+    state: str
+    record: str = ''
+    code: int = 0
+
+
+def sudo_works(vm) -> bool:
+    """Whether sudo runs at all on this guest -- asked once per guest.
+
+    A sudo that cannot run must never be read as "the file is not there",
+    so its verdict is asked for before any check that goes through it.
+    """
+    if not hasattr(vm, '_sudo_works'):
+        vm._sudo_works = vm.ssh('sudo', '-n', 'true', check=False).returncode == 0
+    return vm._sudo_works
+
+
+def the_state_of(vm, argv: tuple[str, ...], absent_code: int) -> Resource:
+    """One check about one resource, with the three possible answers.
+
+    The code that means "found" and the code that means "not found" are
+    both named here: any other code means the check could not answer, and
+    that is UNVERIFIED -- never an absence.
+    """
+    done = vm.ssh(*argv, check=False)
+    if done.returncode == 0:
+        return Resource(PRESENT, done.stdout, 0)
+    if done.returncode == absent_code:
+        return Resource(ABSENT, '', done.returncode)
+    return Resource(UNVERIFIED, done.stdout, done.returncode)
+
+
+def the_state_of_a_path(vm, path: str) -> Resource:
+    """Whether a path is there -- and whether sudo could even look.
+
+    The test answers 1 for a path that is not there, but a sudo that
+    cannot run answers the same, so sudo is asked first.
+    """
+    if not sudo_works(vm):
+        return Resource(UNVERIFIED, '', 1)
+    return the_state_of(vm, ('sudo', 'test', '-e', path), absent_code=1)
+
+
+def resource_state(vm, argv: tuple[str, ...]) -> Resource:
+    """The state of one of the tool's resources, read the way the table says.
+
+    Three shapes are read here: the passwd/group lookup answers 2 when the
+    name is not there, the privileged path test answers 1, and the plain
+    path test answers 1 as well.
+    """
+    if argv[0] == 'getent':
+        return the_state_of(vm, argv, absent_code=2)
+    if argv[0] == 'sudo':
+        return the_state_of_a_path(vm, argv[3])
+    return the_state_of(vm, argv, absent_code=1)
+
+
+def assert_absent(vm, what: str, argv: tuple[str, ...], complaint: str = '') -> None:
+    """The resource is NOT there -- and the check was able to tell.
+
+    A state that could not be read is not an absence: it fails the case
+    instead of passing it. The complaint names what the failure is about.
+    """
+    state = resource_state(vm, argv)
+    if state.state == PRESENT:
+        raise AssertionError(complaint or f'{what} survived')
+    if state.state != ABSENT:
+        raise AssertionError(
+            f'the state of {what} could not be read (exit code {state.code}), so it is '
+            'not known to be gone'
+        )
+
+
+def assert_present(vm, what: str, argv: tuple[str, ...], complaint: str = '') -> None:
+    """The resource IS there -- and the check was able to tell."""
+    state = resource_state(vm, argv)
+    if state.state == ABSENT:
+        raise AssertionError(complaint or f'{what} is gone')
+    if state.state != PRESENT:
+        raise AssertionError(
+            f'the state of {what} could not be read (exit code {state.code}), so it is '
+            'not known to be there'
+        )
+
+
+def readable(what: str, state: Resource) -> Resource:
+    """The state -- but only if the check could answer it at all."""
+    assert state.state != UNVERIFIED, (
+        f'the state of {what} could not be read (exit code {state.code}), so it is neither '
+        'known to be there nor known to be gone'
+    )
+    return state
+
+
+def assert_the_path_is_free(vm, path: str) -> None:
+    """The path must be FREE before this run writes to it.
+
+    A file or a symlink counts as occupied -- a symlink to nowhere is still
+    a path this run would write through -- and an occupied path stops the
+    case before anything is written: what is there belongs to the host.
+    """
+    assert sudo_works(vm), (
+        f'sudo does not work on this host, so it is not known whether {path} is free'
+    )
+    probe = vm.ssh('sudo', 'sh', '-c',
+                   f'test -e {shlex.quote(path)} || test -L {shlex.quote(path)}', check=False)
+    assert probe.returncode != 0, (
+        f'{path} is already taken: this run would overwrite what is there and could not '
+        'put it back'
+    )
+
 
 def acl_dump(vm, path: str) -> str:
     """The ACL state of a tree, as the kernel reports it.
@@ -781,12 +906,7 @@ def install_a_heavy_standin(vm) -> None:
     checked FIRST, and a path that is taken stops the case before anything
     is written.
     """
-    occupied = vm.ssh('sudo', 'sh', '-c',
-                      f'test -e {HEAVY_STANDIN} || test -L {HEAVY_STANDIN}', check=False)
-    assert occupied.returncode != 0, (
-        f'{HEAVY_STANDIN} is already taken: the stand-in would overwrite a tool this '
-        'suite did not put there and cannot put back'
-    )
+    assert_the_path_is_free(vm, HEAVY_STANDIN)
     vm.ssh('sudo', 'sh', '-c',
            "printf '#!/bin/sh\\necho stand-in-heavy\\nexit 0\\n' > " + HEAVY_STANDIN
            + ' && chmod 0755 ' + HEAVY_STANDIN)
@@ -800,9 +920,8 @@ def remove_a_heavy_standin(vm) -> None:
     sees on the host.
     """
     vm.ssh('sudo', 'rm', '-f', HEAVY_STANDIN)
-    assert vm.ssh('sudo', 'test', '-e', HEAVY_STANDIN, check=False).returncode != 0, (
-        f'{HEAVY_STANDIN} survived the cleanup'
-    )
+    assert_absent(vm, HEAVY_STANDIN, ('sudo', 'test', '-e', HEAVY_STANDIN),
+                  f'{HEAVY_STANDIN} survived the cleanup')
 
 
 @dataclass(frozen=True)
@@ -835,19 +954,28 @@ class HostBaseline:
     """
 
     worktree_acl: str
-    account: str
-    seam_group: str
-    agent_private_group: str
+    account: Resource
+    seam_group: Resource
+    agent_private_group: Resource
     sentinels: dict[str, FileState]
 
     @classmethod
     def capture(cls, vm, worktree_path: str, *sentinels: str) -> 'HostBaseline':
-        """The host before the tool touches it."""
+        """The host before the tool touches it.
+
+        Every field is captured only after a check that could ANSWER: a
+        state that could not be read is not a state, and it is never
+        captured as one.
+        """
         return cls(
             worktree_acl=acl_dump(vm, worktree_path),
-            account=guest_text(vm, 'getent', 'passwd', 'agent', check=False),
-            seam_group=guest_text(vm, 'getent', 'group', 'agent-dev', check=False),
-            agent_private_group=guest_text(vm, 'getent', 'group', 'agent', check=False),
+            account=readable('the agent account',
+                             the_state_of(vm, ('getent', 'passwd', 'agent'), absent_code=2)),
+            seam_group=readable('the seam group',
+                                the_state_of(vm, ('getent', 'group', 'agent-dev'), absent_code=2)),
+            agent_private_group=readable(
+                "the agent's private group",
+                the_state_of(vm, ('getent', 'group', 'agent'), absent_code=2)),
             sentinels={path: file_state(vm, path) for path in sentinels},
         )
 
@@ -861,13 +989,16 @@ class HostBaseline:
         after = acl_dump(vm, worktree_path)
         assert after == self.worktree_acl, ('the rollback did not restore the ACL state:\n'
                                             + where_two_dumps_differ(self.worktree_acl, after))
-        assert guest_text(vm, 'getent', 'passwd', 'agent', check=False) == self.account, (
+        assert readable('the agent account',
+                       the_state_of(vm, ('getent', 'passwd', 'agent'), absent_code=2)) == self.account, (
             'the rollback changed the agent account'
         )
-        assert guest_text(vm, 'getent', 'group', 'agent-dev', check=False) == self.seam_group, (
+        assert readable('the seam group',
+                        the_state_of(vm, ('getent', 'group', 'agent-dev'), absent_code=2)) == self.seam_group, (
             'the rollback changed the seam group'
         )
-        assert guest_text(vm, 'getent', 'group', 'agent', check=False) == self.agent_private_group, (
+        assert readable("the agent's private group",
+                        the_state_of(vm, ('getent', 'group', 'agent'), absent_code=2)) == self.agent_private_group, (
             'the rollback changed the private group of the agent'
         )
         for path, state in self.sentinels.items():
@@ -878,17 +1009,20 @@ class HostBaseline:
 
 
 def assert_guest_clean(vm) -> None:
-    """No trace of a provisioning: no account, no groups, no journal, no snapshots."""
+    """No trace of a provisioning: no account, no groups, no journal, no snapshots.
+
+    The checks are STRICT: a resource that is gone answers with the code
+    that means gone, and a check that could not answer is a failure -- a
+    host nobody could read is not a host that is clean.
+    """
     for what, argv in (
         ('the agent account', ('getent', 'passwd', 'agent')),
         ("the agent's private group", ('getent', 'group', 'agent')),
         ('the seam group', ('getent', 'group', 'agent-dev')),
     ):
-        assert vm.ssh(*argv, check=False).returncode != 0, f'{what} survived the reset'
+        assert_absent(vm, what, argv, f'{what} survived the reset')
     for path in (STATE_FILE, SNAPSHOT_DIR, '/etc/sudoers.d/50-agent-account'):
-        assert vm.ssh('sudo', 'test', '-e', path, check=False).returncode != 0, (
-            f'{path} survived the reset'
-        )
+        assert_absent(vm, path, ('sudo', 'test', '-e', path), f'{path} survived the reset')
 
 
 def the_journal_says(vm) -> dict[str, str] | None:
@@ -903,8 +1037,14 @@ def the_journal_says(vm) -> dict[str, str] | None:
     claimed. A journal that is there and cannot be READ is an error and not
     an absence: it is not read as "nothing was claimed".
     """
-    if vm.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode != 0:
+    journal = the_state_of_a_path(vm, STATE_FILE)
+    if journal.state == ABSENT:
         return None
+    if journal.state != PRESENT:
+        raise AssertionError(
+            f'the state of the journal at {STATE_FILE} could not be read (exit code '
+            f'{journal.code}), so what the tool owns is unknown'
+        )
     raw = guest_text(vm, 'sudo', 'cat', STATE_FILE, check=False)
     try:
         journal = json.loads(raw)
@@ -947,11 +1087,18 @@ def rollback_provisioning(vm, claimed: dict[str, str] | None = None) -> None:
     # operator takes the account away, and that removal is CHECKED -- the
     # account has to be gone afterwards, or the rollback cannot finish and
     # the case says so. The journal is never deleted here.
-    if vm.ssh('getent', 'passwd', 'agent', check=False).returncode == 0 and (
+    account = the_state_of(vm, ('getent', 'passwd', 'agent'), absent_code=2)
+    if account.state == UNVERIFIED:
+        raise AssertionError(
+            f'the state of the agent account could not be read (exit code {account.code}), '
+            'so it is not known whether the tool left it behind'
+        )
+    if account.state == PRESENT and (
         claimed.get('user') != 'created' or claimed.get('passwd') == 'None'
     ):
         taken = vm.ssh('sudo', 'userdel', '-r', 'agent', check=False)
-        assert vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
+        assert_absent(
+            vm, 'the agent account', ('getent', 'passwd', 'agent'),
             'the account could not be taken away, so the rollback cannot finish:\n'
             + taken.stdout + taken.stderr
         )
@@ -960,9 +1107,8 @@ def rollback_provisioning(vm, claimed: dict[str, str] | None = None) -> None:
         'the rollback did not finish, so the recovery data is still needed '
         'and was kept:\n' + rolled.stdout + rolled.stderr
     )
-    assert vm.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode != 0, (
-        'the rollback reported success but kept the journal'
-    )
+    assert_absent(vm, 'the journal', ('sudo', 'test', '-e', STATE_FILE),
+                  'the rollback reported success but kept the journal')
 
 
 #: The resources the tool works with, the key its journal claims each of them
@@ -987,8 +1133,8 @@ def the_pristine_resources(vm) -> dict[str, bool]:
     is what proves a leftover is OURS to take away, and what says that a
     resource the guest carried from the start is NOT ours.
     """
-    return {key: vm.ssh(*argv, check=False).returncode == 0
-            for _what, key, argv, _remove in THE_TOOLS_RESOURCES}
+    return {key: readable(what, resource_state(vm, argv)).state == PRESENT
+            for what, key, argv, _remove in THE_TOOLS_RESOURCES}
 
 
 def take_the_group(vm, name: str) -> None:
@@ -1012,7 +1158,7 @@ def take_the_resource(vm, what: str, key: str, argv: tuple[str, ...], remove: tu
         take_the_group(vm, 'agent-dev' if key == 'group' else 'agent')
     else:
         vm.ssh(*remove, check=False)
-    assert vm.ssh(*argv, check=False).returncode != 0, f'{what} could not be taken away'
+    assert_absent(vm, what, argv, f'{what} could not be taken away')
 
 
 def reset_disposable_guest(vm) -> None:
@@ -1040,7 +1186,13 @@ def reset_disposable_guest(vm) -> None:
 
     violations, ours, theirs = [], [], []
     for what, key, argv, remove in THE_TOOLS_RESOURCES:
-        if vm.ssh(*argv, check=False).returncode != 0:
+        state = resource_state(vm, argv)
+        if state.state == UNVERIFIED:
+            raise AssertionError(
+                f'the state of {what} could not be read (exit code {state.code}), so it is '
+                'not known whether the rollback left it behind -- the state is left as it is'
+            )
+        if state.state == ABSENT:
             continue
         how = (claimed or {}).get(key)
         if how == 'created':
@@ -1291,10 +1443,16 @@ class TestVMHostLifecycle:
         # somebody else's and a file in the worktree. The rollback removes
         # what the JOURNAL says it created -- so these have to survive it.
         unrelated_sudoers = '/etc/sudoers.d/99-not-ours'
+        keep = f'{wt}/keep-me'
+        # Both paths have to be FREE: this suite OVERWRITES what is there and
+        # could not put it back, and the baseline is taken afterwards, so a
+        # destroyed original would never be noticed. An occupied path stops
+        # the case before anything is written.
+        assert_the_path_is_free(ready, unrelated_sudoers)
+        assert_the_path_is_free(ready, keep)
         ready.ssh('sudo', 'sh', '-c',
                   f"printf '# a file this tool did not write\\n' > {unrelated_sudoers}"
                   ' && chmod 0440 ' + unrelated_sudoers)
-        keep = f'{wt}/keep-me'
         ready.ssh('sh', '-c', f'printf keep > {keep} && chmod 0600 {keep}')
         listing = guest_text(ready, 'sudo', 'ls', '/etc/sudoers.d')
         assert unrelated_sudoers.split('/')[-1] in listing, (
@@ -1311,9 +1469,8 @@ class TestVMHostLifecycle:
         # The private group is there after the apply, so the absence checked
         # below is the absence of a group that WAS there -- not a path that was
         # never taken.
-        assert ready.ssh('getent', 'group', 'agent', check=False).returncode == 0, (
-            'the apply created no private group, so the absence below proves nothing'
-        )
+        assert_present(ready, 'the private group', ('getent', 'group', 'agent'),
+                       'the apply created no private group, so the absence below proves nothing')
         rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
         assert rolled.returncode == 0, rolled.stdout + rolled.stderr
         after_rollback = guest_text(ready, 'sudo', 'ls', '/etc/sudoers.d')
@@ -1330,31 +1487,26 @@ class TestVMHostLifecycle:
         # untouched. The private group is asked about BY NAME: `userdel
         # --remove` takes it away only where the host's USERGROUPS_ENAB allows
         # it, and the contract is not taken on that side effect's word.
-        assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
-            'the rollback left the account it created behind'
-        )
-        assert ready.ssh('getent', 'group', 'agent-dev', check=False).returncode != 0, (
-            'the rollback left the group it created behind'
-        )
-        assert ready.ssh('getent', 'group', 'agent', check=False).returncode != 0, (
-            'the rollback left the private group it created behind'
-        )
-        assert ready.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode != 0, (
-            'the rollback left the journal behind'
-        )
-        assert ready.ssh('sudo', 'test', '-e', '/etc/sudoers.d/50-agent-account', check=False).returncode != 0, (
-            'the rollback left the sudoers drop-in it wrote behind'
-        )
-        assert ready.ssh('sudo', 'test', '-e', unrelated_sudoers, check=False).returncode == 0, (
-            'the rollback removed a sudoers file it did not write:\n'
-            f'before: {listing}\nafter the rollback: {after_rollback}'
-        )
-        assert ready.ssh('sudo', 'test', '-e', keep, check=False).returncode == 0, (
-            'the rollback removed a file in the worktree it did not write'
-        )
-        assert ready.ssh('test', '-d', wt, check=False).returncode == 0, (
-            'the rollback removed the worktree'
-        )
+        assert_absent(ready, 'the agent account', ('getent', 'passwd', 'agent'),
+                      'the rollback left the account it created behind')
+        assert_absent(ready, 'the seam group', ('getent', 'group', 'agent-dev'),
+                      'the rollback left the group it created behind')
+        assert_absent(ready, 'the private group', ('getent', 'group', 'agent'),
+                      'the rollback left the private group it created behind')
+        assert_absent(ready, 'the journal', ('sudo', 'test', '-e', STATE_FILE),
+                      'the rollback left the journal behind')
+        assert_absent(ready, 'the sudoers drop-in',
+                      ('sudo', 'test', '-e', '/etc/sudoers.d/50-agent-account'),
+                      'the rollback left the sudoers drop-in it wrote behind')
+        assert_present(ready, 'the unrelated sudoers file',
+                       ('sudo', 'test', '-e', unrelated_sudoers),
+                       'the rollback removed a sudoers file it did not write:\n'
+                       f'before: {listing}\nafter the rollback: {after_rollback}')
+        assert_present(ready, 'the file in the worktree',
+                       ('sudo', 'test', '-e', keep),
+                       'the rollback removed a file in the worktree it did not write')
+        assert_present(ready, 'the worktree', ('test', '-d', wt),
+                       'the rollback removed the worktree')
         assert guest_text(ready, 'git', '-C', wt, 'log', '--oneline', check=False).strip() != '', (
             "the rollback removed the repository's history"
         )
@@ -1386,16 +1538,14 @@ class TestVMHostLifecycle:
             assert 'playbook failed' in applied.stdout + applied.stderr, applied.stdout + applied.stderr
 
             # The recovery data is there: the journal and the ACL snapshots.
-            assert ready.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode == 0, (
-                'the failed apply left no journal, so there is nothing to roll back from'
-            )
+            assert_present(ready, 'the journal', ('sudo', 'test', '-e', STATE_FILE),
+                           'the failed apply left no journal, so there is nothing to roll back from')
             assert ready.ssh('sudo', 'ls', SNAPSHOT_DIR, check=False).stdout.strip() != '', (
                 'the failed apply left no ACL snapshot behind'
             )
             # And the account the identity phase created: the host IS half provisioned.
-            assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode == 0, (
-                'the failed apply left no half-provisioned host to recover from'
-            )
+            assert_present(ready, 'the agent account', ('getent', 'passwd', 'agent'),
+                           'the failed apply left no half-provisioned host to recover from')
         finally:
             ready.ssh('sudo', 'chattr', '-i', objects, check=False)
 
@@ -1405,12 +1555,10 @@ class TestVMHostLifecycle:
         after = acl_dump(ready, wt)
         assert after == before, ('the rollback did not restore the ACL state:\n'
                                  + where_two_dumps_differ(before, after))
-        assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
-            'the rollback left the half-created account behind'
-        )
-        assert ready.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode != 0, (
-            'the rollback left the journal behind'
-        )
+        assert_absent(ready, 'the agent account', ('getent', 'passwd', 'agent'),
+                      'the rollback left the half-created account behind')
+        assert_absent(ready, 'the journal', ('sudo', 'test', '-e', STATE_FILE),
+                      'the rollback left the journal behind')
 
     def test_a_rollback_that_cannot_finish_keeps_the_journal(self, ready, fresh_host):
         """A rollback that cannot put the ACL back is INCOMPLETE, and says so.
@@ -1434,9 +1582,9 @@ class TestVMHostLifecycle:
         try:
             blocked = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
             assert blocked.returncode != 0, 'the rollback reported success on an immutable object store'
-            assert ready.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode == 0, (
-                'the incomplete rollback destroyed the journal, so a retry has nothing to work from'
-            )
+            assert_present(ready, 'the journal', ('sudo', 'test', '-e', STATE_FILE),
+                           'the incomplete rollback destroyed the journal, so a retry has nothing '
+                           'to work from')
         finally:
             ready.ssh('sudo', 'chattr', '-i', objects, check=False)
 
@@ -1446,12 +1594,10 @@ class TestVMHostLifecycle:
         after = acl_dump(ready, wt)
         assert after == before, ('the retried rollback did not restore the ACL state:\n'
                                  + where_two_dumps_differ(before, after))
-        assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
-            'the retried rollback left the account behind'
-        )
-        assert ready.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode != 0, (
-            'the retried rollback left the journal behind'
-        )
+        assert_absent(ready, 'the agent account', ('getent', 'passwd', 'agent'),
+                      'the retried rollback left the account behind')
+        assert_absent(ready, 'the journal', ('sudo', 'test', '-e', STATE_FILE),
+                      'the retried rollback left the journal behind')
 
     def test_a_verdict_that_cannot_be_taken_is_not_a_verdict(self, ready, fresh_host, request):
         """A caller who cannot read the agent's sudo rules gets NO verdict.

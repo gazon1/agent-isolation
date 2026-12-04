@@ -107,7 +107,28 @@ The CONTROL OBJECTS go on the host before anything is provisioned: they are
 what the tool did NOT write, and they have to survive the rollback (step 8)
 untouched. The sudoers one is a comment — a RULE would change what `sudo`
 does on the host, and this procedure is about the rollback, not about the
-policy:
+policy.
+
+Both paths have to be FREE first. This procedure OVERWRITES what is there and
+could not put it back, and the original values are recorded AFTER the write —
+so a file that was already on the host would be destroyed without ever being
+noticed. A symlink counts as occupied too, even one that points nowhere: it is
+still a path this procedure would write through. A path that is taken STOPS
+the procedure here, with nothing changed:
+
+```console
+$ sudo -n true; echo "exit: $?"                                  # 0 — sudo works
+$ sudo test -e /etc/sudoers.d/99-not-ours; echo "exit: $?"       # 1 — the path is free
+$ sudo test -L /etc/sudoers.d/99-not-ours; echo "exit: $?"       # 1 — and it is no symlink
+$ test -e /srv/agent-work/wt/keep-me; echo "exit: $?"            # 1 — the path is free
+$ test -L /srv/agent-work/wt/keep-me; echo "exit: $?"            # 1 — and it is no symlink
+```
+
+Any code other than 1 for the two `test -e` checks, or any code other than 1
+for the two `test -L` checks, means the path is OCCUPIED: stop, leave the host
+as it is, and use another path. The automated suite does the same thing — it
+checks the path first and fails the case with a clear message instead of
+overwriting what the host carries.
 
 ```console
 $ printf '# a file this tool did not write\n' | sudo tee /etc/sudoers.d/99-not-ours > /dev/null
@@ -243,6 +264,7 @@ $ agent-account run -- id -u                    # must be refused: exit 2
 # The path must be FREE: a host that already carries a tool of its own keeps
 # it, and the stand-in is not written over it.
 $ sudo test -e /usr/local/bin/heavy; echo "exit: $?"   # 1 — the path is free
+$ sudo test -L /usr/local/bin/heavy; echo "exit: $?"   # 1 — and it is no symlink
 
 # A stand-in for the pool tool, in a directory the agent can execute:
 $ sudo tee /usr/local/bin/heavy >/dev/null <<'EOF'
@@ -263,10 +285,12 @@ step, and its ABSENCE afterwards is checked as well — a cleanup that did not
 work would change what the next step sees on the host.
 
 The path is checked BEFORE the stand-in is written, and it is checked by its
-RETURN CODE, so a look that was refused is never read as a free path. A host
-whose image already carries a tool there keeps that tool: this procedure does
-not overwrite it and does not remove it afterwards, and the step is stopped
-there — the file belongs to the host, not to this run.
+RETURN CODE, so a look that was refused is never read as a free path. A
+symlink counts as occupied as well, even one that points nowhere: it is still
+a path the stand-in would be written through. A host whose image already
+carries a tool there keeps that tool: this procedure does not overwrite it and
+does not remove it afterwards, and the step is stopped there — the file
+belongs to the host, not to this run.
 
 THE HOST MUST HAVE THE POOL TOOL. This host counts every heavy BUILD the
 agent runs against a shared pool, so a launch whose agent could never take a
@@ -379,6 +403,22 @@ $ getent group agent; echo "exit: $?"                        # 2 — the private
 ```
 
 Verdict: every `sudo test -e` answers 1 and every `getent` answers 2.
+
+The codes are part of the contract, and only those codes are read as an
+answer:
+
+| check | the resource IS there | the resource is NOT there | anything else |
+| --- | --- | --- | --- |
+| `getent passwd/group NAME` | 0 | 2 | UNVERIFIED |
+| `sudo test -e PATH` | 0 | 1 | UNVERIFIED |
+
+An UNEXPECTED code is not an absence: a command that failed, a lookup that
+could not be answered, a `sudo` that cannot run — none of them prove that
+anything is gone, and none of them may be treated as "it is not there". Such
+a check is UNVERIFIED, and the run stops on it: the state of the resource is
+simply not known. The automated suite reads every one of these checks the
+same way, and a resource whose state could not be read is never counted as
+gone and never taken away as if this run had made it.
 
 The private group of the agent — the group with the SAME NAME as the account
 — is asked about BY NAME and not on the word of the removal: `userdel
