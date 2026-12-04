@@ -604,6 +604,11 @@ $ AGENT_ISOLATION_VM_TEST=1 pytest tests/test_vm_install.py -k TestVMHostLifecyc
   root-owned, the installed copy is the one that runs, the account is created
   and rolled back, the launcher hand-off works, and a rollback restores the
   ACL state it captured.
+- A claim the record does NOT confirm is marked as such in the README itself,
+  next to the claim. The recorded run of 2026-12-04 does not confirm
+  `apply`/`check` through the installed tool — the agent's user manager is
+  never started on that image — and the README says so rather than leaving a
+  case the record has already written down to look proven.
 - `docs/architecture/agent-uid.md` does not exist in this tree and is not
   added. The rules about the numbers the agent is given live in README.md
   ("The numbers the agent is given") and in
