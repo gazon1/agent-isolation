@@ -1755,6 +1755,23 @@ def remove_a_heavy_standin(vm) -> None:
                   f'{HEAVY_STANDIN} survived the cleanup')
 
 
+def remove_any_heavy(vm) -> None:
+    """Whatever is at the stand-in path is gone -- the PINNED heavy of the
+    contract suite included.
+
+    The guest is shared by the whole module, and the contract suite installs
+    the pinned heavy at exactly the path a lifecycle case needs FREE: a case
+    that means "the agent has no heavy" cannot be asked on a host that has
+    one, and the stand-in would overwrite a tool that is not this
+    repository's. So the path is emptied before every lifecycle case, and the
+    removal is CHECKED: a heavy left behind would change what the next case
+    sees on the host.
+    """
+    vm.ssh('sudo', 'rm', '-f', HEAVY_STANDIN)
+    assert_absent(HEAVY_STANDIN, the_state_of_a_path(vm, HEAVY_STANDIN),
+                  f'{HEAVY_STANDIN} survived the cleanup')
+
+
 @dataclass(frozen=True)
 class FileState:
     """A file as the host sees it: what is in it, and who may touch it.
@@ -2132,6 +2149,7 @@ def fresh_host(ready):
     case may inherit.
     """
     reset_disposable_guest(ready, WORKTREE)
+    remove_any_heavy(ready)
     wt = worktree(ready)
     assert_guest_clean(ready)
     yield wt
