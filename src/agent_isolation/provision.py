@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import shlex
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -240,6 +240,7 @@ class Provisioner:
         git: Git,
         ansible: Ansible,
         store: StateStore,
+        wait_for_manager: Callable[[int], bool] | None = None,
     ):
         self.cfg = cfg
         self.runner = runner
@@ -247,6 +248,10 @@ class Provisioner:
         self.git = git
         self.ansible = ansible
         self.store = store
+        #: Whether the agent's own user manager answers. It is a seam, like
+        #: the runner and the accounts: the answer comes from systemd on a
+        #: host, and from the host a test builds in a test.
+        self.wait_for_manager = wait_for_manager or systemd.wait_for_manager
         self.journal = Journal(store, store.load())
         #: The sudoers rule and the protocol that promotes it. The coordinator
         #: keeps the ORDER — check before the record, install after it — and the
@@ -1694,7 +1699,7 @@ class Provisioner:
         account = self.accounts.passwd(self.cfg.agent_user)
         if account is None:
             return
-        if systemd.wait_for_manager(account.uid):
+        if self.wait_for_manager(account.uid):
             return
         state = systemd.linger_state(self.cfg.agent_user)
         waited = f"{systemd.MANAGER_WAIT_SECONDS:.0f}s"

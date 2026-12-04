@@ -18,21 +18,7 @@ And two more about the KERNEL's answer, for the shared pool's retirement:
 
 import pytest
 
-from agent_isolation import systemd
 from support.builders import Tree
-
-
-@pytest.fixture(autouse=True)
-def the_agent_manager_answers(monkeypatch):
-    """The agent's own user manager answers, on every host a test builds.
-
-    `apply` waits for that manager and REFUSES when it does not answer: that
-    is what makes a successful apply mean a host that can run the agent. A
-    test host has no systemd, so the answer is given here -- without it every
-    apply would wait out the real timeout and then refuse. A test that wants
-    the refusal asks for the other answer: it patches this one back.
-    """
-    monkeypatch.setattr(systemd, 'wait_for_manager', lambda uid, timeout=0: True)
 
 
 @pytest.fixture

@@ -3034,7 +3034,10 @@ class TestTheGidIsReservedOnlyWhenTheGroupIsCreated:
     def test_the_acl_reader_maps_no_speculative_gid(self, tree, quiet):
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
-        provisioner = Provisioner(ctx.cfg, ctx.runner, ctx.accounts, ctx.git, ctx.ansible, store)
+        # The manager answers: `apply` refuses a host whose agent has no
+        # manager, and this host has no systemd to ask.
+        provisioner = Provisioner(ctx.cfg, ctx.runner, ctx.accounts, ctx.git, ctx.ansible, store,
+                                  wait_for_manager=lambda uid: True)
         quiet(provisioner.apply)
         assert provisioner._planned_gid is None
         assert provisioner.acls.group_name(1001) != AGENT
@@ -3345,22 +3348,20 @@ class TestTheManagerIsPartOfTheApply:
     waits for it again.
     """
 
-    def test_an_apply_whose_manager_does_not_answer_is_refused(self, tree, monkeypatch):
-        monkeypatch.setattr(systemd, 'wait_for_manager', lambda uid, timeout=0: False)
+    def test_an_apply_whose_manager_does_not_answer_is_refused(self, tree):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            build_provisioner(ctx, store).apply()
+            build_provisioner(ctx, store, wait_for_manager=lambda uid: False).apply()
         message = str(caught.value)
         assert 'manager' in message, message
         assert 'did not answer' in message, message
 
-    def test_the_refusal_says_what_to_run_next(self, tree, monkeypatch):
-        monkeypatch.setattr(systemd, 'wait_for_manager', lambda uid, timeout=0: False)
+    def test_the_refusal_says_what_to_run_next(self, tree):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            build_provisioner(ctx, store).apply()
+            build_provisioner(ctx, store, wait_for_manager=lambda uid: False).apply()
         message = str(caught.value)
         assert 'apply again' in message, message
         assert 'rollback' in message, message
@@ -3368,23 +3369,21 @@ class TestTheManagerIsPartOfTheApply:
     def test_the_refusal_says_the_lingering_was_not_enabled(self, tree, monkeypatch):
         """A host whose account does not linger has no manager to wait for,
         and the refusal names the reason instead of guessing at it."""
-        monkeypatch.setattr(systemd, 'wait_for_manager', lambda uid, timeout=0: False)
         monkeypatch.setattr(systemd, 'linger_state', lambda user: 'no')
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            build_provisioner(ctx, store).apply()
+            build_provisioner(ctx, store, wait_for_manager=lambda uid: False).apply()
         message = str(caught.value)
         assert 'linger' in message, message
 
-    def test_a_refused_apply_keeps_the_state_it_can_continue_from(self, tree, monkeypatch):
+    def test_a_refused_apply_keeps_the_state_it_can_continue_from(self, tree):
         """Nothing is taken back: the journal stays, so the next apply or the
         rollback can continue from here."""
-        monkeypatch.setattr(systemd, 'wait_for_manager', lambda uid, timeout=0: False)
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError):
-            build_provisioner(ctx, store).apply()
+            build_provisioner(ctx, store, wait_for_manager=lambda uid: False).apply()
         assert store.path.exists(), 'the journal was taken back'
         assert ctx.ansible.calls, 'the play did not run'
 
