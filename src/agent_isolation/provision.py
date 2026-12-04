@@ -413,12 +413,6 @@ class Provisioner:
         # cannot be ours, and a claim about it cannot be wrong.
         self._record_ownership(preflight.plan)
         self._record_heavy_pool(preflight.heavy_absent)
-        # The manager that holds the agent's scopes is started by the
-        # lingering the playbook just enabled, and it answers a moment later.
-        # This apply is what made it necessary, so this apply is what waits
-        # for it — a check that runs right after would meet a host that is
-        # not ready yet and report it as a broken scope.
-        self._wait_for_the_agent_manager()
         if account is None:
             # Newly created account: verify effective sudo permissions after
             # identity/group setup and before granting worktree access.
@@ -435,6 +429,12 @@ class Provisioner:
         self._record_grants()
         # Defense in depth: final audit after all provisioning.
         self.audit_sudo()
+        # The host is READY only when the agent's own manager answers: the
+        # launcher refuses to run without one, so an apply that ended without
+        # it would report a host that cannot work. The wait is HERE, at the
+        # END: the manager starts asynchronously, and a check that runs right
+        # after the apply would meet a host that is not ready yet.
+        self._require_the_agent_manager()
         roots = " ".join(shlex.quote(str(r)) for r in cfg.roots)
         print(f"=== done; verify with: {SELF_NAME} check {roots} ===")
 
@@ -1673,26 +1673,45 @@ class Provisioner:
             return pool_dir(cfg).exists()
         return True
 
-    def _wait_for_the_agent_manager(self) -> None:
-        """Wait for the manager that holds the agent's scopes to answer.
+    def _require_the_agent_manager(self) -> None:
+        """Wait for the manager that holds the agent's scopes, and insist on it.
 
         The lingering that starts it is ASYNCHRONOUS: the socket appears a
         moment after the playbook returned, and a check that asks before
         then meets a host that cannot hold a scope yet.
 
-        A manager that does not answer is NOT a refusal of this apply: the
-        account, its grants and its journal are written either way, and the
-        verdict on the manager belongs to check, which asks the manager
-        itself.
+        A manager that does not answer is a REFUSAL of this apply. The
+        launcher refuses to run without that manager, so an apply that ended
+        without it would report a host that cannot work -- and a successful
+        apply MEANS the account lingers and its manager answers.
+
+        NOTHING is taken back here. The account, the grants and the journal
+        stay as they are, so the state can be continued: the manager may be
+        starting slowly, and a later apply waits for it again. An automatic
+        rollback would delete the account of a host that is one slow boot
+        away from working.
         """
         account = self.accounts.passwd(self.cfg.agent_user)
         if account is None:
             return
         if systemd.wait_for_manager(account.uid):
             return
-        print(
-            f"note: the user manager for {self.cfg.agent_user} did not answer; "
-            f"{SELF_NAME} check will say so"
+        state = systemd.linger_state(self.cfg.agent_user)
+        waited = f"{systemd.MANAGER_WAIT_SECONDS:.0f}s"
+        if state == "yes":
+            raise AgentAccountError(
+                f"the user manager of {self.cfg.agent_user} did not answer within {waited}, "
+                f"although the account lingers. The launcher refuses to run without that "
+                f"manager, so this apply is not finished. Nothing was taken back: run "
+                f"{SELF_NAME} apply again, or {SELF_NAME} rollback, to continue from here"
+            )
+        raise AgentAccountError(
+            f"the user manager of {self.cfg.agent_user} did not answer within {waited}, "
+            f"and the account does not linger (the lingering state is {state}): the "
+            f"lingering that starts the manager was not enabled. The launcher refuses to "
+            f"run without that manager, so this apply is not finished. Nothing was taken "
+            f"back: run {SELF_NAME} apply again once the host can keep the manager "
+            f"alive, or {SELF_NAME} rollback, to continue from here"
         )
 
     def _record_ownership(self, plan: AccountPlan) -> None:

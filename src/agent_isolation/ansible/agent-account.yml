@@ -349,10 +349,11 @@
     # owns. So `apply` enables it here, which is exactly what the refusal
     # tells the operator to do by hand.
     #
-    # It is NOT a refusal when the host cannot do it: no logind, no
-    # `loginctl`, an account this host will not let linger. The verdict on
-    # a manager that is not there belongs to `check`, which asks the
-    # manager itself.
+    # It is NOT a play failure when the host cannot do it: no logind, no
+    # `loginctl`, an account this host will not let linger. The provisioning
+    # goes on, and the VERDICT is the caller's: apply waits for the manager
+    # and refuses when it does not answer, because a host whose agent has no
+    # manager cannot run the agent.
     - name: Keep the agent's user manager alive for the agent
       ansible.builtin.command:
         argv:

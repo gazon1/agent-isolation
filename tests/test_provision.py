@@ -3333,3 +3333,64 @@ class TestTheVanishedScopeIsSkipped:
         assert vanished['done'], 'the shared root was never read'
         assert isinstance(uids, frozenset) and isinstance(gids, frozenset)
 
+
+
+class TestTheManagerIsPartOfTheApply:
+    """A successful apply MEANS the agent's own manager answers.
+
+    The launcher refuses to run without that manager, so an apply that ended
+    without it would report a host that cannot work. The refusal takes
+    nothing back: the account, the grants and the journal stay, so the state
+    can be continued -- the manager may be starting slowly, and a later apply
+    waits for it again.
+    """
+
+    def test_an_apply_whose_manager_does_not_answer_is_refused(self, tree, monkeypatch):
+        monkeypatch.setattr(systemd, 'wait_for_manager', lambda uid, timeout=0: False)
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store).apply()
+        message = str(caught.value)
+        assert 'manager' in message, message
+        assert 'did not answer' in message, message
+
+    def test_the_refusal_says_what_to_run_next(self, tree, monkeypatch):
+        monkeypatch.setattr(systemd, 'wait_for_manager', lambda uid, timeout=0: False)
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store).apply()
+        message = str(caught.value)
+        assert 'apply again' in message, message
+        assert 'rollback' in message, message
+
+    def test_the_refusal_says_the_lingering_was_not_enabled(self, tree, monkeypatch):
+        """A host whose account does not linger has no manager to wait for,
+        and the refusal names the reason instead of guessing at it."""
+        monkeypatch.setattr(systemd, 'wait_for_manager', lambda uid, timeout=0: False)
+        monkeypatch.setattr(systemd, 'linger_state', lambda user: 'no')
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store).apply()
+        message = str(caught.value)
+        assert 'linger' in message, message
+
+    def test_a_refused_apply_keeps_the_state_it_can_continue_from(self, tree, monkeypatch):
+        """Nothing is taken back: the journal stays, so the next apply or the
+        rollback can continue from here."""
+        monkeypatch.setattr(systemd, 'wait_for_manager', lambda uid, timeout=0: False)
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+        assert store.path.exists(), 'the journal was taken back'
+        assert ctx.ansible.calls, 'the play did not run'
+
+    def test_an_apply_whose_manager_answers_succeeds(self, tree, quiet):
+        """The normal case: the manager answers, and the apply says done."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        _, out, _ = quiet(build_provisioner(ctx, store).apply)
+        assert '=== done' in out, out
