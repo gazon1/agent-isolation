@@ -698,6 +698,35 @@ class TestTheManager:
         assert systemd._carries_a_manager_socket(runtime, os.getuid())
         assert not systemd._carries_a_manager_socket(runtime, os.getuid() + 1)
 
+    def test_a_plain_file_at_the_socket_path_is_not_a_manager(self, tmp_path, monkeypatch):
+        """The PATH is not the proof: a file with the manager's name in it is
+        not a manager, and a check that believed it would report a manager
+        that answers nothing."""
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        (runtime / 'systemd' / 'private').write_text('', encoding='utf-8')
+        monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
+        assert not systemd.manager_ready(os.getuid())
+
+    def test_a_socket_of_another_user_is_not_this_users_manager(self, tmp_path, monkeypatch):
+        """The manager's socket belongs to the user it answers for, so a
+        socket owned by somebody else is not this user's manager."""
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(runtime / 'systemd' / 'private'))
+            assert not systemd.manager_ready(os.getuid() + 1)
+
+    def test_the_socket_of_that_user_is_the_manager(self, tmp_path, monkeypatch):
+        """The socket, and it belongs to the user it answers for."""
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(runtime / 'systemd' / 'private'))
+            assert systemd.manager_ready(os.getuid())
+
     def test_the_tool_is_the_hosts_own(self):
         """Absolute on purpose: it is the HOST's systemd, never whatever the
         agent's PATH would resolve to."""

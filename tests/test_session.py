@@ -392,43 +392,67 @@ class TestTheDescriptor:
 
     def test_a_chain_longer_than_the_kernel_reads_is_refused(self, tree, tmp_path):
         """A chain the kernel itself gives up on is refused: the name was not
-        read to its end, and "not known" is not "known not to be"."""
+        read to its end, and "not known" is not "known not to be".
+
+        Such a chain is a LOOP as far as the kernel is concerned — the
+        second answer is ELOOP again — so the refusal is about the check and
+        not about a descriptor.
+        """
         alias = self._chain(tmp_path, 60, '/usr/bin/make')
         launcher = build_launcher(tree.context())
-        with pytest.raises(AgentAccountError, match='is a descriptor'):
+        with pytest.raises(AgentAccountError) as refusal:
             launcher.command((alias,))
+        assert 'cannot safely verify the executable path' in str(refusal.value), refusal.value
+        assert 'is a descriptor' not in str(refusal.value), refusal.value
 
-    def test_a_path_the_kernel_may_not_walk_is_not_a_descriptor(self, tree, monkeypatch):
-        """A permission is not a magic link.
+    def test_a_permission_the_kernel_answers_is_refused(self, tree, monkeypatch):
+        """A permission is not a magic link — and it is not "not a descriptor"
+        either.
 
-        The kernel answers EACCES for a name it may not WALK — and a name it
-        cannot walk cannot be run either, so the launch fails with the
-        kernel's own permission error. Calling that a descriptor would be a
-        refusal about the wrong thing: the caller would be told to close a
-        descriptor that is not there.
+        The kernel answered EACCES: it could not TELL. The DEVELOPER's
+        permission is not the AGENT's — the command runs as the agent, whose
+        credentials differ — so the answer the launcher has is no answer at
+        all, and "not known" is not "known not to be". The launch is
+        refused, and the refusal does not call the name a descriptor: the
+        caller would be sent looking for a descriptor that is not there.
         """
-        monkeypatch.setattr(launcher, '_kernel_answer', lambda path: errno.EACCES)
-        assert launcher.is_a_descriptor('/home/somebody/private/tool') is False
+        monkeypatch.setattr(launcher, '_kernel_answer', lambda path, dirfd, resolve=0: errno.EACCES)
+        the_launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError) as refusal:
+            the_launcher.command(('/home/somebody/private/tool',))
+        message = str(refusal.value)
+        assert 'cannot safely verify the executable path' in message, message
+        assert 'EACCES' in message, message
+        assert 'is a descriptor' not in message, message
 
     def test_a_kernel_that_cannot_answer_at_all_is_refused(self, tree, monkeypatch):
         """A kernel without `openat2` cannot tell — and "not known" is not
         "known not to be", so the launch is refused rather than allowed."""
-        monkeypatch.setattr(launcher, '_kernel_answer', lambda path: errno.ENOSYS)
-        assert launcher.is_a_descriptor('/usr/bin/make') is True
+        monkeypatch.setattr(launcher, '_kernel_answer', lambda path, dirfd, resolve=0: errno.ENOSYS)
+        the_launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError, match='cannot safely verify the executable path'):
+            the_launcher.command(('/usr/bin/make',))
 
-    def test_a_name_the_kernel_may_not_walk_is_not_a_descriptor(self, tree, tmp_path):
+    def test_a_name_the_kernel_may_not_walk_is_refused(self, tree, tmp_path):
         """The same answer, asked of the kernel itself: a directory the
         caller cannot enter holds a name it cannot resolve, and the kernel
-        says so with a permission rather than with a magic link."""
+        says so with a permission rather than with a magic link.
+
+        A permission is still no answer, so the launch is refused — and the
+        refusal is about the CHECK, not about a descriptor.
+        """
         closed = tmp_path / 'closed'
         closed.mkdir()
         tool = closed / 'tool'
         tool.write_text('#!/bin/sh\n', encoding='utf-8')
         closed.chmod(0o000)
         try:
-            assert launcher.is_a_descriptor(str(tool)) is False
+            launcher = build_launcher(tree.context())
+            with pytest.raises(AgentAccountError) as refusal:
+                launcher.command((str(tool),))
         finally:
             closed.chmod(0o700)
+        assert 'cannot safely verify the executable path' in str(refusal.value), refusal.value
 
     def test_a_symlink_to_a_directory_is_not_a_descriptor(self, tree, tmp_path):
         """The refusal is about the DESCRIPTOR, not about the symlink: a link
@@ -455,6 +479,123 @@ class TestTheDescriptor:
         launcher = build_launcher(tree.context())
         with pytest.raises(AgentAccountError, match='is a descriptor'):
             launcher.command((alias,))
+
+    @pytest.mark.parametrize('answer', (errno.EPERM, errno.EACCES, errno.ENOSYS, errno.EINVAL))
+    def test_an_answer_that_is_no_answer_refuses_the_launch(self, tree, monkeypatch, answer):
+        """The kernel's answer decides, and every answer that is not an
+        answer REFUSES the launch.
+
+        `EPERM` may be a seccomp filter refusing `openat2` itself,
+        `EACCES` is the DEVELOPER's permission while the command runs as
+        the agent, `ENOSYS` is a kernel without `openat2` and `EINVAL`
+        is a request the kernel cannot make sense of. None of them says
+        "this is not a descriptor", so none of them may let the launch
+        through.
+        """
+        monkeypatch.setattr(launcher, '_kernel_answer', lambda path, dirfd, resolve=0: answer)
+        the_launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError) as refusal:
+            the_launcher.command(('make',))
+        message = str(refusal.value)
+        assert 'cannot safely verify the executable path' in message, message
+        assert errno.errorcode[answer] in message, message
+
+    @pytest.mark.parametrize('answer', (errno.ENOENT, errno.ENOTDIR))
+    def test_a_name_that_is_not_there_is_not_refused(self, tree, monkeypatch, answer):
+        """A name the kernel says is NOT THERE is not a descriptor, and the
+        launch is not refused for it."""
+        monkeypatch.setattr(launcher, '_kernel_answer', lambda path, dirfd, resolve=0: answer)
+        the_launcher = build_launcher(tree.context())
+        assert the_launcher.command(('make',))[-1] == 'make'
+
+    def test_a_symlink_loop_is_refused(self, tree, tmp_path):
+        """`ELOOP` is not always a magic link: it is also what a LOOP
+        answers.
+
+        So the kernel is asked again, without the refusal of magic links,
+        and it answers `ELOOP` again — the name is a loop, and a loop is a
+        path the kernel could not resolve SAFELY. That is not a descriptor,
+        and the refusal must not claim it is: the caller would be sent
+        looking for a descriptor that is not there.
+        """
+        first = tmp_path / 'a'
+        second = tmp_path / 'b'
+        first.symlink_to(str(second))
+        second.symlink_to(str(first))
+        launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError) as refusal:
+            launcher.command((str(first),))
+        message = str(refusal.value)
+        assert 'cannot safely verify the executable path' in message, message
+        assert 'is a descriptor' not in message, message
+
+    def test_a_name_that_is_not_utf8_does_not_break_the_check(self, tree):
+        """A Linux filename need not be valid UTF-8.
+
+        Python carries such a name with surrogate escapes, so the check has
+        to hand the kernel the BYTES it names — `str.encode` raises
+        `UnicodeEncodeError` on a name the kernel knows perfectly well.
+        """
+        name = os.fsdecode(b'/tmp/\xff')
+        the_launcher = build_launcher(tree.context())
+        try:
+            command = the_launcher.command((name,))
+        except AgentAccountError as failure:
+            message = str(failure)
+            assert 'cannot safely verify the executable path' in message or 'is a descriptor' in message, message
+        else:
+            assert command[-1] == name, command
+
+    def test_the_base_the_command_starts_in_decides(self, tree, tmp_path, monkeypatch):
+        """The check resolves the name against the directory the COMMAND will
+        start in — not against the directory the launcher happens to run in.
+
+        The worktree holds `alias -> /proc/self` and the command is the
+        RELATIVE name `alias/fd/1`: against the worktree the kernel walks
+        the magic link, and the launch is refused. The launcher's own
+        directory holds no such alias, so a check made there would have
+        answered ENOENT — and let the descriptor through.
+        """
+        work = Path(os.path.realpath(tmp_path / 'base'))
+        work.mkdir()
+        (work / '.git').mkdir()
+        (work / 'alias').symlink_to('/proc/self')
+        monkeypatch.setattr(Launcher, '_cwd', lambda self: work)
+        the_launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError, match='is a descriptor'):
+            the_launcher.command(('alias/fd/1',))
+
+    def test_the_same_name_against_another_base_is_not_refused(self, tree, tmp_path):
+        """The same relative name, against a base that does not hold the
+        alias, is a name that is not there — and that is safe."""
+        with_alias = tmp_path / 'with'
+        with_alias.mkdir()
+        (with_alias / 'alias').symlink_to('/proc/self')
+        without = tmp_path / 'without'
+        without.mkdir()
+        assert launcher.descriptor_verdict('alias/fd/1', with_alias)[0] == launcher.DESCRIPTOR
+        assert launcher.descriptor_verdict('alias/fd/1', without)[0] == launcher.SAFE
+
+    def test_the_same_name_against_a_base_without_the_alias_is_not_refused(self, tree, tmp_path, monkeypatch):
+        """The same relative name, launched against a base that does not hold
+        the alias, is a name that is not there — and the launch is not
+        refused for it.
+
+        The launcher's own directory is not the base either: the command
+        starts where the namespace says it starts, and the base is that
+        directory.
+        """
+        plain = Path(os.path.realpath(tmp_path / 'plain'))
+        plain.mkdir()
+        monkeypatch.setattr(Launcher, '_cwd', lambda self: plain)
+        the_launcher = build_launcher(tree.context())
+        assert the_launcher.command(('alias/fd/1',))[-1] == 'alias/fd/1'
+
+    def test_an_ordinary_absolute_command_is_not_refused(self, tree):
+        """An absolute path is a path: the kernel resolves it the same way
+        inside and outside the namespace."""
+        launcher = build_launcher(tree.context())
+        assert launcher.command(('/usr/bin/make',))[-1] == '/usr/bin/make'
 
     def test_an_ordinary_relative_command_is_not_a_descriptor(self, tree):
         """An ordinary command is not a descriptor, and the refusal does not

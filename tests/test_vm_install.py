@@ -31,6 +31,7 @@ Opt-in by design — it needs KVM, ~600 MB of image, and a few minutes:
 Without that variable every case skips, so `pytest` stays fast and offline.
 """
 
+import json
 import os
 import pathlib
 import re
@@ -905,15 +906,52 @@ def _wait_gone(vm: vm_harness.VM, pid: str, tries: int = 30) -> bool:
     return False
 
 
-def _cleanup(vm: vm_harness.VM, session: str, tries: int = 5) -> str:
+def _assert_gone(vm: vm_harness.VM, pid: str, what: str) -> None:
+    """Say it as a FAILURE: the thing outlived the scope it was in.
+
+    A finalizer that returned quietly would leave the leftover in the guest
+    and say nothing — and the guest is shared.
+    """
+    assert _wait_gone(vm, pid), f'{what} {pid} outlived the scope it was in'
+
+
+def _stop_and_confirm(vm: vm_harness.VM, session: str) -> str:
+    """Stop the session and CONFIRM it: what went wrong, or "".
+
+    The stop is confirmed by the SCOPE's own state, not by the stop's word:
+    the verb says "stopped" and the scope still answers "running" when the
+    stop did not take, and a client that believes the word keeps a workload
+    running in a guest it shares with everybody after it. The exit code
+    counts too — a stop that failed is not a stop that stopped.
+    """
+    stopped = _script(vm, f'{BIN} session {session} --stop')
+    if stopped.returncode != 0:
+        return f'the stop of {session} exited {stopped.returncode}: {stopped.stderr.strip()}'
+    if stopped.stdout.strip() != 'stopped':
+        return f'the stop of {session} said {stopped.stdout.strip()!r}'
+    state = _wait_state(vm, session, 'stopped', tries=10)
+    if state != 'stopped':
+        return f'the stop of {session} said stopped, but the scope is {state!r}'
+    return ''
+
+
+def _cleanup(vm: vm_harness.VM, session: str, pid: str, tries: int = 10) -> str:
     """Stop the session, and say what could not be confirmed.
 
     `unknown` IS NOT A CLEANUP. The scope is created DURING the launch, so a
     session that has not reached it yet answers `unknown` — and a client that
     reads that as "stopped" reports a cleanup that never happened. So the
-    answer is asked again a few times, a session that turns out to be running
-    is stopped, and a stop that is not CONFIRMED is a failure rather than a
-    cleanup.
+    answer is asked again, and a state that stays `unknown` is not the end
+    of the story either: the STOP is asked for anyway (the stop names the
+    scope, and a scope that is there answers it even when the state query
+    could not read it), the launcher is stopped, and the scope is asked about
+    once more.
+
+    What is left — a scope nobody can read, a scope that is still running, a
+    stop that did not take — is a cleanup that could not be CONFIRMED, and it
+    is reported as one. The guest is shared: a workload left behind is a
+    workload the next case inherits, and a case that cannot tell whether its
+    own session is gone cannot judge the next one either.
     """
     state = _state(vm, session)
     for _ in range(tries):
@@ -921,14 +959,22 @@ def _cleanup(vm: vm_harness.VM, session: str, tries: int = 5) -> str:
             break
         time.sleep(0.5)
         state = _state(vm, session)
-    if state == 'running':
-        stopped = _script(vm, f'{BIN} session {session} --stop')
-        if stopped.stdout.strip() != 'stopped':
-            return f'session {session} is {stopped.stdout.strip()!r} after the stop, not stopped'
-        return ''
     if state == 'stopped':
         return ''
-    return f'session {session} is {state!r}: the cleanup could not be confirmed'
+    if state == 'running':
+        return _stop_and_confirm(vm, session)
+    problem = _stop_and_confirm(vm, session)
+    if not problem:
+        return ''
+    # The scope cannot be read: the launcher is stopped as well, so the guest
+    # keeps no launcher process, and the scope is asked about once more.
+    _script(vm, f'kill {pid} 2>/dev/null || true')
+    state = _state(vm, session)
+    if state == 'stopped':
+        return ''
+    if state == 'running':
+        return f'session {session} is still running after the stop ({problem})'
+    return f'session {session} is {state!r} and the stop did not take ({problem})'
 
 
 def _wait_for(vm: vm_harness.VM, pattern: str, tries: int = 30) -> str:
@@ -960,75 +1006,57 @@ def host(vm, heavy):
     applied = vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
     assert applied.returncode == 0, applied.stdout + applied.stderr
     # The scope lives in the AGENT's own user manager, and a system account
-    # has none of its own until lingering is enabled — the launcher refuses
-    # a launch it cannot track as a unit, and says so.
-    vm.ssh('sudo', 'loginctl', 'enable-linger', 'agent', check=False)
+    # has none of its own until the lingering is enabled — the launcher
+    # refuses a launch it cannot track as a unit, and says so.
+    #
+    # So the lingering the apply enabled is ASSERTED here, and NOT enabled
+    # again: a fixture that fixed the host behind the tool's back would
+    # hide the very failure the cases below are here to see, and a host
+    # whose agent has no manager would answer every launch with a refusal.
+    assert vm.ssh('sudo', 'test', '-e', '/var/lib/systemd/linger/agent', check=False).returncode == 0, (
+        'the apply did not leave the agent lingering, so the agent has no user manager of its own'
+    )
     return vm, wt
 
 
-class Sessions:
-    """The sessions one case started, and the descendants it noticed.
-
-    The registry is what the teardown walks: every session the case started
-    is stopped, every launcher process and every descendant it noticed is
-    checked, and none of it replaces the failure the case already has.
-    """
-
-    def __init__(self, vm: vm_harness.VM, wt: str):
-        self.vm = vm
-        self.wt = wt
-        self.started: list[str] = []
-        self.launchers: dict[str, list[str]] = {}
-        self.descendants: dict[str, list[str]] = {}
-
-    def start(self, *command: str) -> tuple[str, str]:
-        """Start a session, and remember it — and the launcher process, whose
-        pid the teardown has to check."""
-        session, pid = _start(self.vm, self.wt, *command)
-        self.started.append(session)
-        self.launchers.setdefault(session, []).append(pid)
-        return session, pid
-
-    def watch(self, session: str, pid: str) -> None:
-        """Remember a descendant, so the teardown can check that it is gone."""
-        self.descendants.setdefault(session, []).append(pid)
-
-
 @pytest.fixture
-def sessions(host, request):
-    """The sessions of one case — and the cleanup that ends them.
+def session(host):
+    """The session one case starts, and the cleanup that ends it.
+
+    ONE test — ONE session — ONE teardown. The case asks this fixture to
+    start its session and gets the id and the launcher's pid back; the
+    teardown stops what the case started and says plainly what it could not
+    confirm.
 
     A case that starts a session and fails halfway through would leave that
     session running in the guest, and the next case would inherit it: the
     guest is shared, so a leftover scope is a leftover workload for everybody
     after it.
 
-    So the teardown stops every session the case registered, waits for the
-    stop to be CONFIRMED, and re-checks every process the case registered. A
-    cleanup that fails is reported only when the case itself passed: the
-    error a case already has is the one worth reading, and a second failure
-    must not replace it.
+    NOTHING IS HIDDEN FROM THE REPORT. A cleanup that failed is a teardown
+    ERROR: pytest shows it next to the failure of the case, and it does not
+    replace it. The old registry suppressed it whenever the case had already
+    failed, and a workload left running in the shared guest was invisible.
     """
     vm, wt = host
-    registry = Sessions(vm, wt)
-    yield registry
-    failures: list[str] = []
-    for session in registry.started:
-        try:
-            problem = _cleanup(vm, session)
-        except Exception as error:  # a cleanup must not hide the case's own error
-            problem = f'session {session}: {error}'
+    started: list[tuple[str, str]] = []
+
+    def start(*command: str) -> tuple[str, str]:
+        """Start a session in the guest, and remember it for the teardown."""
+        session_id, pid = _start(vm, wt, *command)
+        started.append((session_id, pid))
+        return session_id, pid
+
+    yield start
+    problems: list[str] = []
+    for session_id, pid in started:
+        problem = _cleanup(vm, session_id, pid)
         if problem:
-            failures.append(problem)
-        for pid in registry.launchers.get(session, ()):
-            if not _wait_gone(vm, pid):
-                failures.append(f'the launcher {pid} of session {session} outlived the scope')
-        for pid in registry.descendants.get(session, ()):
-            if not _wait_gone(vm, pid):
-                failures.append(f'the descendant {pid} of session {session} outlived the scope')
-    report = getattr(request.node, 'agent_isolation_report', None)
-    if failures and not (report is not None and report.failed):
-        raise AssertionError('; '.join(failures))
+            problems.append(problem)
+        if not _wait_gone(vm, pid):
+            problems.append(f'the launcher {pid} of session {session_id} outlived the scope')
+    if problems:
+        raise AssertionError('; '.join(problems))
 
 
 class TestTheProcessRunnerContract:
@@ -1095,6 +1123,31 @@ class TestTheProcessRunnerContract:
         assert result.returncode == 2, f'{result.stdout}{result.stderr}'
         assert 'is a descriptor' in result.stderr, result.stderr
 
+    def test_a_relative_name_is_checked_where_the_command_will_run(self, host):
+        """The name is walked where the COMMAND will walk it.
+
+        The agent does not start in the developer's own directory: it starts
+        in the worktree the project names. So a name that is harmless in the
+        directory the developer happens to be in can be a DESCRIPTOR in the
+        directory the command runs in — and the check has to be made against
+        the directory the command will really run in, not against the one the
+        launcher happens to sit in.
+        """
+        vm, wt = host
+        vm.ssh('ln', '-sfn', '/proc/self', f'{wt}/alias')
+        result = _script(vm, f'cd /tmp && {BIN} run --project {shlex.quote(wt)} -- ./alias/fd/1')
+        assert result.returncode == 2, f'{result.stdout}{result.stderr}'
+        assert 'descriptor' in result.stderr or 'cannot safely verify' in result.stderr, result.stderr
+
+    def test_an_ordinary_relative_command_still_runs(self, host):
+        """The refusal is about the DESCRIPTOR, not about relative names: the
+        command a developer writes is the command that runs."""
+        vm, wt = host
+        vm.ssh('sh', '-c', f"printf '#!/bin/sh\\necho ran\\n' > {wt}/hello && chmod 0755 {wt}/hello")
+        result = _script(vm, f'cd {shlex.quote(wt)} && {BIN} run --project {shlex.quote(wt)} -- ./hello')
+        assert result.returncode == 0, f'{result.stdout}{result.stderr}'
+        assert 'ran' in result.stdout, result.stdout
+
     def test_the_launch_reports_the_session_it_owns(self, host):
         """The launch SAYS which session it is: the id on a line of its own,
         and the scope named after it — so a client that has to cancel the
@@ -1133,34 +1186,37 @@ class TestTheProcessRunnerContract:
         assert result.stdout.strip() == 'from-stdin', f'{result.stdout}{result.stderr}'
         assert 'to-stderr' in result.stderr, result.stderr
 
-    def test_a_cancelled_session_is_confirmed_stopped(self, sessions):
+    def test_a_cancelled_session_is_confirmed_stopped(self, host, session):
         """The cancellation ends the tree as a unit, and the verb says so
         only when the state AFTER the stop agrees."""
-        vm = sessions.vm
-        session, pid = sessions.start('/usr/bin/sleep', '300')
-        assert _wait_state(vm, session, 'running') == 'running', 'the session never reached its scope'
-        stopped = _script(vm, f'{BIN} session {session} --stop')
+        vm, _ = host
+        session_id, pid = session('/usr/bin/sleep', '300')
+        assert _wait_state(vm, session_id, 'running') == 'running', 'the session never reached its scope'
+        stopped = _script(vm, f'{BIN} session {session_id} --stop')
         assert stopped.stdout.strip() == 'stopped', f'{stopped.stdout}{stopped.stderr}'
         assert stopped.returncode == 0, stopped.stderr
         assert _wait_gone(vm, pid), 'the launcher process is still there after the stop'
 
-    def test_a_child_that_changed_its_process_group_dies_with_the_scope(self, sessions):
+    def test_a_child_that_changed_its_process_group_dies_with_the_scope(self, host, session, request):
         """The scope holds the CGROUP, so a descendant that made a POSIX
         session of its own is still in it — and dies with it."""
-        vm = sessions.vm
-        session, _ = sessions.start('/bin/sh', '-c',
-                                     'setsid /usr/bin/sleep 311 >/dev/null 2>&1 & sleep 300')
+        vm, _ = host
+        session_id, _ = session('/bin/sh', '-c',
+                                 'setsid /usr/bin/sleep 311 >/dev/null 2>&1 & sleep 300')
         child = _wait_for(vm, '^/usr/bin/sleep 311')
         assert child, 'the descendant that changed its session is not there'
-        sessions.watch(session, child)
+        # The descendant is the CASE's own business: it keeps the pid it
+        # noticed, and its own finalizer says whether the descendant outlived
+        # the scope — even when the case failed before it could ask.
+        request.addfinalizer(lambda: _assert_gone(vm, child, 'the descendant'))
         # It really did make a session of its own: its session id is its pid.
         sid = _script(vm, f'ps -o sid= -p {child}').stdout.strip()
         assert sid == child, f'the descendant is not a session leader (sid {sid})'
-        stopped = _script(vm, f'{BIN} session {session} --stop')
+        stopped = _script(vm, f'{BIN} session {session_id} --stop')
         assert stopped.stdout.strip() == 'stopped', f'{stopped.stdout}{stopped.stderr}'
         assert _wait_gone(vm, child), 'the descendant outlived the scope it was in'
 
-    def test_a_descendant_that_outlives_the_launcher_is_still_reported_running(self, sessions):
+    def test_a_descendant_that_outlives_the_launcher_is_still_reported_running(self, host, session, request):
         """A client must not treat a surviving descendant as a completed run.
 
         The launcher is killed outright — the way a supervisor that gives up
@@ -1168,18 +1224,166 @@ class TestTheProcessRunnerContract:
         alive. The scope is the authority on the session, and it says the
         session is STILL RUNNING.
         """
-        vm = sessions.vm
-        session, pid = sessions.start('/bin/sh', '-c',
-                                      'setsid /usr/bin/sleep 312 >/dev/null 2>&1 & sleep 300')
+        vm, _ = host
+        session_id, pid = session('/bin/sh', '-c',
+                                  'setsid /usr/bin/sleep 312 >/dev/null 2>&1 & sleep 300')
         child = _wait_for(vm, '^/usr/bin/sleep 312')
         assert child, 'the descendant that changed its session is not there'
-        sessions.watch(session, child)
+        request.addfinalizer(lambda: _assert_gone(vm, child, 'the descendant'))
         _script(vm, f'kill -9 {pid}')
         assert _wait_gone(vm, pid), 'the launcher survived the kill'
         assert _alive(vm, child), 'the descendant did not outlive the launcher'
-        state = _script(vm, f'{BIN} session {session}')
+        state = _script(vm, f'{BIN} session {session_id}')
         assert state.stdout.strip() == 'running', f'{state.stdout}{state.stderr}'
         # And the stop ends it, the surviving descendant included.
-        stopped = _script(vm, f'{BIN} session {session} --stop')
+        stopped = _script(vm, f'{BIN} session {session_id} --stop')
         assert stopped.stdout.strip() == 'stopped', f'{stopped.stdout}{stopped.stderr}'
         assert _wait_gone(vm, child), 'the descendant outlived the scope it was in'
+
+def _linger_marker(vm: vm_harness.VM) -> bool:
+    """Is the marker that keeps the manager alive there?
+
+    systemd keeps that marker in a directory of its own, and it is there
+    exactly when the account lingers.
+    """
+    return vm.ssh('sudo', 'test', '-e', '/var/lib/systemd/linger/agent', check=False).returncode == 0
+
+
+def _recorded_baseline(vm: vm_harness.VM) -> str | None:
+    """The lingering the journal recorded BEFORE the first apply."""
+    raw = vm.ssh('sudo', 'cat', '/var/lib/agent-account/state.json', check=False)
+    assert raw.returncode == 0, f'the journal is not readable: {raw.stderr}'
+    return json.loads(raw.stdout).get('linger')
+
+
+def _uid_of_the_agent(vm: vm_harness.VM) -> str:
+    """The uid of the agent account — the manager's unit is named after it."""
+    entry = vm.ssh('getent', 'passwd', 'agent')
+    assert entry.returncode == 0, 'there is no agent account to ask about'
+    return entry.stdout.split(':')[2]
+
+
+def _manager_active(vm: vm_harness.VM, uid: str) -> bool:
+    """Is the account's own user manager running?"""
+    return vm.ssh('sudo', 'systemctl', 'is-active', f'user@{uid}.service', check=False).returncode == 0
+
+
+def _wait_manager(vm: vm_harness.VM, uid: str, tries: int = 30) -> bool:
+    """The manager starts asynchronously, so it is asked about, not assumed."""
+    for _ in range(tries):
+        if _manager_active(vm, uid):
+            return True
+        time.sleep(1)
+    return False
+
+
+class TestTheLingeringBaseline:
+    """What the rollback does with a lingering it did not enable.
+
+    The lingering is a state of the HOST, not of this tool: a user whose
+    manager was already kept alive before the apply may be serving other
+    processes, and turning that off destroys state this tool never created.
+
+    So the apply RECORDS the lingering it found, and the rollback restores
+    THAT — not what it would like the host to look like. These cases ask
+    the question on a real host, in all three shapes: an account this tool
+    created, an account that was already lingering, and an account that was
+    not.
+    """
+
+    @pytest.fixture
+    def clean(self, ready):
+        """A guest this tool has never touched: no account, no journal.
+
+        The shared guest is NOT a known starting point — the other cases in
+        this module provisioned it. So the leftovers are removed here,
+        explicitly and by hand, and the apply below starts from a host this
+        tool has never seen.
+        """
+        vm = ready
+        if vm.ssh('getent', 'passwd', 'agent', check=False).returncode == 0:
+            uid = vm.ssh('getent', 'passwd', 'agent').stdout.split(':')[2]
+            vm.ssh('sudo', 'loginctl', 'disable-linger', 'agent', check=False)
+            vm.ssh('sudo', 'systemctl', 'stop', f'user@{uid}.service', check=False)
+            vm.ssh('sudo', 'userdel', '--remove', 'agent', check=False)
+        # The journal is this tool's own memory: without it the next apply
+        # believes it owns nothing, which is exactly the state a fresh host
+        # is in. The sudoers rule goes with it — a rule this tool cannot
+        # account for is a rule it refuses to take over.
+        vm.ssh('sudo', 'rm', '-f', '/etc/sudoers.d/50-agent-account', check=False)
+        vm.ssh('sudo', 'rm', '-rf', '/var/lib/agent-account', check=False)
+        return vm
+
+    def test_a_created_account_leaves_no_lingering_behind(self, clean):
+        """The account is this tool's own, so the lingering it enabled is
+        this tool's own too — and the rollback takes it back."""
+        vm = clean
+        wt = worktree(vm)
+        applied = vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        assert _recorded_baseline(vm) == 'no', (
+            'the apply did not record the lingering it found before it changed anything'
+        )
+        assert _linger_marker(vm), 'the apply did not enable the lingering of the account it created'
+        uid = _uid_of_the_agent(vm)
+        rolled = vm.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+        assert not _linger_marker(vm), (
+            'the rollback left the lingering of an account it created enabled: systemd keeps '
+            'trying to start a manager for an account that is gone'
+        )
+        assert not _manager_active(vm, uid), 'the rollback left the manager of an account it created running'
+        assert vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
+            'the rollback left the account it created behind'
+        )
+
+    def test_an_account_that_was_already_lingering_keeps_it(self, clean):
+        """The lingering was there BEFORE the apply, so the rollback has no
+        business turning it off — and no business stopping the manager that
+        was already serving that account."""
+        vm = clean
+        wt = worktree(vm)
+        vm.ssh('sudo', 'useradd', '--create-home', '--shell', '/bin/bash', 'agent')
+        vm.ssh('sudo', 'loginctl', 'enable-linger', 'agent')
+        assert _linger_marker(vm), 'the guest did not keep the lingering of the account it was given'
+        uid = _uid_of_the_agent(vm)
+        applied = vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        assert _recorded_baseline(vm) == 'yes', (
+            'the apply did not record the lingering the account already had'
+        )
+        assert _wait_manager(vm, uid), 'the manager of the account never came up'
+        rolled = vm.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+        assert _linger_marker(vm), (
+            'the rollback turned off a lingering it did not enable: the account was already '
+            'lingering before the apply, and its manager may be serving other processes'
+        )
+        assert _manager_active(vm, uid), 'the rollback stopped a manager it did not start'
+        assert vm.ssh('getent', 'passwd', 'agent', check=False).returncode == 0, (
+            'the rollback removed an account it did not create'
+        )
+
+    def test_an_account_that_was_not_lingering_loses_it_again(self, clean):
+        """The apply enabled the lingering of an account that did not have
+        it, so the rollback turns it off again — the state before the apply
+        is the state the host is left in."""
+        vm = clean
+        wt = worktree(vm)
+        vm.ssh('sudo', 'useradd', '--create-home', '--shell', '/bin/bash', 'agent')
+        assert not _linger_marker(vm), 'the account was lingering before the apply, which is not the case here'
+        applied = vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        assert _recorded_baseline(vm) == 'no', (
+            'the apply did not record the lingering it found before it changed anything'
+        )
+        assert _linger_marker(vm), 'the apply did not enable the lingering it was going to have to undo'
+        uid = _uid_of_the_agent(vm)
+        rolled = vm.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+        assert not _linger_marker(vm), 'the rollback left the lingering it enabled enabled'
+        assert not _manager_active(vm, uid), 'the rollback left the manager it enabled running'
+        assert vm.ssh('getent', 'passwd', 'agent', check=False).returncode == 0, (
+            'the rollback removed an account it did not create'
+        )
+

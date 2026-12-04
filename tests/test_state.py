@@ -17,6 +17,7 @@ from agent_isolation.state import (
     StateStore,
     observe_member,
     record_grants,
+    record_linger,
     record_owned,
     record_passwd,
     record_removed_group,
@@ -460,7 +461,7 @@ class TestTheSudoersRecord:
 
     def test_a_record_written_before_version_two_is_migrated(self):
         state = State.from_json('{"version": 1, "owned": {"sudoers": "created", "user": "adopted"}}')
-        assert state.version == 2
+        assert state.version == 3
         assert state.sudoers is not None
         assert state.sudoers.ownership == 'created'
         assert state.owned.get('sudoers') is None, 'the old key is only read to migrate it'
@@ -517,3 +518,50 @@ class TestTheSudoersRecord:
         assert journal.previous_sudoers() == ('created', self.IDENTITY)
         journal.restore_sudoers(None)
         assert journal.previous_sudoers() is None
+
+
+class TestTheLingerBaseline:
+    """The lingering the account had BEFORE the first apply.
+
+    A rollback turns the lingering off and stops the manager ONLY when the
+    account had no manager of its own to begin with. A record that carries no
+    baseline says "unknown" and never "no": "no" is a claim about a host
+    somebody looked at, and a rollback that took it for granted would turn
+    off a manager it did not start.
+    """
+
+    def test_a_record_written_before_the_baseline_is_migrated(self):
+        """A record from before this field existed is brought forward with no
+        baseline — and "no" would be a claim nobody made."""
+        state = State.from_json('{"version": 2, "owned": {"user": "created"}}')
+        assert state.version == 3
+        assert state.linger == 'unknown'
+        assert state.linger_baseline == 'unknown'
+        assert state.owns('user'), 'the claims of the old record are kept'
+
+    def test_a_record_written_before_the_sudoers_field_is_migrated_too(self):
+        state = State.from_json('{"version": 1, "owned": {"sudoers": "created", "user": "adopted"}}')
+        assert state.version == 3
+        assert state.linger == 'unknown'
+        assert state.sudoers is not None
+        assert state.sudoers.ownership == 'created'
+
+    def test_the_baseline_survives_a_save_and_a_load(self):
+        state = record_linger(State(), 'yes')
+        again = State.from_json(state.to_json())
+        assert again.linger == 'yes'
+        assert again.linger_baseline == 'yes'
+
+    def test_the_baseline_is_written_once(self):
+        """The baseline is the state before the FIRST apply, and a later apply
+        must not overwrite it with what it finds — the lingering it finds is
+        its own doing."""
+        state = record_linger(State(), 'no')
+        again = record_linger(state, 'yes')
+        assert again.linger == 'no', 'the first baseline is the one that counts'
+
+    def test_the_journal_records_the_baseline(self, tree):
+        store = StateStore(tree.tmp / 'state')
+        journal = Journal(store, State())
+        journal.linger('no')
+        assert State.from_json(store.path.read_text()).linger == 'no'

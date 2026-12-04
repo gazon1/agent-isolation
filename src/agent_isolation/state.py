@@ -138,7 +138,7 @@ class GrantRecord(_Model):
 
 
 class State(_Model):
-    version: Literal[1, 2] = 2
+    version: Literal[1, 2, 3] = 3
     # user | group | own-group | heavy-pool | heavy-base -> created | adopted
     # "sudoers" was here before version 2: it is MIGRATED into its own field,
     # and the key is only read to do that.
@@ -160,30 +160,47 @@ class State(_Model):
     # than a word: two files can hold the same rule, and only one of them is
     # the one this tool wrote.
     sudoers: SudoersRecord | None = None
+    # The LINGERING the account had BEFORE the first apply: "yes", "no", or
+    # "unknown" — a state that could not be read. None means that no baseline
+    # was ever recorded, which is the same thing as "unknown": a state nobody
+    # looked at is not a state of "no".
+    #
+    # It is a BASELINE and not a claim about ownership: it is a fact about the
+    # host as it was, and a rollback that turns off a manager it did not start
+    # destroys state this tool never created.
+    linger: Literal["yes", "no", "unknown"] | None = None
 
     @model_validator(mode="before")
     @classmethod
-    def _the_sudoers_claim_lives_in_its_own_field(cls, data: Any) -> Any:
-        """A record written before version 2 is MIGRATED, wherever it comes from.
+    def _an_older_record_is_brought_forward(cls, data: Any) -> Any:
+        """A record written before this version is MIGRATED, wherever it comes from.
 
         The old record said only "created" or "adopted" — it did not say WHICH
         file. The migration keeps that word and adds NO identity: a file whose
         identity was never recorded is a file a rollback keeps, because it
         cannot be confirmed as this tool's.
+
+        And a record that predates the LINGERING baseline comes forward with
+        NO baseline: the state of the host before that apply was never
+        recorded, and "unknown" is the only honest answer for it. "no" would
+        be a claim about a host nobody looked at — and a rollback that
+        believed it would turn off a manager it did not start.
         """
         if not isinstance(data, dict):
             return data
         owned = data.get("owned")
         if not isinstance(owned, dict):
             owned = {}
-        legacy = "sudoers" in owned
-        if not legacy and data.get("version") != 1:
-            return data
+        version = data.get("version")
         migrated = dict(data)
-        migrated["owned"] = {key: how for key, how in owned.items() if key != "sudoers"}
-        migrated["version"] = 2
-        if legacy and migrated.get("sudoers") is None:
-            migrated["sudoers"] = {"ownership": owned["sudoers"]}
+        legacy = "sudoers" in owned
+        if legacy or version == 1:
+            migrated["owned"] = {key: how for key, how in owned.items() if key != "sudoers"}
+            if legacy and migrated.get("sudoers") is None:
+                migrated["sudoers"] = {"ownership": owned["sudoers"]}
+        if version in (1, 2):
+            migrated["version"] = 3
+            migrated["linger"] = "unknown"
         return migrated
 
     @field_validator("targets")
@@ -197,6 +214,17 @@ class State(_Model):
         if key == "sudoers":
             return self.sudoers is not None and self.sudoers.ownership == "created"
         return self.owned.get(key) == "created"
+
+    @property
+    def linger_baseline(self) -> Literal["yes", "no", "unknown"]:
+        """The lingering a rollback restores: "unknown" when none was recorded.
+
+        A record that carries no baseline — one written before this field
+        existed — says "unknown", never "no": "no" is a claim about a host
+        somebody looked at, and a rollback that took it for granted would
+        turn off a manager it did not start.
+        """
+        return self.linger if self.linger is not None else "unknown"
 
     def was_member(self, subject: str, group: str) -> bool:
         return self.observed_members.get(f"{subject}:{group}", False)
@@ -250,6 +278,7 @@ def _next_state(
     targets: dict[str, TargetRecord] | None = None,
     grants: list[GrantRecord] | None = None,
     sudoers: SudoersRecord | None = ...,  # type: ignore[assignment]
+    linger: Literal["yes", "no", "unknown"] | None = ...,  # type: ignore[assignment]
 ) -> State:
     return State(
         version=state.version,
@@ -260,6 +289,7 @@ def _next_state(
         targets=_copy_targets(state.targets) if targets is None else _copy_targets(targets),
         grants=_copy_grants(state.grants) if grants is None else _copy_grants(grants),
         sudoers=state.sudoers if sudoers is ... else sudoers,  # type: ignore[arg-type]
+        linger=state.linger if linger is ... else linger,  # type: ignore[arg-type]
     )
 
 
@@ -363,6 +393,22 @@ def record_passwd(state: State, code: str) -> State:
     if state.passwd is not None:
         return _next_state(state)
     return _next_state(state, passwd=code)
+
+
+def record_linger(state: State, value: str) -> State:
+    """Record the lingering the account had BEFORE the first apply, once.
+
+    FIRST-WRITE-WINS, like the password baseline: what this records is the
+    state before the FIRST apply, and a later apply must not overwrite it
+    with what it finds — the lingering it finds is its OWN doing.
+
+    An unreadable state is recorded as "unknown" and STAYS that way: it is
+    the honest answer, and a later apply that could read the marker would
+    only read what this apply did to it.
+    """
+    if state.linger is not None:
+        return _next_state(state)
+    return _next_state(state, linger=value)
 
 
 def record_removed_group(state: State, group: str, gid: int | None, primary: bool) -> State:
@@ -617,6 +663,10 @@ class Journal:
 
     def passwd(self, code: str) -> None:
         self._commit(record_passwd(self.state, code))
+
+    def linger(self, value: str) -> None:
+        """Record the lingering the account had before the first apply."""
+        self._commit(record_linger(self.state, value))
 
     def removed_group(self, group: str, gid: int | None, primary: bool) -> None:
         self._commit(record_removed_group(self.state, group, gid, primary))

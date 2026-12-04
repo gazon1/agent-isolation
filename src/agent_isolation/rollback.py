@@ -102,6 +102,11 @@ class AccountAction:
     remove_heavy_pool: bool
     restorable: bool
     notes: tuple[str, ...]
+    #: The LINGERING the account had before the apply: "yes", "no", or
+    #: "unknown". It decides whether the rollback turns the lingering off and
+    #: stops the manager: a manager this script did not start is not this
+    #: script's to stop.
+    linger_baseline: str = "unknown"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "user_updates", _freeze_updates(self.user_updates))
@@ -316,6 +321,22 @@ def _plan_account(
         if group in current and not state.was_member(dev_name, group):
             updates.append({"name": dev_name, "groups": [g for g in current if g != group], "append": False})
 
+    # The LINGERING the account had before the apply decides what the
+    # rollback does with the manager. It is a baseline and not a claim about
+    # ownership: a manager that pre-existed is not this tool's to stop, and a
+    # baseline that was never recorded is not one to guess at.
+    linger_baseline = state.linger_baseline
+    if linger_baseline == "yes":
+        notes.append(
+            f"kept the {agent} manager alive: it was already lingering before apply, "
+            "and a manager this script did not start is not this script's to stop"
+        )
+    elif linger_baseline == "unknown":
+        notes.append(
+            f"note: the pre-apply lingering state of {agent} was never recorded, so it "
+            "was not restored; the lingering is left as it is"
+        )
+
     return AccountAction(
         agent=agent,
         group=group,
@@ -333,6 +354,7 @@ def _plan_account(
         remove_heavy_pool=state.owns("heavy-pool"),
         restorable=restorable,
         notes=tuple(notes),
+        linger_baseline=linger_baseline,
     )
 
 
@@ -712,6 +734,12 @@ class Rollback:
             "agent_heavy_pool": action.heavy_pool,
             "agent_heavy_remove_base": action.remove_heavy_base,
             "agent_heavy_remove_pool": action.remove_heavy_pool,
+            # The baseline the manager is restored to: "no" means the
+            # lingering is turned off and the manager stopped, "yes" means
+            # both are left alone, and "unknown" means nobody knows what the
+            # state was and nothing is pretended.
+            "agent_linger_baseline": action.linger_baseline,
+            "agent_linger_marker_path": str(systemd.LINGER_DIR / action.agent),
         }
         self.ansible.run(variables, check=self.cfg.dry_run)
         return action.restorable

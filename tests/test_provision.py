@@ -8,7 +8,7 @@ import stat
 
 import pytest
 
-from agent_isolation import heavy, sudoers
+from agent_isolation import heavy, sudoers, systemd
 from agent_isolation.accounts import GroupEntry, PasswdEntry, parse_sudo_rules
 from agent_isolation.check import Report
 from agent_isolation.errors import AgentAccountError
@@ -1548,6 +1548,70 @@ class TestTheClaimsFollowTheResources:
         rollback = build_rollback(rollback_ctx, store)
         plan = rollback.build_plan(rollback.collect_facts())
         assert plan.account.remove_group is False, 'the rollback would delete a group it never created'
+
+
+class TestTheLingerBaseline:
+    """The lingering the account had before the apply, recorded BEFORE the
+    playbook runs.
+
+    It is a fact about the HOST and not a claim about ownership: a rollback
+    turns the lingering off and stops the manager only when the account had
+    no manager of its own to begin with. A baseline that was dropped when
+    the apply failed would leave a later rollback guessing.
+    """
+
+    def test_the_baseline_is_recorded_before_the_playbook_runs(self, tree, quiet, monkeypatch):
+        """A kill in the middle of the playbook must not take the baseline
+        with it: the host would keep a lingering nothing remembers."""
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        seen = []
+        original = provisioner.journal.linger
+
+        def spy(value):
+            # How many playbook runs had happened when the baseline was written.
+            seen.append((value, len(ctx.ansible.calls)))
+            original(value)
+
+        monkeypatch.setattr(provisioner.journal, 'linger', spy)
+        quiet(provisioner.apply)
+        assert seen, 'the baseline was never recorded'
+        assert all(calls == 0 for _value, calls in seen), seen
+
+    def test_an_account_this_tool_creates_had_no_manager_of_its_own(self, tree, quiet):
+        """The account did not exist, so it had no manager to keep alive."""
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        saved = State.from_json(store.path.read_text())
+        assert saved.linger == 'no'
+
+    def test_an_adopted_account_keeps_the_manager_it_had(self, tree, quiet, monkeypatch):
+        """The marker systemd keeps is the answer for an account that was
+        already there."""
+        marker = tree.tmp / 'linger'
+        marker.mkdir()
+        (marker / AGENT).write_text('', encoding='utf-8')
+        monkeypatch.setattr(systemd, 'LINGER_DIR', marker)
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        saved = State.from_json(store.path.read_text())
+        assert saved.linger == 'yes'
+
+    def test_an_unreadable_marker_leaves_the_baseline_unknown(self, tree, quiet, monkeypatch):
+        """A marker that cannot be READ is "unknown" and never "no": a
+        rollback that took it for "no" would turn off a manager it did not
+        start."""
+        blocker = tree.tmp / 'linger'
+        blocker.write_text('', encoding='utf-8')
+        monkeypatch.setattr(systemd, 'LINGER_DIR', blocker)
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        quiet(build_provisioner(ctx, store).apply)
+        saved = State.from_json(store.path.read_text())
+        assert saved.linger == 'unknown'
 
 
 class TestPasswordRollback:

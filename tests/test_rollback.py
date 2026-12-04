@@ -24,6 +24,7 @@ from agent_isolation.state import (
     StateStore,
     SudoersRecord,
     TargetRecord,
+    record_linger,
     record_removed_group,
     record_target,
 )
@@ -82,6 +83,57 @@ class _Entries:
 
     def __exit__(self, *exc):
         return False
+
+
+class TestTheLingeringIsRestored:
+    """The manager is put back the way it was before apply.
+
+    `apply` enables the lingering, so `rollback` turns it off — but only
+    for an account that had no manager of its own before. A manager that
+    pre-existed is not this tool's to stop, and a baseline that was never
+    recorded is not one to guess at.
+    """
+
+    def _rollback(self, tree, quiet, baseline: str | None):
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        state = State(owned={'user': 'adopted', 'group': 'adopted'})
+        if baseline is not None:
+            state = record_linger(state, baseline)
+        store.save(state)
+        rollback = build_rollback(ctx, store)
+        _, out, err = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        return ctx, out, err
+
+    def test_a_baseline_of_yes_leaves_the_manager_alone(self, tree, quiet):
+        """The manager pre-existed: it may be serving other processes of that
+        account, and it is not this tool's to stop."""
+        ctx, _out, err = self._rollback(tree, quiet, 'yes')
+        assert ctx.ansible.variables['agent_linger_baseline'] == 'yes'
+        assert 'already lingering before apply' in err, err
+
+    def test_a_baseline_of_no_turns_the_lingering_off(self, tree, quiet):
+        ctx, _out, _err = self._rollback(tree, quiet, 'no')
+        assert ctx.ansible.variables['agent_linger_baseline'] == 'no'
+
+    def test_an_unknown_baseline_is_not_guessed_at(self, tree, quiet):
+        """The state was never recorded, so it is not restored — and the
+        rollback says so instead of passing over it in silence."""
+        ctx, _out, err = self._rollback(tree, quiet, 'unknown')
+        assert ctx.ansible.variables['agent_linger_baseline'] == 'unknown'
+        assert 'never recorded' in err, err
+
+    def test_a_record_without_a_baseline_is_not_guessed_at(self, tree, quiet):
+        """A record written before the baseline existed says the same thing."""
+        ctx, _out, err = self._rollback(tree, quiet, None)
+        assert ctx.ansible.variables['agent_linger_baseline'] == 'unknown'
+        assert 'never recorded' in err, err
+
+    def test_the_marker_that_is_read_back_is_named(self, tree, quiet):
+        """The playbook looks for the marker systemd keeps, and it looks for
+        the very path the baseline was read from."""
+        ctx, _out, _err = self._rollback(tree, quiet, 'no')
+        assert ctx.ansible.variables['agent_linger_marker_path'].endswith(f'/{AGENT}')
 
 
 class TestRollback:

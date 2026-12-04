@@ -21,19 +21,6 @@ import pytest
 from support.builders import Tree
 
 
-@pytest.hookimpl(wrapper=True)
-def pytest_runtest_makereport(item, call):
-    """Remember how the test went, so a teardown can see it.
-
-    A cleanup that fails must not REPLACE the failure the test already has —
-    the original error is the one worth reading. So the teardown needs to know
-    whether the test itself failed, and this is where it learns it.
-    """
-    report = yield
-    item.agent_isolation_report = report
-    return report
-
-
 @pytest.fixture
 def tree(tmp_path, monkeypatch):
     """The on-disk tree a test starts from. See `support.builders.Tree`.

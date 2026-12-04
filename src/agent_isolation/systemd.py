@@ -75,6 +75,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 
 from .accounts import SystemAccounts
 from .config import QUOTA_PERIOD_US, SUDO_COMMAND, Config, systemd_size_bytes
@@ -462,8 +463,41 @@ def manager_ready(uid: int) -> bool:
     It is asked about the socket and not about the unit: the unit of a
     manager that is not running is `inactive`, and the unit of a manager
     that failed to start is `failed` — neither of them answers.
+
+    THE PATH IS NOT THE PROOF. A plain file with the manager's name in it is
+    not a manager, and a socket owned by somebody else is not this user's
+    manager — the socket may be stale, and a stale one answers nothing. So
+    the question is asked about the socket itself, which is the one question
+    `_carries_a_manager_socket` asks.
     """
-    return (agent_runtime_dir(uid) / "systemd" / "private").exists()
+    return _carries_a_manager_socket(agent_runtime_dir(uid), uid)
+
+
+#: Where systemd keeps the marker that says a user's manager must stay alive.
+#: The marker is the file named after the user: it is there iff the account
+#: lingers, and systemd reads it at every boot.
+LINGER_DIR = Path("/var/lib/systemd/linger")
+
+
+def linger_state(user: str) -> Literal["yes", "no", "unknown"]:
+    """Whether the manager of USER is kept alive, as systemd records it.
+
+    systemd's own marker is the answer: the file
+    `/var/lib/systemd/linger/<user>` is there iff the account lingers. The
+    directory is 0755 and the markers are 0644, so the developer reads it
+    without root.
+
+    A state that could not be READ is "unknown" and never "no": a rollback
+    that took an unreadable state for "no" would turn off a manager it did
+    not start — on an account somebody else owns.
+    """
+    try:
+        (LINGER_DIR / user).stat()
+    except FileNotFoundError:
+        return "no"
+    except OSError:
+        return "unknown"
+    return "yes"
 
 
 #: How long a caller waits for the manager to answer. The lingering

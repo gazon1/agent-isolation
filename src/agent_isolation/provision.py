@@ -124,6 +124,11 @@ class Preflight(NamedTuple):
     plan: AccountPlan
     updates: list[dict[str, object]]
     members: tuple[tuple[str, str, bool], ...]
+    #: The LINGERING the account had before this apply: "yes", "no", or
+    #: "unknown" — a state that could not be read. It is read in the preflight,
+    #: because it is a fact about the host as it was, and the journal records
+    #: it before the first mutation.
+    linger: str
     #: How the SUDOERS rule is to be recorded: "created", "adopted",
     #: "unverifiable", or None when there is nothing to record (a dry run).
     sudoers_ownership: str | None
@@ -339,7 +344,7 @@ class Provisioner:
         # the memberships observed — and no claim about ownership: a claim
         # about a resource that does not exist yet is a claim `rollback`
         # believes, and it would delete an account this script never made.
-        self._persist_plan(preflight.plan, preflight.members)
+        self._persist_plan(preflight.plan, preflight.members, preflight.linger)
         self.sudoers.install(preflight.sudoers_ownership)
         if cfg.dry_run and not preflight.group_exists:
             # Ansible cannot declare this in check mode (it validates the group on
@@ -584,8 +589,22 @@ class Provisioner:
             plan=plan,
             updates=updates,
             members=members,
+            linger=self._linger_baseline(account),
             sudoers_ownership=sudoers_ownership,
         )
+
+    def _linger_baseline(self, account: PasswdEntry | None) -> str:
+        """The lingering the account had BEFORE this apply.
+
+        An account this tool CREATES had no manager of its own, so it had no
+        lingering to begin with: the baseline is "no". For an ADOPTED account
+        the marker systemd keeps is the answer — and a marker that could not
+        be READ is "unknown", never "no": a rollback that believed an
+        unreadable state would turn off a manager it did not start.
+        """
+        if account is None or self.journal.state.owns("user"):
+            return "no"
+        return systemd.linger_state(self.cfg.agent_user)
 
     def _agent_groups(self) -> list[str]:
         """Every group the agent is in AFTER this apply.
@@ -1791,15 +1810,20 @@ class Provisioner:
         return updates, members
 
     def _persist_plan(
-        self, plan: AccountPlan, members: tuple[tuple[str, str, bool], ...]
+        self, plan: AccountPlan, members: tuple[tuple[str, str, bool], ...], linger: str
     ) -> None:
         """The baseline, recorded NOW — after every reading, before the first write.
 
         These are FACTS about the host as it was: the password state before the
-        first lock, the privileged groups this apply takes back, and who was a
-        member before the first apply. The claim about WHO owns the account
-        and its groups is not here: it is written after the playbook has
-        created them.
+        first lock, the privileged groups this apply takes back, who was a
+        member before the first apply, and the lingering the account had. The
+        claim about WHO owns the account and its groups is not here: it is
+        written after the playbook has created them.
+
+        The lingering is a FACT and not a claim about ownership, so it is not
+        taken back when the playbook fails: a baseline that was dropped would
+        leave a later rollback guessing whether the manager it finds was
+        there before this tool ran.
         """
         if plan.passwd_code is not None:
             self.journal.passwd(plan.passwd_code)
@@ -1807,6 +1831,7 @@ class Provisioner:
             self.journal.removed_group(removed.group, removed.gid, removed.primary)
         for subject, group, is_member in members:
             self.journal.observe_member(subject, group, is_member)
+        self.journal.linger(linger)
 
     def _snapshot_targets(self, agent_home_dir: str) -> None:
         """`getfacl`'s own output BEFORE the playbook writes, so rollback can put it back.

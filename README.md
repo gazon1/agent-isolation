@@ -26,7 +26,7 @@ $ sudo agent-account rollback                  # undo what apply wrote
 | ACLs | **nothing** on the developer home — no traverse bit, no read bit; `rX` + default `rX` on the shared SDK and the shared toolchains; `--x` on the explicitly approved directories on the way to them; `rwX` + default `rwX` on authorized worktree roots and the shared Git directory |
 | sudoers | one rule, and it is the **developer's**: re-execute `/usr/bin/env` AS `agent`. The agent holds no sudo right at all |
 | the shared `heavy` pool | one directory the developer and the agent both lock in, and a slot budget both of them count against — see [The shared `heavy` pool](#the-shared-heavy-pool) |
-| the `agent` user manager | the account **lingers** (`loginctl enable-linger agent`): a system account has no manager of its own, and the scope that owns a session lives in it — a session nothing owns cannot be terminated as a unit. `apply` enables it and waits for it to answer; `check` is the verdict on a manager that is not there; `rollback` stops it and takes the lingering back, because an account cannot be removed while its manager still runs |
+| the `agent` user manager | the account **lingers** (`loginctl enable-linger agent`): a system account has no manager of its own, and the scope that owns a session lives in it — a session nothing owns cannot be terminated as a unit. `apply` enables it and waits for it to answer; `check` is the verdict on a manager that is not there; `rollback` stops it and takes the lingering back **when the apply is what enabled it** — the lingering an account had before the apply is recorded, and a rollback restores exactly that: an account that already lingered keeps its lingering and its manager, because a rollback undoes what the apply did and not what it found |
 
 The sudoers file and the **claim** the journal makes about it are one operation. The file
 is installed first, and the claim — whether this tool **created** the file or only
@@ -852,10 +852,29 @@ spellings (`/proc//self/fd/3`, `/proc/self/./fd/3`) are caught by the TEXT of th
 name as well, because the kernel's own answer to a magic link is the FILE behind the
 descriptor, not the name that spelled it.
 
-Where the kernel cannot answer — the syscall is not there, or the path is refused
-before it can be walked — the launcher **refuses**. "I could not ask" is not "no": a
-name that was not resolved is not known **not** to be a descriptor, so the check fails
-CLOSED.
+**The name is walked where the command will run.** The agent does not start in the
+developer's own directory: it starts in the tree the project names, and a RELATIVE name
+is resolved against THAT directory. So the check resolves the name against the same
+directory the namespace hands to `--chdir`, and the two cannot drift: a developer who
+launches from `/tmp` while the worktree holds `alias -> /proc/self` would have
+`./alias/fd/1` resolved against `/tmp` — a name that is not there — while the command,
+starting in the worktree, walks the magic link. The base is the same path inside and
+outside the namespace, because bubblewrap binds every writable tree at its own path.
+
+**Three answers, because "not a descriptor" is not one answer.** The kernel resolved the
+name (a path); the name is not there (`ENOENT`, `ENOTDIR` — also a path); or the
+kernel could not TELL. The third **refuses** the launch: `EPERM` may be a seccomp
+filter refusing `openat2` itself, `EACCES` is the DEVELOPER's permission while the
+command runs as the agent, whose credentials differ — and "I could not ask" is not "no",
+so the check fails CLOSED. That refusal says what the kernel answered and does NOT call
+the name a descriptor: a refusal about the wrong thing sends the caller looking for a
+descriptor that is not there.
+
+**`ELOOP` is not always a magic link.** It is also what a symlink loop answers, so the
+kernel is asked again without the refusal of magic links: a name that resolves then
+crossed a magic link (and names the descriptor it crossed), while a name that loops
+again is a path the kernel could not resolve SAFELY. Both are refused; only the first is
+called a descriptor.
 
 The alternative is named, and it is the honest one: a client that needs an executable it
 can trust runs it **by absolute path under the root-owned shared toolchain**
@@ -1577,6 +1596,17 @@ Counting it would make every later `apply` and `rollback` refuse a host the agen
 doing nothing on. It is told apart by the **cgroup the kernel puts it in** — systemd
 starts the manager of an account in `user@<uid>.service`, and the manager, with the
 `(sd-pam)` helper it spawns, runs in that unit's own `init.scope`.
+
+**The rollback undoes what the apply did, and not what it found.** `apply` records the
+lingering the account had BEFORE it ran — `yes`, `no`, or `unknown` for a state
+nobody could read — and `rollback` restores exactly that. An account that already
+lingered keeps its lingering, and the manager that was already running is not stopped:
+it may be serving other processes of that account. An account that did not, and that
+the apply enabled, has it turned off again — and the rollback CONFIRMS the marker is
+gone before it removes anything, because an account cannot be removed while its manager
+still runs. A state that was never recorded is never assumed: a journal written before
+this baseline existed says `unknown`, never `no`, and the rollback says so instead of
+pretending it restored something it never read.
 
 The exception is the exception, and it has to be **proven**: only a process the kernel
 places in that scope is left out. A process that cannot be placed — a legacy hierarchy,

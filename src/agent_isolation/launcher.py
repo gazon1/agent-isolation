@@ -18,7 +18,15 @@ from .acl import EXEC, device_problem, may_use
 from .config import SUDO_COMMAND, Config
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
-from .namespace import BWRAP, MECHANISM, namespace_argv, unauthorized_trees, unavailable_reason, writable_paths
+from .namespace import (
+    BWRAP,
+    MECHANISM,
+    namespace_argv,
+    start_directory,
+    unauthorized_trees,
+    unavailable_reason,
+    writable_paths,
+)
 from .policy import ExecutionPlan, HostLimits
 from .state import lock_path
 
@@ -73,7 +81,7 @@ def _names_a_descriptor(path: str) -> bool:
     The text is not normalized: a lexical normalization cannot follow the
     kernel's own order (a symlink first, the `..` after it), so it would
     answer about a path the kernel never resolves. The kernel does that
-    part (see `is_a_descriptor`); these are the names the kernel's magic
+    part (see `descriptor_verdict`); these are the names the kernel's magic
     links are named by, and they are refused as they are written.
     """
     if any(path.startswith(prefix) for prefix in DESCRIPTOR_PREFIXES):
@@ -88,7 +96,6 @@ def _names_a_descriptor(path: str) -> bool:
 #: kernel that cannot answer is a kernel that cannot be checked, so the
 #: launch is refused rather than allowed.
 SYS_OPENAT2 = 437
-AT_FDCWD = -100
 O_PATH = 0o10000000
 O_CLOEXEC = 0o2000000
 RESOLVE_NO_MAGICLINKS = 0x02
@@ -116,18 +123,28 @@ _LIBC.syscall.argtypes = (
 )
 
 
-def _kernel_answer(path: str) -> int:
+def _kernel_answer(path: str, dirfd: int, resolve: int = RESOLVE_NO_MAGICLINKS) -> int:
     """What the kernel says about the path: 0 when it resolved it, else errno.
 
-    `ELOOP` is the answer that matters: the path cannot be resolved without
-    traversing a magic link, so it names a descriptor. `ENOENT` means there
-    is no such path — and that is not a descriptor. Anything else means the
-    kernel could not TELL, which is not the same as "no".
+    `dirfd` is the directory a RELATIVE name is resolved against, and the
+    kernel ignores it for an absolute one — exactly the rule `chdir` and
+    `exec` follow. So the caller passes the directory the command will
+    start in, and the answer is the answer about the name the command will
+    actually run.
+
+    `resolve` is the kernel's own `open_how` flags: `RESOLVE_NO_MAGICLINKS`
+    is the question ("can this be resolved without traversing a magic
+    link?"), and zero asks for the plain resolution.
+
+    The name is handed to the kernel AS BYTES: a Linux filename need not be
+    valid UTF-8, and Python carries such a name with surrogate escapes, so
+    `os.fsencode` is what turns it back into the bytes the kernel wants
+    (`str.encode` raises `UnicodeEncodeError` on it).
     """
-    how = _OpenHow(O_PATH | O_CLOEXEC, 0, RESOLVE_NO_MAGICLINKS)
+    how = _OpenHow(O_PATH | O_CLOEXEC, 0, resolve)
     ctypes.set_errno(0)
     fd = _LIBC.syscall(
-        SYS_OPENAT2, AT_FDCWD, path.encode(), ctypes.byref(how), ctypes.sizeof(how)
+        SYS_OPENAT2, dirfd, os.fsencode(path), ctypes.byref(how), ctypes.sizeof(how)
     )
     if fd >= 0:
         os.close(fd)
@@ -135,8 +152,36 @@ def _kernel_answer(path: str) -> int:
     return ctypes.get_errno()
 
 
-def is_a_descriptor(program: str) -> bool:
-    """Whether the program is named by a DESCRIPTOR, not by a path.
+#: The three verdicts the executable-path check can end in.
+#:
+#: `SAFE` — the kernel resolved the name, or there is no such name: it is a
+#: path, and the launch goes on. `DESCRIPTOR` — the name crossed a magic
+#: link: it names a descriptor, and the launch is refused.
+#: `UNVERIFIABLE` — the kernel could not ANSWER: "not known" is not "known
+#: not to be", and the launch is refused as well, because a launch that
+#: cannot say what it runs cannot keep the promise it makes.
+SAFE = "safe"
+DESCRIPTOR = "descriptor"
+UNVERIFIABLE = "unverifiable"
+
+
+def _base_dirfd(base: Path) -> tuple[int, int]:
+    """A directory descriptor for the base, or (-1, the errno that stopped it).
+
+    `O_PATH` and not `O_RDONLY`: the base only has to be OPENED, not read,
+    and a directory the developer may walk but not read still has to answer
+    the question. `O_PATH` leaves the LAST component unresolved — and the
+    base is a resolved path (`namespace.start_directory` resolves it), so
+    there is no symlink left there to resolve.
+    """
+    try:
+        return os.open(base, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC), 0
+    except OSError as failure:
+        return -1, failure.errno or errno.ENOENT
+
+
+def descriptor_verdict(program: str, base: Path) -> tuple[str, int]:
+    """What the KERNEL says about the program, resolved against `base`.
 
     THE KERNEL IS THE RESOLVER. A name is a descriptor when the kernel
     cannot resolve it without traversing a magic link, and `openat2` with
@@ -146,23 +191,61 @@ def is_a_descriptor(program: str) -> bool:
     `link/../fd/66` resolves to `/proc/self/fd/66`, while the text says
     `fd/66` — and the text is not what the kernel resolves.
 
-    TWO ANSWERS ARE ENOUGH. The documented names are refused by their TEXT
-    (`/proc/self/fd/3`, `/dev/stdin`, `/proc/<pid>/fd/<n>`), and the kernel
-    settles everything else: a name that resolves cleanly is a path, and a
-    name that resolves through a magic link is a descriptor.
+    THE BASE IS THE DIRECTORY THE COMMAND WILL START IN — the very value
+    `namespace.start_directory` hands to `--chdir`. The check and the
+    execution have to resolve the name the SAME way, or the check answers
+    about a path the command never takes: a developer who launches from
+    `/tmp` while the worktree holds `alias -> /proc/self` would have
+    `./alias/fd/1` resolved against `/tmp` (ENOENT — "safe") while the
+    command, starting in the worktree, walks the magic link. The base is
+    the SAME STRING inside and outside the namespace, because bubblewrap
+    binds every writable tree at its OWN path (`--bind <path> <path>`), so
+    the relative name is resolved against the same directory on both sides;
+    and the question is about MAGIC LINKS, which the kernel answers the
+    same way in both views — the namespace has its own `/tmp`, its own
+    home and its own procfs, but the magic links answer alike.
 
-    AND WHAT THE KERNEL CANNOT ANSWER IS NOT "NO". A path that does not
-    exist is not a descriptor, and neither is one the kernel may not WALK:
-    the kernel reported a permission, not a magic link, and a name that
-    cannot be walked cannot be run either — the launch fails with the
-    kernel's own permission error, not with a descriptor. A kernel that
-    cannot answer AT ALL (no `openat2`) IS refused: "not known" is not
-    "known not to be".
+    THREE VERDICTS, BECAUSE "NOT A DESCRIPTOR" IS NOT ONE ANSWER. The
+    kernel answers `0` for a name it resolved — a path. It answers
+    `ENOENT` and `ENOTDIR` for a name that is not there — also not a
+    descriptor. It answers `ELOOP` for a name it cannot resolve without
+    traversing a magic link — a descriptor. And it answers anything ELSE
+    (`EPERM`, `EACCES`, `ENOSYS`, `EINVAL`, ...) when it could not
+    TELL — and "not known" is not "known not to be": a permission is the
+    DEVELOPER's, while the command runs as the agent, whose credentials
+    differ, and a seccomp filter may be refusing `openat2` itself. So
+    every other answer is UNVERIFIABLE, and the launch is refused.
+
+    `ELOOP` IS NOT ALWAYS A MAGIC LINK: it is also what a symlink loop
+    answers. So the kernel is asked again, without
+    `RESOLVE_NO_MAGICLINKS`: a name that resolves then crossed a magic
+    link (and names the descriptor it crossed), while a name that loops
+    AGAIN is a loop — a path the kernel could not resolve safely, which is
+    not the same thing and is not called a descriptor here.
+
+    Returns the verdict, and the errno the kernel answered (0 when the name
+    was refused by its TEXT alone, and the kernel was not asked).
     """
     if _names_a_descriptor(program):
-        return True
-    answer = _kernel_answer(program)
-    return answer not in (0, errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EPERM)
+        return DESCRIPTOR, 0
+    dirfd, failure = _base_dirfd(base)
+    if dirfd < 0:
+        # The base could not be opened, so the question could not be asked.
+        return UNVERIFIABLE, failure
+    try:
+        answer = _kernel_answer(program, dirfd)
+        if answer == 0:
+            return SAFE, answer
+        if answer in (errno.ENOENT, errno.ENOTDIR):
+            return SAFE, answer
+        if answer == errno.ELOOP:
+            again = _kernel_answer(program, dirfd, 0)
+            if again == errno.ELOOP:
+                return UNVERIFIABLE, answer
+            return DESCRIPTOR, answer
+        return UNVERIFIABLE, answer
+    finally:
+        os.close(dirfd)
 
 
 def _version_order(path: Path, installs: Path) -> tuple:
@@ -398,7 +481,8 @@ class Launcher:
         )
 
     def _descriptor_refusal(self, argv: Sequence[str]) -> str:
-        """Why a command that is a DESCRIPTOR is refused, or "".
+        """Why a command that is a DESCRIPTOR — or that cannot be CHECKED — is
+        refused, or "".
 
         A caller may open the executable it means to run and exec THAT
         descriptor, so the inode is pinned even when the path is swapped.
@@ -412,15 +496,38 @@ class Launcher:
         descriptor instead of pretending to keep it. The alternative is
         named: the tool is run by its absolute path under the root-owned
         shared toolchain, which the agent cannot change.
+
+        THE SECOND REFUSAL IS THE CHECK THAT COULD NOT BE MADE, and it
+        says something else: the kernel did not answer, so the launcher
+        does not know what the command runs — and "not known" is not
+        "known not to be". It is refused for that reason, and it does NOT
+        claim a descriptor: a name the kernel could not resolve is not
+        known to be one, and a refusal about the wrong thing sends the
+        caller looking for a descriptor that is not there.
+
+        THE BASE IS THE ONE THE COMMAND WILL RUN IN — the directory
+        `namespace.start_directory` gives to `--chdir` — so the check
+        resolves the name against the same directory the command does (see
+        `descriptor_verdict`).
         """
         program = argv[0]
-        if not is_a_descriptor(program):
+        base = start_directory(self._writable(), self._cwd())
+        verdict, answer = descriptor_verdict(program, base)
+        if verdict == SAFE:
             return ""
+        if verdict == DESCRIPTOR:
+            return (
+                f"{program} is a descriptor, and this launcher does not carry descriptors: sudo "
+                "closes what it does not need, and the namespace is built behind it — so the "
+                "descriptor would name something else by the time the command ran. Run the tool by "
+                "its absolute path under the root-owned shared toolchain instead."
+            )
+        name = errno.errorcode.get(answer, str(answer))
         return (
-            f"{program} is a descriptor, and this launcher does not carry descriptors: sudo "
-            "closes what it does not need, and the namespace is built behind it — so the "
-            "descriptor would name something else by the time the command ran. Run the tool by "
-            "its absolute path under the root-owned shared toolchain instead."
+            f"{program} cannot safely verify the executable path: the kernel answered {name}, "
+            "and a name it could not resolve is not a name known NOT to be a descriptor — "
+            '"not known" is not "known not to be". Run the tool by its absolute path under '
+            "the root-owned shared toolchain instead."
         )
 
     def _agent_identity(self) -> tuple[int, frozenset[int]] | None:
@@ -1091,8 +1198,9 @@ class Launcher:
     def command(self, argv: Sequence[str]) -> list[str]:
         if not argv:
             raise AgentAccountError(f"run needs a command: {SELF_NAME} run -- <cmd> [args...]")
-        # A DESCRIPTOR is refused before anything is built: there is no scope
-        # yet and no process, so the refusal leaves nothing behind.
+        # A DESCRIPTOR — and a name the kernel could not check — is refused
+        # before anything is built: there is no scope yet and no process, so
+        # the refusal leaves nothing behind.
         descriptor_reason = self._descriptor_refusal(argv)
         if descriptor_reason:
             raise AgentAccountError(descriptor_reason)
