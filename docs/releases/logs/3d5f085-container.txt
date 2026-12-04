@@ -36,5 +36,4 @@ tests/test_container_install.py::TestTheCleanupHandling::test_a_cleanup_that_suc
     warnings.warn(
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-================== 22 passed, 1 warning in 800.30s (0:13:20) ===================
-EXIT=0
+================== 22 passed, 1 warning in 519.12s (0:08:39) ===================

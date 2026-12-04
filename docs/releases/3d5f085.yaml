@@ -15,7 +15,7 @@ candidate:
 # The checkout the suites ran FROM: the harness, the fixtures and the
 # subprocess helper that produced the evidence. The candidate above is the
 # product; this is the version of the tests that judged it.
-verification_commit: "710c32f512b5f328fc4f20072b4ae7d23d057faa"
+verification_commit: "3c64678c177e7cdcc9fb6602b89b3b4f69974764"
 
 environment:
   host_os: "Fedora Linux 44 (Workstation Edition)"
@@ -32,7 +32,7 @@ suites:
       distribution: "Fedora release 45 (Forty Five), Container Image"
       versions: "Python 3.15.2, ansible-core 2.22.0"
     date: "2026-12-04"
-    duration_seconds: 800
+    duration_seconds: 519
     log: "logs/3d5f085-container.txt"
 
   vm:
@@ -43,7 +43,7 @@ suites:
       distribution: "Fedora Linux 43 (Cloud Edition)"
       versions: "guest kernel 6.17.1-300.fc43.x86_64, image sha256 846574c8a97cd2d8dc1f231062d73107cc85cbbbda56335e264a46e3a6c8ab2f"
     date: "2026-12-04"
-    duration_seconds: 533
+    duration_seconds: 458
     log: "logs/3d5f085-vm.txt"
 
   process_runner:
@@ -83,4 +83,8 @@ notes: >-
   and the harness named by verification_commit no product code changed - only
   the tests, the fixtures and the release tooling - so the product the suites
   judged is the product the candidate names. The baseline log was produced in
-  a separate clean worktree on the same host, from the base commit.
+  a separate clean worktree on the same host, from the base commit. An earlier
+  run of the same suite on the same host also failed
+  test_an_upgrade_replaces_the_tree_and_keeps_it_working, because the guest could
+  not download the Ansible collections from galaxy; that run was repeated and the
+  case passed, so the log kept here is the repeated run.
