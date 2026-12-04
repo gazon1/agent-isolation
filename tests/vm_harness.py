@@ -21,6 +21,7 @@ The guest is reached over user-mode networking with a forwarded SSH port, so no
 bridge, no libvirt, and no host network configuration is involved.
 """
 
+import contextlib
 import hashlib
 import os
 import pathlib
@@ -140,6 +141,11 @@ def _image_path() -> pathlib.Path:
 
     # Download beside the target and rename, so an interrupted transfer never looks
     # like a usable image on the next run.
+    if shutil.which('curl') is None:
+        # curl is needed ONLY to download: a local image or a valid cache
+        # does not depend on it. Here the download is unavoidable, so a
+        # missing curl is a missing prerequisite and not a crash.
+        raise VMUnavailable('curl is not installed, and the VM image has to be downloaded')
     partial = path.with_suffix(path.suffix + '.part')
     result = _run([
         'curl', '-sSL', '--retry', '8', '--retry-all-errors', '--retry-delay', '5',
@@ -169,7 +175,7 @@ class VM:
         self.boot_timeout = boot_timeout
         self._owned_tmp = workdir is None
         self.workdir = pathlib.Path(workdir or tempfile.mkdtemp(prefix='aa-vm-'))
-        self._process = None
+        self._process: subprocess.Popen | None = None
         self.console = self.workdir / 'console.log'
         self.port = _free_port()
         self.user = 'fedora'
@@ -220,19 +226,46 @@ class VM:
             '-device', 'virtio-net-pci,netdev=n0',
             '-display', 'none',
             '-serial', f'file:{self.console}',
-            '-pidfile', str(self.workdir / 'qemu.pid'),
-            '-daemonize',
         ]
-        started = _run(argv)
-        if started.returncode != 0:
-            raise VMFailure(f'qemu refused to start: {started.stderr.strip()}')
-        # The pid is read as early as possible, but it is not trusted: the
-        # pidfile is written by qemu itself and can be missing or unreadable
-        # exactly when the boot is going wrong. The fallback finds qemu again
-        # by the workdir in its command line.
-        self._process = self._read_pidfile()
+        self._launch(argv)
         self._wait_for_ssh()
         return self
+
+    def _launch(self, argv: list[str]) -> None:
+        """Start qemu as a child of this process, in a session of its own.
+
+        qemu is NOT daemonised. A daemonised qemu is no longer a child, so
+        the only handle to it is a pidfile, and a pidfile can name a process
+        that has already died and had its pid reused: the cleanup would then
+        signal a stranger. A child is owned until it is reaped, and its pid
+        cannot be reused while it is alive, so the handle is the process
+        itself.
+
+        The session of its own keeps the test runner's process group out of
+        it: the cleanup signals qemu's group and never ours.
+        """
+        log = self.workdir / 'qemu.log'
+        with log.open('wb') as handle:
+            self._process = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        # qemu that refuses to start says so and exits at once.
+        deadline = time.time() + 1
+        while time.time() < deadline:
+            if self._process.poll() is not None:
+                raise VMFailure(f'qemu refused to start: {self._qemu_output()}')
+            time.sleep(0.05)
+
+    def _qemu_output(self) -> str:
+        """What qemu said, when it said anything."""
+        log = self.workdir / 'qemu.log'
+        if not log.is_file():
+            return 'no output'
+        return log.read_text(errors='replace').strip()[-2000:] or 'no output'
 
     def _cleanup_after_failed_start(self, failure: BaseException) -> None:
         """Undo a start that failed, without hiding why it failed.
@@ -258,6 +291,10 @@ class VM:
         error to report, and attached to the error that is already on its way
         when there is one, so that neither of the two is lost.
         """
+        # The cleanup comes FIRST. A warning raised before it would, under
+        # warnings-as-errors, become an exception and skip the steps that
+        # guarantee the guest is gone and the workdir is removed.
+        power_off_problem = None
         try:
             self._power_off()
         except Exception as error:
@@ -265,13 +302,20 @@ class VM:
             # failure: the kill below is what guarantees it is gone. The
             # reason is still reported, because it says something about the
             # guest.
-            warnings.warn(f'the guest did not power off cleanly: {error}', stacklevel=2)
+            power_off_problem = error
         problems = []
         for what, action in (('stop qemu', self.stop_qemu), ('remove the workdir', self.remove_workdir)):
             try:
                 action()
             except Exception as error:
                 problems.append(f'could not {what}: {error}')
+        if power_off_problem is not None:
+            if original is not None:
+                # The error that is already on its way stays the primary
+                # one, and the reason rides along as a note.
+                original.add_note(f'the guest did not power off cleanly: {power_off_problem}')
+            else:
+                warnings.warn(f'the guest did not power off cleanly: {power_off_problem}', stacklevel=2)
         if not problems:
             return
         summary = 'the VM was not cleaned up completely: ' + '; '.join(problems)
@@ -306,32 +350,44 @@ class VM:
     def stop_qemu(self) -> None:
         """Return only when this VM's QEMU process is confirmed dead.
 
-        Both handles are used: the pid is the precise one, and the marker
-        finds the process again when the pidfile could not be read. A qemu
-        that is still running is an error, not a return: the caller has to
-        know that the guest is still there.
+        The process is a child of this test process, so there is no pid to
+        look up and no pid that can have been reused by somebody else. It is
+        asked to stop, then killed, and the death is confirmed by waiting for
+        it before this returns. A qemu that is still running is an error,
+        not a return: the caller has to know that the guest is still there.
         """
-        pids = []
-        if self._process is not None:
-            pids.append(self._process)
-        for pid in self._qemu_pids():
-            if pid not in pids:
-                pids.append(pid)
-        for pid in pids:
+        process = self._process
+        if process is None:
+            return
+        if process.poll() is None:
+            self._signal(process, signal.SIGTERM)
             try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                continue
-            except OSError as error:
-                raise RuntimeError(f'cannot kill qemu (pid {pid}): {error}') from error
-        deadline = time.time() + 10
-        alive = [pid for pid in pids if self._pid_alive(pid)]
-        while alive and time.time() < deadline:
-            time.sleep(0.2)
-            alive = [pid for pid in pids if self._pid_alive(pid)]
-        if alive:
-            raise RuntimeError(f'qemu did not die: pids {alive}')
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self._signal(process, signal.SIGKILL)
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired as error:
+                    raise RuntimeError(f'qemu did not die: pid {process.pid}') from error
+        else:
+            # Already gone: reap it, so it leaves no corpse in the table.
+            process.wait()
         self._process = None
+
+    def _signal(self, process: subprocess.Popen, sig: signal.Signals) -> None:
+        """Signal qemu's own process group, never the test runner's.
+
+        qemu runs in a session of its own, so its group is its own too.
+        """
+        try:
+            os.killpg(os.getpgid(process.pid), sig)
+        except ProcessLookupError:
+            return
+        except OSError:
+            # The group is gone, or it may not be signalled: fall back to the
+            # process itself.
+            with contextlib.suppress(ProcessLookupError, OSError):
+                process.send_signal(sig)
 
     def remove_workdir(self) -> None:
         """Remove only after the VM is confirmed stopped.
@@ -351,74 +407,16 @@ class VM:
             # allowed.
             return
 
-    def _read_pidfile(self) -> int | None:
-        """The pid qemu wrote, when it can be read at all."""
-        try:
-            return int((self.workdir / 'qemu.pid').read_text().strip())
-        except (OSError, ValueError):
-            return None
-
-    def _qemu_pids(self) -> list[int]:
-        """Every qemu process that belongs to this VM.
-
-        The pidfile is the reliable handle, but it is missing exactly when the
-        boot went wrong. The workdir path is unique to one VM and appears in
-        qemu's own command line (the pidfile lives inside it), so a pattern
-        match finds the process even when the pidfile could not be read. The
-        command line is checked as well, so an unrelated process that merely
-        mentions the path is never killed.
-        """
-        try:
-            found = _run(['pgrep', '-f', str(self.workdir)], timeout=10)
-        except OSError:
-            return []
-        pids = []
-        for line in found.stdout.split():
-            try:
-                pid = int(line)
-            except ValueError:
-                continue
-            if self._is_this_vm_qemu(pid):
-                pids.append(pid)
-        return pids
-
-    def _is_this_vm_qemu(self, pid: int) -> bool:
-        """Whether this pid is the qemu of this VM."""
-        try:
-            raw = pathlib.Path(f'/proc/{pid}/cmdline').read_bytes()
-        except OSError:
-            return False
-        command = raw.replace(b'\0', b' ').decode(errors='replace')
-        return 'qemu-system' in command and str(self.workdir) in command
-
-    def _pid_alive(self, pid: int) -> bool:
-        """Whether a pid is still running. A zombie counts as gone.
-
-        qemu is daemonised, so it is normally not a child of this process and
-        leaves no corpse behind. Where it is (a container whose PID 1 is the
-        test runner re-parents it), a killed qemu stays in the table as a
-        zombie, and a zombie is not running.
-        """
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            # It exists, it just is not ours to signal.
-            return True
-        except OSError:
-            return False
-        try:
-            state = pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
-        except (OSError, IndexError):
-            return True
-        return state != 'Z'
-
     def _is_alive(self) -> bool:
-        """Whether qemu is still running for this VM."""
-        if self._process is not None:
-            return self._pid_alive(self._process)
-        return bool(self._qemu_pids())
+        """Whether qemu is still running for this VM.
+
+        The answer comes from the child itself: poll() reaps it when it has
+        died, so a dead qemu is a known dead qemu and never a pid that may
+        have been reused by somebody else.
+        """
+        if self._process is None:
+            return False
+        return self._process.poll() is None
 
     # -- access -----------------------------------------------------------
 
@@ -493,7 +491,10 @@ class VM:
         tail = ''
         if self.console.is_file():
             tail = '\n'.join(self.console.read_text(errors='replace').splitlines()[-25:])
-        raise VMFailure(f'the VM did not become reachable in {self.boot_timeout}s\n{tail}')
+        raise VMFailure(
+            f'the VM did not become reachable in {self.boot_timeout}s\n'
+            f'--- qemu ---\n{self._qemu_output()}\n--- console ---\n{tail}'
+        )
 
     def _wait_for_cloud_init(self) -> None:
         """Let cloud-init finish, and insist that it did.

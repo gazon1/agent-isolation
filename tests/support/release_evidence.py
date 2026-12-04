@@ -37,7 +37,7 @@ from typing import Annotated, Literal
 import yaml
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
-from support.proc import run_command
+from support.proc import CommandTimeout, run_command
 
 #: The schema this module understands. A record with another number is refused
 #: rather than guessed at.
@@ -55,6 +55,9 @@ LOGS_DIRNAME = 'logs'
 
 #: The tag PyYAML gives a merge key.
 MERGE_TAG = 'tag:yaml.org,2002:merge'
+
+#: A result line in a verbose pytest log: the test id, and what came of it.
+PYTEST_RESULT = re.compile(r'^(?P<id>\S+::\S+)\s+(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b')
 
 
 def _not_blank(value: str) -> str:
@@ -215,7 +218,15 @@ class Suite(BaseModel):
 
     @model_validator(mode='after')
     def _the_result_decides_the_fields(self) -> 'Suite':
-        """A run that happened carries what it ran; a run that did not carries why."""
+        """A run that happened carries what it ran; a run that did not carries why.
+
+        Both ways round. A PASS or a FAIL carries the command, the
+        environment, the duration and the log, and carries NO reason: a run
+        that happened was not a risk somebody accepted. A NOT RUN carries a
+        reason and an accepted risk, and carries NO command, environment,
+        duration or log: a suite that never ran has no command to report
+        and no log to point at.
+        """
         if self.result in (SuiteResult.PASS, SuiteResult.FAIL):
             missing = [
                 name
@@ -224,7 +235,21 @@ class Suite(BaseModel):
             ]
             if missing:
                 raise ValueError(f'{self.result.value} needs ' + ', '.join(missing))
+            forbidden = [
+                name
+                for name in ('reason', 'accepted_risk')
+                if getattr(self, name) is not None
+            ]
+            if forbidden:
+                raise ValueError(f'{self.result.value} must not carry ' + ', '.join(forbidden))
             return self
+        forbidden = [
+            name
+            for name in ('command', 'environment', 'duration_seconds', 'log')
+            if getattr(self, name) is not None
+        ]
+        if forbidden:
+            raise ValueError('NOT_RUN must not carry ' + ', '.join(forbidden))
         missing = [name for name in ('reason', 'accepted_risk') if getattr(self, name) is None]
         if missing:
             raise ValueError('NOT_RUN needs ' + ', '.join(missing))
@@ -286,17 +311,34 @@ class Release(BaseModel):
 
 
 class ReleaseRecord(BaseModel):
-    """A whole release record: one candidate, three suites, one decision."""
+    """A whole release record: one candidate, three suites, one decision.
+
+    The record names TWO commits, because the evidence is about two things.
+    `candidate.commit` is the product the suites ran against.
+    `verification_commit` is the checkout the suites ran FROM: the
+    harness, the fixtures and the subprocess helper that produced the
+    evidence. A harness is not a constant: it changes, and a PASS means
+    something else once it has changed, so the record says which version
+    of it said PASS.
+    """
 
     model_config = ConfigDict(extra='forbid')
 
     schema_version: SchemaVersion
     candidate: Candidate
+    verification_commit: str
     environment: HostEnvironment
     suites: Suites
     baseline: Baseline | None = None
     release: Release
     notes: Text | None = None
+
+    @field_validator('verification_commit')
+    @classmethod
+    def _full_sha(cls, value: str) -> str:
+        if not FULL_SHA.match(value):
+            raise ValueError(f'verification_commit must be a full 40 character SHA, got {value!r}')
+        return value
 
     @model_validator(mode='after')
     def _the_baseline_is_about_this_candidate(self) -> 'ReleaseRecord':
@@ -305,13 +347,23 @@ class ReleaseRecord(BaseModel):
         The suite it names is one of the three the record carries, so the
         baseline and the candidate are talking about the same contract. The
         baseline is a DIFFERENT run: another commit, and another log.
+
+        And it is about a failure the candidate HAS: a baseline that says
+        the vm suite failed before too, while the candidate's vm suite
+        passed, proves nothing, and the record may not say it.
         """
         baseline = self.baseline
         if baseline is None:
             return self
         if baseline.commit == self.candidate.commit:
             raise ValueError('the baseline commit must be another commit than the candidate')
-        candidate_log = getattr(self.suites, baseline.suite).log
+        candidate = getattr(self.suites, baseline.suite)
+        if candidate.result is not SuiteResult.FAIL:
+            raise ValueError(
+                f'the baseline claims a {baseline.suite} failure, but the candidate '
+                f'{baseline.suite} suite is {candidate.result.value}'
+            )
+        candidate_log = candidate.log
         if candidate_log is not None and candidate_log == baseline.log:
             raise ValueError('the baseline log is the candidate log: a baseline is another run')
         return self
@@ -335,6 +387,22 @@ def load_release_record(path: pathlib.Path) -> ReleaseRecord:
     return ReleaseRecord.model_validate(_load_yaml(path))
 
 
+def check_logs_directory(records_dir: pathlib.Path) -> None:
+    """The logs directory must be a real directory, whatever the record says.
+
+    A symlinked logs/ would move the boundary with it, so every log inside
+    it would look like it stays inside the records. The directory is
+    therefore checked on its own, not only when a log is looked up: a
+    record whose suites all say NOT_RUN points at no log at all, and the
+    boundary may not be a symlink there either.
+    """
+    logs_root = records_dir / LOGS_DIRNAME
+    if logs_root.is_symlink():
+        raise EvidenceError(f'{LOGS_DIRNAME}/ must be a real directory, not a symlink')
+    if not logs_root.is_dir():
+        raise EvidenceError(f'{LOGS_DIRNAME}/ is not a directory')
+
+
 def resolve_log(records_dir: pathlib.Path, value: str) -> pathlib.Path:
     """The log a record points at, proven to be inside the logs directory.
 
@@ -347,12 +415,8 @@ def resolve_log(records_dir: pathlib.Path, value: str) -> pathlib.Path:
     directory that points out of it is refused too. A record may not point at
     a file it kept somewhere else, and it may not point at nothing.
     """
-    logs_root = records_dir / LOGS_DIRNAME
-    if logs_root.is_symlink():
-        raise EvidenceError(f'{LOGS_DIRNAME}/ must be a real directory, not a symlink')
-    if not logs_root.is_dir():
-        raise EvidenceError(f'{LOGS_DIRNAME}/ is not a directory')
-    logs_dir = logs_root.resolve()
+    check_logs_directory(records_dir)
+    logs_dir = (records_dir / LOGS_DIRNAME).resolve()
     pure = pathlib.PurePosixPath(value)
     if pure.is_absolute():
         raise EvidenceError(f'log path must be relative to the records directory, got {value!r}')
@@ -387,17 +451,65 @@ def check_suite_evidence(name: str, suite: Suite, records_dir: pathlib.Path) -> 
 def check_evidence(record: ReleaseRecord, records_dir: pathlib.Path, repo_root: pathlib.Path) -> None:
     """Every claim in the record that points at the world.
 
-    The logs are claims about the filesystem, the candidate identity and the
-    baseline commit are claims about the checkout. A claim the checkout cannot
-    answer is a failure here: the gate refuses a record it cannot vouch for.
+    The logs are claims about the filesystem, the candidate identity, the
+    harness commit and the baseline commit are claims about the checkout. A
+    claim the checkout cannot answer is a failure here: the gate refuses a
+    record it cannot vouch for.
     """
+    check_logs_directory(records_dir)
     for name in REQUIRED_SUITES:
         check_suite_evidence(name, getattr(record.suites, name), records_dir)
     if record.baseline is not None:
-        resolve_log(records_dir, record.baseline.log)
+        check_matching_failures(record, records_dir)
     check_candidate_identity(record, repo_root)
+    check_verification_identity(record, repo_root)
     if record.baseline is not None:
         check_baseline_identity(record, repo_root)
+
+
+def check_matching_failures(record: ReleaseRecord, records_dir: pathlib.Path) -> None:
+    """Each matching failure must fail in BOTH logs.
+
+    A baseline says: this failure was there before. That is a claim about
+    TWO logs, so it is checked against two logs - the candidate's suite log
+    and the baseline log. A name that is in one log only, or in neither, is
+    not a matching failure: it is an invented one, and a record that carries
+    it proves nothing.
+    """
+    baseline = record.baseline
+    if baseline is None:
+        return
+    candidate_suite = getattr(record.suites, baseline.suite)
+    if candidate_suite.log is None:
+        raise EvidenceError(f'the candidate {baseline.suite} suite has no log to compare with the baseline')
+    candidate_log = resolve_log(records_dir, candidate_suite.log)
+    baseline_log = resolve_log(records_dir, baseline.log)
+    candidate = _pytest_outcomes(candidate_log.read_text(encoding='utf-8', errors='replace'))
+    before = _pytest_outcomes(baseline_log.read_text(encoding='utf-8', errors='replace'))
+    for name in baseline.matching_failures:
+        for label, outcomes in (('candidate', candidate), ('baseline', before)):
+            status = outcomes.get(name)
+            if status is None:
+                raise EvidenceError(f'the matching failure {name!r} is not in the {label} log')
+            if status not in ('FAILED', 'ERROR'):
+                raise EvidenceError(
+                    f'the matching failure {name!r} is {status} in the {label} log, not a failure'
+                )
+
+
+def _pytest_outcomes(text: str) -> dict[str, str]:
+    """What each test in a pytest log ended up as.
+
+    A verbose pytest log carries the id and the result of every test, so
+    the log itself says which tests failed: a name that is not in the log
+    did not fail in it.
+    """
+    outcomes = {}
+    for line in text.splitlines():
+        match = PYTEST_RESULT.match(line.strip())
+        if match is not None:
+            outcomes[match.group('id')] = match.group('status')
+    return outcomes
 
 
 def check_release_policy(record: ReleaseRecord) -> None:
@@ -432,11 +544,15 @@ def describe_candidate_identity(record: ReleaseRecord, repo_root: pathlib.Path) 
     if not (repo_root / '.git').exists():
         return f'{repo_root} is not a git checkout, so the tag cannot be resolved here'
     commit = record.candidate.commit
-    present = _git(repo_root, 'cat-file', '-e', f'{commit}^{{commit}}')
-    if present.returncode != 0:
-        return f'commit {commit} is not in this checkout, so the candidate identity cannot be checked here'
-    tag = record.candidate.tag
-    resolved = _git(repo_root, 'rev-parse', '--verify', '--quiet', f'refs/tags/{tag}^{{commit}}')
+    try:
+        present = _git(repo_root, 'cat-file', '-e', f'{commit}^{{commit}}')
+        if present.returncode != 0:
+            return f'commit {commit} is not in this checkout, so the candidate identity cannot be checked here'
+        tag = record.candidate.tag
+        resolved = _git(repo_root, 'rev-parse', '--verify', '--quiet', f'refs/tags/{tag}^{{commit}}')
+    except (OSError, CommandTimeout) as error:
+        # Git itself could not be run: that is a diagnosis, not a crash.
+        return f'git could not be asked about the candidate identity: {error}'
     if resolved.returncode != 0 or not resolved.stdout.strip():
         return f'tag {tag!r} is not in this checkout, so the candidate identity cannot be checked here'
     tagged = resolved.stdout.strip()
@@ -456,6 +572,27 @@ def check_candidate_identity(record: ReleaseRecord, repo_root: pathlib.Path) -> 
         raise EvidenceError(problem)
 
 
+def check_verification_identity(record: ReleaseRecord, repo_root: pathlib.Path) -> None:
+    """The harness commit must be in the checkout.
+
+    The evidence is about a checkout as much as about a candidate: the
+    tests, the fixtures and the subprocess helper are what produced it.
+    A record that names a harness commit this checkout does not have cannot
+    be read, so the gate asks for the commit to be there.
+    """
+    if not (repo_root / '.git').exists():
+        raise EvidenceError(f'{repo_root} is not a git checkout, so the verification commit cannot be resolved here')
+    try:
+        present = _git(repo_root, 'cat-file', '-e', f'{record.verification_commit}^{{commit}}')
+    except (OSError, CommandTimeout) as error:
+        raise EvidenceError(f'git could not be asked about the verification commit: {error}') from error
+    if present.returncode != 0:
+        raise EvidenceError(
+            f'verification commit {record.verification_commit} is not in this checkout, '
+            'so the evidence cannot be read here'
+        )
+
+
 def check_baseline_identity(record: ReleaseRecord, repo_root: pathlib.Path) -> None:
     """The baseline commit must be in the checkout.
 
@@ -467,7 +604,10 @@ def check_baseline_identity(record: ReleaseRecord, repo_root: pathlib.Path) -> N
         return
     if not (repo_root / '.git').exists():
         raise EvidenceError(f'{repo_root} is not a git checkout, so the baseline commit cannot be resolved here')
-    present = _git(repo_root, 'cat-file', '-e', f'{baseline.commit}^{{commit}}')
+    try:
+        present = _git(repo_root, 'cat-file', '-e', f'{baseline.commit}^{{commit}}')
+    except (OSError, CommandTimeout) as error:
+        raise EvidenceError(f'git could not be asked about the baseline commit: {error}') from error
     if present.returncode != 0:
         raise EvidenceError(f'baseline commit {baseline.commit} is not in this checkout, so it cannot be checked here')
 
@@ -477,16 +617,21 @@ def validate_release_record(path: pathlib.Path, repo_root: pathlib.Path) -> Rele
 
     The order is the order a reader meets the record:
 
-    1. the file is YAML, and a key written twice is refused;
+    1. the file is a real file, and is YAML, and a key written twice is
+       refused;
     2. the shape of the record is the shape it claims to have;
     3. every suite points at a log that is there;
     4. the tag names the commit the suites ran against;
-    5. the baseline commit, if the record carries one, is in this checkout;
-    6. the decision follows from the results.
+    5. the harness commit the suites ran from is in this checkout;
+    6. the baseline commit, if the record carries one, is in this checkout,
+       and every failure it claims to match fails in both logs;
+    7. the decision follows from the results.
 
     The record is returned, so a caller that got one back holds a checked
     record rather than a promise about one.
     """
+    if path.is_symlink():
+        raise EvidenceError(f'{path.name} is a symlink: a record is a real file')
     record = load_release_record(path)
     check_evidence(record, path.parent, repo_root)
     check_release_policy(record)

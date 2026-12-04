@@ -46,16 +46,14 @@ import pathlib
 import shlex
 import shutil
 import subprocess
+import sys
 import uuid
 import warnings
+from collections.abc import Callable, Sequence
 
 import pytest
 
 from support.proc import describe, run_command
-
-#: This suite needs docker and minutes per case, and it is opt-in by an
-#: environment variable — the marker says what it is, it does not start it.
-pytestmark = [pytest.mark.container, pytest.mark.integration, pytest.mark.slow]
 
 TESTS_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
@@ -198,6 +196,41 @@ def install(container: Container, *args: str, check: bool = True) -> subprocess.
                         check=check, timeout=1200)
 
 
+def _cleanup(actions: Sequence[tuple[str, Callable[[], None]]], original: BaseException | None = None) -> None:
+    """Run every cleanup action, then report what went wrong.
+
+    The actions are independent of each other: a container that refuses to be
+    removed must not keep the image from being removed too. So every action is
+    attempted and the problems are collected, instead of the first failure
+    ending the cleanup.
+
+    When an error is already on its way (`original`), that error stays the one
+    that propagates and the cleanup problems ride along as notes on it. A
+    warning would not do: under `-W error` a warning IS an exception, and it
+    would replace the reason the test failed with the reason the cleanup
+    failed. When there is no other error, a cleanup problem fails the suite —
+    the suite was asked for and the host refused.
+    """
+    problems = []
+    for what, action in actions:
+        try:
+            action()
+        except Exception as error:
+            problems.append(f'could not {what}: {error}')
+    if not problems:
+        return
+    summary = 'the container suite was not cleaned up completely: ' + '; '.join(problems)
+    if original is None:
+        # An exception being handled right now is the reason the run is about.
+        original = sys.exc_info()[1]
+    if original is not None:
+        # The error that is already on its way stays the primary one; the
+        # cleanup problems ride along as notes.
+        original.add_note(summary)
+        return
+    raise RuntimeError(summary)
+
+
 @pytest.fixture(scope='module')
 def prepared_image():
     """An image with the prerequisites and the checkout, built once for the suite.
@@ -215,8 +248,8 @@ def prepared_image():
     The cleanup is a PART of the suite, not a courtesy: a builder or an image
     left behind changes what the next run sees. So when the suite itself
     passed, a cleanup that fails fails the suite. When the suite has already
-    failed, the cleanup failure is only a warning — the reason the suite
-    failed stays the reason.
+    failed, the cleanup problem is attached to that failure as a note — the
+    reason the suite failed stays the reason.
     """
     reason = _skip_reason()
     if reason:
@@ -228,43 +261,34 @@ def prepared_image():
         builder = start_container(DEFAULT_IMAGE)
         prepare_builder(builder)
         commit_container(builder, tag)
-    except BaseException:
+    except BaseException as failure:
         # The builder must not survive a failed preparation — but the reason
-        # the preparation failed is the reason this run is about.
+        # the preparation failed is the reason this run is about, so a cleanup
+        # problem rides along as a note instead of replacing it.
+        actions = []
         if builder is not None:
-            _remove_builder_quietly(builder)
+            actions.append((f'remove the builder container {builder.name}', lambda: remove_container(builder)))
+        _cleanup(actions, original=failure)
         raise
-    # The preparation succeeded, so the cleanup has to succeed too.
+    # The preparation succeeded, so the builder container has to go now.
     try:
         remove_container(builder)
-    except Exception:
-        _remove_image_quietly(tag)
+    except Exception as failure:
+        # The image must go as well — a preparation that could not clean up
+        # after itself leaves nothing worth keeping — and the refusal to
+        # remove the builder stays the reason the run is about.
+        _cleanup([(f'remove the prepared image {tag}', lambda: remove_image(tag))], original=failure)
         raise
     try:
         yield tag
-    except BaseException:
-        # The suite has already failed. A cleanup that fails as well must not
-        # replace the reason the suite failed.
-        _remove_image_quietly(tag)
+    except BaseException as failure:
+        # The suite has already failed. The image must still go, and a cleanup
+        # problem rides along as a note instead of replacing the reason the
+        # suite failed.
+        _cleanup([(f'remove the prepared image {tag}', lambda: remove_image(tag))], original=failure)
         raise
     # The suite passed, so the cleanup must succeed too.
-    remove_image(tag)
-
-
-def _remove_builder_quietly(builder: Container) -> None:
-    """Remove the builder container, reporting a failure instead of hiding it."""
-    try:
-        remove_container(builder)
-    except Exception as cleanup_error:
-        warnings.warn(f'the builder container {builder.name} could not be removed: {cleanup_error}', stacklevel=2)
-
-
-def _remove_image_quietly(tag: str) -> None:
-    """Remove the prepared image, reporting a failure instead of hiding it."""
-    try:
-        remove_image(tag)
-    except Exception as cleanup_error:
-        warnings.warn(f'the prepared image {tag} could not be removed: {cleanup_error}', stacklevel=2)
+    _cleanup([(f'remove the prepared image {tag}', lambda: remove_image(tag))])
 
 
 @pytest.fixture
@@ -278,15 +302,14 @@ def container(prepared_image):
     running = start_container(prepared_image)
     try:
         yield running
-    except BaseException:
-        # The case has already failed. A cleanup that fails as well must not
-        # replace the reason the case failed.
-        try:
-            remove_container(running)
-        except Exception as cleanup_error:
-            warnings.warn(f'the container {running.name} could not be removed either: {cleanup_error}', stacklevel=2)
+    except BaseException as failure:
+        # The case has already failed. The container must still go, and a
+        # cleanup problem rides along as a note instead of replacing the
+        # reason the case failed.
+        _cleanup([(f'remove the container {running.name}', lambda: remove_container(running))], original=failure)
         raise
-    remove_container(running)
+    # The case passed, so the cleanup must succeed too.
+    _cleanup([(f'remove the container {running.name}', lambda: remove_container(running))])
 
 
 def text(container: Container, script: str, *, check: bool = True) -> str:
@@ -299,6 +322,13 @@ def text(container: Container, script: str, *, check: bool = True) -> str:
     return container.sh(script, check=check).stdout.strip()
 
 
+#: The Docker cases need docker and minutes per case, and they are opt-in by
+#: an environment variable — the marker says what they are, it does not start
+#: them. The markers sit on the cases themselves, so the ordinary unit tests
+#: of the cleanup handling stay unmarked and run everywhere.
+@pytest.mark.container
+@pytest.mark.integration
+@pytest.mark.slow
 class TestContainerInstall:
     """`install.sh` end to end in a container.
 
@@ -434,6 +464,9 @@ if hold:
 '''
 
 
+@pytest.mark.container
+@pytest.mark.integration
+@pytest.mark.slow
 class TestTheSharedPoolAcrossUsers:
     """The shared pool, with the two identities being two REAL uids.
 
@@ -547,3 +580,104 @@ class TestTheSharedPoolAcrossUsers:
         assert '2750' in modes, modes
         assert '660' in modes, modes
         assert '644' in modes, modes
+
+
+class TestTheCleanupHandling:
+    """How the cleanup reports itself — without a docker daemon.
+
+    The Docker cases above are opt-in and slow, so the decision that matters
+    most — what is reported when a cleanup fails, and what still propagates —
+    lives in `_cleanup`, and these cases exercise it directly. No daemon, no
+    image, no container: they are ordinary unit tests and they run everywhere.
+    """
+
+    @pytest.mark.parametrize('warnings_are_errors', [False, True])
+    def test_a_cleanup_problem_never_replaces_the_failure_that_is_already_on_its_way(self, warnings_are_errors):
+        """The reason the test failed is the reason the run is about.
+
+        The cleanup still happens, in full, and its problems ride along as
+        notes on the original error. A warning would not do: with warnings
+        turned into errors it would become an exception of its own and take
+        the place of the original one.
+        """
+        original = AssertionError('the install did not complete')
+        attempted = []
+
+        def remove_the_container():
+            attempted.append('container')
+            raise RuntimeError('the container is in use')
+
+        def remove_the_image():
+            attempted.append('image')
+
+        with warnings.catch_warnings():
+            if warnings_are_errors:
+                warnings.simplefilter('error')
+            with pytest.raises(AssertionError) as caught:
+                try:
+                    raise original
+                except BaseException as failure:
+                    _cleanup([
+                        ('remove the container', remove_the_container),
+                        ('remove the prepared image', remove_the_image),
+                    ], original=failure)
+                    raise
+
+        assert caught.value is original
+        assert attempted == ['container', 'image'], 'the cleanup did not run to completion'
+        notes = '\n'.join(getattr(original, '__notes__', []))
+        assert 'the container is in use' in notes, notes
+
+    def test_an_exception_in_flight_keeps_the_cleanup_problem_as_a_note(self):
+        """The exception being handled IS the reason the run is about."""
+        original = AssertionError('the install did not complete')
+
+        def remove_the_container():
+            raise RuntimeError('the container is in use')
+
+        with pytest.raises(AssertionError) as caught:
+            try:
+                raise original
+            except BaseException:
+                _cleanup([('remove the container', remove_the_container)])
+                raise
+
+        assert caught.value is original
+        notes = '\n'.join(getattr(original, '__notes__', []))
+        assert 'the container is in use' in notes, notes
+
+    def test_a_cleanup_failure_fails_the_suite_when_nothing_else_failed(self):
+        """The suite was asked for and the host refused: that is a failure."""
+
+        def remove_the_container():
+            raise RuntimeError('the container is in use')
+
+        with pytest.raises(RuntimeError) as caught:
+            _cleanup([('remove the container', remove_the_container)])
+
+        assert 'the container is in use' in str(caught.value)
+        assert 'remove the container' in str(caught.value)
+
+    def test_a_failing_cleanup_action_does_not_stop_the_others(self):
+        """Every cleanup action is attempted, and all the problems are reported."""
+        attempted = []
+
+        def remove_the_container():
+            attempted.append('container')
+            raise RuntimeError('the container is in use')
+
+        def remove_the_image():
+            attempted.append('image')
+
+        with pytest.raises(RuntimeError) as caught:
+            _cleanup([
+                ('remove the container', remove_the_container),
+                ('remove the prepared image', remove_the_image),
+            ])
+
+        assert attempted == ['container', 'image'], 'a failed action stopped the cleanup'
+        assert 'the container is in use' in str(caught.value)
+
+    def test_a_cleanup_that_succeeds_reports_nothing(self):
+        """No problems, no noise: the common case stays silent."""
+        _cleanup([('remove the prepared image', lambda: None)])

@@ -92,7 +92,11 @@ $ uv run pytest --ff                   # the failures of the last run, first
    by git and the record would point at nothing.
 7. **Write the record** as `docs/releases/<short-sha>.yaml`, using the template
    below. Take the dates, the durations, the commands and the versions from the
-   logs you kept, not from memory.
+   logs you kept, not from memory. The record names TWO commits: the candidate
+   the suites ran against, and the checkout they ran FROM — the harness, the
+   fixtures and the subprocess helper that produced the evidence. The harness
+   changes, and a PASS means something else once it has changed, so the record
+   says which version of it said PASS.
 8. **Check the record locally**: `pytest tests/test_release_evidence.py -v`.
    The gate refuses a record that drops a suite, points at a log that is not
    there, or claims a decision the results do not support.
@@ -105,8 +109,10 @@ $ uv run pytest --ff                   # the failures of the last run, first
    2. the schema (the shape of the record);
    3. the logs each suite points at;
    4. the tag and the commit, which must be the same object;
-   5. the baseline commit, when the record carries one;
-   6. the decision, against the results it follows from.
+   5. the harness commit the suites ran from, which must be in this checkout;
+   6. the baseline commit, when the record carries one, and every failure it
+      claims to match, which must fail in both logs;
+   7. the decision, against the results it follows from.
 
    A claim the checkout cannot answer is a failure, not a skip: CI fetches the
    tags and the whole history for exactly this check. The individual checks stay
@@ -132,6 +138,13 @@ candidate:
   # the tag that names it; the two must be the same object
   tag: "candidate/<short-sha>"
   date: "<YYYY-MM-DD>"
+
+# the commit the suites ran FROM: the checkout with the harness, the fixtures
+# and the subprocess helper that produced the evidence. It is another commit
+# than the candidate — the candidate is the product, this is the version of
+# the tests that judged it — and it must be in the checkout that reads the
+# record.
+verification_commit: "<40 character SHA>"
 
 environment:
   host_os: "<the host's OS and version>"
@@ -224,7 +237,9 @@ failure names the contract that broke:
   regular file, is not empty, stays inside `docs/releases/logs/` and cannot
   climb out of it; the `logs/` directory itself is a real directory and not
   a symlink; a `NOT_RUN` with a reason and an accepted risk; a tag that
-  points at the candidate commit.
+  points at the candidate commit; the harness commit the suites ran from,
+  which must be in this checkout; every baseline matching failure, which
+  must fail in the candidate log AND in the baseline log.
 * **policy** — whether the decision may follow from the results:
   `RELEASED` only when all three suites are `PASS`; `HELD` otherwise, with
   a reason.

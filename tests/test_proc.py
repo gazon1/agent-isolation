@@ -28,21 +28,79 @@ def _own_process_group() -> None:
     os.setsid()
 
 
-def _kill_the_group(group_file: pathlib.Path) -> None:
-    """Kill whatever is left of the tree the test started.
+def _group_processes(pgid: int) -> dict[int, str]:
+    """The pids that still belong to the group, with their process state.
+
+    The state is the field right after the comm field of /proc/<pid>/stat:
+    'R' running, 'S' sleeping, 'Z' zombie and so on. The group of a process
+    is the field after that.
+    """
+    processes: dict[int, str] = {}
+    for entry in pathlib.Path('/proc').iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / 'stat').read_text()
+        except OSError:
+            continue
+        # The comm field is in brackets and may contain spaces, so the fields
+        # after it are read from the last bracket onwards.
+        fields = stat.rsplit(')', 1)[-1].split()
+        if len(fields) < 3:
+            continue
+        try:
+            if int(fields[2]) == pgid:
+                processes[int(entry.name)] = fields[0]
+        except ValueError:
+            continue
+    return processes
+
+
+def _running_pids(pgid: int) -> list[int]:
+    """The pids of the group that are still running.
+
+    A zombie is gone: it has stopped executing and only waits to be reaped,
+    so a zombie of the tree is not a leftover of the tree. Every other state
+    counts as still running.
+    """
+    return sorted(pid for pid, state in _group_processes(pgid).items() if state != 'Z')
+
+
+def _kill_the_group(group_file: pathlib.Path, timeout: float = 10.0) -> list[int]:
+    """Kill whatever is left of the tree the test started, and wait for it.
 
     The group id is read from a file the tree wrote itself, and the group of
     the test runner is never signalled: a wrong group id would kill the test
     run instead of the tree.
+
+    The signal is not the end of the cleanup. The wait that follows is what
+    turns the cleanup into a fact: the pids of the group are polled until
+    none of them is running any more, or the wait is over.
+
+    A zombie counts as gone (see _running_pids): it is not executing
+    anything, so it is not a leftover of the tree.
+
+    Returns the pids that were still running when the wait ended. An empty
+    list means the group really is gone. The function never raises: a group
+    id that cannot be read is reported as an empty list, and the group of the
+    test runner is reported as still running, because it was not touched.
     """
     try:
         pgid = int(group_file.read_text().strip())
     except (OSError, ValueError):
-        return
-    if pgid <= 1 or pgid == os.getpgid(0):
-        return
+        return []
+    if pgid <= 1:
+        return []
+    if pgid == os.getpgid(0):
+        return _running_pids(pgid)
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(pgid, signal.SIGKILL)
+    deadline = time.monotonic() + timeout
+    while True:
+        running = _running_pids(pgid)
+        if not running or time.monotonic() >= deadline:
+            return running
+        time.sleep(0.05)
 
 
 class TestTheHelper:
@@ -104,7 +162,8 @@ class TestTheProcessTree:
     The helper cancels the command it started. It does not go looking for the
     processes that command spawned: a shell script that leaves a child behind
     leaves it behind. A test that needs the whole tree gone starts it in its
-    own session and signals the group.
+    own session, signals the group and waits until nothing of the group is
+    running any more.
     """
 
     def test_a_timeout_ends_the_command_it_started(self, tmp_path):
@@ -120,6 +179,9 @@ class TestTheProcessTree:
         The tree runs in a process group of its own, so the test can take the
         leftovers with it when it is done. The limit itself is unchanged: the
         timeout ends the command it started, and nothing else.
+
+        The tree keeps a sleeper alive until the cleanup, so the cleanup is
+        proved on a tree that is really still running.
         """
         marker = tmp_path / 'the-grandchild.txt'
         group = tmp_path / 'the-group.txt'
@@ -129,7 +191,8 @@ class TestTheProcessTree:
                     [
                         'sh', '-c',
                         f'echo $$ > {shlex.quote(str(group))}; '
-                        f'(sleep 1; printf alive > {shlex.quote(str(marker))}) & wait',
+                        f'(sleep 1; printf alive > {shlex.quote(str(marker))}) & '
+                        'sleep 30 >/dev/null 2>&1 & wait',
                     ],
                     timeout=0.5,
                     preexec_fn=_own_process_group,
@@ -139,7 +202,8 @@ class TestTheProcessTree:
                 time.sleep(0.1)
             assert marker.exists()
         finally:
-            _kill_the_group(group)
+            survivors = _kill_the_group(group)
+        assert not survivors, f'the cleanup left the tree running: {survivors}'
 
     def test_a_shell_command_that_spawns_a_tree_is_cancelled_at_its_root(self, tmp_path):
         """The root of the tree dies; the tree under it keeps running.
@@ -157,6 +221,7 @@ class TestTheProcessTree:
         script = (
             f'echo $$ > {shlex.quote(str(group))}; '
             'sh -c "sleep 2; printf alive > the-grandchild.txt" & '
+            'sleep 30 >/dev/null 2>&1 & '
             'sleep 2; printf alive > the-root.txt'
         )
         try:
@@ -176,4 +241,5 @@ class TestTheProcessTree:
             time.sleep(1.0)
             assert not (tmp_path / 'the-root.txt').exists(), 'the root kept running past its timeout'
         finally:
-            _kill_the_group(group)
+            survivors = _kill_the_group(group)
+        assert not survivors, f'the cleanup left the tree running: {survivors}'

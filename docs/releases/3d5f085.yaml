@@ -12,6 +12,11 @@ candidate:
   tag: "candidate/3d5f085"
   date: "2026-12-03"
 
+# The checkout the suites ran FROM: the harness, the fixtures and the
+# subprocess helper that produced the evidence. The candidate above is the
+# product; this is the version of the tests that judged it.
+verification_commit: "1b5de63e7dc1e1d686e5e657012699b2bc22a59c"
+
 environment:
   host_os: "Fedora Linux 44 (Workstation Edition)"
   kernel: "7.2.10-200.fc44.x86_64"
@@ -43,7 +48,6 @@ suites:
 
   process_runner:
     result: NOT_RUN
-    command: "not defined yet - the contract suite of issue #66 does not exist"
     date: "2026-12-03"
     reason: "The external process-runner contract suite is not implemented yet; it is issue #66, and nothing else checks that contract."
     accepted_risk: "The launcher/process-runner contract - argument passing, cancellation, scope cleanup, child processes, inherited descriptors - is not covered by this candidate's evidence. Accepted by the author of this record, on the ground that this candidate changes documentation and adds a file-reading test only."
@@ -75,4 +79,7 @@ notes: >-
   The suites ran against commit 3d5f08576365811830a1bebff6b9814d4b424668, the
   implementation without this record and its logs. The record and the logs are
   added after the run, so they cannot change what that commit did; the tested
-  commit stays reachable as the tag candidate/3d5f085.
+  commit stays reachable as the tag candidate/3d5f085. The harness, the
+  fixtures and the subprocess helper that produced the evidence are the ones
+  of the checkout named by verification_commit. The baseline log was produced
+  in a separate clean worktree on the same host, from the base commit.
