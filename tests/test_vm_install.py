@@ -883,6 +883,56 @@ def where_two_dumps_differ(before: str, after: str) -> str:
     return 'the dumps differ only in their last line'
 
 
+def the_immutable_flag_is_set(vm, path: str) -> bool:
+    """Whether the kernel reports the immutable flag on the path.
+
+    The flag IS the fault condition, so it is read back from the host:
+    a chattr that said nothing is not a fault that is there.
+    """
+    listed = vm.ssh('sudo', 'lsattr', '-d', path, check=False)
+    if listed.returncode != 0:
+        raise AssertionError(
+            f'the attributes of {path} could not be read, so the fault condition is unknown:\n'
+            + listed.stdout + listed.stderr
+        )
+    flags = listed.stdout.strip().split()
+    return bool(flags) and 'i' in flags[0]
+
+
+def make_it_immutable(vm, path: str) -> None:
+    """Make the path immutable -- and PROVE that it is.
+
+    A fault that was not injected is not a fault: the case would go on to
+    measure a scenario that never happened. So the exit code of chattr is
+    checked, and the flag has to be there afterwards.
+    """
+    done = vm.ssh('sudo', 'chattr', '+i', path, check=False)
+    assert done.returncode == 0, (
+        f'the immutable flag could not be set on {path}, so the fault could not be '
+        f'injected:\n{done.stdout}{done.stderr}'
+    )
+    assert the_immutable_flag_is_set(vm, path), (
+        f'chattr reported success, but {path} is not immutable: the fault was not injected'
+    )
+
+
+def take_the_immutable_flag_away(vm, path: str) -> None:
+    """Take the immutable flag away -- and PROVE that it is gone.
+
+    The flag is what blocks the rollback, so one left behind would block
+    the next attempt too. Nothing was injected means nothing is taken.
+    """
+    if not the_immutable_flag_is_set(vm, path):
+        return
+    done = vm.ssh('sudo', 'chattr', '-i', path, check=False)
+    assert done.returncode == 0, (
+        f'the immutable flag on {path} could not be taken away:\n{done.stdout}{done.stderr}'
+    )
+    assert not the_immutable_flag_is_set(vm, path), (
+        f'chattr reported success, but {path} is still immutable'
+    )
+
+
 def the_agent_uid(vm) -> str:
     """The uid the agent account was given, read from the HOST."""
     record = guest_text(vm, 'getent', 'passwd', 'agent', check=False).strip()
@@ -953,20 +1003,27 @@ def remove_a_heavy_standin(vm) -> None:
 
 @dataclass(frozen=True)
 class FileState:
-    """A file as the host sees it: what is in it, and who may touch it."""
+    """A file as the host sees it: what is in it, and who may touch it.
+
+    The ACL belongs to the state of the file: the entries that say WHO may
+    read it are exactly what a rollback has to put back, and a comparison
+    of content and ownership alone would not see them change.
+    """
 
     content: str
     owner: str
     group: str
     mode: str
+    acl: str
 
 
 def file_state(vm, path: str) -> FileState:
-    """A file's content, owner, group and mode, read from the host."""
+    """A file's content, owner, group, mode and ACL, read from the host."""
     meta = guest_text(vm, 'sudo', 'stat', '-c', '%U %G %a', path, check=False).strip()
     owner, group, mode = meta.split()
     content = guest_text(vm, 'sudo', 'cat', path, check=False)
-    return FileState(content=content, owner=owner, group=group, mode=mode)
+    acl = guest_text(vm, 'sudo', 'getfacl', '-p', path)
+    return FileState(content=content, owner=owner, group=group, mode=mode, acl=acl)
 
 
 @dataclass(frozen=True)
@@ -1009,9 +1066,10 @@ class HostBaseline:
     def assert_restored(self, vm, worktree_path: str) -> None:
         """The host is back: the ACL state, the accounts, and the sentinels.
 
-        The sentinels are compared by CONTENT and by ownership and mode, not
-        by existence: a rollback that rewrote a file it had no business
-        touching would pass an existence check.
+        The sentinels are compared by CONTENT, by ownership, by mode and by
+        ACL, not by existence: a rollback that rewrote a file it had no
+        business touching, or changed who may read it, would pass an
+        existence check.
         """
         after = acl_dump(vm, worktree_path)
         assert after == self.worktree_acl, ('the rollback did not restore the ACL state:\n'
@@ -1087,6 +1145,20 @@ def the_journal_says(vm) -> dict[str, str] | None:
     return claimed
 
 
+def assert_the_recovery_data_is_gone(vm) -> None:
+    """The journal and the ACL snapshots: the tool destroys both itself.
+
+    They are the recovery data of a rollback that did NOT finish, so they
+    are never taken away by hand. A rollback that DID finish has to have
+    taken them away itself -- a snapshot directory left on the disk is a
+    rollback that reported success and did not finish its work.
+    """
+    assert_absent('the journal', the_state_of_a_path(vm, STATE_FILE),
+                  'the rollback reported success but kept the journal')
+    assert_absent('the ACL snapshots', the_state_of_a_path(vm, SNAPSHOT_DIR),
+                  'the rollback reported success but kept the ACL snapshots')
+
+
 def rollback_provisioning(vm, worktree_path: str, claimed: dict[str, str] | None = None) -> None:
     """The way back -- through the tool itself, and only through the tool.
 
@@ -1134,8 +1206,7 @@ def rollback_provisioning(vm, worktree_path: str, claimed: dict[str, str] | None
         'the rollback did not finish, so the recovery data is still needed '
         'and was kept:\n' + rolled.stdout + rolled.stderr
     )
-    assert_absent('the journal', the_state_of_a_path(vm, STATE_FILE),
-                  'the rollback reported success but kept the journal')
+    assert_the_recovery_data_is_gone(vm)
 
 
 #: The resources the tool works with, the key its journal claims each of them
@@ -1463,8 +1534,8 @@ class TestVMHostLifecycle:
         )
         assert 'heavy' in refused.stdout + refused.stderr, refused.stdout + refused.stderr
 
-        install_a_heavy_standin(ready)
         try:
+            install_a_heavy_standin(ready)
             launched = run_as_the_developer(ready, wt, 'id', '-u')
             assert launched.returncode == 0, launched.stdout + launched.stderr
             first = next((line.strip() for line in launched.stdout.splitlines() if line.strip()), '')
@@ -1495,8 +1566,8 @@ class TestVMHostLifecycle:
         # The agent's git calls go through the launcher, and this host has a
         # shared pool -- so the launcher needs the pool tool on the agent's
         # PATH before it launches anything at all.
-        install_a_heavy_standin(ready)
         try:
+            install_a_heavy_standin(ready)
             # Git, inside the authorized worktree, as the agent. The reads work
             # (git's own ownership guard does not turn them into a refusal), and
             # what the agent WRITES lands in the developer's repository.
@@ -1621,8 +1692,7 @@ class TestVMHostLifecycle:
                       'the rollback left the group it created behind')
         assert_absent('the private group', the_state_of_a_name(ready, ('getent', 'group', 'agent')),
                       'the rollback left the private group it created behind')
-        assert_absent('the journal', the_state_of_a_path(ready, STATE_FILE),
-                      'the rollback left the journal behind')
+        assert_the_recovery_data_is_gone(ready)
         assert_absent('the sudoers drop-in',
                       the_state_of_a_path(ready, '/etc/sudoers.d/50-agent-account'),
                       'the rollback left the sudoers drop-in it wrote behind')
@@ -1654,7 +1724,7 @@ class TestVMHostLifecycle:
         before = acl_dump(ready, wt)
         objects = f'{wt}/.git/objects'
 
-        ready.ssh('sudo', 'chattr', '+i', objects, check=False)
+        make_it_immutable(ready, objects)
         try:
             applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
             # A failed step is exit 2 -- a refusal, not an error and not an
@@ -1675,7 +1745,7 @@ class TestVMHostLifecycle:
             assert_present('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
                            'the failed apply left no half-provisioned host to recover from')
         finally:
-            ready.ssh('sudo', 'chattr', '-i', objects, check=False)
+            take_the_immutable_flag_away(ready, objects)
 
         # The recovery: the rollback reads that journal and puts the host back.
         rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
@@ -1685,8 +1755,7 @@ class TestVMHostLifecycle:
                                  + where_two_dumps_differ(before, after))
         assert_absent('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
                       'the rollback left the half-created account behind')
-        assert_absent('the journal', the_state_of_a_path(ready, STATE_FILE),
-                      'the rollback left the journal behind')
+        assert_the_recovery_data_is_gone(ready)
 
     def test_a_rollback_that_cannot_finish_keeps_the_journal(self, ready, fresh_host):
         """A rollback that cannot put the ACL back is INCOMPLETE, and says so.
@@ -1706,7 +1775,7 @@ class TestVMHostLifecycle:
         granted = acl_dump(ready, wt)
         assert granted != before, 'the apply granted nothing, so this case proves nothing'
 
-        ready.ssh('sudo', 'chattr', '+i', objects, check=False)
+        make_it_immutable(ready, objects)
         try:
             blocked = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
             assert blocked.returncode != 0, 'the rollback reported success on an immutable object store'
@@ -1714,7 +1783,7 @@ class TestVMHostLifecycle:
                            'the incomplete rollback destroyed the journal, so a retry has nothing '
                            'to work from')
         finally:
-            ready.ssh('sudo', 'chattr', '-i', objects, check=False)
+            take_the_immutable_flag_away(ready, objects)
 
         # The retry: the journal is still there, and it finishes the job.
         retried = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
@@ -1724,8 +1793,7 @@ class TestVMHostLifecycle:
                                  + where_two_dumps_differ(before, after))
         assert_absent('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
                       'the retried rollback left the account behind')
-        assert_absent('the journal', the_state_of_a_path(ready, STATE_FILE),
-                      'the retried rollback left the journal behind')
+        assert_the_recovery_data_is_gone(ready)
 
     def test_a_verdict_that_cannot_be_taken_is_not_a_verdict(self, ready, fresh_host, request):
         """A caller who cannot read the agent's sudo rules gets NO verdict.

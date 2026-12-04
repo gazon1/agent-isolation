@@ -79,7 +79,7 @@ Every step below has two forms, and they are NOT the same thing:
 
 | Step | Manual procedure | Automated equivalent | What the automated case asserts |
 |---|---|---|---|
-| 2 | `getfacl -R -p <worktree> > /tmp/acl.before`, and the values of the control objects recorded in step 0 | `acl_dump()` and `HostBaseline.capture()` in the case | the ACL dump of the worktree, and the content, owner, group and mode of the control objects, kept in memory and compared with the ones taken after the rollback |
+| 2 | `getfacl -R -p <worktree> > /tmp/acl.before`, and the values of the control objects recorded in step 0 | `acl_dump()` and `HostBaseline.capture()` in the case | the ACL dump of the worktree, and the content, owner, group, mode and ACL of the control objects, kept in memory and compared with the ones taken after the rollback |
 | 3 | `agent-account apply` | `test_the_lifecycle_from_a_fresh_host_to_a_verified_one` | exit 0, the uid of the agent, and the membership of the seam group |
 | 4 | `apply` again, `diff` the two dumps | the same case | the ACL dump after the second apply is byte for byte the one before it |
 | 5 | `loginctl enable-linger`, `systemctl start user@<uid>`, `check` | the same case, and `test_a_verdict_that_cannot_be_taken_is_not_a_verdict` | exit 0 and `every invariant holds` as the developer; exit 3 and `UNVERIFIED` for the caller that cannot read the agent's sudo rules — a full sudoer gets exit 0, only the narrow-rule developer gets exit 3 |
@@ -140,9 +140,11 @@ $ printf 'keep me\n' > /srv/agent-work/wt/keep-me
 $ chmod 0600 /srv/agent-work/wt/keep-me
 ```
 
-Their ORIGINAL values are recorded now — the content, the owner, the group and
-the mode — because step 9 compares the host against them, and there is
-nothing to compare against if they were not written down:
+Their ORIGINAL values are recorded now — the content, the owner, the group, the
+mode and the ACL — because step 9 compares the host against them, and there is
+nothing to compare against if they were not written down. The ACL belongs to
+the state of the file: the entries that say WHO may read it are exactly what a
+rollback has to put back.
 
 ```console
 $ sudo stat -c '%U %G %a' /etc/sudoers.d/99-not-ours | sudo tee /tmp/99-not-ours.meta
@@ -153,6 +155,8 @@ $ stat -c '%U %G %a' /srv/agent-work/wt/keep-me | tee /tmp/keep-me.meta
 fedora fedora 600
 $ cat /srv/agent-work/wt/keep-me | tee /tmp/keep-me.content
 keep me
+$ sudo getfacl -p /etc/sudoers.d/99-not-ours | sudo tee /tmp/99-not-ours.acl
+$ getfacl -p /srv/agent-work/wt/keep-me | tee /tmp/keep-me.acl
 ```
 
 The owner and the group of `keep-me` are the operator's own; the sudoers
@@ -401,12 +405,19 @@ $ sudo sh -c 'test -e /etc/sudoers.d/50-agent-account'; echo "exit: $?"   # 1 �
 $ sudo sh -c 'test -L /etc/sudoers.d/50-agent-account'; echo "exit: $?"   # 1 — not there as a link
 $ sudo sh -c 'test -e /var/lib/agent-account/state.json'; echo "exit: $?"  # 1 — not there as a file
 $ sudo sh -c 'test -L /var/lib/agent-account/state.json'; echo "exit: $?"  # 1 — not there as a link
+$ sudo sh -c 'test -e /var/lib/agent-account/acl'; echo "exit: $?"        # 1 — the snapshots are gone
+$ sudo sh -c 'test -L /var/lib/agent-account/acl'; echo "exit: $?"        # 1 — not there as a link
 $ getent passwd agent; echo "exit: $?"                        # 2 — the account is gone
 $ getent group agent-dev; echo "exit: $?"                     # 2 — the seam group is gone
 $ getent group agent; echo "exit: $?"                        # 2 — the private group is gone
 ```
 
 Verdict: every path check answers 1 and every `getent` answers 2.
+
+The ACL snapshots go with the journal: they are the tool's to destroy, and a
+rollback that reported success and left them behind did not finish its work.
+They are never taken away by hand — they are the recovery data of a rollback
+that did NOT finish, and the tool destroys them itself when it does.
 
 The codes are part of the contract, and only those codes are read as an
 answer:
@@ -440,22 +451,24 @@ behind on its own. The contract is checked on the host, not on the side
 effect of a command.
 
 The control objects — the ones the tool did NOT write — are compared by
-CONTENT and by ownership, not by existence: a rollback that rewrote a file it
-had no business touching would pass an existence check. The values recorded
-in step 0 are the ones to compare against, and `diff` prints nothing when
-they are the same:
+CONTENT, by ownership and by ACL, not by existence: a rollback that rewrote a
+file it had no business touching, or changed who may read it, would pass an
+existence check. The values recorded in step 0 are the ones to compare
+against, and `diff` prints nothing when they are the same:
 
 ```console
 $ sudo stat -c '%U %G %a' /etc/sudoers.d/99-not-ours | diff - /tmp/99-not-ours.meta
 $ sudo cat /etc/sudoers.d/99-not-ours | diff - /tmp/99-not-ours.content
 $ stat -c '%U %G %a' /srv/agent-work/wt/keep-me | diff - /tmp/keep-me.meta
 $ cat /srv/agent-work/wt/keep-me | diff - /tmp/keep-me.content
+$ sudo getfacl -p /etc/sudoers.d/99-not-ours | diff - /tmp/99-not-ours.acl
+$ getfacl -p /srv/agent-work/wt/keep-me | diff - /tmp/keep-me.acl
 ```
 
 Verdict: `diff` prints nothing; the account, the seam group, the private
-group, the sudoers drop-in and the journal are gone; and the CONTROL OBJECTS
-are untouched — with the content, the owner, the group and the mode they had
-before.
+group, the sudoers drop-in, the journal and the ACL snapshots are gone; and
+the CONTROL OBJECTS are untouched — with the content, the owner, the group, the
+mode and the ACL they had before.
 
 The control objects are exactly these, and not "everything the tool did not
 create":
@@ -480,16 +493,24 @@ host. The repository's object store is where the grants land, so it is where
 the phase can be made to fail: make it immutable and the ACL phase cannot
 write to it.
 
+A fault that was not injected is not a fault: the case would go on to measure
+a scenario that never happened. So the injection is VERIFIED — `chattr` has to
+succeed, and `lsattr` has to show the immutable flag afterwards; and the flag
+has to be gone after it was taken away. The automated equivalent does exactly
+that, and stops the case if the fault could not be set.
+
 **10a. The apply fails.** The host is half provisioned, and the recovery data
 is there:
 
 ```console
 $ sudo chattr +i /srv/agent-work/wt/.git/objects
+$ sudo lsattr -d /srv/agent-work/wt/.git/objects          # the immutable flag is there — the fault is real
 $ sudo agent-account apply --dev "$USER" /srv/agent-work/wt   # fails in the ACL phase
 $ sudo test -e /var/lib/agent-account/state.json; echo "exit: $?"  # 0 — the journal is there
 $ sudo ls -l /var/lib/agent-account/acl                            # the snapshots are there
 $ getent passwd agent; echo "exit: $?"                              # 0 — the account is there
 $ sudo chattr -i /srv/agent-work/wt/.git/objects
+$ sudo lsattr -d /srv/agent-work/wt/.git/objects          # and the flag is gone again
 $ sudo agent-account rollback --dev "$USER" /srv/agent-work/wt # recovers
 ```
 
@@ -504,9 +525,11 @@ to take away.
 ```console
 $ sudo agent-account apply --dev "$USER" /srv/agent-work/wt    # succeeds
 $ sudo chattr +i /srv/agent-work/wt/.git/objects
+$ sudo lsattr -d /srv/agent-work/wt/.git/objects          # the immutable flag is there — the fault is real
 $ sudo agent-account rollback --dev "$USER" /srv/agent-work/wt # exits non-zero
 $ sudo test -e /var/lib/agent-account/state.json; echo "exit: $?"   # 0 — STILL there
 $ sudo chattr -i /srv/agent-work/wt/.git/objects
+$ sudo lsattr -d /srv/agent-work/wt/.git/objects          # and the flag is gone again
 $ sudo agent-account rollback --dev "$USER" /srv/agent-work/wt # the retry finishes
 ```
 
