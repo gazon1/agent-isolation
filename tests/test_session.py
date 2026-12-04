@@ -27,6 +27,7 @@ from agent_isolation import executable, heavy, session
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.launcher import Launcher
 from agent_isolation.namespace import BWRAP
+from agent_isolation.policy import ExecutionPlan
 from support.builders import build_launcher
 
 
@@ -641,6 +642,39 @@ class TestThePathResolution:
         the_launcher = build_launcher(tree.context())
         with pytest.raises(AgentAccountError, match='is a descriptor'):
             the_launcher.command(('tool',))
+
+    def test_a_capability_that_puts_a_writable_directory_in_the_path_is_checked(self, tree):
+        """The case the review names: a CAPABILITY puts a directory the agent
+        may WRITE into the PATH, and the agent puts a descriptor there under
+        the command's name.
+
+        The name the developer typed is not the file that will run, so the
+        candidate the PATH holds is what has to be checked -- and the launch
+        is refused BEFORE anything is handed over.
+        """
+        work = tree.wt / 'bin'
+        work.mkdir(parents=True, exist_ok=True)
+        (work / 'tool').symlink_to('/proc/self/fd/1')
+        plan = ExecutionPlan(executables=(str(work / 'tool'),))
+        the_launcher = build_launcher(tree.context(), plan=plan)
+        with pytest.raises(AgentAccountError, match='is a descriptor'):
+            the_launcher.command(('tool',))
+
+    def test_an_ordinary_command_found_in_a_later_path_directory_runs(self, tree):
+        """The control: a command that is NOT a descriptor runs, even when it
+        is found in a LATER element of the PATH.
+
+        The check refuses the descriptors in the PATH; it does not refuse the
+        PATH.
+        """
+        work = tree.wt / 'bin'
+        work.mkdir(parents=True, exist_ok=True)
+        tool = work / 'tool'
+        tool.write_text('#!/bin/sh\n', encoding='utf-8')
+        tool.chmod(0o755)
+        plan = ExecutionPlan(executables=(str(tool),))
+        the_launcher = build_launcher(tree.context(), plan=plan)
+        assert the_launcher.command(('tool',))[-1] == 'tool'
 
     def test_the_refusal_names_the_candidate_the_path_holds(self, tree, tmp_path, monkeypatch):
         """The refusal names the FILE, not the bare name: the caller has to
