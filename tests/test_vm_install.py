@@ -755,15 +755,38 @@ def the_state_of(vm, argv: tuple[str, ...], absent_code: int) -> Resource:
     return Resource(UNVERIFIED, done.stdout, done.returncode)
 
 
+def the_path_probe(path: str, flag: str) -> tuple[str, ...]:
+    """One question about one path: is it there as a file (-e) or as a link (-L)?
+
+    `test -e` FOLLOWS a symlink, so a link whose target is gone answers 1
+    -- as if the path were not there at all, and a host that still carries
+    such a link would be called clean. The link is asked about as well.
+
+    Each question keeps its OWN exit code: 0 -- there, 1 -- not there,
+    anything else -- the question could not be answered.
+    """
+    return ('sudo', 'sh', '-c', f'test {flag} {shlex.quote(path)}')
+
+
 def the_state_of_a_path(vm, path: str) -> Resource:
     """Whether a path is there -- and whether sudo could even look.
 
-    The test answers 1 for a path that is not there, but a sudo that
-    cannot run answers the same, so sudo is asked first.
+    A symlink counts as there, dangling ones included: the path is what
+    the run would write to or through, so it is asked about as a file and
+    as a link. The test answers 1 for a path that is not there, but a
+    sudo that cannot run answers the same, so sudo is asked first.
     """
     if not sudo_works(vm):
         return Resource(UNVERIFIED, '', 1)
-    return the_state_of(vm, ('sudo', 'test', '-e', path), absent_code=1)
+    there = the_state_of(vm, the_path_probe(path, '-e'), absent_code=1)
+    if there.state == PRESENT:
+        return there
+    link = the_state_of(vm, the_path_probe(path, '-L'), absent_code=1)
+    if link.state == PRESENT:
+        return link
+    if link.state == UNVERIFIED:
+        return link
+    return there
 
 
 def resource_state(vm, argv: tuple[str, ...]) -> Resource:
@@ -823,16 +846,21 @@ def assert_the_path_is_free(vm, path: str) -> None:
     A file or a symlink counts as occupied -- a symlink to nowhere is still
     a path this run would write through -- and an occupied path stops the
     case before anything is written: what is there belongs to the host.
+
+    A check that could not ANSWER stops the case as well: a path nobody
+    could read is not a path that is known to be free.
     """
-    assert sudo_works(vm), (
-        f'sudo does not work on this host, so it is not known whether {path} is free'
-    )
-    probe = vm.ssh('sudo', 'sh', '-c',
-                   f'test -e {shlex.quote(path)} || test -L {shlex.quote(path)}', check=False)
-    assert probe.returncode != 0, (
-        f'{path} is already taken: this run would overwrite what is there and could not '
-        'put it back'
-    )
+    state = the_state_of_a_path(vm, path)
+    if state.state == PRESENT:
+        raise AssertionError(
+            f'{path} is already taken: this run would overwrite what is there and could not '
+            'put it back'
+        )
+    if state.state != ABSENT:
+        raise AssertionError(
+            f'the state of {path} could not be read (exit code {state.code}), so it is not '
+            'known to be free'
+        )
 
 
 def acl_dump(vm, path: str) -> str:
@@ -1267,6 +1295,81 @@ def fresh_host(ready):
     assert_guest_clean(ready)
     yield wt
     reset_disposable_guest(ready)
+
+
+class _ScriptedGuest:
+    """A guest that answers each question with the code the case wants.
+
+    The path checks are logic over an exit code, so they are exercised
+    here without a VM: the code IS the contract, and the three answers
+    have to come out of it.
+    """
+
+    def __init__(self, codes: dict[str, int]):
+        self.codes = codes
+        self.asked: list[tuple[str, ...]] = []
+
+    def ssh(self, *argv, check=False):
+        self.asked.append(argv)
+        joined = ' '.join(argv)
+        for needle, code in self.codes.items():
+            if needle in joined:
+                return subprocess.CompletedProcess(argv, code, '', '')
+        return subprocess.CompletedProcess(argv, 0, '', '')
+
+
+class TestThePathChecks:
+    """What a path check may answer, and what each answer means."""
+
+    def test_a_path_that_is_there_is_present(self):
+        guest = _ScriptedGuest({'test -e': 0, 'test -L': 1})
+        state = the_state_of_a_path(guest, '/some/path')
+        assert state.state == PRESENT
+
+    def test_a_path_that_is_not_there_is_absent(self):
+        guest = _ScriptedGuest({'test -e': 1, 'test -L': 1})
+        state = the_state_of_a_path(guest, '/some/path')
+        assert state.state == ABSENT
+
+    def test_a_dangling_symlink_is_present(self):
+        # "test -e" follows the link and answers 1 for a link whose
+        # target is gone; the link itself is still a path that is there.
+        guest = _ScriptedGuest({'test -e': 1, 'test -L': 0})
+        state = the_state_of_a_path(guest, '/some/path')
+        assert state.state == PRESENT
+        assert any('test -L' in ' '.join(call) for call in guest.asked), (
+            'the link was never asked about, so a dangling symlink cannot be seen'
+        )
+
+    def test_a_check_that_failed_is_unverified(self):
+        guest = _ScriptedGuest({'test -e': 2, 'test -L': 1})
+        state = the_state_of_a_path(guest, '/some/path')
+        assert state.state == UNVERIFIED
+        assert state.code == 2
+
+    def test_a_sudo_that_cannot_run_is_unverified(self):
+        guest = _ScriptedGuest({'true': 1})
+        state = the_state_of_a_path(guest, '/some/path')
+        assert state.state == UNVERIFIED
+
+    def test_a_free_path_passes_the_free_check(self):
+        guest = _ScriptedGuest({'test -e': 1, 'test -L': 1})
+        assert_the_path_is_free(guest, '/some/path')
+
+    def test_a_taken_path_is_refused(self):
+        guest = _ScriptedGuest({'test -e': 0, 'test -L': 1})
+        with pytest.raises(AssertionError, match='already taken'):
+            assert_the_path_is_free(guest, '/some/path')
+
+    def test_a_dangling_symlink_is_refused_as_taken(self):
+        guest = _ScriptedGuest({'test -e': 1, 'test -L': 0})
+        with pytest.raises(AssertionError, match='already taken'):
+            assert_the_path_is_free(guest, '/some/path')
+
+    def test_a_check_that_failed_is_not_a_free_path(self):
+        guest = _ScriptedGuest({'test -e': 2, 'test -L': 1})
+        with pytest.raises(AssertionError, match='could not be read'):
+            assert_the_path_is_free(guest, '/some/path')
 
 
 class TestVMHostLifecycle:

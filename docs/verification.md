@@ -118,17 +118,19 @@ the procedure here, with nothing changed:
 
 ```console
 $ sudo -n true; echo "exit: $?"                                  # 0 — sudo works
-$ sudo test -e /etc/sudoers.d/99-not-ours; echo "exit: $?"       # 1 — the path is free
-$ sudo test -L /etc/sudoers.d/99-not-ours; echo "exit: $?"       # 1 — and it is no symlink
-$ test -e /srv/agent-work/wt/keep-me; echo "exit: $?"            # 1 — the path is free
-$ test -L /srv/agent-work/wt/keep-me; echo "exit: $?"            # 1 — and it is no symlink
+$ sudo test -e /etc/sudoers.d/99-not-ours; echo "exit: $?"       # 1 — not there as a file
+$ sudo test -L /etc/sudoers.d/99-not-ours; echo "exit: $?"       # 1 — and not there as a link
+$ test -e /srv/agent-work/wt/keep-me; echo "exit: $?"            # 1 — not there as a file
+$ test -L /srv/agent-work/wt/keep-me; echo "exit: $?"            # 1 — and not there as a link
 ```
 
-Any code other than 1 for the two `test -e` checks, or any code other than 1
-for the two `test -L` checks, means the path is OCCUPIED: stop, leave the host
-as it is, and use another path. The automated suite does the same thing — it
-checks the path first and fails the case with a clear message instead of
-overwriting what the host carries.
+A 0 on either question means the path is OCCUPIED: stop, leave the host
+as it is, and use another path. A 1 on both means the path is FREE. Any
+other code means the question could not be answered — that is UNVERIFIED,
+not free, and the path is treated as occupied for the same reason: nobody
+may write onto a path nobody could read. The automated suite does exactly
+this — it checks the path first and fails the case with a clear message
+instead of overwriting what the host carries.
 
 ```console
 $ printf '# a file this tool did not write\n' | sudo tee /etc/sudoers.d/99-not-ours > /dev/null
@@ -263,8 +265,8 @@ $ agent-account run -- id -u                    # must be refused: exit 2
 
 # The path must be FREE: a host that already carries a tool of its own keeps
 # it, and the stand-in is not written over it.
-$ sudo test -e /usr/local/bin/heavy; echo "exit: $?"   # 1 — the path is free
-$ sudo test -L /usr/local/bin/heavy; echo "exit: $?"   # 1 — and it is no symlink
+$ sudo test -e /usr/local/bin/heavy; echo "exit: $?"   # 1 — not there as a file
+$ sudo test -L /usr/local/bin/heavy; echo "exit: $?"   # 1 — and not there as a link
 
 # A stand-in for the pool tool, in a directory the agent can execute:
 $ sudo tee /usr/local/bin/heavy >/dev/null <<'EOF'
@@ -395,14 +397,16 @@ RETURN CODE, read explicitly — and `sudo` itself is checked once, so a
 
 ```console
 $ sudo -n true; echo "exit: $?"                              # 0 — sudo works
-$ sudo test -e /etc/sudoers.d/50-agent-account; echo "exit: $?"   # 1 — the drop-in is gone
-$ sudo test -e /var/lib/agent-account/state.json; echo "exit: $?" # 1 — the journal is gone
+$ sudo sh -c 'test -e /etc/sudoers.d/50-agent-account'; echo "exit: $?"   # 1 — not there as a file
+$ sudo sh -c 'test -L /etc/sudoers.d/50-agent-account'; echo "exit: $?"   # 1 — not there as a link
+$ sudo sh -c 'test -e /var/lib/agent-account/state.json'; echo "exit: $?"  # 1 — not there as a file
+$ sudo sh -c 'test -L /var/lib/agent-account/state.json'; echo "exit: $?"  # 1 — not there as a link
 $ getent passwd agent; echo "exit: $?"                        # 2 — the account is gone
 $ getent group agent-dev; echo "exit: $?"                     # 2 — the seam group is gone
 $ getent group agent; echo "exit: $?"                        # 2 — the private group is gone
 ```
 
-Verdict: every `sudo test -e` answers 1 and every `getent` answers 2.
+Verdict: every path check answers 1 and every `getent` answers 2.
 
 The codes are part of the contract, and only those codes are read as an
 answer:
@@ -410,7 +414,15 @@ answer:
 | check | the resource IS there | the resource is NOT there | anything else |
 | --- | --- | --- | --- |
 | `getent passwd/group NAME` | 0 | 2 | UNVERIFIED |
-| `sudo test -e PATH` | 0 | 1 | UNVERIFIED |
+| `test -e PATH` | 0 | 1 | UNVERIFIED |
+| `test -L PATH` | 0 | 1 | UNVERIFIED |
+
+A PATH is asked about TWICE, because `test -e` FOLLOWS a symlink: a link
+whose target is gone answers 1 — as if the path were not there at all, and
+a host still carrying such a link would be called clean. So the path is
+there when EITHER question answers 0, and it is gone only when BOTH answer
+1. The same two questions are what make a path FREE before step 0 writes to
+it.
 
 An UNEXPECTED code is not an absence: a command that failed, a lookup that
 could not be answered, a `sudo` that cannot run — none of them prove that
