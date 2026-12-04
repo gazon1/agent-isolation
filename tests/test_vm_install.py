@@ -775,14 +775,34 @@ def install_a_heavy_standin(vm) -> None:
     repository's — and the launcher refuses a host whose agent could never
     take a slot of the shared budget. The stand-in is NOT that tool: it proves
     the HAND-OFF, and nothing at all about the budget.
+
+    The path has to be FREE: the stand-in OVERWRITES what is there, and a host
+    whose image carries a real tool of its own keeps it. So the path is
+    checked FIRST, and a path that is taken stops the case before anything
+    is written.
     """
+    occupied = vm.ssh('sudo', 'sh', '-c',
+                      f'test -e {HEAVY_STANDIN} || test -L {HEAVY_STANDIN}', check=False)
+    assert occupied.returncode != 0, (
+        f'{HEAVY_STANDIN} is already taken: the stand-in would overwrite a tool this '
+        'suite did not put there and cannot put back'
+    )
     vm.ssh('sudo', 'sh', '-c',
            "printf '#!/bin/sh\\necho stand-in-heavy\\nexit 0\\n' > " + HEAVY_STANDIN
            + ' && chmod 0755 ' + HEAVY_STANDIN)
 
 
 def remove_a_heavy_standin(vm) -> None:
-    vm.ssh('sudo', 'rm', '-f', HEAVY_STANDIN, check=False)
+    """Take the stand-in away -- and check that it is gone.
+
+    A removal whose result is part of the contract is not hidden behind
+    check=False: a stand-in left behind would change what the next case
+    sees on the host.
+    """
+    vm.ssh('sudo', 'rm', '-f', HEAVY_STANDIN)
+    assert vm.ssh('sudo', 'test', '-e', HEAVY_STANDIN, check=False).returncode != 0, (
+        f'{HEAVY_STANDIN} survived the cleanup'
+    )
 
 
 @dataclass(frozen=True)
@@ -817,6 +837,7 @@ class HostBaseline:
     worktree_acl: str
     account: str
     seam_group: str
+    agent_private_group: str
     sentinels: dict[str, FileState]
 
     @classmethod
@@ -826,6 +847,7 @@ class HostBaseline:
             worktree_acl=acl_dump(vm, worktree_path),
             account=guest_text(vm, 'getent', 'passwd', 'agent', check=False),
             seam_group=guest_text(vm, 'getent', 'group', 'agent-dev', check=False),
+            agent_private_group=guest_text(vm, 'getent', 'group', 'agent', check=False),
             sentinels={path: file_state(vm, path) for path in sentinels},
         )
 
@@ -844,6 +866,9 @@ class HostBaseline:
         )
         assert guest_text(vm, 'getent', 'group', 'agent-dev', check=False) == self.seam_group, (
             'the rollback changed the seam group'
+        )
+        assert guest_text(vm, 'getent', 'group', 'agent', check=False) == self.agent_private_group, (
+            'the rollback changed the private group of the agent'
         )
         for path, state in self.sentinels.items():
             now = file_state(vm, path)
@@ -1283,6 +1308,12 @@ class TestVMHostLifecycle:
         assert applied.returncode == 0, applied.stdout + applied.stderr
         granted = acl_dump(ready, wt)
         assert granted != before, 'the apply granted nothing, so this case proves nothing'
+        # The private group is there after the apply, so the absence checked
+        # below is the absence of a group that WAS there -- not a path that was
+        # never taken.
+        assert ready.ssh('getent', 'group', 'agent', check=False).returncode == 0, (
+            'the apply created no private group, so the absence below proves nothing'
+        )
         rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
         assert rolled.returncode == 0, rolled.stdout + rolled.stderr
         after_rollback = guest_text(ready, 'sudo', 'ls', '/etc/sudoers.d')
@@ -1292,15 +1323,21 @@ class TestVMHostLifecycle:
         # merely their existence.
         baseline.assert_restored(ready, wt)
 
-        # And it removed only what this tool created: the account and the
-        # group it created are gone (the baseline above says so), and so are
-        # its own sudoers drop-in and the journal; the worktree, its git data
-        # and the file this tool never wrote are untouched.
+        # And it removed only what this tool created: the account, the seam
+        # group and the PRIVATE group it created are gone (the baseline above
+        # says so), and so are its own sudoers drop-in and the journal; the
+        # worktree, its git data and the file this tool never wrote are
+        # untouched. The private group is asked about BY NAME: `userdel
+        # --remove` takes it away only where the host's USERGROUPS_ENAB allows
+        # it, and the contract is not taken on that side effect's word.
         assert ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
             'the rollback left the account it created behind'
         )
         assert ready.ssh('getent', 'group', 'agent-dev', check=False).returncode != 0, (
             'the rollback left the group it created behind'
+        )
+        assert ready.ssh('getent', 'group', 'agent', check=False).returncode != 0, (
+            'the rollback left the private group it created behind'
         )
         assert ready.ssh('sudo', 'test', '-e', STATE_FILE, check=False).returncode != 0, (
             'the rollback left the journal behind'

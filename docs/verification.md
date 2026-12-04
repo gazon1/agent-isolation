@@ -240,6 +240,10 @@ tool, then with a stand-in for it:
 $ cd /srv/agent-work/wt
 $ agent-account run -- id -u                    # must be refused: exit 2
 
+# The path must be FREE: a host that already carries a tool of its own keeps
+# it, and the stand-in is not written over it.
+$ sudo test -e /usr/local/bin/heavy; echo "exit: $?"   # 1 — the path is free
+
 # A stand-in for the pool tool, in a directory the agent can execute:
 $ sudo tee /usr/local/bin/heavy >/dev/null <<'EOF'
 #!/bin/sh
@@ -249,12 +253,20 @@ EOF
 $ sudo chmod 0755 /usr/local/bin/heavy
 $ agent-account run -- id -u                    # exit 0, the agent's uid
 $ sudo rm -f /usr/local/bin/heavy              # the stand-in goes again
+$ sudo test -e /usr/local/bin/heavy; echo "exit: $?"   # 1 — the stand-in is gone
 ```
 
 Verdicts: the first run exits **2** and names the pool and the missing
 `heavy`; the second exits 0 and prints the AGENT's uid — never uid 0, never
 the developer's. The stand-in is a temporary file: it goes away with the
-step.
+step, and its ABSENCE afterwards is checked as well — a cleanup that did not
+work would change what the next step sees on the host.
+
+The path is checked BEFORE the stand-in is written, and it is checked by its
+RETURN CODE, so a look that was refused is never read as a free path. A host
+whose image already carries a tool there keeps that tool: this procedure does
+not overwrite it and does not remove it afterwards, and the step is stopped
+there — the file belongs to the host, not to this run.
 
 THE HOST MUST HAVE THE POOL TOOL. This host counts every heavy BUILD the
 agent runs against a shared pool, so a launch whose agent could never take a
@@ -363,9 +375,17 @@ $ sudo test -e /etc/sudoers.d/50-agent-account; echo "exit: $?"   # 1 — the dr
 $ sudo test -e /var/lib/agent-account/state.json; echo "exit: $?" # 1 — the journal is gone
 $ getent passwd agent; echo "exit: $?"                        # 2 — the account is gone
 $ getent group agent-dev; echo "exit: $?"                     # 2 — the seam group is gone
+$ getent group agent; echo "exit: $?"                        # 2 — the private group is gone
 ```
 
 Verdict: every `sudo test -e` answers 1 and every `getent` answers 2.
+
+The private group of the agent — the group with the SAME NAME as the account
+— is asked about BY NAME and not on the word of the removal: `userdel
+--remove` takes the account's own group away only where the host's
+USERGROUPS_ENAB allows it, and a host that sets it `no` leaves the group
+behind on its own. The contract is checked on the host, not on the side
+effect of a command.
 
 The control objects — the ones the tool did NOT write — are compared by
 CONTENT and by ownership, not by existence: a rollback that rewrote a file it
@@ -380,15 +400,16 @@ $ stat -c '%U %G %a' /srv/agent-work/wt/keep-me | diff - /tmp/keep-me.meta
 $ cat /srv/agent-work/wt/keep-me | diff - /tmp/keep-me.content
 ```
 
-Verdict: `diff` prints nothing; the account, the group, the sudoers drop-in
-and the journal are gone; and the CONTROL OBJECTS are untouched — with the
-content, the owner, the group and the mode they had before.
+Verdict: `diff` prints nothing; the account, the seam group, the private
+group, the sudoers drop-in and the journal are gone; and the CONTROL OBJECTS
+are untouched — with the content, the owner, the group and the mode they had
+before.
 
 The control objects are exactly these, and not "everything the tool did not
 create":
 
 - the ACL state of the test worktree;
-- the agent account and the seam group;
+- the agent account, the seam group and the private group of the agent;
 - the sudoers drop-in of step 0, which the tool did not write;
 - the file in the worktree of step 0;
 - and, after the rollback, the ABSENCE of the tool's own resources.
