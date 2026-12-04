@@ -885,6 +885,13 @@ def check_baseline_provenance(record: ReleaseRecord, repo_root: pathlib.Path, lo
     baseline it reproduced and which checkout produced it, and git is asked
     whether that checkout really holds that product and that harness.
 
+    Git is asked about the HISTORY too: the baseline has to be an ancestor
+    of the checkout, and the checkout an ancestor of the harness. A diff
+    says what the two commits hold; the ancestry says that one really came
+    before the other. A diff on its own would let a branch that merely
+    looks like the baseline pass, and a history on its own would let a
+    checkout that changed the product pass.
+
     Without this, any log that happens to carry the same test names would
     do: the baseline would prove nothing about the commit it names.
     """
@@ -929,6 +936,23 @@ def check_baseline_provenance(record: ReleaseRecord, repo_root: pathlib.Path, lo
         raise EvidenceError(
             'the baseline ran with a different harness: ' + ', '.join(sorted(harness))
             + f' changed between the checkout {checkout_commit} and the harness {record.verification_commit}'
+        )
+    chain = (
+        (baseline.commit, checkout_commit, 'the baseline is not in the history of the checkout'),
+        (checkout_commit, record.verification_commit, 'the checkout is not in the history of the harness'),
+    )
+    for earlier, later, reason in chain:
+        try:
+            ancestry = _git(repo_root, 'merge-base', '--is-ancestor', earlier, later)
+        except (OSError, CommandTimeout) as error:
+            raise EvidenceError(f'git could not be asked whether {earlier} comes before {later}: {error}') from error
+        if ancestry.returncode == 0:
+            continue
+        if ancestry.returncode == 1:
+            raise EvidenceError(f'{reason}: {earlier} does not come before {later}')
+        raise EvidenceError(
+            f'{earlier} and {later} could not be compared: '
+            f'{ancestry.stderr.strip() or f"git exited with {ancestry.returncode}"}'
         )
 
 

@@ -20,6 +20,7 @@ Every record is its own test case, so one bad record does not hide the others.
 
 import pathlib
 import re
+import subprocess
 import tempfile
 
 import pytest
@@ -1473,4 +1474,110 @@ def test_the_ci_checks_every_record_it_finds():
     workflow = (REPO_ROOT / '.github' / 'workflows' / 'tests.yml').read_text(encoding='utf-8')
     assert 'validate_release_records' in workflow
     assert 'glob(' not in workflow
+
+# The history behind a baseline: a chain, and the histories that are not one.
+
+
+@pytest.fixture
+def chain_history(tmp_path):
+    """A history with a real chain, a side branch, and room for an orphan.
+
+    Every branch holds the same product and the same harness, so a diff
+    cannot tell them apart: only the history can.
+    """
+    repo = tmp_path / 'chain'
+    repo.mkdir()
+    run_command(['git', 'init', '-q', '-b', 'main', str(repo)])
+    _commit(
+        repo,
+        'the shared base',
+        {
+            'src/agent_isolation/cli.py': 'the product\n',
+            'tests/test_vm_install.py': 'the test\n',
+            'pyproject.toml': '# the project\n',
+        },
+    )
+    run_command(['git', '-C', str(repo), 'checkout', '-q', '-b', 'side'])
+    side = _commit(repo, 'the side checkout', {'docs/side.md': 'the side\n'})
+    run_command(['git', '-C', str(repo), 'checkout', '-q', 'main'])
+    baseline = _commit(repo, 'the baseline product', {'docs/baseline.md': 'the baseline\n'})
+    candidate = _commit(repo, 'the candidate commit', {'docs/candidate.md': 'the candidate\n'})
+    run_command(['git', '-C', str(repo), 'tag', 'candidate/test'])
+    checkout = _commit(repo, 'the checkout the baseline ran in', {'docs/checkout.md': 'the checkout\n'})
+    verification = _commit(repo, 'the harness commit', {'docs/harness.md': 'the harness\n'})
+    return repo, baseline, candidate, verification, checkout, side
+
+
+def test_a_chain_of_commits_is_accepted(chain_history, tmp_path):
+    """The baseline comes before the checkout, and the checkout comes before
+    the harness: that is the chain the record claims."""
+    repo, baseline, candidate, verification, checkout, _side = chain_history
+    log = _the_baseline_log(tmp_path, baseline, checkout)
+    record = _a_record_with_a_baseline_run(candidate, verification, baseline)
+    check_baseline_provenance(record, repo, log)
+
+
+def test_a_baseline_on_a_side_branch_is_refused(chain_history, tmp_path):
+    """A checkout on a branch of its own holds the same product and the same
+    harness, so a diff would pass it. The history says it is not the chain:
+    the baseline is not an ancestor of the checkout."""
+    repo, baseline, candidate, verification, _checkout, side = chain_history
+    log = _the_baseline_log(tmp_path, baseline, side)
+    record = _a_record_with_a_baseline_run(candidate, verification, baseline)
+    with pytest.raises(EvidenceError) as failure:
+        check_baseline_provenance(record, repo, log)
+    assert baseline in str(failure.value)
+    assert side in str(failure.value)
+
+
+def test_a_checkout_after_the_harness_is_refused(chain_history, tmp_path):
+    """The checkout that produced the baseline came after the harness, so
+    the harness is not in its history: the baseline cannot have been judged
+    by that harness."""
+    repo, baseline, candidate, verification, _checkout, _side = chain_history
+    later = _commit(repo, 'a checkout after the harness', {'docs/later.md': 'the later\n'})
+    log = _the_baseline_log(tmp_path, baseline, later)
+    record = _a_record_with_a_baseline_run(candidate, verification, baseline)
+    with pytest.raises(EvidenceError) as failure:
+        check_baseline_provenance(record, repo, log)
+    assert later in str(failure.value)
+    assert verification in str(failure.value)
+
+
+def test_a_baseline_from_another_history_is_refused(chain_history, tmp_path):
+    """A commit that belongs to no history of this checkout cannot be the
+    baseline of a run in it."""
+    repo, _baseline, candidate, verification, checkout, _side = chain_history
+    run_command(['git', '-C', str(repo), 'checkout', '-q', '--orphan', 'orphan'])
+    orphan = _commit(repo, 'a commit from another history', {'docs/orphan.md': 'the orphan\n'})
+    run_command(['git', '-C', str(repo), 'checkout', '-q', 'main'])
+    log = _the_baseline_log(tmp_path, orphan, checkout)
+    record = _a_record_with_a_baseline_run(candidate, verification, orphan)
+    with pytest.raises(EvidenceError) as failure:
+        check_baseline_provenance(record, repo, log)
+    assert orphan in str(failure.value)
+    assert checkout in str(failure.value)
+
+
+def test_git_that_cannot_answer_about_the_history_is_refused(chain_history, tmp_path, monkeypatch):
+    """Git that cannot tell whether one commit came before another has not
+    confirmed the chain. The refusal says what git said."""
+    repo, baseline, candidate, verification, checkout, _side = chain_history
+    log = _the_baseline_log(tmp_path, baseline, checkout)
+    record = _a_record_with_a_baseline_run(candidate, verification, baseline)
+    the_real_git = release_evidence._git
+
+    def a_git_that_cannot_answer(repo_root, *args):
+        if args[:1] == ('merge-base',):
+            return subprocess.CompletedProcess(
+                args=['git', *args], returncode=128, stdout='', stderr='fatal: the history is not here\n'
+            )
+        return the_real_git(repo_root, *args)
+
+    monkeypatch.setattr(release_evidence, '_git', a_git_that_cannot_answer)
+    with pytest.raises(EvidenceError) as failure:
+        check_baseline_provenance(record, repo, log)
+    assert 'the history is not here' in str(failure.value)
+    assert baseline in str(failure.value)
+
 
