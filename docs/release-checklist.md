@@ -73,7 +73,14 @@ $ uv run pytest --ff                   # the failures of the last run, first
    commits: the checkout it names has to hold the baseline product and the
    same harness the record names. Without that line, any log that happens to
    carry the same test names would do, and the baseline would prove nothing.
-6. **A checkout without a record has not been checked.** CI walks the records
+6. **The baseline sits in a chain.** The commits a baseline names have to
+   be in ONE history: the baseline commit an ancestor of the checkout the
+   baseline log names, and that checkout an ancestor of the harness commit.
+   The gate asks git with `merge-base --is-ancestor`, and git that cannot
+   answer is a failure, not a pass. A checkout on a side branch holds the
+   same files and passes the diffs alone; only the history says that the
+   baseline really came before.
+7. **A checkout without a record has not been checked.** CI walks the records
    of the checkout and refuses an empty set: a gate that finds nothing to
    check says so, instead of passing.
 
@@ -145,7 +152,10 @@ $ uv run pytest --ff                   # the failures of the last run, first
       checkout AND an ancestor of the candidate commit, every failure it
       claims to match must fail in both logs, and the baseline log must name
       the baseline it reproduces and the checkout it ran in — a checkout that
-      holds the baseline product and the same harness the record names;
+      holds the baseline product and the same harness the record names, and
+      that is in the history of that harness: the baseline commit has to be
+      an ancestor of the checkout, and the checkout an ancestor of the
+      harness;
    8. the decision, against the results it follows from.
 
    A claim the checkout cannot answer is a failure, not a skip: CI fetches the
@@ -167,9 +177,14 @@ what the candidate changed.
 
 The baseline run needs a checkout of its own, and that checkout has to hold
 the BASELINE product and the SAME harness the candidate was judged by:
-otherwise the comparison is between two different things. In practice: take
-the harness commit, check the baseline commit out beside it, copy the tests
-and the pytest configuration from the harness into that checkout, commit it,
+otherwise the comparison is between two different things. And it has to be a
+checkout in the HISTORY of the harness, so the three commits form a chain:
+the baseline commit, then the checkout the baseline ran in, then the harness.
+
+In practice: keep the harness in two commits — the code and the tests in one,
+the documentation of the run in the next — and run the candidate suite from
+the second one. The first one holds the same tests and the same product, so
+it is the checkout the baseline run uses: check it out beside the repository
 and run the suite there with `AGENT_ISOLATION_BASELINE_COMMIT=<baseline sha>`.
 The run writes both commits into its log, and the gate checks them against
 git.
@@ -300,7 +315,10 @@ failure names the contract that broke:
   baseline matching failure, which must fail in the candidate log AND in the
   baseline log; the baseline log itself, which must name the baseline it
   reproduces and the checkout it ran in, and that checkout must hold the
-  baseline product and the same harness the record names; and the set of
+  baseline product and the same harness the record names; the chain of those
+  commits, which git has to confirm — the baseline commit an ancestor of the
+  checkout, the checkout an ancestor of the harness, and a git that cannot
+  answer is a failure rather than a pass; and the set of
   records: a checkout without a record has not been checked.
 * **policy** — whether the decision may follow from the results:
   `RELEASED` only when all three suites are `PASS`; `HELD` otherwise, with
