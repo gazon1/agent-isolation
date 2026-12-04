@@ -36,5 +36,6 @@ tests/test_container_install.py::TestTheCleanupHandling::test_a_cleanup_that_suc
     warnings.warn(
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-release evidence: verification_commit=28737f20cda2382f2abdad6ab826dbd8e0135ccc tree=clean
-================== 22 passed, 1 warning in 448.56s (0:07:28) ===================
+release evidence: verification_commit=ffd22b43433b472ebf3993341f39c58cbf8086eb tree=clean
+================== 22 passed, 1 warning in 872.38s (0:14:32) ===================
+EXIT=0

@@ -1458,7 +1458,7 @@ def test_a_checkout_with_an_empty_records_directory_is_refused(tmp_path):
         validate_release_records(repo)
 
 
-def test_the_records_of_the_repository_are_checked_as_a_whole():
+def test_the_records_of_the_repository_are_checked_as_a_whole(records):
     """The set the CI walks is checked, not walked past."""
     checked = validate_release_records(REPO_ROOT)
     assert {record.candidate.tag for record in checked} == {record.candidate.tag for _path, record in records}
