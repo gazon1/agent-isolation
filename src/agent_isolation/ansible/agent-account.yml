@@ -73,6 +73,11 @@
     #: grants are calculated, so the calculation and the account are the same
     #: identity. Unset for an adopted account, which keeps the uid it has.
     agent_uid:
+    #: The uid of the account that is being REMOVED. The manager's unit
+    #: is named after it (`user@<uid>.service`), and the manager must be
+    #: stopped before the account can go. Empty when there is no account to
+    #: remove — the account is then not this tool's to remove.
+    agent_account_uid:
     #: The gid the private group is created with. The caller reserves it for the
     #: same reason: a gid that is in no group database may still own a directory.
     #: Unset when the group already exists.
@@ -147,6 +152,47 @@
         - agent_create_own_group | bool
         - agent_account_state == 'present'
 
+    # The agent's OWN user manager — the one that holds its scope.
+    #
+    # It is stopped before the account goes: the manager belongs to the
+    # account, and `loginctl` cannot answer for a user that is not there
+    # any more. The file is left behind otherwise, and a file for an
+    # account that no longer exists is a manager systemd tries to start at
+    # every boot.
+    #
+    # It is undone for an ADOPTED account too: the lingering is what
+    # `apply` enabled, and `rollback` undoes what `apply` did — whether
+    # the ACCOUNT is this tool's to remove is a different question.
+    - name: Stop keeping the agent's user manager alive
+      ansible.builtin.command:
+        argv:
+          - loginctl
+          - disable-linger
+          - "{{ agent_user }}"
+      when:
+        - agent_account_state == 'absent'
+        - not ansible_check_mode
+      changed_when: false
+      failed_when: false
+
+    # The manager must be GONE before the account goes: `userdel` refuses
+    # an account that still has a running process ("user agent is currently
+    # used by process 1070"), and the manager is such a process. Disabling
+    # the lingering is not enough to bet on — the manager stops
+    # asynchronously — so the unit is stopped here, and this waits for it.
+    - name: Stop the agent's user manager
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - stop
+          - "user@{{ agent_account_uid }}.service"
+      when:
+        - agent_account_state == 'absent'
+        - agent_account_uid | int > 0
+        - not ansible_check_mode
+      changed_when: false
+      failed_when: false
+
     # `userdel --remove`, and ONLY for an account this tool created: the journal
     # answers that, so it arrives as `agent_remove_user`. `remove` also deletes the
     # account's own group when USERGROUPS_ENAB allows it — rollback asks separately
@@ -206,6 +252,32 @@
       when:
         - agent_create_user | bool
         - agent_account_state == 'present'
+
+    # The agent's OWN user manager — the one that holds its scope.
+    #
+    # The scope of a session lives in the agent's own manager, because a
+    # manager answers ONE user and nobody else: a scope created in the
+    # developer's manager does not hold the agent's tree. A system account
+    # has no manager of its own until it LINGERS, and without one every
+    # launch is refused — the launcher cannot track a tree that nothing
+    # owns. So `apply` enables it here, which is exactly what the refusal
+    # tells the operator to do by hand.
+    #
+    # It is NOT a refusal when the host cannot do it: no logind, no
+    # `loginctl`, an account this host will not let linger. The verdict on
+    # a manager that is not there belongs to `check`, which asks the
+    # manager itself.
+    - name: Keep the agent's user manager alive for the agent
+      ansible.builtin.command:
+        argv:
+          - loginctl
+          - enable-linger
+          - "{{ agent_user }}"
+      when:
+        - agent_account_state == 'present'
+        - not ansible_check_mode
+      changed_when: false
+      failed_when: false
 
     # Created here so the first build does not fail on a directory the agent has
     # no right to create. `.gradle` is the agent's OWN Gradle home: `run` points

@@ -109,6 +109,17 @@ class TestRollback:
         assert ctx.ansible.variables['agent_remove_user']
         assert ctx.ansible.variables['agent_remove_group']
 
+    def test_the_manager_of_the_account_is_named_so_that_it_can_be_stopped(self, tree, quiet):
+        """The manager runs in the unit systemd names after the account's uid,
+        and it has to be stopped before the account goes — so the rollback
+        tells the playbook which uid it is talking about."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'user': 'created', 'group': 'created'}))
+        rollback = build_rollback(ctx, store)
+        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        assert ctx.ansible.variables['agent_account_uid'] == ctx.accounts.passwd(AGENT).uid
+
     def test_a_privileged_group_taken_away_comes_back(self, tree, quiet):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')

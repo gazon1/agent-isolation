@@ -363,46 +363,6 @@ def require_own_home(cfg: Config, accounts: SystemAccounts, home: str) -> None:
         raise AgentAccountError(f"{cfg.agent_user}'s home: {problem}")
 
 
-def require_no_running_agent(cfg: Config, accounts: SystemAccounts) -> None:
-    """The agent's account must have NO running processes.
-
-    A session that is running now keeps running against the pool that existed
-    when it started. So the shared pool must not be created or removed under
-    one: the developer's builds then count against a budget the agent's build
-    does not count against, and the two oversubscribe the machine — which is
-    exactly what the pool exists to prevent. It was invisible: both sides
-    reported success.
-
-    The precondition lives HERE, in the module that owns the question ("is
-    this identity busy right now?"), so the provisioning side and the
-    rollback side cannot drift apart on it: one predicate, one message, and
-    both of them refuse.
-
-    An account that does not exist yet cannot have processes — that is the
-    first apply, and there is nothing to stop.
-
-    The answer comes from the KERNEL, and a scan that could not be made is a
-    REFUSAL: `processes_of` raises when `/proc` cannot be enumerated or a
-    process cannot be inspected, because "I could not look" is not "this
-    identity is idle" — and an idle identity is the answer that lets the pool
-    be changed.
-    """
-    entry = accounts.passwd(cfg.agent_user)
-    if entry is None:
-        return
-    pids = accounts.processes_of(entry.uid)
-    if not pids:
-        return
-    listed = ", ".join(str(pid) for pid in sorted(pids)[:8])
-    raise AgentAccountError(
-        f"the agent's account ({cfg.agent_user}) has running processes (pid {listed}) — the shared "
-        "heavy pool must not be changed under a session that would not count against it: that "
-        "session would keep running against the pool it started with while the developer counts "
-        "against the shared one, and the two would oversubscribe the machine. Stop the agent's "
-        "sessions and run again."
-    )
-
-
 def require_unprivileged_uid(cfg: Config, accounts: SystemAccounts) -> None:
     """The invariant the whole boundary rests on: the agent is NOT root and
     NOT the developer. An `agent` that already existed with uid 0 would

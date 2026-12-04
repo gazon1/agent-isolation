@@ -1249,7 +1249,7 @@ class TestInterruptedApply:
         lands, the playbook and the commands that change the host; the
         validation is not one of them.
         """
-        ctx = tree.context(roots=(tree.wt,))
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
         store = StateStore(tree.tmp / 'state')
         self._failing_playbook(ctx, 1)
@@ -1277,21 +1277,30 @@ class TestInterruptedApply:
         first_write = min(writes)
         for index, _state in observed:
             assert index <= first_write, 'a mutation happened before the journal recorded it'
-        # And the record holds FACTS about the host as it was — not a claim
-        # about a resource that does not exist yet.
+        # And the record holds FACTS about the host as it was.
         facts = [state for _index, state in observed if state.targets or state.passwd is not None]
         assert facts, [state.model_dump() for _index, state in observed]
-        claims = [state for _index, state in observed if state.owned.get('user')]
-        assert not claims, 'a claim was written before the playbook created the account'
+        # The claim about an account this apply CREATES is an INTENT: it is
+        # written BEFORE the playbook, because a kill cannot be survived
+        # otherwise — the account would be on the host and the journal would
+        # know nothing about it. It is taken back when the playbook fails,
+        # which is the next test.
+        intents = [state for _index, state in observed if state.owned.get('user') == 'created']
+        assert intents, 'no intent about the account was written before the playbook'
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned.get('user') is None, (
+            'the intent about the account outlived the failed playbook'
+        )
 
     def test_a_failure_in_the_identity_phase_leaves_no_claim_about_the_account(self, tree, quiet):
         """The playbook that creates the account failed: nothing is claimed.
 
         A claim on an account this script never created is a claim `rollback`
         believes — and it would delete somebody else's account. So the claim
-        follows the playbook that creates the resource, and a failed one
-        leaves none: the account is kept by every rollback, which is the safe
-        side of a leak.
+        about a resource this apply CREATES is an INTENT, written before the
+        playbook (a kill cannot be survived otherwise), and an intent the
+        playbook did not carry out is taken back: the account is kept by every
+        rollback, which is the safe side of a leak.
         """
         ctx = tree.context(roots=(tree.wt,))
         ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
@@ -1375,13 +1384,17 @@ class TestInterruptedApply:
 
 
 class TestTheClaimsFollowTheResources:
-    """A claim is written when the resource it is about EXISTS.
+    """A claim about a resource this apply CREATES is an INTENT; a claim about
+    one it FOUND follows the playbook.
 
     `rollback` believes the journal: a claim of "created" for an account this
     script never made makes a later rollback delete somebody else's account.
-    So the claims follow the playbook that creates the resources, and a
-    playbook that failed leaves none — the file is kept by every rollback,
-    which is the safe side of a leak.
+    So the claims about the resources this apply creates are written BEFORE
+    the playbook — a kill in the middle of it cannot be survived otherwise —
+    and an intent the playbook did not carry out is taken back. The claims
+    about the resources it found are written after it: a resource that was
+    there BEFORE this apply cannot be ours, and a claim about it cannot be
+    wrong.
     """
 
     def _failing_playbook(self, ctx, fail_on_call: int):
@@ -1396,7 +1409,14 @@ class TestTheClaimsFollowTheResources:
 
         ctx.ansible.run = run
 
-    def test_the_claim_about_the_account_is_written_after_the_playbook_ran(self, tree, quiet, monkeypatch):
+    def test_the_claim_about_an_adopted_account_is_written_after_the_playbook_ran(self, tree, quiet, monkeypatch):
+        """An account that was there BEFORE this apply is not ours.
+
+        Its claim says "adopted", and it follows the playbook that confirmed
+        it: a resource that predates this apply cannot be ours, so a claim
+        about it cannot be wrong — and it is written after the playbook
+        because until then nothing says the account is there at all.
+        """
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
@@ -1414,11 +1434,43 @@ class TestTheClaimsFollowTheResources:
         assert claims, 'the account was never claimed'
         assert all(calls >= 1 for _key, _how, calls in claims), claims
 
-    def test_the_claim_about_the_pool_is_written_after_the_playbook_ran(self, tree, quiet, monkeypatch):
-        """The pool directories are created by the playbook: the claim is later.
+    def test_the_intent_about_an_account_this_apply_creates_is_written_before_the_playbook(self, tree, quiet, monkeypatch):
+        """A kill cannot be survived otherwise.
+
+        The account is created by the playbook, and the claim about it is
+        written BEFORE it — an intent, taken back when the playbook does not
+        carry it out. A journal that only learns about the account after the
+        playbook returned says nothing about an apply that was killed in the
+        middle of it, and the rollback that follows would have nothing to
+        undo.
+        """
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        seen = []
+        original = provisioner.journal.owned
+
+        def spy(key, how):
+            seen.append((key, how, len(ctx.ansible.calls)))
+            original(key, how)
+
+        monkeypatch.setattr(provisioner.journal, 'owned', spy)
+        quiet(provisioner.apply)
+        claims = [entry for entry in seen if entry[0] == 'user']
+        assert claims, 'the account was never claimed'
+        assert all(calls == 0 for _key, _how, calls in claims), claims
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned['user'] == 'created', saved.owned
+
+    def test_the_claim_about_the_pool_is_written_before_the_playbook_that_creates_it(self, tree, quiet, monkeypatch):
+        """The pool directories are created by the playbook, and the claim about
+        them is an INTENT.
 
         The pool that is there after the playbook ran would look like a pool
         somebody else made — so the claim is asked about the moment BEFORE.
+        And it is written BEFORE the playbook, because a kill in the middle of
+        it would leave the pool on the host with nothing in the journal to
+        undo it.
         """
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
@@ -1434,7 +1486,25 @@ class TestTheClaimsFollowTheResources:
         quiet(provisioner.apply)
         claims = [entry for entry in seen if entry[0] == 'heavy-pool']
         assert claims, 'the pool was never claimed'
-        assert all(calls >= 1 for _key, _how, calls in claims), claims
+        assert all(calls == 0 for _key, _how, calls in claims), claims
+
+    def test_an_intent_about_a_resource_that_is_not_there_is_taken_back(self, tree, quiet):
+        """The intent is taken back when the playbook did not make the resource.
+
+        A claim of "created" for a pool that is not there is a claim `rollback`
+        believes — and a rollback that goes looking for a pool of ours that
+        does not exist is a rollback that cannot be trusted.
+        """
+        ctx = tree.context(roots=(tree.wt,))
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+        self._failing_playbook(ctx, 1)
+        with pytest.raises(AgentAccountError):
+            quiet(build_provisioner(ctx, store).apply)
+
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned.get('heavy-pool') is None, saved.owned
+        assert saved.owned.get('heavy-base') is None, saved.owned
 
     def test_an_account_made_by_somebody_else_is_not_deleted_by_the_rollback(self, tree, quiet):
         """The apply failed before it created anything, so nothing is claimed.

@@ -69,6 +69,7 @@ import os
 import shutil
 import stat
 import sys
+import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -76,7 +77,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from .accounts import SystemAccounts
-from .config import QUOTA_PERIOD_US, SUDO_COMMAND, systemd_size_bytes
+from .config import QUOTA_PERIOD_US, SUDO_COMMAND, Config, systemd_size_bytes
 from .errors import AgentAccountError
 from .runner import Result, Runner
 
@@ -448,6 +449,163 @@ def agent_runtime_dir(uid: int) -> Path:
     conventional path is what systemd uses for that account anyway.
     """
     return Path(f"/run/user/{uid}")
+
+
+def manager_ready(uid: int) -> bool:
+    """Whether the manager for UID is LISTENING.
+
+    The manager answers on a socket in its own runtime directory, and that
+    socket is the only proof that it is there: the directory itself may be
+    created a moment before the manager is ready to answer, and a host that
+    is "starting" is not a host that can hold a scope.
+
+    It is asked about the socket and not about the unit: the unit of a
+    manager that is not running is `inactive`, and the unit of a manager
+    that failed to start is `failed` — neither of them answers.
+    """
+    return (agent_runtime_dir(uid) / "systemd" / "private").exists()
+
+
+#: How long a caller waits for the manager to answer. The lingering
+#: that starts it is ASYNCHRONOUS: the manager's socket appears a moment
+#: after the command that enabled it returned, and a caller that asks
+#: right away would meet a host that is not ready yet.
+MANAGER_WAIT_SECONDS = 15.0
+
+
+def wait_for_manager(uid: int, timeout: float = MANAGER_WAIT_SECONDS) -> bool:
+    """Whether the manager for UID answered within the timeout.
+
+    The wait is the caller's, and the answer is the manager's: this asks
+    the socket, over and over, until it answers or the timeout is spent.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        if manager_ready(uid):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+
+
+#: The cgroup a user's OWN manager runs in.
+#:
+#: systemd starts the manager of an account in `user@<uid>.service`, and the
+#: manager — with the helper it spawns — runs in that unit's own `init.scope`.
+#: MEASURED in the guest: `/user.slice/user-1001.slice/user@1001.service/init.scope`
+#: holds BOTH `systemd --user` and `(sd-pam)`.
+#:
+#: A process there is the agent's MANAGER and not a session of the agent: the
+#: manager is idle infrastructure that lives as long as the account does, and
+#: an account whose manager lingers is busy FOREVER — so counting it would
+#: make every later `apply` and `rollback` refuse a host the agent is idle on.
+MANAGER_SCOPE = "init.scope"
+
+
+def process_cgroup(pid: int) -> str | None:
+    """The cgroup the kernel puts a process in, or None when it is gone.
+
+    The kernel's own answer, read from `/proc/<pid>/cgroup`: the line that
+    starts with `0::` names the process's place in the UNIFIED hierarchy.
+    An EMPTY string is a file without such a line — a legacy hierarchy — and
+    the caller cannot tell a manager from a session there.
+
+    A process that DISAPPEARS while the file is read is gone, and a file
+    that cannot be read is a REFUSAL: "I could not look" is not "it is not
+    there", and a process this reader cannot place cannot be called idle.
+    """
+    try:
+        text = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise AgentAccountError(
+            f"cannot read the cgroup of the process {pid}: {error.strerror or error}. "
+            '"I could not look" is not "it is gone": a process this reader cannot place cannot '
+            "be declared idle, and the shared pool must not be changed under a session that may "
+            "still be running."
+        ) from None
+    for line in text.splitlines():
+        if line.startswith("0::"):
+            return line[3:]
+    return ""
+
+
+def sessions_of(pids: Sequence[int], uid: int) -> list[int]:
+    """The pids of the identity that are SESSIONS of the agent.
+
+    ONE of them is not: the identity's OWN user manager. The manager runs in
+    the unit systemd starts it in — `user@<uid>.service` — and it lives as
+    long as the account does. It is idle infrastructure: it holds no pool and
+    runs no build. Counting it would make every later `apply` and `rollback`
+    refuse a host the agent is doing nothing on.
+
+    The manager is told apart by PROOF — the cgroup the kernel puts it in —
+    and the exception is the exception: a process the kernel does not name as
+    the manager is a session of the identity, INCLUDING one this reader could
+    not place at all. "I could not look" is not "it is idle", and the shared
+    pool must not be changed under a session that may still be running.
+
+    A process that is GONE is counted too: the list this predicate reads was
+    taken a moment earlier, and a process that cannot be looked at now cannot
+    be declared idle either.
+    """
+    unit = f"user@{uid}.service"
+    sessions: list[int] = []
+    for pid in pids:
+        path = process_cgroup(pid)
+        if path is not None:
+            parts = [part for part in path.split("/") if part]
+            if len(parts) >= 2 and parts[-2] == unit and parts[-1] == MANAGER_SCOPE:
+                continue  # the manager itself
+        sessions.append(pid)
+    return sessions
+
+
+def require_no_running_agent(cfg: Config, accounts: SystemAccounts) -> None:
+    """The agent's account must have NO running session.
+
+    A session that is running now keeps running against the pool that existed
+    when it started. So the shared pool must not be created or removed under
+    one: the developer's builds then count against a budget the agent's build
+    does not count against, and the two oversubscribe the machine — which is
+    exactly what the pool exists to prevent. It was invisible: both sides
+    reported success.
+
+    The precondition lives HERE, in the module that owns the question ("is
+    this identity busy right now?"), so the provisioning side and the
+    rollback side cannot drift apart on it: one predicate, one message, and
+    both of them refuse.
+
+    An account that does not exist yet cannot have processes — that is the
+    first apply, and there is nothing to stop.
+
+    THE AGENT'S OWN MANAGER IS NOT A SESSION. A manager that lingers lives
+    as long as the account does, and it is idle infrastructure: it holds no
+    pool and runs no build. Counting it would make every later `apply` and
+    `rollback` refuse a host the agent is doing nothing on. It is told apart
+    by the cgroup the kernel puts it in — see `sessions_of`.
+
+    The answer comes from the KERNEL, and a scan that could not be made is a
+    REFUSAL: `processes_of` raises when `/proc` cannot be enumerated or a
+    process cannot be inspected, because "I could not look" is not "this
+    identity is idle" — and an idle identity is the answer that lets the pool
+    be changed.
+    """
+    entry = accounts.passwd(cfg.agent_user)
+    if entry is None:
+        return
+    busy = sessions_of(accounts.processes_of(entry.uid), entry.uid)
+    if not busy:
+        return
+    listed = ", ".join(str(pid) for pid in sorted(busy)[:8])
+    raise AgentAccountError(
+        f"the agent's account ({cfg.agent_user}) has running processes (pid {listed}) — the shared "
+        "heavy pool must not be changed under a session that would not count against it: that "
+        "session would keep running against the pool it started with while the developer counts "
+        "against the shared one, and the two would oversubscribe the machine. Stop the agent's "
+        "sessions and run again."
+    )
 
 
 def scope_reachable(uid: int) -> bool:

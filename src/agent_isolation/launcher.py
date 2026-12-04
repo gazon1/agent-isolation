@@ -152,14 +152,17 @@ def is_a_descriptor(program: str) -> bool:
     name that resolves through a magic link is a descriptor.
 
     AND WHAT THE KERNEL CANNOT ANSWER IS NOT "NO". A path that does not
-    exist is not a descriptor — but a path the kernel could not even look
-    at (no permission, no `openat2` on this kernel) is REFUSED: "not known"
-    is not "known not to be".
+    exist is not a descriptor, and neither is one the kernel may not WALK:
+    the kernel reported a permission, not a magic link, and a name that
+    cannot be walked cannot be run either — the launch fails with the
+    kernel's own permission error, not with a descriptor. A kernel that
+    cannot answer AT ALL (no `openat2`) IS refused: "not known" is not
+    "known not to be".
     """
     if _names_a_descriptor(program):
         return True
     answer = _kernel_answer(program)
-    return answer not in (0, errno.ENOENT, errno.ENOTDIR)
+    return answer not in (0, errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EPERM)
 
 
 def _version_order(path: Path, installs: Path) -> tuple:

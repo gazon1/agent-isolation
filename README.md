@@ -26,6 +26,7 @@ $ sudo agent-account rollback                  # undo what apply wrote
 | ACLs | **nothing** on the developer home — no traverse bit, no read bit; `rX` + default `rX` on the shared SDK and the shared toolchains; `--x` on the explicitly approved directories on the way to them; `rwX` + default `rwX` on authorized worktree roots and the shared Git directory |
 | sudoers | one rule, and it is the **developer's**: re-execute `/usr/bin/env` AS `agent`. The agent holds no sudo right at all |
 | the shared `heavy` pool | one directory the developer and the agent both lock in, and a slot budget both of them count against — see [The shared `heavy` pool](#the-shared-heavy-pool) |
+| the `agent` user manager | the account **lingers** (`loginctl enable-linger agent`): a system account has no manager of its own, and the scope that owns a session lives in it — a session nothing owns cannot be terminated as a unit. `apply` enables it and waits for it to answer; `check` is the verdict on a manager that is not there; `rollback` stops it and takes the lingering back, because an account cannot be removed while its manager still runs |
 
 The sudoers file and the **claim** the journal makes about it are one operation. The file
 is installed first, and the claim — whether this tool **created** the file or only
@@ -1562,13 +1563,25 @@ that between them:
 
 **What "the agent's account has live processes" means, exactly.** The answer comes from
 the kernel: `/proc` is enumerated, and every process whose owner is the agent's uid is
-counted. There are two ways to fail that scan, and they are **not** the same thing. A
-process that **disappears** while the list is read (`ENOENT`, `ESRCH`) is skipped — it is
-gone, and a process that is gone cannot be holding anything. A process that **cannot be
-inspected** (any other error, or a `/proc` that cannot be enumerated at all) is a
-**refusal**: it may still be holding the pool, and the shared pool must not be changed
-under a session that may still be running. Reading "I could not look" as "there are
-none" is the one failure this rule exists to prevent.
+counted — except the ones that are not sessions. There are two ways to fail that scan,
+and they are **not** the same thing. A process that **disappears** while the list is read
+(`ENOENT`, `ESRCH`) is skipped — it is gone, and a process that is gone cannot be holding
+anything. A process that **cannot be inspected** (any other error, or a `/proc` that
+cannot be enumerated at all) is a **refusal**: it may still be holding the pool, and the
+shared pool must not be changed under a session that may still be running. Reading "I
+could not look" as "there are none" is the one failure this rule exists to prevent.
+
+**And the agent's own manager is not a session.** A manager that lingers lives as long as
+the account does, and it is idle infrastructure: it holds no pool and runs no build.
+Counting it would make every later `apply` and `rollback` refuse a host the agent is
+doing nothing on. It is told apart by the **cgroup the kernel puts it in** — systemd
+starts the manager of an account in `user@<uid>.service`, and the manager, with the
+`(sd-pam)` helper it spawns, runs in that unit's own `init.scope`.
+
+The exception is the exception, and it has to be **proven**: only a process the kernel
+places in that scope is left out. A process that cannot be placed — a legacy hierarchy,
+whose file names no unified line, or one that was gone before it could be read — is
+**counted**, and the pool stays where it is.
 
 **Where the commitment is made.** The launcher *decides*; the launch *commits*. Those are
 not the same moment, and the gap between them is exactly where the two sides could each be
@@ -1931,6 +1944,16 @@ Rollback removes only what `apply` **created**, from the journal it left in
 write, so a hand-edited entry comes back byte for byte. The shared `heavy` pool follows the
 same rule: it is removed only when the journal says this tool created it — a pool that
 predated `apply` is somebody else's and is left exactly as it is.
+
+The journal holds two kinds of claim, and the ORDER is the difference between a
+rollback that can undo an interrupted `apply` and one that cannot. A resource this apply
+**found** is claimed **after** the playbook that confirmed it: a resource that predated
+`apply` cannot be ours, so the claim about it cannot be wrong. A resource this apply
+**creates** is claimed **before** the playbook, as an **intent** — because a claim written
+after it is a claim a `kill -9` can take with it, and the account would then be on the
+host with nothing in the journal to undo it. An intent the playbook did not carry out is
+**taken back**: the journal goes back to what it was before this apply, so a failed `apply`
+still leaves no claim about a resource that is not there.
 
 ## Supported interface
 

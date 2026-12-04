@@ -12,6 +12,7 @@ the agent's uid runs, and the step refuses while that lock is held and while
 the pool still looks the way the launcher found it.
 """
 
+import errno
 import fcntl
 import os
 import shutil
@@ -22,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_isolation import heavy, session
+from agent_isolation import heavy, launcher, session
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.launcher import Launcher
 from agent_isolation.namespace import BWRAP
@@ -396,6 +397,38 @@ class TestTheDescriptor:
         launcher = build_launcher(tree.context())
         with pytest.raises(AgentAccountError, match='is a descriptor'):
             launcher.command((alias,))
+
+    def test_a_path_the_kernel_may_not_walk_is_not_a_descriptor(self, tree, monkeypatch):
+        """A permission is not a magic link.
+
+        The kernel answers EACCES for a name it may not WALK — and a name it
+        cannot walk cannot be run either, so the launch fails with the
+        kernel's own permission error. Calling that a descriptor would be a
+        refusal about the wrong thing: the caller would be told to close a
+        descriptor that is not there.
+        """
+        monkeypatch.setattr(launcher, '_kernel_answer', lambda path: errno.EACCES)
+        assert launcher.is_a_descriptor('/home/somebody/private/tool') is False
+
+    def test_a_kernel_that_cannot_answer_at_all_is_refused(self, tree, monkeypatch):
+        """A kernel without `openat2` cannot tell — and "not known" is not
+        "known not to be", so the launch is refused rather than allowed."""
+        monkeypatch.setattr(launcher, '_kernel_answer', lambda path: errno.ENOSYS)
+        assert launcher.is_a_descriptor('/usr/bin/make') is True
+
+    def test_a_name_the_kernel_may_not_walk_is_not_a_descriptor(self, tree, tmp_path):
+        """The same answer, asked of the kernel itself: a directory the
+        caller cannot enter holds a name it cannot resolve, and the kernel
+        says so with a permission rather than with a magic link."""
+        closed = tmp_path / 'closed'
+        closed.mkdir()
+        tool = closed / 'tool'
+        tool.write_text('#!/bin/sh\n', encoding='utf-8')
+        closed.chmod(0o000)
+        try:
+            assert launcher.is_a_descriptor(str(tool)) is False
+        finally:
+            closed.chmod(0o700)
 
     def test_a_symlink_to_a_directory_is_not_a_descriptor(self, tree, tmp_path):
         """The refusal is about the DESCRIPTOR, not about the symlink: a link

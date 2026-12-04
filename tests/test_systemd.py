@@ -13,20 +13,25 @@ reads 1073741824, `MemoryHigh=512M` reads 536870912 and `TasksMax=64` reads
 "64".
 """
 
+import errno
 import json
 import os
 import socket
 import stat
+from pathlib import Path
 
 import pytest
 
 from agent_isolation import check as check_module
 from agent_isolation import systemd
+from agent_isolation.accounts import PasswdEntry
 from agent_isolation.check import Report
+from agent_isolation.config import Config
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.policy import HostLimits
 from agent_isolation.runner import Result
-from support.builders import build_checker, build_launcher
+from support.builders import AGENT, DEV, build_checker, build_launcher
+from support.fakes import FakeAccounts
 
 LIMITS = HostLimits(cpu_quota='50%', memory_high='512M', memory_max='1G', tasks_max=64)
 
@@ -740,3 +745,99 @@ class TestTheManager:
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(str(runtime / 'systemd' / 'private'))
             assert systemd.scope_reachable(os.getuid())
+
+
+class TestTheBusyIdentity:
+    """Whether the agent's OWN user manager counts as a session of the agent.
+
+    A manager that lingers runs for as long as the account does, and it is
+    idle: it holds no pool and runs no build. So it must not make the
+    account look busy — otherwise every later `apply` and `rollback`
+    refuses a host the agent is doing nothing on.
+    """
+
+    UID = 2001
+    #: MEASURED in the guest: the manager — and the `(sd-pam)` helper it
+    #: spawns — run in the manager's own `init.scope`.
+    MANAGER = '/user.slice/user-2001.slice/user@2001.service/init.scope'
+    #: A session of the agent runs in a scope of its own, under the manager.
+    SESSION = '/user.slice/user-2001.slice/user@2001.service/app.slice/agent-session-x.scope'
+
+    def _accounts(self, pids):
+        accounts = FakeAccounts(
+            users={AGENT: PasswdEntry(AGENT, self.UID, self.UID, '/home/agent', '/bin/bash')}
+        )
+        accounts.running[self.UID] = list(pids)
+        return accounts
+
+    def _cfg(self):
+        return Config(agent_user=AGENT, dev_name=DEV, dev_home='/home/devel')
+
+    def test_the_manager_of_the_identity_is_not_a_session(self, monkeypatch):
+        """The manager and its helper are the account's infrastructure, not
+        a session of the agent."""
+        monkeypatch.setattr(systemd, 'process_cgroup', lambda pid: self.MANAGER)
+        systemd.require_no_running_agent(self._cfg(), self._accounts([10, 11]))
+
+    def test_a_session_of_the_identity_is_busy(self, monkeypatch):
+        """A session runs in a scope of its own, and it is the session that
+        holds the pool."""
+        monkeypatch.setattr(systemd, 'process_cgroup', lambda pid: self.SESSION)
+        with pytest.raises(AgentAccountError) as caught:
+            systemd.require_no_running_agent(self._cfg(), self._accounts([12]))
+        message = str(caught.value)
+        assert 'has running processes (pid 12)' in message, message
+
+    def test_a_process_that_is_gone_is_busy(self, monkeypatch):
+        """A process that cannot be looked at NOW cannot be declared idle.
+
+        The list was taken a moment ago, and the process was there then. It
+        may be gone — but "I could not look" is not "it is idle", and the
+        pool must not be changed under a session that may still be running.
+        """
+        monkeypatch.setattr(systemd, 'process_cgroup', lambda pid: None)
+        with pytest.raises(AgentAccountError) as caught:
+            systemd.require_no_running_agent(self._cfg(), self._accounts([13]))
+        assert 'has running processes (pid 13)' in str(caught.value), str(caught.value)
+        assert systemd.sessions_of([13], self.UID) == [13]
+
+    def test_a_process_that_cannot_be_placed_is_busy(self, monkeypatch):
+        """A file without a unified line cannot place the process — a legacy
+        hierarchy — and a process that cannot be placed is not an idle one."""
+        monkeypatch.setattr(systemd, 'process_cgroup', lambda pid: '')
+        with pytest.raises(AgentAccountError) as caught:
+            systemd.require_no_running_agent(self._cfg(), self._accounts([14]))
+        assert 'has running processes (pid 14)' in str(caught.value), str(caught.value)
+
+    def test_a_cgroup_that_cannot_be_read_is_a_refusal(self, monkeypatch):
+        """"I could not look" is not "it is gone"."""
+
+        def denied(self, **kwargs):
+            raise PermissionError(errno.EACCES, 'Permission denied')
+
+        monkeypatch.setattr(Path, 'read_text', denied)
+        with pytest.raises(AgentAccountError) as caught:
+            systemd.process_cgroup(15)
+        message = str(caught.value)
+        assert 'cannot read the cgroup of the process 15' in message, message
+
+    def test_the_manager_is_told_apart_by_its_cgroup(self, monkeypatch):
+        monkeypatch.setattr(systemd, 'process_cgroup', lambda pid: self.MANAGER)
+        assert systemd.sessions_of([10, 11], self.UID) == []
+        monkeypatch.setattr(systemd, 'process_cgroup', lambda pid: self.SESSION)
+        assert systemd.sessions_of([10, 11], self.UID) == [10, 11]
+
+    def test_the_manager_of_another_account_is_not_this_ones(self, monkeypatch):
+        """The unit is named after the uid, so another account's manager is
+        another account's infrastructure."""
+        monkeypatch.setattr(systemd, 'process_cgroup', lambda pid: self.MANAGER)
+        assert systemd.sessions_of([10], 4242) == [10]
+
+    def test_the_unified_line_is_the_cgroup_path(self, monkeypatch):
+        manager = self.MANAGER
+        monkeypatch.setattr(Path, 'read_text', lambda path, **kwargs: '0::' + manager + '\n')
+        assert systemd.process_cgroup(16) == manager
+
+    def test_a_process_that_does_not_exist_has_no_cgroup(self):
+        """A pid that is not there has no `/proc` entry to read."""
+        assert systemd.process_cgroup(99999999) is None

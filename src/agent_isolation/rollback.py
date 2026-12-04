@@ -12,13 +12,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
+from . import systemd
 from .accounts import (
     LOCKABLE_PASSWORD_STATES,
     PasswdEntry,
     SystemAccounts,
     agent_home,
     parse_password_status,
-    require_no_running_agent,
 )
 from .acl import dump_paths, walk_below
 from .ansible import Ansible
@@ -480,7 +480,7 @@ class Rollback:
         # the developer's builds would count against a budget that no longer
         # exists. The same precondition the provisioning side enforces — one
         # predicate, one message, both sides refuse.
-        require_no_running_agent(cfg, self.accounts)
+        systemd.require_no_running_agent(cfg, self.accounts)
         if plan.take_pool:
             self._take_the_pool()
         try:
@@ -692,8 +692,13 @@ class Rollback:
                 eprint(note)
             else:
                 print(note)
+        # The uid of the account that is still there: the manager's unit
+        # is named after it, and the manager has to be stopped before the
+        # account can go.
+        account = self.accounts.passwd(action.agent)
         variables = {
             "agent_account_state": "absent",
+            "agent_account_uid": account.uid if account is not None else "",
             "agent_user": action.agent,
             "agent_group": action.group,
             "agent_home": action.agent_home,

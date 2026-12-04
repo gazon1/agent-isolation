@@ -209,6 +209,53 @@ def provision(vm, wt: str) -> None:
     assert applied.returncode == 0, applied.stdout + applied.stderr
 
 
+def install_heavy(vm) -> None:
+    """A `heavy` the agent can run, in the guest.
+
+    The guest has no shared pool tooling of its own, and a host that counts
+    heavy builds without one counts nothing — so the launcher refuses every
+    launch on such a host. The release is pinned, because the pool's semantics
+    are the ones of THIS version.
+
+    AND THE BYTES ARE PINNED TOO. The download happens as the builder, into
+    a file of the builder's own; the copy that is unpacked is root-owned;
+    and the digest is checked against THAT copy — so the bytes that are
+    verified are the bytes that are installed, and a file the builder can
+    rewrite in between cannot slip a different archive through.
+    """
+    vm.ssh('curl', '-sSL', '--fail', '-o', '/tmp/heavy.tar.xz', HEAVY_RELEASE, timeout=900)
+    vm.ssh('sudo', 'install', '-D', '-o', 'root', '-g', 'root', '-m', '0644',
+           '/tmp/heavy.tar.xz', HEAVY_ARCHIVE, timeout=900)
+    digest = vm.ssh('sudo', 'sha256sum', HEAVY_ARCHIVE).stdout.split()[0]
+    assert digest == HEAVY_SHA256, (
+        f'the heavy asset does not hash to the pinned digest: {digest} != {HEAVY_SHA256}'
+    )
+    vm.ssh('sudo', 'tar', '-xJ', '-f', HEAVY_ARCHIVE, '-C', '/usr/local/bin',
+           '--strip-components=1', 'heavy-x86_64-unknown-linux-gnu/heavy', timeout=900)
+    vm.ssh('sudo', 'chown', 'root:root', '/usr/local/bin/heavy')
+    vm.ssh('sudo', 'chmod', '0755', '/usr/local/bin/heavy')
+    # The INSTALLED file is what the launcher will run, so it is checked as
+    # an installed file: it is there, it is executable, and it answers.
+    assert vm.ssh('sudo', 'test', '-x', '/usr/local/bin/heavy', check=False).returncode == 0, (
+        'the heavy binary was not installed as an executable'
+    )
+    version = vm.ssh('/usr/local/bin/heavy', '--version', check=False)
+    assert version.returncode == 0, version.stdout + version.stderr
+
+
+@pytest.fixture(scope='module')
+def heavy(vm):
+    """The guest with a `heavy` the agent can run — once for the whole module.
+
+    EVERY case that launches needs one: the shared pool is created by `apply`,
+    and a host that counts heavy builds without a `heavy` to count them
+    refuses every launch. The download is the slow part, so it happens once.
+    """
+    if vm.ssh('sudo', 'test', '-x', '/usr/local/bin/heavy', check=False).returncode != 0:
+        install_heavy(vm)
+    return vm
+
+
 class TestVMInstall:
     """End-to-end `install.sh` on a real, booted VM."""
 
@@ -386,7 +433,7 @@ class TestVMInstall:
         for label, state in (('before apply', before), ('after apply', during), ('after rollback', after)):
             print(f'password state {label}: agent {" ".join(state)}')
 
-    def test_run_works_for_the_documented_narrow_rule_developer(self, ready, request):
+    def test_run_works_for_the_documented_narrow_rule_developer(self, ready, heavy, request):
         """`run` must work for the caller the CLI documents — not for a sudoer.
 
         The cloud image's account has `ALL=(ALL) NOPASSWD:ALL`, and that is exactly
@@ -419,6 +466,29 @@ class TestVMInstall:
         if ready.ssh('getent', 'passwd', 'agent', check=False).returncode != 0:
             applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
             assert applied.returncode == 0, applied.stdout + applied.stderr
+
+        # The developer has to be in the SEAM — the collaboration group the
+        # shared pool belongs to. The pool is root-owned and group-traversable
+        # (2750), so a developer outside the group cannot even LOOK at it, and
+        # `run` refuses a pool it cannot inspect: the refusal is correct, and
+        # the host it refuses is a host where the pool is somebody else's.
+        #
+        # It is put in AFTER the apply, because the apply is what creates the
+        # group: a membership in a group that is not there yet is a membership
+        # nowhere. And it is taken back the way it was afterwards — the group
+        # is documented to hold the developer and the agent and nobody else,
+        # and a later `apply` for another developer refuses a host that
+        # carries a stranger in it.
+        seam = 'agent-dev'
+        ready.ssh('sudo', 'usermod', '-aG', seam, dev)
+
+        def take_the_developer_out_of_the_seam() -> None:
+            gone = ready.ssh('sudo', 'gpasswd', '-d', dev, seam, check=False)
+            assert gone.returncode == 0, (
+                f'could not take {dev} out of {seam}: {gone.stdout}{gone.stderr}'
+            )
+
+        request.addfinalizer(take_the_developer_out_of_the_seam)
 
         # NOW the documented world: the developer holds exactly the rule this tool
         # writes for it, and nothing else.
@@ -876,7 +946,7 @@ def _wait_for(vm: vm_harness.VM, pattern: str, tries: int = 30) -> str:
 
 
 @pytest.fixture(scope='module')
-def host(vm):
+def host(vm, heavy):
     """A guest with the installed tool, a provisioned account and a worktree.
 
     Module-scoped, because an `apply` takes a minute and the cases below
@@ -889,34 +959,6 @@ def host(vm):
     wt = worktree(vm)
     applied = vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
     assert applied.returncode == 0, applied.stdout + applied.stderr
-    # A `heavy` the agent can run: the guest has no shared pool tooling of
-    # its own, and a host that counts heavy builds without one counts
-    # nothing — so the launcher refuses every launch. The release is pinned,
-    # because the pool's semantics are the ones of THIS version.
-    #
-    # AND THE BYTES ARE PINNED TOO. The download happens as the builder, into
-    # a file of the builder's own; the copy that is unpacked is root-owned;
-    # and the digest is checked against THAT copy — so the bytes that are
-    # verified are the bytes that are installed, and a file the builder can
-    # rewrite in between cannot slip a different archive through.
-    vm.ssh('curl', '-sSL', '--fail', '-o', '/tmp/heavy.tar.xz', HEAVY_RELEASE, timeout=900)
-    vm.ssh('sudo', 'install', '-D', '-o', 'root', '-g', 'root', '-m', '0644',
-           '/tmp/heavy.tar.xz', HEAVY_ARCHIVE, timeout=900)
-    digest = vm.ssh('sudo', 'sha256sum', HEAVY_ARCHIVE).stdout.split()[0]
-    assert digest == HEAVY_SHA256, (
-        f'the heavy asset does not hash to the pinned digest: {digest} != {HEAVY_SHA256}'
-    )
-    vm.ssh('sudo', 'tar', '-xJ', '-f', HEAVY_ARCHIVE, '-C', '/usr/local/bin',
-           '--strip-components=1', 'heavy-x86_64-unknown-linux-gnu/heavy', timeout=900)
-    vm.ssh('sudo', 'chown', 'root:root', '/usr/local/bin/heavy')
-    vm.ssh('sudo', 'chmod', '0755', '/usr/local/bin/heavy')
-    # The INSTALLED file is what the launcher will run, so it is checked as
-    # an installed file: it is there, it is executable, and it answers.
-    assert vm.ssh('sudo', 'test', '-x', '/usr/local/bin/heavy', check=False).returncode == 0, (
-        'the heavy binary was not installed as an executable'
-    )
-    version = vm.ssh('/usr/local/bin/heavy', '--version', check=False)
-    assert version.returncode == 0, version.stdout + version.stderr
     # The scope lives in the AGENT's own user manager, and a system account
     # has none of its own until lingering is enabled — the launcher refuses
     # a launch it cannot track as a unit, and says so.

@@ -8,9 +8,7 @@ import pytest
 from agent_isolation.accounts import (
     PasswdEntry,
     SystemAccounts,
-    require_no_running_agent,
 )
-from agent_isolation.config import Config
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.git import Git, validate_roots
 from agent_isolation.runner import Result
@@ -397,22 +395,3 @@ class TestTheProcessScan:
         assert 'cannot enumerate the processes' in message, message
         assert 'I could not look' in message, message
 
-    def test_the_refusal_reaches_the_precondition(self, monkeypatch):
-        """The predicate the provisioning and the rollback sides share refuses
-        on an unanswerable scan — it does not read it as an idle identity."""
-
-        class _RealScan(SystemAccounts):
-            """The real scan, with a passwd database the test owns."""
-
-            def passwd(self, name):
-                return PasswdEntry(AGENT, 2001, 2001, '/home/agent', '/bin/bash')
-
-        def denied(path):
-            raise PermissionError(errno.EACCES, 'Permission denied')
-
-        monkeypatch.setattr(os, 'scandir', denied)
-        with pytest.raises(AgentAccountError) as caught:
-            require_no_running_agent(
-                Config(agent_user=AGENT, dev_name=DEV, dev_home='/home/dev'), _RealScan()
-            )
-        assert 'cannot enumerate the processes' in str(caught.value), str(caught.value)
