@@ -1087,7 +1087,7 @@ def the_journal_says(vm) -> dict[str, str] | None:
     return claimed
 
 
-def rollback_provisioning(vm, claimed: dict[str, str] | None = None) -> None:
+def rollback_provisioning(vm, worktree_path: str, claimed: dict[str, str] | None = None) -> None:
     """The way back -- through the tool itself, and only through the tool.
 
     The tool's own rollback restores the ACLs from its snapshots and destroys
@@ -1129,7 +1129,7 @@ def rollback_provisioning(vm, claimed: dict[str, str] | None = None) -> None:
             'the account could not be taken away, so the rollback cannot finish:\n'
             + taken.stdout + taken.stderr
         )
-    rolled = vm.ssh(BIN, 'rollback', '--dev', BUILDER, WORKTREE, check=False, timeout=900)
+    rolled = vm.ssh(BIN, 'rollback', '--dev', BUILDER, worktree_path, check=False, timeout=900)
     assert rolled.returncode == 0, (
         'the rollback did not finish, so the recovery data is still needed '
         'and was kept:\n' + rolled.stdout + rolled.stderr
@@ -1170,14 +1170,23 @@ def the_pristine_resources(vm) -> dict[str, bool]:
             for what, key, check, arg, _remove in THE_TOOLS_RESOURCES}
 
 
-def take_the_group(vm, name: str) -> None:
-    """A group of ours, gone -- its members first, or groupdel refuses."""
+def take_the_group(vm, name: str) -> str:
+    """A group of ours, gone -- its members first, or groupdel refuses.
+
+    What the removal said is returned: a group that survives is then
+    diagnosable from the commands that removed it, and not only from what
+    is left on the host.
+    """
+    said = []
     entry = guest_text(vm, 'getent', 'group', name, check=False).strip()
     members = entry.split(':')[3].split(',') if entry.count(':') >= 3 else []
     for member in members:
         if member:
-            vm.ssh('sudo', 'gpasswd', '-d', member, name, check=False)
-    vm.ssh('sudo', 'groupdel', name, check=False)
+            done = vm.ssh('sudo', 'gpasswd', '-d', member, name, check=False)
+            said.append(f'gpasswd -d {member} said {done.returncode}: {done.stdout}{done.stderr}')
+    done = vm.ssh('sudo', 'groupdel', name, check=False)
+    said.append(f'groupdel {name} said {done.returncode}: {done.stdout}{done.stderr}')
+    return '\n'.join(said)
 
 
 def take_the_resource(vm, what: str, key: str, check, arg, remove: tuple[str, ...]) -> None:
@@ -1187,14 +1196,16 @@ def take_the_resource(vm, what: str, key: str, check, arg, remove: tuple[str, ..
     check=False: the resource is looked for afterwards -- with the check
     its kind says -- and its being there is the failure.
     """
+    complaint = f'{what} could not be taken away'
     if key in ('group', 'own-group'):
-        take_the_group(vm, 'agent-dev' if key == 'group' else 'agent')
+        said = take_the_group(vm, 'agent-dev' if key == 'group' else 'agent')
     else:
-        vm.ssh(*remove, check=False)
-    assert_absent(what, check(vm, arg), f'{what} could not be taken away')
+        done = vm.ssh(*remove, check=False)
+        said = f'{" ".join(remove)} said {done.returncode}: {done.stdout}{done.stderr}'
+    assert_absent(what, check(vm, arg), f'{complaint}:\n{said}')
 
 
-def reset_disposable_guest(vm) -> None:
+def reset_disposable_guest(vm, worktree_path: str) -> None:
     """The guest back to its pristine state -- and only what is PROVEN ours.
 
     The tool's own rollback is what removes what the tool created, and this
@@ -1215,7 +1226,7 @@ def reset_disposable_guest(vm) -> None:
     """
     stop_the_agent_manager(vm)
     claimed = the_journal_says(vm)
-    rollback_provisioning(vm, claimed)
+    rollback_provisioning(vm, worktree_path, claimed)
 
     violations, ours, theirs = [], [], []
     for what, key, check, arg, remove in THE_TOOLS_RESOURCES:
@@ -1295,11 +1306,11 @@ def fresh_host(ready):
     a host look clean, and a host nobody restored is not a host the next
     case may inherit.
     """
-    reset_disposable_guest(ready)
+    reset_disposable_guest(ready, WORKTREE)
     wt = worktree(ready)
     assert_guest_clean(ready)
     yield wt
-    reset_disposable_guest(ready)
+    reset_disposable_guest(ready, wt)
 
 
 class _ScriptedGuest:
@@ -1375,6 +1386,15 @@ class TestThePathChecks:
         guest = _ScriptedGuest({'test -e': 2, 'test -L': 1})
         with pytest.raises(AssertionError, match='could not be read'):
             assert_the_path_is_free(guest, '/some/path')
+
+    def test_a_link_question_that_failed_is_unverified(self):
+        # The file question answered 1 -- the path is not there as a file --
+        # and the link question could not answer at all. An error is not an
+        # absence: the path is neither known to be there nor known to be gone.
+        guest = _ScriptedGuest({'test -e': 1, 'test -L': 2})
+        state = the_state_of_a_path(guest, '/some/path')
+        assert state.state == UNVERIFIED
+        assert state.code == 2
 
 
 class TestVMHostLifecycle:
