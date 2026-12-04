@@ -31,11 +31,13 @@ Opt-in by design — it needs KVM, ~600 MB of image, and a few minutes:
 Without that variable every case skips, so `pytest` stays fast and offline.
 """
 
+import json
 import os
 import pathlib
 import shlex
 import subprocess
 import time
+from dataclasses import dataclass
 
 import pytest
 import vm_harness
@@ -70,6 +72,7 @@ def vm():
     booted = vm_harness.VM().start()
     try:
         _prepare_guest(booted)
+        booted.pristine = the_pristine_resources(booted)
         yield booted
     finally:
         booted.stop()
@@ -697,3 +700,1076 @@ exit 3
             'no agent account exists at all — this case cannot judge whether '
             'uninstall removed it'
         )
+# -- the host lifecycle (issue #11) ----------------------------------------
+
+STATE_DIR = '/var/lib/agent-account'
+STATE_FILE = f'{STATE_DIR}/state.json'
+SNAPSHOT_DIR = f'{STATE_DIR}/acl'
+#: Where a stand-in for the shared-pool tool goes: a directory the agent can
+#: execute from, because the PATH the launcher builds for the agent includes it.
+HEAVY_STANDIN = '/usr/local/bin/heavy'
+
+#: The three answers a check about a resource can give.
+PRESENT = 'present'
+ABSENT = 'absent'
+UNVERIFIED = 'unverified'
+
+
+@dataclass(frozen=True)
+class Resource:
+    """What one check found about one resource.
+
+    The state is PRESENT, ABSENT or UNVERIFIED -- a check that could not
+    answer is NOT an absence -- and the record is what the host said when
+    the resource was there.
+    """
+
+    state: str
+    record: str = ''
+    code: int = 0
+
+
+def sudo_works(vm) -> bool:
+    """Whether sudo runs at all on this guest -- asked once per guest.
+
+    A sudo that cannot run must never be read as "the file is not there",
+    so its verdict is asked for before any check that goes through it.
+    """
+    if not hasattr(vm, '_sudo_works'):
+        vm._sudo_works = vm.ssh('sudo', '-n', 'true', check=False).returncode == 0
+    return vm._sudo_works
+
+
+def the_state_of(vm, argv: tuple[str, ...], absent_code: int) -> Resource:
+    """One check about one resource, with the three possible answers.
+
+    The code that means "found" and the code that means "not found" are
+    both named here: any other code means the check could not answer, and
+    that is UNVERIFIED -- never an absence.
+    """
+    done = vm.ssh(*argv, check=False)
+    if done.returncode == 0:
+        return Resource(PRESENT, done.stdout, 0)
+    if done.returncode == absent_code:
+        return Resource(ABSENT, '', done.returncode)
+    return Resource(UNVERIFIED, done.stdout, done.returncode)
+
+
+def the_path_probe(path: str, flag: str) -> tuple[str, ...]:
+    """One question about one path: is it there as a file (-e) or as a link (-L)?
+
+    `test -e` FOLLOWS a symlink, so a link whose target is gone answers 1
+    -- as if the path were not there at all, and a host that still carries
+    such a link would be called clean. The link is asked about as well.
+
+    Each question keeps its OWN exit code: 0 -- there, 1 -- not there,
+    anything else -- the question could not be answered.
+    """
+    return ('sudo', 'sh', '-c', f'test {flag} {shlex.quote(path)}')
+
+
+def the_state_of_a_path(vm, path: str) -> Resource:
+    """Whether a path is there -- and whether sudo could even look.
+
+    A symlink counts as there, dangling ones included: the path is what
+    the run would write to or through, so it is asked about as a file and
+    as a link. The test answers 1 for a path that is not there, but a
+    sudo that cannot run answers the same, so sudo is asked first.
+    """
+    if not sudo_works(vm):
+        return Resource(UNVERIFIED, '', 1)
+    there = the_state_of(vm, the_path_probe(path, '-e'), absent_code=1)
+    if there.state == PRESENT:
+        return there
+    link = the_state_of(vm, the_path_probe(path, '-L'), absent_code=1)
+    if link.state == PRESENT:
+        return link
+    if link.state == UNVERIFIED:
+        return link
+    return there
+
+
+def the_state_of_a_name(vm, argv: tuple[str, ...]) -> Resource:
+    """A NAME in passwd or group: 0 when it is there, 2 when it is not.
+
+    The lookup answers 2 for a name it does not know; any other code means
+    the lookup could not answer, and that is UNVERIFIED -- never an
+    absence.
+
+    A name and a path are TWO operations and this is the name one: no
+    argv slot is ever read as if it were a path, so a shell command can
+    never be taken for a file name.
+    """
+    return the_state_of(vm, argv, absent_code=2)
+
+
+def assert_absent(what: str, state: Resource, complaint: str = '') -> None:
+    """The resource is NOT there -- and the check was able to tell.
+
+    A state that could not be read is not an absence: it fails the case
+    instead of passing it. The complaint names what the failure is about.
+    The state is read by the caller, which says which check it used.
+    """
+    if state.state == PRESENT:
+        raise AssertionError(complaint or f'{what} survived')
+    if state.state != ABSENT:
+        raise AssertionError(
+            f'the state of {what} could not be read (exit code {state.code}), so it is '
+            'not known to be gone'
+        )
+
+
+def assert_present(what: str, state: Resource, complaint: str = '') -> None:
+    """The resource IS there -- and the check was able to tell."""
+    if state.state == ABSENT:
+        raise AssertionError(complaint or f'{what} is gone')
+    if state.state != PRESENT:
+        raise AssertionError(
+            f'the state of {what} could not be read (exit code {state.code}), so it is '
+            'not known to be there'
+        )
+
+
+def readable(what: str, state: Resource) -> Resource:
+    """The state -- but only if the check could answer it at all."""
+    assert state.state != UNVERIFIED, (
+        f'the state of {what} could not be read (exit code {state.code}), so it is neither '
+        'known to be there nor known to be gone'
+    )
+    return state
+
+
+def assert_the_path_is_free(vm, path: str) -> None:
+    """The path must be FREE before this run writes to it.
+
+    A file or a symlink counts as occupied -- a symlink to nowhere is still
+    a path this run would write through -- and an occupied path stops the
+    case before anything is written: what is there belongs to the host.
+
+    A check that could not ANSWER stops the case as well: a path nobody
+    could read is not a path that is known to be free.
+    """
+    state = the_state_of_a_path(vm, path)
+    if state.state == PRESENT:
+        raise AssertionError(
+            f'{path} is already taken: this run would overwrite what is there and could not '
+            'put it back'
+        )
+    if state.state != ABSENT:
+        raise AssertionError(
+            f'the state of {path} could not be read (exit code {state.code}), so it is not '
+            'known to be free'
+        )
+
+
+def acl_dump(vm, path: str) -> str:
+    """The ACL state of a tree, as the kernel reports it.
+
+    The baseline material of a rollback: the same command before and after, so
+    the comparison is between two readings of the host and not between two
+    readings of the tool's own journal.
+    """
+    return vm.ssh('sudo', 'getfacl', '-R', '-p', path).stdout
+
+
+def where_two_dumps_differ(before: str, after: str) -> str:
+    """The first line where two ACL dumps disagree, so a failure says WHERE."""
+    before_lines, after_lines = before.splitlines(), after.splitlines()
+    for number, (left, right) in enumerate(zip(before_lines, after_lines, strict=False), start=1):
+        if left != right:
+            return f'line {number}:\n  before: {left}\n  after:  {right}'
+    if len(before_lines) != len(after_lines):
+        return f'one dump has {len(before_lines)} lines, the other has {len(after_lines)}'
+    return 'the dumps differ only in their last line'
+
+
+def the_agent_uid(vm) -> str:
+    """The uid the agent account was given, read from the HOST."""
+    record = guest_text(vm, 'getent', 'passwd', 'agent', check=False).strip()
+    assert record, 'the guest has no agent account'
+    return record.split(':')[2].strip()
+
+
+def start_the_agent_manager(vm, uid: str) -> None:
+    """Give the agent a user manager, the way a host with an agent session has one.
+
+    The launcher creates a systemd scope in the agent's OWN user manager, so a
+    host where that manager was never started has no scope to create. MEASURED
+    on the guest: without the manager the scope probe FAILS and 'check' exits
+    1; with it, the same host exits 0.
+    """
+    vm.ssh('sudo', 'loginctl', 'enable-linger', 'agent', check=False)
+    started = vm.ssh('sudo', 'systemctl', 'start', f'user@{uid}.service',
+                     check=False, timeout=300)
+    assert started.returncode == 0, f'the agent has no user manager: {started.stderr}'
+
+
+def stop_the_agent_manager(vm) -> None:
+    """Stop the agent's own user manager, if it is running.
+
+    The manager runs AS the agent, so the host looks like "the agent is
+    running" and a rollback refuses to touch it. The lifecycle needs both: the
+    manager RUNNING for the scope the launcher creates, and it STOPPED for the
+    rollback.
+    """
+    record = guest_text(vm, 'getent', 'passwd', 'agent', check=False).strip()
+    if not record:
+        return
+    uid = record.split(':')[2].strip()
+    vm.ssh('sudo', 'systemctl', 'stop', f'user@{uid}.service', check=False, timeout=300)
+    vm.ssh('sudo', 'loginctl', 'disable-linger', 'agent', check=False)
+
+
+def install_a_heavy_standin(vm) -> None:
+    """A stand-in for the shared-pool tool, where the agent can run it.
+
+    The guest has no 'heavy' — it is the developer's own tool, not this
+    repository's — and the launcher refuses a host whose agent could never
+    take a slot of the shared budget. The stand-in is NOT that tool: it proves
+    the HAND-OFF, and nothing at all about the budget.
+
+    The path has to be FREE: the stand-in OVERWRITES what is there, and a host
+    whose image carries a real tool of its own keeps it. So the path is
+    checked FIRST, and a path that is taken stops the case before anything
+    is written.
+    """
+    assert_the_path_is_free(vm, HEAVY_STANDIN)
+    vm.ssh('sudo', 'sh', '-c',
+           "printf '#!/bin/sh\\necho stand-in-heavy\\nexit 0\\n' > " + HEAVY_STANDIN
+           + ' && chmod 0755 ' + HEAVY_STANDIN)
+
+
+def remove_a_heavy_standin(vm) -> None:
+    """Take the stand-in away -- and check that it is gone.
+
+    A removal whose result is part of the contract is not hidden behind
+    check=False: a stand-in left behind would change what the next case
+    sees on the host.
+    """
+    vm.ssh('sudo', 'rm', '-f', HEAVY_STANDIN)
+    assert_absent(HEAVY_STANDIN, the_state_of_a_path(vm, HEAVY_STANDIN),
+                  f'{HEAVY_STANDIN} survived the cleanup')
+
+
+@dataclass(frozen=True)
+class FileState:
+    """A file as the host sees it: what is in it, and who may touch it."""
+
+    content: str
+    owner: str
+    group: str
+    mode: str
+
+
+def file_state(vm, path: str) -> FileState:
+    """A file's content, owner, group and mode, read from the host."""
+    meta = guest_text(vm, 'sudo', 'stat', '-c', '%U %G %a', path, check=False).strip()
+    owner, group, mode = meta.split()
+    content = guest_text(vm, 'sudo', 'cat', path, check=False)
+    return FileState(content=content, owner=owner, group=group, mode=mode)
+
+
+@dataclass(frozen=True)
+class HostBaseline:
+    """What the host looked like BEFORE the tool touched it.
+
+    The contract of a rollback is that the host comes BACK, so this is
+    exactly the state the host is compared against: the ACL state of the
+    worktree, the accounts, and a few SENTINELS -- files the tool did not
+    write, chosen as control objects. A snapshot of the whole Linux host
+    would be a snapshot nobody compares.
+    """
+
+    worktree_acl: str
+    account: Resource
+    seam_group: Resource
+    agent_private_group: Resource
+    sentinels: dict[str, FileState]
+
+    @classmethod
+    def capture(cls, vm, worktree_path: str, *sentinels: str) -> 'HostBaseline':
+        """The host before the tool touches it.
+
+        Every field is captured only after a check that could ANSWER: a
+        state that could not be read is not a state, and it is never
+        captured as one.
+        """
+        return cls(
+            worktree_acl=acl_dump(vm, worktree_path),
+            account=readable('the agent account',
+                             the_state_of(vm, ('getent', 'passwd', 'agent'), absent_code=2)),
+            seam_group=readable('the seam group',
+                                the_state_of(vm, ('getent', 'group', 'agent-dev'), absent_code=2)),
+            agent_private_group=readable(
+                "the agent's private group",
+                the_state_of(vm, ('getent', 'group', 'agent'), absent_code=2)),
+            sentinels={path: file_state(vm, path) for path in sentinels},
+        )
+
+    def assert_restored(self, vm, worktree_path: str) -> None:
+        """The host is back: the ACL state, the accounts, and the sentinels.
+
+        The sentinels are compared by CONTENT and by ownership and mode, not
+        by existence: a rollback that rewrote a file it had no business
+        touching would pass an existence check.
+        """
+        after = acl_dump(vm, worktree_path)
+        assert after == self.worktree_acl, ('the rollback did not restore the ACL state:\n'
+                                            + where_two_dumps_differ(self.worktree_acl, after))
+        assert readable('the agent account',
+                       the_state_of(vm, ('getent', 'passwd', 'agent'), absent_code=2)) == self.account, (
+            'the rollback changed the agent account'
+        )
+        assert readable('the seam group',
+                        the_state_of(vm, ('getent', 'group', 'agent-dev'), absent_code=2)) == self.seam_group, (
+            'the rollback changed the seam group'
+        )
+        assert readable("the agent's private group",
+                        the_state_of(vm, ('getent', 'group', 'agent'), absent_code=2)) == self.agent_private_group, (
+            'the rollback changed the private group of the agent'
+        )
+        for path, state in self.sentinels.items():
+            now = file_state(vm, path)
+            assert now == state, (f'the rollback changed {path}:\n'
+                                  f'  before: {state}\n'
+                                  f'  after:  {now}')
+
+
+def assert_guest_clean(vm) -> None:
+    """No trace of a provisioning: no account, no groups, no journal, no snapshots.
+
+    The checks are STRICT: a resource that is gone answers with the code
+    that means gone, and a check that could not answer is a failure -- a
+    host nobody could read is not a host that is clean.
+    """
+    for what, argv in (
+        ('the agent account', ('getent', 'passwd', 'agent')),
+        ("the agent's private group", ('getent', 'group', 'agent')),
+        ('the seam group', ('getent', 'group', 'agent-dev')),
+    ):
+        assert_absent(what, the_state_of_a_name(vm, argv), f'{what} survived the reset')
+    for path in (STATE_FILE, SNAPSHOT_DIR, '/etc/sudoers.d/50-agent-account'):
+        assert_absent(path, the_state_of_a_path(vm, path), f'{path} survived the reset')
+
+
+def the_journal_says(vm) -> dict[str, str] | None:
+    """What the tool's own journal says it CREATED -- and what it ADOPTED.
+
+    The journal is the only record that tells the two apart, and that
+    difference is the whole question here: what the tool created is ours to
+    require gone, and what it adopted was on the host BEFORE the
+    provisioning -- it is not ours to remove at all.
+
+    None when there is no journal: nothing was provisioned, so nothing is
+    claimed. A journal that is there and cannot be READ is an error and not
+    an absence: it is not read as "nothing was claimed".
+    """
+    journal = the_state_of_a_path(vm, STATE_FILE)
+    if journal.state == ABSENT:
+        return None
+    if journal.state != PRESENT:
+        raise AssertionError(
+            f'the state of the journal at {STATE_FILE} could not be read (exit code '
+            f'{journal.code}), so what the tool owns is unknown'
+        )
+    raw = guest_text(vm, 'sudo', 'cat', STATE_FILE, check=False)
+    try:
+        journal = json.loads(raw)
+    except ValueError as error:
+        raise AssertionError(
+            f'the journal at {STATE_FILE} could not be read, so what the tool owns is '
+            f'unknown: {error}'
+        ) from error
+    claimed = dict(journal.get('owned') or {})
+    sudoers = journal.get('sudoers') or {}
+    claimed['sudoers'] = sudoers.get('ownership') or claimed.get('sudoers', 'none')
+    claimed['passwd'] = str(journal.get('passwd'))
+    return claimed
+
+
+def rollback_provisioning(vm, worktree_path: str, claimed: dict[str, str] | None = None) -> None:
+    """The way back -- through the tool itself, and only through the tool.
+
+    The tool's own rollback restores the ACLs from its snapshots and destroys
+    the journal it wrote. If it does NOT finish, the recovery data is still
+    needed -- so this fails the case instead of deleting it: a case that
+    carried on would run on a host nobody restored and would report a result
+    about it.
+
+    The tool keeps an account it ADOPTED -- one it did not create, so it
+    will not remove it -- and an earlier case in this module can leave
+    exactly that behind. The host operator can remove it, so this does: a
+    case may not inherit the state of another one. That removal is CHECKED:
+    the account has to be gone afterwards, or the rollback cannot finish and
+    the case says so.
+    """
+    if claimed is None:
+        claimed = the_journal_says(vm)
+    if claimed is None:
+        return
+    # An account the tool will NOT remove is one it ADOPTED -- or one no
+    # journal claims, because a hard kill can leave the record incomplete.
+    # The tool keeps such an account, and a rollback that has no password
+    # baseline to restore cannot finish while it is there either: the
+    # operator takes the account away, and that removal is CHECKED -- the
+    # account has to be gone afterwards, or the rollback cannot finish and
+    # the case says so. The journal is never deleted here.
+    account = the_state_of(vm, ('getent', 'passwd', 'agent'), absent_code=2)
+    if account.state == UNVERIFIED:
+        raise AssertionError(
+            f'the state of the agent account could not be read (exit code {account.code}), '
+            'so it is not known whether the tool left it behind'
+        )
+    if account.state == PRESENT and (
+        claimed.get('user') != 'created' or claimed.get('passwd') == 'None'
+    ):
+        taken = vm.ssh('sudo', 'userdel', '-r', 'agent', check=False)
+        assert_absent(
+            'the agent account', the_state_of_a_name(vm, ('getent', 'passwd', 'agent')),
+            'the account could not be taken away, so the rollback cannot finish:\n'
+            + taken.stdout + taken.stderr
+        )
+    rolled = vm.ssh(BIN, 'rollback', '--dev', BUILDER, worktree_path, check=False, timeout=900)
+    assert rolled.returncode == 0, (
+        'the rollback did not finish, so the recovery data is still needed '
+        'and was kept:\n' + rolled.stdout + rolled.stderr
+    )
+    assert_absent('the journal', the_state_of_a_path(vm, STATE_FILE),
+                  'the rollback reported success but kept the journal')
+
+
+#: The resources the tool works with, the key its journal claims each of them
+#: under, the CHECK that reads it, and how to take it away. The journal is
+#: what says whether the tool CREATED a resource or only found it there.
+#: Each entry names its own check, so the kind of the resource is never
+#: guessed from the shape of a command: a NAME is looked up in passwd or
+#: group, a PATH is asked about on the disk.
+THE_TOOLS_RESOURCES = (
+    ('the agent account', 'user', the_state_of_a_name, ('getent', 'passwd', 'agent'),
+     ('sudo', 'userdel', '-r', 'agent')),
+    ('the seam group', 'group', the_state_of_a_name, ('getent', 'group', 'agent-dev'),
+     ('sudo', 'groupdel', 'agent-dev')),
+    ("the agent's private group", 'own-group', the_state_of_a_name, ('getent', 'group', 'agent'),
+     ('sudo', 'groupdel', 'agent')),
+    ('the sudoers drop-in', 'sudoers', the_state_of_a_path, '/etc/sudoers.d/50-agent-account',
+     ('sudo', 'rm', '-f', '/etc/sudoers.d/50-agent-account')),
+)
+
+
+def the_pristine_resources(vm) -> dict[str, bool]:
+    """Which of the tool's resources the guest had BEFORE any case ran.
+
+    The guest is booted for the module and nothing but this suite touches it,
+    so this is the ORIGINAL state of the things the tool works with. A
+    resource that is here now and was not here then was made by this run --
+    and here the tool's own playbook is the only thing that makes them. That
+    is what proves a leftover is OURS to take away, and what says that a
+    resource the guest carried from the start is NOT ours.
+    """
+    return {key: readable(what, check(vm, arg)).state == PRESENT
+            for what, key, check, arg, _remove in THE_TOOLS_RESOURCES}
+
+
+def take_the_group(vm, name: str) -> str:
+    """A group of ours, gone -- its members first, or groupdel refuses.
+
+    What the removal said is returned: a group that survives is then
+    diagnosable from the commands that removed it, and not only from what
+    is left on the host.
+    """
+    said = []
+    entry = guest_text(vm, 'getent', 'group', name, check=False).strip()
+    members = entry.split(':')[3].split(',') if entry.count(':') >= 3 else []
+    for member in members:
+        if member:
+            done = vm.ssh('sudo', 'gpasswd', '-d', member, name, check=False)
+            said.append(f'gpasswd -d {member} said {done.returncode}: {done.stdout}{done.stderr}')
+    done = vm.ssh('sudo', 'groupdel', name, check=False)
+    said.append(f'groupdel {name} said {done.returncode}: {done.stdout}{done.stderr}')
+    return '\n'.join(said)
+
+
+def take_the_resource(vm, what: str, key: str, check, arg, remove: tuple[str, ...]) -> None:
+    """One of the tool's own resources, gone -- and CHECKED to be gone.
+
+    A removal whose result is part of the contract is never hidden behind
+    check=False: the resource is looked for afterwards -- with the check
+    its kind says -- and its being there is the failure.
+    """
+    complaint = f'{what} could not be taken away'
+    if key in ('group', 'own-group'):
+        said = take_the_group(vm, 'agent-dev' if key == 'group' else 'agent')
+    else:
+        done = vm.ssh(*remove, check=False)
+        said = f'{" ".join(remove)} said {done.returncode}: {done.stdout}{done.stderr}'
+    assert_absent(what, check(vm, arg), f'{complaint}:\n{said}')
+
+
+def reset_disposable_guest(vm, worktree_path: str) -> None:
+    """The guest back to its pristine state -- and only what is PROVEN ours.
+
+    The tool's own rollback is what removes what the tool created, and this
+    checks that it is GONE: a survivor means the rollback did not do its
+    job, so the case stops there and the state is KEPT for the diagnosis.
+
+    What the tool ADOPTED was on the host BEFORE the provisioning, so the
+    journal does not claim it -- and the ORIGINAL state of the guest says
+    whether it was there before this run at all. A resource that was not on
+    the pristine guest was made by this run, by the tool's own playbook: it
+    is OURS, the fixture takes it away, and the removal is checked. A
+    resource the guest carried from the start is NOT ours: it is left where
+    it is and reported.
+
+    The journal and the snapshots are NOT removed here: they are the
+    recovery data of a rollback that did not finish, and the tool destroys
+    them itself.
+    """
+    stop_the_agent_manager(vm)
+    claimed = the_journal_says(vm)
+    rollback_provisioning(vm, worktree_path, claimed)
+
+    violations, ours, theirs = [], [], []
+    for what, key, check, arg, remove in THE_TOOLS_RESOURCES:
+        state = check(vm, arg)
+        if state.state == UNVERIFIED:
+            raise AssertionError(
+                f'the state of {what} could not be read (exit code {state.code}), so it is '
+                'not known whether the rollback left it behind -- the state is left as it is'
+            )
+        if state.state == ABSENT:
+            continue
+        how = (claimed or {}).get(key)
+        if how == 'created':
+            violations.append(f'{what}: the tool created it and its own rollback left it behind')
+        elif vm.pristine.get(key):
+            theirs.append(f'{what}: it was on the guest before this run, so it is not ours to remove')
+        else:
+            ours.append((what, key, check, arg, remove))
+    assert not violations, (
+        'the rollback did not remove what the tool created:\n  '
+        + '\n  '.join(violations)
+        + '\nthe state is left as it is: look at it before running this again'
+    )
+    assert not theirs, (
+        'these are on the guest and they are not ours to remove:\n  '
+        + '\n  '.join(theirs)
+        + '\nthe state is left as it is: take them away by hand'
+    )
+    for what, key, check, arg, remove in ours:
+        take_the_resource(vm, what, key, check, arg, remove)
+
+
+def run_as_the_developer(vm, worktree_path: str, *command: str) -> subprocess.CompletedProcess:
+    """The documented launch, from inside the worktree.
+
+    The developer's own directory is where the work is, and the launcher binds
+    the tree the caller stands in -- so the worktree has to be the working
+    directory, exactly as an operator would have it.
+    """
+    quoted = ' '.join(shlex.quote(part) for part in command)
+    return vm.ssh(
+        'sh', '-c',
+        f'cd {shlex.quote(worktree_path)} && sudo -u {BUILDER} {BIN} run --dev {BUILDER} -- {quoted}',
+        check=False,
+    )
+
+
+def forget_the_narrow_developer(vm, dev: str, wt: str) -> None:
+    """The case's own resources, gone whatever happened in the case.
+
+    Two operations, and neither of them depends on the other: the host goes
+    back the way the TOOL leaves it -- the tool's own rollback -- and the
+    account this case made is removed after it, whether the rollback
+    finished or not. The journal and the snapshots are NOT removed here:
+    they are the recovery data of a rollback that did not finish, and the
+    tool destroys them itself.
+    """
+    stop_the_agent_manager(vm)
+    try:
+        rolled = vm.ssh(BIN, 'rollback', '--dev', dev, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, (
+            'the rollback did not finish, so the recovery data is still needed:\n'
+            + rolled.stdout + rolled.stderr
+        )
+    finally:
+        vm.ssh('sudo', 'userdel', '-r', dev, check=False)
+
+
+@pytest.fixture
+def fresh_host(ready):
+    """A host with no trace of a provisioning, and a worktree of its own.
+
+    One place prepares the host and one place says whether it is clean, so a
+    case means the same thing alone and in a full run. The teardown puts the
+    host back the way it was -- and a rollback that does NOT finish fails the
+    case instead of being cleaned up: recovery data is never deleted to make
+    a host look clean, and a host nobody restored is not a host the next
+    case may inherit.
+    """
+    reset_disposable_guest(ready, WORKTREE)
+    wt = worktree(ready)
+    assert_guest_clean(ready)
+    yield wt
+    reset_disposable_guest(ready, wt)
+
+
+class _ScriptedGuest:
+    """A guest that answers each question with the code the case wants.
+
+    The path checks are logic over an exit code, so they are exercised
+    here without a VM: the code IS the contract, and the three answers
+    have to come out of it.
+    """
+
+    def __init__(self, codes: dict[str, int]):
+        self.codes = codes
+        self.asked: list[tuple[str, ...]] = []
+
+    def ssh(self, *argv, check=False):
+        self.asked.append(argv)
+        joined = ' '.join(argv)
+        for needle, code in self.codes.items():
+            if needle in joined:
+                return subprocess.CompletedProcess(argv, code, '', '')
+        return subprocess.CompletedProcess(argv, 0, '', '')
+
+
+class TestThePathChecks:
+    """What a path check may answer, and what each answer means."""
+
+    def test_a_path_that_is_there_is_present(self):
+        guest = _ScriptedGuest({'test -e': 0, 'test -L': 1})
+        state = the_state_of_a_path(guest, '/some/path')
+        assert state.state == PRESENT
+
+    def test_a_path_that_is_not_there_is_absent(self):
+        guest = _ScriptedGuest({'test -e': 1, 'test -L': 1})
+        state = the_state_of_a_path(guest, '/some/path')
+        assert state.state == ABSENT
+
+    def test_a_dangling_symlink_is_present(self):
+        # "test -e" follows the link and answers 1 for a link whose
+        # target is gone; the link itself is still a path that is there.
+        guest = _ScriptedGuest({'test -e': 1, 'test -L': 0})
+        state = the_state_of_a_path(guest, '/some/path')
+        assert state.state == PRESENT
+        assert any('test -L' in ' '.join(call) for call in guest.asked), (
+            'the link was never asked about, so a dangling symlink cannot be seen'
+        )
+
+    def test_a_check_that_failed_is_unverified(self):
+        guest = _ScriptedGuest({'test -e': 2, 'test -L': 1})
+        state = the_state_of_a_path(guest, '/some/path')
+        assert state.state == UNVERIFIED
+        assert state.code == 2
+
+    def test_a_sudo_that_cannot_run_is_unverified(self):
+        guest = _ScriptedGuest({'true': 1})
+        state = the_state_of_a_path(guest, '/some/path')
+        assert state.state == UNVERIFIED
+
+    def test_a_free_path_passes_the_free_check(self):
+        guest = _ScriptedGuest({'test -e': 1, 'test -L': 1})
+        assert_the_path_is_free(guest, '/some/path')
+
+    def test_a_taken_path_is_refused(self):
+        guest = _ScriptedGuest({'test -e': 0, 'test -L': 1})
+        with pytest.raises(AssertionError, match='already taken'):
+            assert_the_path_is_free(guest, '/some/path')
+
+    def test_a_dangling_symlink_is_refused_as_taken(self):
+        guest = _ScriptedGuest({'test -e': 1, 'test -L': 0})
+        with pytest.raises(AssertionError, match='already taken'):
+            assert_the_path_is_free(guest, '/some/path')
+
+    def test_a_check_that_failed_is_not_a_free_path(self):
+        guest = _ScriptedGuest({'test -e': 2, 'test -L': 1})
+        with pytest.raises(AssertionError, match='could not be read'):
+            assert_the_path_is_free(guest, '/some/path')
+
+    def test_a_link_question_that_failed_is_unverified(self):
+        # The file question answered 1 -- the path is not there as a file --
+        # and the link question could not answer at all. An error is not an
+        # absence: the path is neither known to be there nor known to be gone.
+        guest = _ScriptedGuest({'test -e': 1, 'test -L': 2})
+        state = the_state_of_a_path(guest, '/some/path')
+        assert state.state == UNVERIFIED
+        assert state.code == 2
+
+
+class TestVMHostLifecycle:
+    """The lifecycle, end to end on the disposable guest.
+
+    The unit suite covers every phase in isolation; what only a real host can
+    answer is whether the phases hold TOGETHER -- a fresh provision, an
+    idempotent re-apply, the verdict, the launcher's hand-off, and a rollback
+    that puts the host back the way it was. The git contract has a case of
+    its own, so a failure there does not hide behind the lifecycle.
+
+    Every case prepares its own host (no journal, no account, a worktree of its
+    own), so each one passes when it is selected alone.
+    """
+
+    def test_the_lifecycle_from_a_fresh_host_to_a_verified_one(self, ready, fresh_host):
+        """Provision, re-apply, check and launch -- in that order.
+
+        The re-apply is the part that has no unit case worth the name: it runs
+        the whole apply against a host that is ALREADY provisioned, and the
+        host has to come out the way it went in.
+        """
+        wt = fresh_host
+
+        applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+
+        uid = the_agent_uid(ready)
+        assert uid.isdigit(), f'the agent account has no uid: {uid!r}'
+        # The members field of a group record is comma separated.
+        members = [name.strip() for name in
+                   guest_text(ready, 'getent', 'group', 'agent-dev').split(':')[3].split(',')]
+        assert BUILDER in members and 'agent' in members, f'the seam group is {members!r}'
+
+        # The SECOND apply: the same host, the same answer, and nothing moved.
+        #
+        # It runs BEFORE the agent's user manager starts: the manager runs as
+        # the agent, and the tool refuses to change the shared pool under a
+        # running agent session (MEASURED: "the agent's account (agent) has
+        # running processes").
+        before = acl_dump(ready, wt)
+        again = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert again.returncode == 0, again.stdout + again.stderr
+        after = acl_dump(ready, wt)
+        assert after == before, ('the second apply changed the ACL state:\n'
+                                  + where_two_dumps_differ(before, after))
+
+        # The agent needs a user manager: the launcher's scope lives in it.
+        start_the_agent_manager(ready, uid)
+
+        # The verdict, from the developer's own session.
+        checked = ready.ssh(BIN, 'check', '--dev', BUILDER, wt, check=False, timeout=600)
+        assert checked.returncode == 0, f'{checked.stdout}\n{checked.stderr}'
+        assert 'every invariant holds' in checked.stdout
+
+        # The hand-off. First the refusal a host without the pool tool gives:
+        # the agent could never take a slot of the shared budget, so the
+        # launcher refuses instead of launching an uncounted agent.
+        refused = run_as_the_developer(ready, wt, 'id', '-u')
+        # The exit code IS part of the contract: a refusal is 2, and it must
+        # not be interchangeable with an error (1) or with a boundary that
+        # could not be verified (3).
+        assert refused.returncode == 2, (
+            'the launch was not refused with exit 2 on a host with no heavy:\n'
+            + refused.stdout + refused.stderr
+        )
+        assert 'heavy' in refused.stdout + refused.stderr, refused.stdout + refused.stderr
+
+        install_a_heavy_standin(ready)
+        try:
+            launched = run_as_the_developer(ready, wt, 'id', '-u')
+            assert launched.returncode == 0, launched.stdout + launched.stderr
+            first = next((line.strip() for line in launched.stdout.splitlines() if line.strip()), '')
+            assert first == uid, f'the launch produced another identity: {launched.stdout!r}'
+        finally:
+            remove_a_heavy_standin(ready)
+            stop_the_agent_manager(ready)
+
+    def test_git_in_the_authorized_worktree_reads_but_does_not_write(self, ready, fresh_host):
+        """What the agent may do with the developer's repository -- and what it may not.
+
+        The reads work and what the agent WRITES lands in the developer's
+        repository; the writes that would change the developer's WORK are
+        refused, and the refusal is proven by the STATE and not by the
+        message: the index and the history are exactly what they were, and
+        the repository is intact.
+
+        A case of its own: the git contract is not proved by the rest of the
+        lifecycle, and a failure here must not hide behind a failure there.
+        """
+        wt = fresh_host
+
+        applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+
+        # The agent needs a user manager: the launcher's scope lives in it.
+        start_the_agent_manager(ready, the_agent_uid(ready))
+        # The agent's git calls go through the launcher, and this host has a
+        # shared pool -- so the launcher needs the pool tool on the agent's
+        # PATH before it launches anything at all.
+        install_a_heavy_standin(ready)
+        try:
+            # Git, inside the authorized worktree, as the agent. The reads work
+            # (git's own ownership guard does not turn them into a refusal), and
+            # what the agent WRITES lands in the developer's repository.
+            read = run_as_the_developer(ready, wt, 'git', 'status', '--porcelain')
+            assert read.returncode == 0, read.stdout + read.stderr
+            written = run_as_the_developer(
+                ready, wt, 'sh', '-c', 'printf hello | git hash-object -w --stdin')
+            assert written.returncode == 0, written.stdout + written.stderr
+            sha = written.stdout.strip().splitlines()[0]
+            seen = ready.ssh('git', '-C', wt, 'cat-file', '-t', sha, check=False)
+            assert seen.returncode == 0 and seen.stdout.strip() == 'blob', (
+                f'the object the agent wrote is not in the developer repository: '
+                f'{seen.stdout}{seen.stderr}'
+            )
+
+            # The writes that would change the developer's work are REFUSED,
+            # and the refusal is proven by the STATE and not by the message:
+            # the index and the refs have to be exactly what they were.
+            index_before = guest_text(ready, 'git', '-C', wt, 'ls-files', '--stage')
+            head_before = guest_text(ready, 'git', '-C', wt, 'rev-parse', 'HEAD')
+            ready.ssh('sh', '-c', f'printf changed > {wt}/f')
+
+            staged = run_as_the_developer(ready, wt, 'git', 'add', 'f')
+            assert staged.returncode != 0, (
+                'the agent staged a file, so the index is writable for it:\n'
+                + staged.stdout + staged.stderr
+            )
+            assert 'index.lock' in staged.stdout + staged.stderr, (
+                'the git add failed for another reason than the read-only index:\n'
+                + staged.stdout + staged.stderr
+            )
+            assert guest_text(ready, 'git', '-C', wt, 'ls-files', '--stage') == index_before, (
+                'the refused git add changed the index'
+            )
+
+            # And the commit: the developer stages a change of their own, and
+            # the agent tries to commit it.
+            ready.ssh('git', '-C', wt, 'add', 'f')
+            index_staged = guest_text(ready, 'git', '-C', wt, 'ls-files', '--stage')
+            committed = run_as_the_developer(ready, wt, 'git', 'commit', '-m', 'the agent commits')
+            assert committed.returncode != 0, (
+                'the agent committed, so it can move the history:\n'
+                + committed.stdout + committed.stderr
+            )
+            assert 'index.lock' in committed.stdout + committed.stderr, (
+                'the git commit failed for another reason than the read-only index:\n'
+                + committed.stdout + committed.stderr
+            )
+            assert guest_text(ready, 'git', '-C', wt, 'rev-parse', 'HEAD') == head_before, (
+                'the refused git commit moved the history'
+            )
+            assert guest_text(ready, 'git', '-C', wt, 'ls-files', '--stage') == index_staged, (
+                'the refused git commit changed the index'
+            )
+            # The attempts did not damage the repository either.
+            intact = ready.ssh('git', '-C', wt, 'fsck', '--no-progress', check=False)
+            assert intact.returncode == 0, intact.stdout + intact.stderr
+        finally:
+            remove_a_heavy_standin(ready)
+            stop_the_agent_manager(ready)
+
+    def test_a_rollback_restores_the_acl_state_it_captured(self, ready, fresh_host):
+        """The baseline comparison: the ACL state before apply, and after rollback.
+
+        The rollback is only worth anything if it puts the host BACK. So the
+        evidence is a reading of the host taken before anything was provisioned
+        and a reading taken after the rollback -- not a reading of the journal.
+        """
+        wt = fresh_host
+
+        # What the tool did NOT create, and must not touch: a sudoers file of
+        # somebody else's and a file in the worktree. The rollback removes
+        # what the JOURNAL says it created -- so these have to survive it.
+        unrelated_sudoers = '/etc/sudoers.d/99-not-ours'
+        keep = f'{wt}/keep-me'
+        # Both paths have to be FREE: this suite OVERWRITES what is there and
+        # could not put it back, and the baseline is taken afterwards, so a
+        # destroyed original would never be noticed. An occupied path stops
+        # the case before anything is written.
+        assert_the_path_is_free(ready, unrelated_sudoers)
+        assert_the_path_is_free(ready, keep)
+        ready.ssh('sudo', 'sh', '-c',
+                  f"printf '# a file this tool did not write\\n' > {unrelated_sudoers}"
+                  ' && chmod 0440 ' + unrelated_sudoers)
+        ready.ssh('sh', '-c', f'printf keep > {keep} && chmod 0600 {keep}')
+        listing = guest_text(ready, 'sudo', 'ls', '/etc/sudoers.d')
+        assert unrelated_sudoers.split('/')[-1] in listing, (
+            f'the fixture file was never created: {listing}'
+        )
+
+        baseline = HostBaseline.capture(ready, wt, unrelated_sudoers, keep)
+        before = baseline.worktree_acl
+
+        applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        granted = acl_dump(ready, wt)
+        assert granted != before, 'the apply granted nothing, so this case proves nothing'
+        # The private group is there after the apply, so the absence checked
+        # below is the absence of a group that WAS there -- not a path that was
+        # never taken.
+        assert_present('the private group', the_state_of_a_name(ready, ('getent', 'group', 'agent')),
+                       'the apply created no private group, so the absence below proves nothing')
+        rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+        after_rollback = guest_text(ready, 'sudo', 'ls', '/etc/sudoers.d')
+
+        # The host is back: the ACL state, the accounts, and the files the
+        # tool did NOT write -- with their content and their ownership, not
+        # merely their existence.
+        baseline.assert_restored(ready, wt)
+
+        # And it removed only what this tool created: the account, the seam
+        # group and the PRIVATE group it created are gone (the baseline above
+        # says so), and so are its own sudoers drop-in and the journal; the
+        # worktree, its git data and the file this tool never wrote are
+        # untouched. The private group is asked about BY NAME: `userdel
+        # --remove` takes it away only where the host's USERGROUPS_ENAB allows
+        # it, and the contract is not taken on that side effect's word.
+        assert_absent('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
+                      'the rollback left the account it created behind')
+        assert_absent('the seam group', the_state_of_a_name(ready, ('getent', 'group', 'agent-dev')),
+                      'the rollback left the group it created behind')
+        assert_absent('the private group', the_state_of_a_name(ready, ('getent', 'group', 'agent')),
+                      'the rollback left the private group it created behind')
+        assert_absent('the journal', the_state_of_a_path(ready, STATE_FILE),
+                      'the rollback left the journal behind')
+        assert_absent('the sudoers drop-in',
+                      the_state_of_a_path(ready, '/etc/sudoers.d/50-agent-account'),
+                      'the rollback left the sudoers drop-in it wrote behind')
+        assert_present('the unrelated sudoers file',
+                       the_state_of_a_path(ready, unrelated_sudoers),
+                       'the rollback removed a sudoers file it did not write:\n'
+                       f'before: {listing}\nafter the rollback: {after_rollback}')
+        assert_present('the file in the worktree',
+                       the_state_of_a_path(ready, keep),
+                       'the rollback removed a file in the worktree it did not write')
+        assert_present('the worktree', the_state_of(ready, ('test', '-d', wt), absent_code=1),
+                       'the rollback removed the worktree')
+        assert guest_text(ready, 'git', '-C', wt, 'log', '--oneline', check=False).strip() != '', (
+            "the rollback removed the repository's history"
+        )
+
+    def test_a_failure_at_the_acl_phase_leaves_a_journal_a_rollback_can_use(self, ready, fresh_host):
+        """The externally visible mutation boundary, failed on purpose.
+
+        The object store is made immutable, so the ACL phase cannot write to
+        it: the playbook fails, the apply fails, and the host is HALF
+        provisioned -- the account exists, the journal exists, and the grants
+        never landed.
+
+        What must survive is the recovery data: the journal and its snapshots,
+        so a later rollback can put the host back.
+        """
+        wt = fresh_host
+        before = acl_dump(ready, wt)
+        objects = f'{wt}/.git/objects'
+
+        ready.ssh('sudo', 'chattr', '+i', objects, check=False)
+        try:
+            applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+            # A failed step is exit 2 -- a refusal, not an error and not an
+            # unverifiable boundary. The code is part of the contract.
+            assert applied.returncode == 2, (
+                'the apply did not fail with exit 2 on an immutable object store:\n'
+                + applied.stdout + applied.stderr
+            )
+            assert 'playbook failed' in applied.stdout + applied.stderr, applied.stdout + applied.stderr
+
+            # The recovery data is there: the journal and the ACL snapshots.
+            assert_present('the journal', the_state_of_a_path(ready, STATE_FILE),
+                           'the failed apply left no journal, so there is nothing to roll back from')
+            assert ready.ssh('sudo', 'ls', SNAPSHOT_DIR, check=False).stdout.strip() != '', (
+                'the failed apply left no ACL snapshot behind'
+            )
+            # And the account the identity phase created: the host IS half provisioned.
+            assert_present('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
+                           'the failed apply left no half-provisioned host to recover from')
+        finally:
+            ready.ssh('sudo', 'chattr', '-i', objects, check=False)
+
+        # The recovery: the rollback reads that journal and puts the host back.
+        rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+        after = acl_dump(ready, wt)
+        assert after == before, ('the rollback did not restore the ACL state:\n'
+                                 + where_two_dumps_differ(before, after))
+        assert_absent('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
+                      'the rollback left the half-created account behind')
+        assert_absent('the journal', the_state_of_a_path(ready, STATE_FILE),
+                      'the rollback left the journal behind')
+
+    def test_a_rollback_that_cannot_finish_keeps_the_journal(self, ready, fresh_host):
+        """A rollback that cannot put the ACL back is INCOMPLETE, and says so.
+
+        The grant lands on the object store, and then the object store is made
+        immutable: the restore cannot rewrite the ACL it has to take away. So
+        the rollback fails -- and it keeps the journal, because a rollback that
+        destroys the recovery data leaves the next attempt with nothing to
+        work from.
+        """
+        wt = fresh_host
+        before = acl_dump(ready, wt)
+        objects = f'{wt}/.git/objects'
+
+        applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        granted = acl_dump(ready, wt)
+        assert granted != before, 'the apply granted nothing, so this case proves nothing'
+
+        ready.ssh('sudo', 'chattr', '+i', objects, check=False)
+        try:
+            blocked = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+            assert blocked.returncode != 0, 'the rollback reported success on an immutable object store'
+            assert_present('the journal', the_state_of_a_path(ready, STATE_FILE),
+                           'the incomplete rollback destroyed the journal, so a retry has nothing '
+                           'to work from')
+        finally:
+            ready.ssh('sudo', 'chattr', '-i', objects, check=False)
+
+        # The retry: the journal is still there, and it finishes the job.
+        retried = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert retried.returncode == 0, retried.stdout + retried.stderr
+        after = acl_dump(ready, wt)
+        assert after == before, ('the retried rollback did not restore the ACL state:\n'
+                                 + where_two_dumps_differ(before, after))
+        assert_absent('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
+                      'the retried rollback left the account behind')
+        assert_absent('the journal', the_state_of_a_path(ready, STATE_FILE),
+                      'the retried rollback left the journal behind')
+
+    def test_a_verdict_that_cannot_be_taken_is_not_a_verdict(self, ready, fresh_host, request):
+        """A caller who cannot read the agent's sudo rules gets NO verdict.
+
+        The documented developer holds ONE narrow rule
+        (dev ALL=(agent) NOPASSWD: /usr/bin/env) and cannot list the agent's
+        policy -- so the sudo-rules probe cannot answer, the report says
+        UNVERIFIED and the exit code is 3. The wording must not say the
+        invariants hold: a probe that could not answer is not a passing probe.
+        """
+        dev = 'narrowdev'
+        wt = '/srv/agent-work/wt'
+        ready.ssh('sudo', 'sh', '-c',
+                  f'id {dev} >/dev/null 2>&1 || useradd -m -s /bin/bash {dev}')
+        # The cleanup is registered the moment the account exists: a case
+        # that fails before its own cleanup must not leave an account behind
+        # for the next case to inherit -- and the cleanup does not depend on
+        # the rollback it is there to survive.
+        request.addfinalizer(lambda: forget_the_narrow_developer(ready, dev, wt))
+        ready.ssh('sudo', 'rm', '-rf', '/srv/agent-work', check=False)
+        ready.ssh('sudo', 'install', '-d', '-m', '0755', '-o', dev, '-g', dev, '/srv/agent-work')
+        ready.ssh('sudo', '-u', dev, 'git', 'init', '-q', wt)
+        ready.ssh('sudo', '-u', dev, 'git', '-C', wt, 'config', 'user.email', 'a@b')
+        ready.ssh('sudo', '-u', dev, 'git', '-C', wt, 'config', 'user.name', 'a')
+        ready.ssh('sudo', '-u', dev, 'sh', '-c',
+                  f'echo x > {wt}/f && git -C {wt} add f && git -C {wt} commit -qm one')
+
+        applied = ready.ssh(BIN, 'apply', '--dev', dev, wt, check=False, timeout=900)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        # The rule the tool wrote is the narrow one, so the premise holds.
+        dropin = guest_text(ready, 'sudo', 'cat', '/etc/sudoers.d/50-agent-account')
+        assert f'{dev} ALL=(agent) NOPASSWD: /usr/bin/env' in dropin, dropin
+
+        start_the_agent_manager(ready, the_agent_uid(ready))
+        unprivileged = ready.ssh('sudo', '-u', dev, BIN, 'check', '--dev', dev, wt,
+                                 check=False, timeout=600)
+        assert unprivileged.returncode == 3, (
+            'a check that could not examine a boundary did not report it:\n'
+            + unprivileged.stdout + unprivileged.stderr
+        )
+        assert 'every invariant holds' not in unprivileged.stdout, unprivileged.stdout
+        assert 'UNVERIFIED' in unprivileged.stdout, unprivileged.stdout
+
+        # With root the same host is a verdict, and the verdict is a pass.
+        rooted = ready.ssh('sudo', BIN, 'check', '--dev', dev, wt, check=False, timeout=600)
+        assert rooted.returncode == 0, f'{rooted.stdout}\n{rooted.stderr}'
+        assert 'every invariant holds' in rooted.stdout
