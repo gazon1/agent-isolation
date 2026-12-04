@@ -19,9 +19,46 @@ And two more about the KERNEL's answer, for the shared pool's retirement:
   that may not.
 """
 
+import pathlib
+
 import pytest
 
 from support.builders import Tree
+from support.release_evidence import describe_the_run
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+#: The line that says which checkout this run is from. It is asked of git
+#: BEFORE the first test runs, so it describes the run and not the state the
+#: run left behind.
+_the_run: str | None = None
+
+
+def pytest_sessionstart(session):
+    """Say which checkout this run is from, before anything runs.
+
+    The line goes into the log the run leaves behind, and the gate reads it
+    back: a record that names a harness commit is a declaration, and this
+    is the fact it is checked against.
+    """
+    global _the_run
+    try:
+        _the_run = describe_the_run(REPO_ROOT)
+    except Exception:
+        # A checkout without git cannot say which commit it is, so it says
+        # nothing: a log without the line is a log the gate refuses.
+        _the_run = None
+
+
+def pytest_terminal_summary(terminalreporter, exitstatus, config):
+    """Write the provenance into the log the run leaves behind.
+
+    The terminal summary is the one part of a pytest run that is written
+    whatever the run did, so the line is in the log of a passing run and of
+    a failing one alike.
+    """
+    if _the_run is not None:
+        terminalreporter.write_line(_the_run)
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -31,10 +68,15 @@ def pytest_runtest_makereport(item, call):
     A fixture that runs after the test needs to know whether the test failed —
     that is the moment the diagnostics are worth collecting. pytest reports
     the outcome, but nothing hangs it off the item for a fixture to read.
+
+    The EXCEPTION is kept as well, and the FIRST one wins: a teardown that
+    fails afterwards must not overwrite the reason the case failed.
     """
     outcome = yield
     report = outcome.get_result()
     item.aa_report = report
+    if call.excinfo is not None and getattr(item, 'aa_error', None) is None:
+        item.aa_error = call.excinfo.value
 
 
 @pytest.fixture

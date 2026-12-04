@@ -11,6 +11,7 @@ import os
 import pathlib
 import shlex
 import signal
+import subprocess
 import time
 
 import pytest
@@ -143,6 +144,16 @@ class TestTheHelper:
         """A timeout is mandatory: None would hang the suite instead of failing it."""
         with pytest.raises(TypeError):
             run_command(['sh', '-c', 'printf hello'], timeout=None)
+
+    def test_stdin_and_input_cannot_be_used_together(self):
+        """The two ways of feeding a command are two ways, not one.
+
+        `subprocess.run` refuses the pair with a ValueError of its own, and
+        that refusal names an argument the caller did not think about. The
+        helper says it instead, in its own words.
+        """
+        with pytest.raises(ValueError, match='stdin and input'):
+            run_command(['cat'], stdin=subprocess.PIPE, input='hello')
 
     def test_the_command_is_an_argv_and_not_a_shell_string(self):
         """A shell would expand the glob; an argv does not."""

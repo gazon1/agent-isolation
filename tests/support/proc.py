@@ -101,6 +101,11 @@ def run_command(
     """
     if timeout is None:
         raise TypeError('the timeout is mandatory: pass a number of seconds, not None')
+    if stdin is not None and input is not None:
+        raise ValueError(
+            'stdin and input cannot be used together: stdin is a stream to read from, '
+            'input is text to write to it'
+        )
     argv = [str(item) for item in argv]
     try:
         result = subprocess.run(

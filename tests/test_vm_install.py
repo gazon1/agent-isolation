@@ -37,7 +37,6 @@ import pathlib
 import shlex
 import subprocess
 import time
-import warnings
 
 import pytest
 import vm_harness
@@ -65,21 +64,49 @@ def _opt_in() -> str:
 
 @pytest.fixture(scope='module')
 def guest_failures():
-    """Whether a case in this module failed — the teardown's honest answer.
+    """The failures of the cases in this module, in the order they happened.
 
     pytest does not hand a test's exception to the fixture that yielded it, so
     the outcome is recorded where it is actually known: on the test's own
-    report.
+    report. The EXCEPTION is kept, not a flag: a flag cannot carry the reason,
+    and the reason is what the teardown has to report beside.
     """
-    return {'failed': False}
+    return []
 
 
-def _stop_quietly(vm: vm_harness.VM) -> None:
-    """Stop the guest without ever raising over the reason we are stopping it."""
+def _the_cleanup_problems(error: BaseException) -> list[str]:
+    """What a failed stop says, and whatever else it said about the guest."""
+    messages = [f'the guest could not be stopped cleanly: {error}']
+    messages.extend(getattr(error, '__notes__', []))
+    return messages
+
+
+def _stop_the_guest(vm: vm_harness.VM, original: BaseException | None = None) -> None:
+    """Stop the guest, and never let the stop replace the reason we stop it.
+
+    The guest is stopped because something went wrong, so that something is the
+    primary error. A stop that fails as well is reported BESIDE it: as a note
+    on that error, and as a line in the log, because a note added after the
+    case was reported is not shown by the reporter.
+
+    With no error to report, a stop that fails IS the error: there is nothing
+    to hide it behind. A warning is not a carrier for it - under
+    warnings-as-errors the warning would become the error, and the cleanup
+    problem would be lost under the warning it was reported with.
+    """
     try:
         vm.stop()
     except Exception as error:
-        warnings.warn(f'the guest could not be stopped cleanly: {error}', stacklevel=2)
+        if original is None:
+            # Nothing to hide it behind: the cleanup failure is the error
+            # that leaves, and it says what it was.
+            problem = RuntimeError(f'the guest could not be stopped cleanly: {error}')
+            for note in getattr(error, '__notes__', []):
+                problem.add_note(note)
+            raise problem from error
+        for message in _the_cleanup_problems(error):
+            original.add_note(message)
+            print(message)
 
 
 @pytest.fixture(scope='module')
@@ -99,38 +126,63 @@ def vm(guest_failures):
     if reason:
         pytest.skip(reason)
     booted = vm_harness.VM()
-    try:
-        booted.start()
-    except vm_harness.VMUnavailable as unavailable:
-        _stop_quietly(booted)
-        pytest.skip(str(unavailable))
-    except vm_harness.VMFailure as failure:
-        _stop_quietly(booted)
-        pytest.fail(f'the VM could not be booted: {failure}')
-    try:
-        _prepare_guest(booted)
-    except BaseException:
-        # A preparation that fails leaves a half-provisioned guest behind; the
-        # diagnostics are what say why, and the guest still goes away. A stop
-        # that fails as well is REPORTED, never raised: it must not replace the
-        # reason the preparation failed.
-        diagnostics = _guest_diagnostics(booted)
-        if diagnostics:
-            print(diagnostics)
-        _stop_quietly(booted)
-        raise
+    _boot_the_guest(booted)
+    _prepare_the_guest(booted)
     try:
         yield booted
     finally:
         # The same rule on the way out. When a case already failed, the case's
         # own error is the primary one and the teardown's is reported beside it.
-        try:
-            booted.stop()
-        except Exception as error:
-            if guest_failures['failed']:
-                warnings.warn(f'the guest could not be stopped cleanly: {error}', stacklevel=2)
-            else:
-                raise
+        _teardown_the_guest(booted, guest_failures)
+
+
+def _boot_the_guest(booted: vm_harness.VM) -> None:
+    """Start the guest, and deal with a start that failed.
+
+    A missing PREREQUISITE (no KVM, no qemu) is a SKIP: the host never got as
+    far as trying. A host that was asked for a VM and could not deliver one
+    (qemu refused, the guest never became reachable) is a FAILURE: pretending
+    it was skipped would hide a broken environment behind a green run.
+
+    Neither is replaced by a stop that fails. The guest still goes away, and
+    the reason it could not be booted stays the reason that leaves.
+    """
+    try:
+        booted.start()
+    except vm_harness.VMUnavailable as unavailable:
+        skipped = pytest.skip.Exception(str(unavailable))
+        _stop_the_guest(booted, original=skipped)
+        raise skipped from unavailable
+    except vm_harness.VMFailure as failure:
+        failed = pytest.fail.Exception(f'the VM could not be booted: {failure}')
+        _stop_the_guest(booted, original=failed)
+        raise failed from failure
+
+
+def _prepare_the_guest(booted: vm_harness.VM) -> None:
+    """Prepare the guest, and deal with a preparation that failed.
+
+    A preparation that fails leaves a half-provisioned guest behind: the
+    diagnostics say why, and the guest still goes away. Neither the
+    diagnostics nor the stop may replace the reason the preparation failed.
+    """
+    try:
+        _prepare_guest(booted)
+    except BaseException as failure:
+        for message in _guest_diagnostics(booted):
+            failure.add_note(message)
+            print(message)
+        _stop_the_guest(booted, original=failure)
+        raise
+
+
+def _teardown_the_guest(booted: vm_harness.VM, failures: list[BaseException]) -> None:
+    """Stop the guest at the end of the module, without losing a failure.
+
+    The FIRST failure of the module is the one on its way out, so the
+    teardown's own problem rides along as a note instead of replacing it.
+    """
+    _stop_the_guest(booted, original=failures[0] if failures else None)
 
 
 @pytest.fixture
@@ -172,21 +224,32 @@ def provisioned_vm(installed_vm):
     return installed_vm
 
 
-def _guest_diagnostics(vm: vm_harness.VM) -> str:
-    # What the guest said on its way out: the serial console and the journal.
-    #
-    # Best effort on purpose. A diagnostic that raised while reporting a
-    # failure would replace the reason with its own, and an empty string is an
-    # honest answer.
-    parts = []
+def _guest_diagnostics(vm: vm_harness.VM) -> list[str]:
+    """What the guest said on its way out: the serial console and the journal.
+
+    Two independent best-effort reads. Each one either says what it found or
+    why it could not be read, and neither of them ever raises: a diagnostic
+    that failed while reporting a failure would replace the reason with its
+    own.
+    """
+    messages = []
     console = pathlib.Path(getattr(vm, 'console', ''))
-    if console.is_file():
-        tail = console.read_text(errors='replace').splitlines()[-25:]
-        parts.append('--- guest console ---' + chr(10) + chr(10).join(tail))
-    journal = vm.ssh('sudo', 'journalctl', '-n', '40', '--no-pager', check=False)
-    if journal.returncode == 0 and journal.stdout.strip():
-        parts.append('--- guest journal ---' + chr(10) + journal.stdout.strip())
-    return chr(10).join(parts)
+    try:
+        if console.is_file():
+            tail = console.read_text(errors='replace').splitlines()[-25:]
+            messages.append('--- guest console ---' + chr(10) + chr(10).join(tail))
+    except OSError as error:
+        messages.append(f'the guest console could not be read: {error}')
+    try:
+        journal = vm.ssh('sudo', 'journalctl', '-n', '40', '--no-pager', check=False)
+    except Exception as error:
+        messages.append(f'the guest journal could not be read: {error}')
+    else:
+        if journal.returncode == 0 and journal.stdout.strip():
+            messages.append('--- guest journal ---' + chr(10) + journal.stdout.strip())
+        else:
+            messages.append(f'the guest journal could not be read: it exited with {journal.returncode}')
+    return messages
 
 def _is_installed(vm: vm_harness.VM) -> bool:
     """Whether the guest carries a WORKING install.
@@ -309,13 +372,13 @@ def guest_diagnostics_on_failure(request, vm, guest_failures):
     instead of replacing it.
     """
     yield
-    report = getattr(request.node, 'aa_report', None)
-    if report is None or not report.failed:
+    failure = getattr(request.node, 'aa_error', None)
+    if failure is None:
         return
-    guest_failures['failed'] = True
-    diagnostics = _guest_diagnostics(vm)
-    if diagnostics:
-        print(diagnostics)
+    guest_failures.append(failure)
+    for message in _guest_diagnostics(vm):
+        failure.add_note(message)
+        print(message)
 class TestVMInstall:
     """End-to-end `install.sh` on a real, booted VM."""
 

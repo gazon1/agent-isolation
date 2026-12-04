@@ -57,6 +57,11 @@ $ uv run pytest --ff                   # the failures of the last run, first
    that happened, so both point at a log that exists, is not empty and stays
    inside `docs/releases/logs/`. A baseline failure is evidence about a
    failure, never a pass.
+4. **The log says which checkout produced it.** Every run writes one line into
+   its log — `release evidence: verification_commit=<sha> tree=clean` — and
+   the gate compares it with the `verification_commit` the record names. A
+   record that names a harness is a declaration; the line in the log is the
+   fact, and the two have to be the same.
 
 ## The steps
 
@@ -72,7 +77,9 @@ $ uv run pytest --ff                   # the failures of the last run, first
    $ AGENT_ISOLATION_CONTAINER_TEST=1 pytest tests/test_container_install.py -v
    ```
 
-   It needs a reachable docker daemon and takes about ten minutes.
+   It needs a reachable docker daemon and takes about ten minutes. Keep the
+   output of the whole run: the line that says which checkout produced it is
+   part of it.
 4. **Run the VM suite** and keep its output:
 
    ```console
@@ -96,7 +103,11 @@ $ uv run pytest --ff                   # the failures of the last run, first
    the suites ran against, and the checkout they ran FROM — the harness, the
    fixtures and the subprocess helper that produced the evidence. The harness
    changes, and a PASS means something else once it has changed, so the record
-   says which version of it said PASS.
+   says which version of it said PASS. The harness has to come AFTER the
+   candidate in the history, and nothing but the tests, the release tooling,
+   the documentation and the logs may have changed between the two: a
+   product that changed after the candidate is not the product the suites
+   judged.
 8. **Check the record locally**: `pytest tests/test_release_evidence.py -v`.
    The gate refuses a record that drops a suite, points at a log that is not
    there, or claims a decision the results do not support.
@@ -109,9 +120,13 @@ $ uv run pytest --ff                   # the failures of the last run, first
    2. the schema (the shape of the record);
    3. the records directory itself — it must BE the `docs/releases/` of this
       checkout, and neither it nor `docs/` may be a symlink;
-   4. the logs each suite points at;
+   4. the logs each suite points at, and the line in each of them that says
+      which checkout produced it;
    5. the tag and the commit, which must be the same object;
-   6. the harness commit the suites ran from, which must be in this checkout;
+   6. the harness commit the suites ran from: it must be in this checkout, it
+      must come after the candidate, and nothing but the tests, the release
+      tooling, the documentation and the logs may have changed between the
+      two;
    7. the baseline commit, when the record carries one: it must be in this
       checkout AND an ancestor of the candidate commit, and every failure it
       claims to match must fail in both logs;
@@ -244,8 +259,12 @@ failure names the contract that broke:
   a symlink; the records directory is a real directory and not a symlink,
   and it is the `docs/releases/` of the checkout that reads the record; a
   `NOT_RUN` with a reason and an accepted risk; a tag that points at the
-  candidate commit; the harness commit the suites ran from, which must be in
-  this checkout; the baseline commit, which must be in this checkout AND an
+  candidate commit; the line in every suite log that says which checkout
+  produced it, which must name the `verification_commit` the record does and
+  must not say the tree was dirty; the harness commit the suites ran from,
+  which must be in this checkout, must come after the candidate, and must
+  have changed nothing but the tests, the release tooling, the documentation
+  and the logs; the baseline commit, which must be in this checkout AND an
   ancestor of the candidate commit — a commit from another branch or from
   after the candidate says nothing about what the candidate changed; every
   baseline matching failure, which must fail in the candidate log AND in the

@@ -44,10 +44,13 @@ from support.release_evidence import (
     check_matching_failures,
     check_records_directory,
     check_release_policy,
+    check_run_provenance,
     check_suite_evidence,
     check_verification_identity,
     describe_candidate_identity,
+    describe_the_run,
     load_release_record,
+    read_the_run,
     resolve_log,
     validate_release_record,
 )
@@ -73,29 +76,36 @@ def records():
     return [(path, load_release_record(path)) for path in RECORD_PATHS]
 
 
-def _write_the_logs(records_dir: pathlib.Path) -> pathlib.Path:
+def _write_the_logs(records_dir: pathlib.Path, commit: str) -> pathlib.Path:
     """The logs a record points at, as a verbose pytest run leaves them.
 
     Every test with its id and its result: that is what the gate reads when
-    it checks the failures a baseline claims to match.
+    it checks the failures a baseline claims to match. And the line that says
+    which checkout produced the run: that is what the gate reads when it
+    checks that the log belongs to the harness the record names.
     """
     logs = records_dir / LOGS_DIRNAME
     logs.mkdir()
+    provenance = f'release evidence: verification_commit={commit} tree=clean\n'
     (logs / 'container.txt').write_text(
-        'tests/test_container_install.py::TestContainer::test_the_container_runs PASSED\n'
+        provenance
+        + 'tests/test_container_install.py::TestContainer::test_the_container_runs PASSED\n'
     )
     (logs / 'vm.txt').write_text(
-        'tests/test_vm_install.py::TestVMInstall::test_apply_and_check_work FAILED\n'
-        'tests/test_vm_install.py::TestVMInstall::test_only_in_the_candidate FAILED\n'
-        'tests/test_vm_install.py::TestVMInstall::test_the_guest_installs PASSED\n'
+        provenance
+        + 'tests/test_vm_install.py::TestVMInstall::test_apply_and_check_work FAILED\n'
+        + 'tests/test_vm_install.py::TestVMInstall::test_only_in_the_candidate FAILED\n'
+        + 'tests/test_vm_install.py::TestVMInstall::test_the_guest_installs PASSED\n'
     )
     (logs / 'process-runner.txt').write_text(
-        'tests/test_process_runner.py::TestProcessRunner::test_the_runner_runs PASSED\n'
+        provenance
+        + 'tests/test_process_runner.py::TestProcessRunner::test_the_runner_runs PASSED\n'
     )
     (logs / 'baseline-vm.txt').write_text(
-        'tests/test_vm_install.py::TestVMInstall::test_apply_and_check_work FAILED\n'
-        'tests/test_vm_install.py::TestVMInstall::test_only_in_the_baseline FAILED\n'
-        'tests/test_vm_install.py::TestVMInstall::test_the_guest_installs PASSED\n'
+        provenance
+        + 'tests/test_vm_install.py::TestVMInstall::test_apply_and_check_work FAILED\n'
+        + 'tests/test_vm_install.py::TestVMInstall::test_only_in_the_baseline FAILED\n'
+        + 'tests/test_vm_install.py::TestVMInstall::test_the_guest_installs PASSED\n'
     )
     (logs / 'empty.txt').write_text('')
     outside = records_dir / 'outside.txt'
@@ -107,7 +117,20 @@ def _write_the_logs(records_dir: pathlib.Path) -> pathlib.Path:
 @pytest.fixture
 def records_dir(tmp_path):
     """A records directory holding the logs a record points at."""
-    return _write_the_logs(tmp_path)
+    return _write_the_logs(tmp_path, 'a' * 40)
+
+
+@pytest.fixture
+def checkout_logs(checkout, tmp_path):
+    """The logs of a checkout, saying which checkout produced them.
+
+    A log says which checkout produced it, so the logs of a checkout carry
+    that checkout's commit.
+    """
+    _repo, commit = checkout
+    records = tmp_path / 'checkout-records'
+    records.mkdir()
+    return _write_the_logs(records, commit)
 
 
 @pytest.fixture
@@ -132,7 +155,7 @@ def records_checkout(tmp_path):
     run_command(['git', '-C', str(repo), 'tag', 'candidate/test'])
     records = repo / 'docs' / 'releases'
     records.mkdir(parents=True)
-    _write_the_logs(records)
+    _write_the_logs(records, commit)
     return repo, commit, records
 
 
@@ -708,7 +731,7 @@ def test_a_matching_failure_that_passed_is_refused(records_dir):
         check_matching_failures(record, records_dir)
 
 
-def test_a_matching_failure_the_logs_do_not_show_is_refused_by_the_gate(checkout, records_dir):
+def test_a_matching_failure_the_logs_do_not_show_is_refused_by_the_gate(checkout, checkout_logs):
     """The entry point refuses it too, not only the single check."""
     repo, commit = checkout
     data = _a_baseline_about(
@@ -717,7 +740,7 @@ def test_a_matching_failure_the_logs_do_not_show_is_refused_by_the_gate(checkout
     )
     record = ReleaseRecord.model_validate(data)
     with pytest.raises(EvidenceError):
-        check_evidence(record, records_dir, repo)
+        check_evidence(record, checkout_logs, repo)
 
 
 def test_a_verification_commit_that_is_not_in_the_checkout_is_refused(checkout):
@@ -788,21 +811,21 @@ def test_a_not_run_candidate_may_be_held_with_a_reason_and_a_risk():
     assert record.release.decision.value == 'HELD'
 
 
-def test_check_evidence_accepts_a_record_whose_claims_hold(checkout, records_dir):
+def test_check_evidence_accepts_a_record_whose_claims_hold(checkout, checkout_logs):
     """The level between the schema and the policy: the claims about the
     filesystem and about the checkout, in one call."""
     repo, commit = checkout
     record = ReleaseRecord.model_validate(_valid_data(commit, 'candidate/test'))
-    check_evidence(record, records_dir, repo)
+    check_evidence(record, checkout_logs, repo)
 
 
-def test_check_evidence_refuses_a_claim_that_does_not_hold(checkout, records_dir):
+def test_check_evidence_refuses_a_claim_that_does_not_hold(checkout, checkout_logs):
     repo, commit = checkout
     data = _valid_data(commit, 'candidate/test')
     data['suites']['container']['log'] = 'logs/missing.txt'
     record = ReleaseRecord.model_validate(data)
     with pytest.raises(EvidenceError):
-        check_evidence(record, records_dir, repo)
+        check_evidence(record, checkout_logs, repo)
 
 
 # The identity of the candidate is checked against git.
@@ -1080,3 +1103,170 @@ def test_a_log_path_that_climbs_out_is_refused(path):
         (records_dir / LOGS_DIRNAME).mkdir()
         with pytest.raises(EvidenceError):
             resolve_log(records_dir, path)
+
+
+# The provenance of a run: the log says which checkout produced it.
+
+
+def _the_provenance(commit: str, tree: str = 'clean') -> str:
+    """The line a run's log carries."""
+    return f'release evidence: verification_commit={commit} tree={tree}\n'
+
+
+def test_a_log_that_says_which_checkout_produced_it_is_accepted(records_dir):
+    record = ReleaseRecord.model_validate(_valid_data())
+    log = records_dir / LOGS_DIRNAME / 'container.txt'
+    check_run_provenance(record, 'container', log)
+
+
+def test_the_provenance_line_is_read_back_from_the_log(records_dir):
+    log = records_dir / LOGS_DIRNAME / 'container.txt'
+    assert read_the_run(log) == ('a' * 40, 'clean')
+
+
+def test_a_log_that_does_not_say_which_checkout_produced_it_is_refused(records_dir):
+    """A log that does not say where it came from cannot be tied to a
+    harness."""
+    log = records_dir / LOGS_DIRNAME / 'container.txt'
+    log.write_text('tests/test_container_install.py::TestContainer::test_the_container_runs PASSED\n')
+    record = ReleaseRecord.model_validate(_valid_data())
+    with pytest.raises(EvidenceError, match='does not say which checkout'):
+        check_run_provenance(record, 'container', log)
+
+
+def test_a_log_that_names_another_checkout_is_refused(records_dir):
+    """The record names a harness; the log says which checkout really
+    produced the run. The two have to be the same."""
+    log = records_dir / LOGS_DIRNAME / 'container.txt'
+    log.write_text(_the_provenance('c' * 40))
+    record = ReleaseRecord.model_validate(_valid_data())
+    with pytest.raises(EvidenceError, match='not at the harness commit'):
+        check_run_provenance(record, 'container', log)
+
+
+def test_a_log_made_in_a_dirty_tree_is_refused(records_dir):
+    """A run from a dirty tree is not a run of any commit: the files on the
+    disk are not the files of the commit."""
+    log = records_dir / LOGS_DIRNAME / 'container.txt'
+    log.write_text(_the_provenance('a' * 40, tree='dirty'))
+    record = ReleaseRecord.model_validate(_valid_data())
+    with pytest.raises(EvidenceError, match='dirty tree'):
+        check_run_provenance(record, 'container', log)
+
+
+def test_a_log_that_names_two_checkouts_is_refused(records_dir):
+    log = records_dir / LOGS_DIRNAME / 'container.txt'
+    log.write_text(_the_provenance('a' * 40) + _the_provenance('c' * 40))
+    record = ReleaseRecord.model_validate(_valid_data())
+    with pytest.raises(EvidenceError, match='more than one checkout'):
+        check_run_provenance(record, 'container', log)
+
+
+def test_the_gate_refuses_a_record_whose_log_names_another_checkout(records_dir):
+    """The entry point refuses it too, not only the single check."""
+    log = records_dir / LOGS_DIRNAME / 'container.txt'
+    log.write_text(_the_provenance('c' * 40))
+    record = ReleaseRecord.model_validate(_valid_data())
+    with pytest.raises(EvidenceError):
+        check_evidence(record, records_dir, REPO_ROOT)
+
+
+def test_the_provenance_line_names_the_checkout_the_run_is_from(checkout):
+    """The line is asked of git BEFORE the run, so it describes the run and
+    not the state the run left behind."""
+    repo, commit = checkout
+    assert describe_the_run(repo) == f'release evidence: verification_commit={commit} tree=clean'
+
+
+def test_a_dirty_checkout_says_so(tmp_path):
+    repo = tmp_path / 'dirty'
+    repo.mkdir()
+    run_command(['git', 'init', '-q', '-b', 'main', str(repo)])
+    run_command(
+        [
+            'git', '-C', str(repo),
+            '-c', 'user.name=Release Evidence',
+            '-c', 'user.email=evidence@example.com',
+            'commit', '-q', '--allow-empty', '-m', 'a commit',
+        ]
+    )
+    (repo / 'a-file.txt').write_text('not committed\n', encoding='utf-8')
+    assert 'tree=dirty' in describe_the_run(repo)
+
+
+# The harness commit: a later state of the same history that changed
+# nothing but the evidence.
+
+
+def _commit(repo: pathlib.Path, message: str, files: dict[str, str]) -> str:
+    """A commit holding the given files, and its SHA."""
+    for name, content in files.items():
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding='utf-8')
+    run_command(['git', '-C', str(repo), 'add', '-A'])
+    run_command(
+        [
+            'git', '-C', str(repo),
+            '-c', 'user.name=Release Evidence',
+            '-c', 'user.email=evidence@example.com',
+            'commit', '-q', '-m', message,
+        ]
+    )
+    return run_command(['git', '-C', str(repo), 'rev-parse', 'HEAD']).stdout.strip()
+
+
+@pytest.fixture
+def harness_history(tmp_path):
+    """A candidate, and a checkout to run the suites from.
+
+    The harness is a later state of the same history. What it changed is
+    the question the gate asks: the evidence may change, the product may
+    not.
+    """
+    repo = tmp_path / 'harness'
+    repo.mkdir()
+    run_command(['git', 'init', '-q', '-b', 'main', str(repo)])
+    candidate = _commit(repo, 'the candidate commit', {'src/agent_isolation/cli.py': 'the product\n'})
+    run_command(['git', '-C', str(repo), 'tag', 'candidate/test'])
+    return repo, candidate
+
+
+def _a_record_with_a_harness(candidate: str, harness: str) -> ReleaseRecord:
+    """A record whose evidence was produced by the named harness."""
+    data = _valid_data(candidate, 'candidate/test')
+    data['verification_commit'] = harness
+    return ReleaseRecord.model_validate(data)
+
+
+HARNESS_CHANGES = [
+    pytest.param({'tests/test_proc.py': '# a test\n'}, True, id='the-tests'),
+    pytest.param({'docs/release-checklist.md': '# the checklist\n'}, True, id='the-docs'),
+    pytest.param({'src/agent_isolation/cli.py': '# the product\n'}, False, id='the-product'),
+    pytest.param({'install.sh': '# the installer\n'}, False, id='the-installer'),
+    pytest.param({'ansible/playbooks/provision.yml': '# a playbook\n'}, False, id='a-playbook'),
+]
+
+
+@pytest.mark.parametrize('files,allowed', HARNESS_CHANGES)
+def test_a_harness_may_change_the_evidence_and_nothing_else(files, allowed, harness_history):
+    """A harness that changed the product judged a product the candidate
+    does not name."""
+    repo, candidate = harness_history
+    harness = _commit(repo, 'the harness commit', files)
+    record = _a_record_with_a_harness(candidate, harness)
+    if allowed:
+        check_verification_identity(record, repo)
+        return
+    with pytest.raises(EvidenceError, match='the product changed'):
+        check_verification_identity(record, repo)
+
+
+def test_a_harness_that_does_not_come_after_the_candidate_is_refused(history):
+    """The harness that judged the candidate is a later state of the same
+    history, not a commit from another branch."""
+    repo, _ancestor, candidate, _descendant, unrelated = history
+    record = _a_record_with_a_harness(candidate, unrelated)
+    with pytest.raises(EvidenceError, match='does not come after'):
+        check_verification_identity(record, repo)
+

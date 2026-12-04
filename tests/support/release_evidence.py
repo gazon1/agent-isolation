@@ -12,8 +12,10 @@ Three levels, deliberately apart, so a failure names the contract that broke:
   full length of a commit SHA, and the fields a given result needs.
   `pydantic.ValidationError`.
 * EVIDENCE — the claims that point at the world: a log that exists, is a
-  regular file, is not empty and stays inside the logs directory; a tag that
-  points at the commit the suites ran against. `EvidenceError`.
+  regular file, is not empty, stays inside the logs directory and says which
+  checkout produced it; a tag that points at the commit the suites ran
+  against; a harness commit that comes after the candidate and changed
+  nothing but the evidence. `EvidenceError`.
 * POLICY — whether the recorded decision may follow from the results.
   `ReleasePolicyError`.
 
@@ -58,6 +60,18 @@ MERGE_TAG = 'tag:yaml.org,2002:merge'
 
 #: A result line in a verbose pytest log: the test id, and what came of it.
 PYTEST_RESULT = re.compile(r'^(?P<id>\S+::\S+)\s+(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b')
+
+#: The paths that may change between the candidate and the harness commit:
+#: the tests and the release tooling, the documentation, and the logs. The
+#: product is everything else, and a product that changed after the
+#: candidate is not the product the suites judged.
+ALLOWED_DIFF_PATHS = ('tests/', 'docs/')
+
+#: The line a run's log carries, so the log says which checkout produced it.
+PROVENANCE_LINE = re.compile(
+    r'^release evidence: verification_commit=(?P<commit>[0-9a-f]{40}) tree=(?P<tree>clean|dirty)$',
+    re.MULTILINE,
+)
 
 
 def _not_blank(value: str) -> str:
@@ -466,37 +480,132 @@ def resolve_log(records_dir: pathlib.Path, value: str) -> pathlib.Path:
     return target
 
 
-def check_suite_evidence(name: str, suite: Suite, records_dir: pathlib.Path) -> None:
+def check_suite_evidence(name: str, suite: Suite, records_dir: pathlib.Path) -> pathlib.Path | None:
     """What one suite's result must be able to point at.
 
     PASS and FAIL are both statements about a run that happened, so both need
     a log that exists and is not empty. NOT RUN never ran, so it points at
     no log; what it carries instead is part of the record's shape, and the
     schema has already said it is there.
+
+    The log it points at is returned, so the caller does not have to look it
+    up a second time.
     """
     if suite.result in (SuiteResult.PASS, SuiteResult.FAIL):
         if suite.log is None:
             raise EvidenceError(f'{name}: {suite.result.value} needs a retained log')
-        resolve_log(records_dir, suite.log)
+        return resolve_log(records_dir, suite.log)
+    return None
+
+
+def _head_commit(repo_root: pathlib.Path) -> str:
+    """The commit the checkout is at, named in full.
+
+    An abbreviation is not an identity, so the full SHA is what a run
+    carries.
+    """
+    result = _git(repo_root, 'rev-parse', 'HEAD')
+    if result.returncode != 0:
+        raise EvidenceError(f'the checkout has no commit to name: {result.stderr.strip()}')
+    return result.stdout.strip()
+
+
+def _uncommitted(repo_root: pathlib.Path) -> bool:
+    """Whether the checkout holds changes that are not committed.
+
+    A run from a dirty tree is not a run of any commit: the files on the
+    disk are not the files of the commit.
+    """
+    result = _git(repo_root, 'status', '--porcelain')
+    return bool(result.stdout.strip())
+
+
+def describe_the_run(repo_root: pathlib.Path) -> str:
+    """The line a run's log carries: which checkout produced it.
+
+    The commit is the one the checkout is at, and the tree says whether
+    anything in it was uncommitted. The caller asks git BEFORE the run, so
+    the line describes the run and not the state the run left behind.
+    """
+    commit = _head_commit(repo_root)
+    tree = 'dirty' if _uncommitted(repo_root) else 'clean'
+    return f'release evidence: verification_commit={commit} tree={tree}'
+
+
+def read_the_run(log: pathlib.Path) -> tuple[str, str]:
+    """What a log says about the checkout that produced it.
+
+    The commit and the tree. A log that says nothing is refused here: a
+    log that does not say where it came from cannot be tied to a harness.
+    """
+    text = log.read_text(encoding='utf-8', errors='replace')
+    found = PROVENANCE_LINE.findall(text)
+    if not found:
+        raise EvidenceError(f'the log {log.name} does not say which checkout produced it')
+    commits = {commit for commit, _tree in found}
+    trees = {tree for _commit, tree in found}
+    if len(commits) > 1 or len(trees) > 1:
+        raise EvidenceError(f'the log {log.name} says more than one checkout produced it')
+    return found[0]
+
+
+def check_run_provenance(record: ReleaseRecord, name: str, log: pathlib.Path) -> None:
+    """The log must say which checkout produced it, and it must be the one
+    the record names.
+
+    A record that names a harness commit is a DECLARATION; the log is the
+    FACT. The two are compared here, so a record cannot claim a harness
+    that did not produce the evidence.
+    """
+    commit, tree = read_the_run(log)
+    if tree != 'clean':
+        raise EvidenceError(f'{name}: the run was made in a dirty tree, so it is not a run of a commit')
+    if commit != record.verification_commit:
+        raise EvidenceError(
+            f'{name}: the log says the run was made at {commit}, '
+            f'not at the harness commit {record.verification_commit} the record names'
+        )
+
+def check_filesystem_evidence(record: ReleaseRecord, records_dir: pathlib.Path) -> None:
+    """Every claim in the record that points at a file.
+
+    The logs are claims about the filesystem: that they are there, that they
+    stay inside the records directory, that each of them says which checkout
+    produced it, and that the failures a baseline claims to match really
+    failed in both logs.
+    """
+    check_logs_directory(records_dir)
+    for name in REQUIRED_SUITES:
+        log = check_suite_evidence(name, getattr(record.suites, name), records_dir)
+        if log is not None:
+            check_run_provenance(record, name, log)
+    if record.baseline is not None:
+        check_matching_failures(record, records_dir)
+
+
+def check_git_evidence(record: ReleaseRecord, repo_root: pathlib.Path) -> None:
+    """Every claim in the record that points at the history.
+
+    The candidate, the harness commit and the baseline commit are claims
+    about the checkout: that the tag names the candidate, that the harness
+    comes after it and changed nothing but the evidence, and that the
+    baseline comes before it.
+    """
+    check_candidate_identity(record, repo_root)
+    check_verification_identity(record, repo_root)
+    if record.baseline is not None:
+        check_baseline_identity(record, repo_root)
 
 
 def check_evidence(record: ReleaseRecord, records_dir: pathlib.Path, repo_root: pathlib.Path) -> None:
     """Every claim in the record that points at the world.
 
-    The logs are claims about the filesystem, the candidate identity, the
-    harness commit and the baseline commit are claims about the checkout. A
-    claim the checkout cannot answer is a failure here: the gate refuses a
-    record it cannot vouch for.
+    The logs are claims about the filesystem, the commits are claims about
+    the checkout. A claim the checkout cannot answer is a failure here: the
+    gate refuses a record it cannot vouch for.
     """
-    check_logs_directory(records_dir)
-    for name in REQUIRED_SUITES:
-        check_suite_evidence(name, getattr(record.suites, name), records_dir)
-    if record.baseline is not None:
-        check_matching_failures(record, records_dir)
-    check_candidate_identity(record, repo_root)
-    check_verification_identity(record, repo_root)
-    if record.baseline is not None:
-        check_baseline_identity(record, repo_root)
+    check_filesystem_evidence(record, records_dir)
+    check_git_evidence(record, repo_root)
 
 
 def check_matching_failures(record: ReleaseRecord, records_dir: pathlib.Path) -> None:
@@ -605,12 +714,21 @@ def check_candidate_identity(record: ReleaseRecord, repo_root: pathlib.Path) -> 
 
 
 def check_verification_identity(record: ReleaseRecord, repo_root: pathlib.Path) -> None:
-    """The harness commit must be in the checkout.
+    """The harness commit must be in the checkout, come after the candidate,
+    and have changed nothing but the evidence.
 
-    The evidence is about a checkout as much as about a candidate: the
-    tests, the fixtures and the subprocess helper are what produced it.
-    A record that names a harness commit this checkout does not have cannot
-    be read, so the gate asks for the commit to be there.
+    Three claims, three answers.
+
+    The commit is HERE: without it the evidence cannot be read at all.
+
+    The candidate is an ANCESTOR of it: the harness that judged the
+    candidate has to be a later state of the same history, not a commit
+    from another branch.
+
+    And nothing but the tests, the release tooling, the documentation and
+    the logs changed between the two. A product that changed after the
+    candidate is not the product the suites judged, so a harness that
+    touched it cannot have judged it.
     """
     if not (repo_root / '.git').exists():
         raise EvidenceError(f'{repo_root} is not a git checkout, so the verification commit cannot be resolved here')
@@ -622,6 +740,38 @@ def check_verification_identity(record: ReleaseRecord, repo_root: pathlib.Path) 
         raise EvidenceError(
             f'verification commit {record.verification_commit} is not in this checkout, '
             'so the evidence cannot be read here'
+        )
+    candidate = record.candidate.commit
+    try:
+        ancestry = _git(repo_root, 'merge-base', '--is-ancestor', candidate, record.verification_commit)
+    except (OSError, CommandTimeout) as error:
+        raise EvidenceError(
+            f'git could not be asked whether the verification commit follows the candidate: {error}'
+        ) from error
+    if ancestry.returncode == 1:
+        raise EvidenceError(
+            f'verification commit {record.verification_commit} does not come after the candidate commit '
+            f'{candidate}, so it is not the harness that judged that candidate'
+        )
+    if ancestry.returncode != 0:
+        raise EvidenceError(
+            f'candidate commit {candidate} and verification commit {record.verification_commit} '
+            'could not be compared, so the harness cannot be checked here'
+        )
+    try:
+        changed = _git(repo_root, 'diff', '--name-only', candidate, record.verification_commit)
+    except (OSError, CommandTimeout) as error:
+        raise EvidenceError(
+            f'git could not be asked what changed between the candidate and the harness: {error}'
+        ) from error
+    forbidden = sorted(
+        path for path in changed.stdout.splitlines()
+        if path.strip() and not path.startswith(ALLOWED_DIFF_PATHS)
+    )
+    if forbidden:
+        raise EvidenceError(
+            f'between the candidate {candidate} and the harness {record.verification_commit} '
+            'the product changed: ' + ', '.join(forbidden)
         )
 
 
@@ -676,9 +826,11 @@ def validate_release_record(path: pathlib.Path, repo_root: pathlib.Path) -> Rele
     1. the file is a real file, and is YAML, and a key written twice is
        refused;
     2. the shape of the record is the shape it claims to have;
-    3. every suite points at a log that is there;
+    3. every suite points at a log that is there, and every such log says
+       which checkout produced it;
     4. the tag names the commit the suites ran against;
-    5. the harness commit the suites ran from is in this checkout;
+    5. the harness commit the suites ran from is in this checkout, comes
+       after the candidate, and changed nothing but the evidence;
     6. the baseline commit, if the record carries one, is in this checkout
        and comes before the candidate, and every failure it claims to match
        fails in both logs;
