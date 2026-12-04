@@ -145,7 +145,7 @@ layers = [
     # It sits below the workflows (the launch builds it) and above the leaves
     # (it asks the kernel about the lock and the pool).
     "agent_isolation.session",
-    "agent_isolation.git | agent_isolation.ansible | agent_isolation.acl | agent_isolation.state | agent_isolation.policy | agent_isolation.heavy | agent_isolation.systemd | agent_isolation.sudoers",
+    "agent_isolation.git | agent_isolation.ansible | agent_isolation.acl | agent_isolation.state | agent_isolation.policy | agent_isolation.heavy | agent_isolation.systemd | agent_isolation.sudoers | agent_isolation.executable",
     # The filesystem the sudoers protocol speaks through: BELOW the leaves,
     # because the journal and the protocol have to name the same file and may
     # not import each other.
@@ -153,6 +153,9 @@ layers = [
     "agent_isolation.accounts",
     "agent_isolation.config | agent_isolation.runner",
     "agent_isolation.errors",
+    # The syscall adapter the executable check asks: below the leaves, because
+    # it makes one syscall and knows nothing but the errno it answered.
+    "agent_isolation.openat2",
     # The bottom row, and it stays there on purpose: `artifact` runs under the
     # SYSTEM python, from the checkout, before anything of the project is
     # installed. It may not import the package (or Click) at all.
@@ -171,10 +174,12 @@ source_modules = [
     "agent_isolation.check",
     "agent_isolation.config",
     "agent_isolation.errors",
+    "agent_isolation.executable",
     "agent_isolation.git",
     "agent_isolation.heavy",
     "agent_isolation.launcher",
     "agent_isolation.namespace",
+    "agent_isolation.openat2",
     "agent_isolation.policy",
     "agent_isolation.pool",
     "agent_isolation.provision",
@@ -198,10 +203,12 @@ source_modules = [
     "agent_isolation.check",
     "agent_isolation.config",
     "agent_isolation.errors",
+    "agent_isolation.executable",
     "agent_isolation.git",
     "agent_isolation.heavy",
     "agent_isolation.launcher",
     "agent_isolation.namespace",
+    "agent_isolation.openat2",
     "agent_isolation.policy",
     "agent_isolation.pool",
     "agent_isolation.provision",
@@ -224,9 +231,11 @@ source_modules = [
     "agent_isolation.ansible",
     "agent_isolation.config",
     "agent_isolation.errors",
+    "agent_isolation.executable",
     "agent_isolation.git",
     "agent_isolation.heavy",
     "agent_isolation.namespace",
+    "agent_isolation.openat2",
     "agent_isolation.policy",
     "agent_isolation.runner",
     "agent_isolation.state",
@@ -292,9 +301,11 @@ source_modules = [
     "agent_isolation.ansible",
     "agent_isolation.config",
     "agent_isolation.errors",
+    "agent_isolation.executable",
     "agent_isolation.git",
     "agent_isolation.heavy",
     "agent_isolation.namespace",
+    "agent_isolation.openat2",
     "agent_isolation.policy",
     "agent_isolation.runner",
     "agent_isolation.state",

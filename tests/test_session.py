@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_isolation import heavy, launcher, session
+from agent_isolation import executable, heavy, session
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.launcher import Launcher
 from agent_isolation.namespace import BWRAP
@@ -416,7 +416,7 @@ class TestTheDescriptor:
         refused, and the refusal does not call the name a descriptor: the
         caller would be sent looking for a descriptor that is not there.
         """
-        monkeypatch.setattr(launcher, '_kernel_answer', lambda path, dirfd, resolve=0: errno.EACCES)
+        monkeypatch.setattr(executable, 'answer', lambda path, dirfd, resolve=0: errno.EACCES)
         the_launcher = build_launcher(tree.context())
         with pytest.raises(AgentAccountError) as refusal:
             the_launcher.command(('/home/somebody/private/tool',))
@@ -428,7 +428,7 @@ class TestTheDescriptor:
     def test_a_kernel_that_cannot_answer_at_all_is_refused(self, tree, monkeypatch):
         """A kernel without `openat2` cannot tell — and "not known" is not
         "known not to be", so the launch is refused rather than allowed."""
-        monkeypatch.setattr(launcher, '_kernel_answer', lambda path, dirfd, resolve=0: errno.ENOSYS)
+        monkeypatch.setattr(executable, 'answer', lambda path, dirfd, resolve=0: errno.ENOSYS)
         the_launcher = build_launcher(tree.context())
         with pytest.raises(AgentAccountError, match='cannot safely verify the executable path'):
             the_launcher.command(('/usr/bin/make',))
@@ -492,7 +492,7 @@ class TestTheDescriptor:
         "this is not a descriptor", so none of them may let the launch
         through.
         """
-        monkeypatch.setattr(launcher, '_kernel_answer', lambda path, dirfd, resolve=0: answer)
+        monkeypatch.setattr(executable, 'answer', lambda path, dirfd, resolve=0: answer)
         the_launcher = build_launcher(tree.context())
         with pytest.raises(AgentAccountError) as refusal:
             the_launcher.command(('make',))
@@ -504,7 +504,7 @@ class TestTheDescriptor:
     def test_a_name_that_is_not_there_is_not_refused(self, tree, monkeypatch, answer):
         """A name the kernel says is NOT THERE is not a descriptor, and the
         launch is not refused for it."""
-        monkeypatch.setattr(launcher, '_kernel_answer', lambda path, dirfd, resolve=0: answer)
+        monkeypatch.setattr(executable, 'answer', lambda path, dirfd, resolve=0: answer)
         the_launcher = build_launcher(tree.context())
         assert the_launcher.command(('make',))[-1] == 'make'
 
@@ -573,8 +573,8 @@ class TestTheDescriptor:
         (with_alias / 'alias').symlink_to('/proc/self')
         without = tmp_path / 'without'
         without.mkdir()
-        assert launcher.descriptor_verdict('alias/fd/1', with_alias)[0] == launcher.DESCRIPTOR
-        assert launcher.descriptor_verdict('alias/fd/1', without)[0] == launcher.SAFE
+        assert executable.verdict('alias/fd/1', with_alias)[0] == executable.DESCRIPTOR
+        assert executable.verdict('alias/fd/1', without)[0] == executable.SAFE
 
     def test_the_same_name_against_a_base_without_the_alias_is_not_refused(self, tree, tmp_path, monkeypatch):
         """The same relative name, launched against a base that does not hold
@@ -615,6 +615,121 @@ class TestTheDescriptor:
         """The refusal is about the DESCRIPTOR, not about the path."""
         command = build_launcher(tree.context()).command(('make',))
         assert command[-1] == 'make', command
+
+
+class TestThePathResolution:
+    """A BARE name is not a path: the PATH decides which file runs."""
+
+    def _descriptor(self, directory: Path, name: str = 'tool') -> Path:
+        """A name in a PATH directory that points at a descriptor."""
+        directory.mkdir(parents=True, exist_ok=True)
+        alias = directory / name
+        alias.symlink_to('/proc/self/fd/1')
+        return alias
+
+    def test_a_bare_name_is_resolved_through_the_path(self, tree, tmp_path, monkeypatch):
+        """The name the developer writes is NOT the file that runs: the PATH
+        decides, and the CANDIDATE the PATH holds is what has to be checked.
+
+        A bare name that is not on the PATH is not a safe name either: it is
+        simply not the name that will be executed, so the kernel's "not
+        there" says nothing about the file the command will really run.
+        """
+        directory = tmp_path / 'bin'
+        self._descriptor(directory)
+        monkeypatch.setattr(Launcher, '_path', lambda self: str(directory))
+        the_launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError, match='is a descriptor'):
+            the_launcher.command(('tool',))
+
+    def test_the_refusal_names_the_candidate_the_path_holds(self, tree, tmp_path, monkeypatch):
+        """The refusal names the FILE, not the bare name: the caller has to
+        see which candidate the PATH held."""
+        directory = tmp_path / 'bin'
+        alias = self._descriptor(directory)
+        monkeypatch.setattr(Launcher, '_path', lambda self: str(directory))
+        the_launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError) as refusal:
+            the_launcher.command(('tool',))
+        assert str(alias) in str(refusal.value), refusal.value
+
+    def test_a_later_candidate_is_checked_too(self, tree, tmp_path, monkeypatch):
+        """The FIRST candidate is the one execvp takes, but the others are
+        candidates all the same: a PATH the command may reach is a PATH the
+        launch has to be able to vouch for.
+
+        So a descriptor in a LATER element refuses the launch — and it is not
+        a name the command would run today, which is exactly why it is
+        checked today.
+        """
+        first = tmp_path / 'first'
+        first.mkdir()
+        (first / 'tool').write_text('#!/bin/sh\n', encoding='utf-8')
+        second = tmp_path / 'second'
+        self._descriptor(second)
+        monkeypatch.setattr(Launcher, '_path', lambda self: f'{first}:{second}')
+        the_launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError, match='is a descriptor'):
+            the_launcher.command(('tool',))
+
+    def test_a_candidate_the_kernel_cannot_answer_is_not_a_safe_candidate(self, tree, tmp_path, monkeypatch):
+        """A candidate the kernel could not answer about is refused, even
+        when an EARLIER one is fine.
+
+        "Not known" is not "known not to be", and the launch cannot promise
+        what it cannot say.
+        """
+        first = tmp_path / 'first'
+        first.mkdir()
+        (first / 'tool').write_text('#!/bin/sh\n', encoding='utf-8')
+        second = tmp_path / 'second'
+        second.mkdir()
+        (second / 'tool').write_text('#!/bin/sh\n', encoding='utf-8')
+        real = executable.answer
+
+        def answer(path, dirfd, resolve=0):
+            return errno.EACCES if path.startswith(str(second)) else real(path, dirfd, resolve)
+
+        monkeypatch.setattr(executable, 'answer', answer)
+        monkeypatch.setattr(Launcher, '_path', lambda self: f'{first}:{second}')
+        the_launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError) as refusal:
+            the_launcher.command(('tool',))
+        assert 'cannot safely verify the executable path' in str(refusal.value), refusal.value
+
+    def test_a_candidate_that_is_not_there_is_skipped(self, tree, tmp_path, monkeypatch):
+        """A candidate that is not there is not a refusal: execvp skips it
+        too, and the launch goes on to the next one."""
+        empty = tmp_path / 'empty'
+        empty.mkdir()
+        real = tmp_path / 'real'
+        real.mkdir()
+        (real / 'tool').write_text('#!/bin/sh\n', encoding='utf-8')
+        monkeypatch.setattr(Launcher, '_path', lambda self: f'{empty}:{real}')
+        the_launcher = build_launcher(tree.context())
+        assert the_launcher.command(('tool',))[-1] == 'tool'
+
+    def test_an_empty_path_element_is_the_current_directory(self, tree, tmp_path, monkeypatch):
+        """An empty element of the PATH is the CURRENT directory — the one
+        the command starts in — so it is a candidate like any other."""
+        work = Path(os.path.realpath(tmp_path / 'work'))
+        work.mkdir()
+        (work / '.git').mkdir()
+        (work / 'tool').symlink_to('/proc/self/fd/1')
+        monkeypatch.setattr(Launcher, '_cwd', lambda self: work)
+        monkeypatch.setattr(Launcher, '_path', lambda self: ':')
+        the_launcher = build_launcher(tree.context())
+        with pytest.raises(AgentAccountError, match='is a descriptor'):
+            the_launcher.command(('tool',))
+
+    def test_the_path_that_is_checked_is_the_path_the_agent_gets(self, tree):
+        """The PATH the check reads is the PATH the command is given: the
+        agent's own, built by the launcher."""
+        the_launcher = build_launcher(tree.context())
+        path = the_launcher._path()
+        assert path, 'the agent gets no PATH at all'
+        command = the_launcher.command(('make',))
+        assert f'PATH={path}' in command, command
 
 
 class TestTheInstalledTool:

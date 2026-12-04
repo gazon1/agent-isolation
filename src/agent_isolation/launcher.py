@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import errno
 import os
 import sys
@@ -12,7 +11,7 @@ from pathlib import Path
 
 from packaging.version import InvalidVersion, Version
 
-from . import heavy, session, systemd
+from . import executable, heavy, session, systemd
 from .accounts import SystemAccounts, agent_home
 from .acl import EXEC, device_problem, may_use
 from .config import SUDO_COMMAND, Config
@@ -45,207 +44,9 @@ from .state import lock_path
 #: `_reserved_setting_refusal`).
 RESERVED_SETTINGS = frozenset({"HEAVY_DIR", "HEAVY_POOL", "HEAVY_SLOTS", "HEAVY_HELD"})
 
-#: The paths that name a DESCRIPTOR rather than a file.
-#:
-#: The caller's `execFd` guarantee cannot be assumed to survive sudo, `env -i`,
-#: the admission step and bubblewrap, so a program named this way is refused
-#: (see `_descriptor_refusal`).
-#:
-#: EVERY alias the kernel offers, not the two that are obvious: the THREAD's
-#: own descriptor table (`/proc/thread-self/fd/`) is a different table from
-#: the process's, `/dev/fd/` is the compatibility link, and the three standard
-#: streams are descriptors under another name.
-DESCRIPTOR_PREFIXES = (
-    "/proc/self/fd/",
-    "/proc/thread-self/fd/",
-    "/dev/fd/",
-)
-
-#: The standard streams: descriptors under another name.
-DESCRIPTOR_NAMES = ("/dev/stdin", "/dev/stdout", "/dev/stderr")
-
-
-def _is_another_process_descriptor(path: str) -> bool:
-    """Whether the path names a descriptor of ANOTHER process.
-
-    `/proc/<pid>/fd/<n>` is the same magic link as `/proc/self/fd/<n>`, for
-    somebody else — and it is refused for the same reason.
-    """
-    parts = path.split("/")
-    return len(parts) == 5 and parts[1] == "proc" and parts[3] == "fd" and parts[2].isdigit()
-
-
-def _names_a_descriptor(path: str) -> bool:
-    """Whether the TEXT of a path names a descriptor — as it was written.
-
-    The text is not normalized: a lexical normalization cannot follow the
-    kernel's own order (a symlink first, the `..` after it), so it would
-    answer about a path the kernel never resolves. The kernel does that
-    part (see `descriptor_verdict`); these are the names the kernel's magic
-    links are named by, and they are refused as they are written.
-    """
-    if any(path.startswith(prefix) for prefix in DESCRIPTOR_PREFIXES):
-        return True
-    if path in DESCRIPTOR_NAMES:
-        return True
-    return _is_another_process_descriptor(path)
-
-
-#: The kernel's own path resolution, and the flag that refuses the magic
-#: links. `openat2` is Linux 5.6; an older kernel answers `ENOSYS` — and a
-#: kernel that cannot answer is a kernel that cannot be checked, so the
-#: launch is refused rather than allowed.
-SYS_OPENAT2 = 437
-O_PATH = 0o10000000
-O_CLOEXEC = 0o2000000
-RESOLVE_NO_MAGICLINKS = 0x02
-
-
-class _OpenHow(ctypes.Structure):
-    """The kernel's `struct open_how`: what to open, and how to resolve it."""
-
-    _fields_ = (
-        ("flags", ctypes.c_uint64),
-        ("mode", ctypes.c_uint64),
-        ("resolve", ctypes.c_uint64),
-    )
-
-
-#: The C library, for the one syscall Python does not wrap.
-_LIBC = ctypes.CDLL(None, use_errno=True)
-_LIBC.syscall.restype = ctypes.c_long
-_LIBC.syscall.argtypes = (
-    ctypes.c_long,
-    ctypes.c_int,
-    ctypes.c_char_p,
-    ctypes.POINTER(_OpenHow),
-    ctypes.c_size_t,
-)
-
-
-def _kernel_answer(path: str, dirfd: int, resolve: int = RESOLVE_NO_MAGICLINKS) -> int:
-    """What the kernel says about the path: 0 when it resolved it, else errno.
-
-    `dirfd` is the directory a RELATIVE name is resolved against, and the
-    kernel ignores it for an absolute one — exactly the rule `chdir` and
-    `exec` follow. So the caller passes the directory the command will
-    start in, and the answer is the answer about the name the command will
-    actually run.
-
-    `resolve` is the kernel's own `open_how` flags: `RESOLVE_NO_MAGICLINKS`
-    is the question ("can this be resolved without traversing a magic
-    link?"), and zero asks for the plain resolution.
-
-    The name is handed to the kernel AS BYTES: a Linux filename need not be
-    valid UTF-8, and Python carries such a name with surrogate escapes, so
-    `os.fsencode` is what turns it back into the bytes the kernel wants
-    (`str.encode` raises `UnicodeEncodeError` on it).
-    """
-    how = _OpenHow(O_PATH | O_CLOEXEC, 0, resolve)
-    ctypes.set_errno(0)
-    fd = _LIBC.syscall(
-        SYS_OPENAT2, dirfd, os.fsencode(path), ctypes.byref(how), ctypes.sizeof(how)
-    )
-    if fd >= 0:
-        os.close(fd)
-        return 0
-    return ctypes.get_errno()
-
-
-#: The three verdicts the executable-path check can end in.
-#:
-#: `SAFE` — the kernel resolved the name, or there is no such name: it is a
-#: path, and the launch goes on. `DESCRIPTOR` — the name crossed a magic
-#: link: it names a descriptor, and the launch is refused.
-#: `UNVERIFIABLE` — the kernel could not ANSWER: "not known" is not "known
-#: not to be", and the launch is refused as well, because a launch that
-#: cannot say what it runs cannot keep the promise it makes.
-SAFE = "safe"
-DESCRIPTOR = "descriptor"
-UNVERIFIABLE = "unverifiable"
-
-
-def _base_dirfd(base: Path) -> tuple[int, int]:
-    """A directory descriptor for the base, or (-1, the errno that stopped it).
-
-    `O_PATH` and not `O_RDONLY`: the base only has to be OPENED, not read,
-    and a directory the developer may walk but not read still has to answer
-    the question. `O_PATH` leaves the LAST component unresolved — and the
-    base is a resolved path (`namespace.start_directory` resolves it), so
-    there is no symlink left there to resolve.
-    """
-    try:
-        return os.open(base, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC), 0
-    except OSError as failure:
-        return -1, failure.errno or errno.ENOENT
-
-
-def descriptor_verdict(program: str, base: Path) -> tuple[str, int]:
-    """What the KERNEL says about the program, resolved against `base`.
-
-    THE KERNEL IS THE RESOLVER. A name is a descriptor when the kernel
-    cannot resolve it without traversing a magic link, and `openat2` with
-    `RESOLVE_NO_MAGICLINKS` asks exactly that. The kernel resolves a path
-    the way the kernel does — a symlink FIRST, and the `..` after it — and
-    a LEXICAL normalization does not: with `link -> /proc/self/fd` the name
-    `link/../fd/66` resolves to `/proc/self/fd/66`, while the text says
-    `fd/66` — and the text is not what the kernel resolves.
-
-    THE BASE IS THE DIRECTORY THE COMMAND WILL START IN — the very value
-    `namespace.start_directory` hands to `--chdir`. The check and the
-    execution have to resolve the name the SAME way, or the check answers
-    about a path the command never takes: a developer who launches from
-    `/tmp` while the worktree holds `alias -> /proc/self` would have
-    `./alias/fd/1` resolved against `/tmp` (ENOENT — "safe") while the
-    command, starting in the worktree, walks the magic link. The base is
-    the SAME STRING inside and outside the namespace, because bubblewrap
-    binds every writable tree at its OWN path (`--bind <path> <path>`), so
-    the relative name is resolved against the same directory on both sides;
-    and the question is about MAGIC LINKS, which the kernel answers the
-    same way in both views — the namespace has its own `/tmp`, its own
-    home and its own procfs, but the magic links answer alike.
-
-    THREE VERDICTS, BECAUSE "NOT A DESCRIPTOR" IS NOT ONE ANSWER. The
-    kernel answers `0` for a name it resolved — a path. It answers
-    `ENOENT` and `ENOTDIR` for a name that is not there — also not a
-    descriptor. It answers `ELOOP` for a name it cannot resolve without
-    traversing a magic link — a descriptor. And it answers anything ELSE
-    (`EPERM`, `EACCES`, `ENOSYS`, `EINVAL`, ...) when it could not
-    TELL — and "not known" is not "known not to be": a permission is the
-    DEVELOPER's, while the command runs as the agent, whose credentials
-    differ, and a seccomp filter may be refusing `openat2` itself. So
-    every other answer is UNVERIFIABLE, and the launch is refused.
-
-    `ELOOP` IS NOT ALWAYS A MAGIC LINK: it is also what a symlink loop
-    answers. So the kernel is asked again, without
-    `RESOLVE_NO_MAGICLINKS`: a name that resolves then crossed a magic
-    link (and names the descriptor it crossed), while a name that loops
-    AGAIN is a loop — a path the kernel could not resolve safely, which is
-    not the same thing and is not called a descriptor here.
-
-    Returns the verdict, and the errno the kernel answered (0 when the name
-    was refused by its TEXT alone, and the kernel was not asked).
-    """
-    if _names_a_descriptor(program):
-        return DESCRIPTOR, 0
-    dirfd, failure = _base_dirfd(base)
-    if dirfd < 0:
-        # The base could not be opened, so the question could not be asked.
-        return UNVERIFIABLE, failure
-    try:
-        answer = _kernel_answer(program, dirfd)
-        if answer == 0:
-            return SAFE, answer
-        if answer in (errno.ENOENT, errno.ENOTDIR):
-            return SAFE, answer
-        if answer == errno.ELOOP:
-            again = _kernel_answer(program, dirfd, 0)
-            if again == errno.ELOOP:
-                return UNVERIFIABLE, answer
-            return DESCRIPTOR, answer
-        return UNVERIFIABLE, answer
-    finally:
-        os.close(dirfd)
+#: The executable a command will run: the verdicts, the names that name a
+#: descriptor, and the PATH candidates a bare name resolves to. The policy
+#: lives in `executable`, and the syscall it asks lives in `openat2`.
 
 
 def _version_order(path: Path, installs: Path) -> tuple:
@@ -480,51 +281,43 @@ class Launcher:
             "ACL entry for the agent (`setfacl -m u:agent:rw <node>`)."
         )
 
-    def _descriptor_refusal(self, argv: Sequence[str]) -> str:
-        """Why a command that is a DESCRIPTOR — or that cannot be CHECKED — is
-        refused, or "".
+    def _executable_refusal(self, argv: Sequence[str]) -> str:
+        """Why the command's executable is refused, or "".
 
         A caller may open the executable it means to run and exec THAT
-        descriptor, so the inode is pinned even when the path is swapped.
-        The guarantee does not survive this launcher: `sudo` closes the
-        descriptors it does not need, `env -i` rebuilds the environment,
-        and the admission step and bubblewrap are two more boundaries
-        between the caller and the command.
-
-        Preserving a documented allowlist end to end would mean four
-        boundaries to keep and to test, so the contract REFUSES the
-        descriptor instead of pretending to keep it. The alternative is
+        descriptor, so the inode is pinned even when the path is swapped —
+        and the guarantee does not survive this launcher (sudo, `env -i`,
+        the admission step, bubblewrap). So the contract refuses a
+        descriptor instead of pretending to keep it, and the alternative is
         named: the tool is run by its absolute path under the root-owned
-        shared toolchain, which the agent cannot change.
+        shared toolchain.
 
-        THE SECOND REFUSAL IS THE CHECK THAT COULD NOT BE MADE, and it
-        says something else: the kernel did not answer, so the launcher
-        does not know what the command runs — and "not known" is not
-        "known not to be". It is refused for that reason, and it does NOT
-        claim a descriptor: a name the kernel could not resolve is not
-        known to be one, and a refusal about the wrong thing sends the
-        caller looking for a descriptor that is not there.
+        The SECOND refusal is the check that could not be MADE, and it says
+        something else: the kernel did not answer, so the launcher does not
+        know what the command runs — and "not known" is not "known not to
+        be". It does NOT claim a descriptor: a refusal about the wrong thing
+        sends the caller looking for a descriptor that is not there.
 
-        THE BASE IS THE ONE THE COMMAND WILL RUN IN — the directory
-        `namespace.start_directory` gives to `--chdir` — so the check
-        resolves the name against the same directory the command does (see
-        `descriptor_verdict`).
+        THE PATH IS THE AGENT'S OWN PATH and the base is the directory the
+        command starts in, so the name is resolved the way `execvp` will
+        resolve it (see `executable.check`).
         """
         program = argv[0]
         base = start_directory(self._writable(), self._cwd())
-        verdict, answer = descriptor_verdict(program, base)
-        if verdict == SAFE:
+        result = executable.check(program, self._path(), base)
+        if result.verdict == executable.SAFE:
             return ""
-        if verdict == DESCRIPTOR:
+        named = program if result.name == program else f"{program} (PATH candidate {result.name})"
+        if result.verdict == executable.DESCRIPTOR:
             return (
-                f"{program} is a descriptor, and this launcher does not carry descriptors: sudo "
+                f"{named} is a descriptor, and this launcher does not carry descriptors: sudo "
                 "closes what it does not need, and the namespace is built behind it — so the "
                 "descriptor would name something else by the time the command ran. Run the tool by "
                 "its absolute path under the root-owned shared toolchain instead."
             )
-        name = errno.errorcode.get(answer, str(answer))
+        name = errno.errorcode.get(result.errno, str(result.errno))
         return (
-            f"{program} cannot safely verify the executable path: the kernel answered {name}, "
+            f"{named} cannot safely verify the executable path: the kernel answered {name}, "
             "and a name it could not resolve is not a name known NOT to be a descriptor — "
             '"not known" is not "known not to be". Run the tool by its absolute path under '
             "the root-owned shared toolchain instead."
@@ -1201,9 +994,9 @@ class Launcher:
         # A DESCRIPTOR — and a name the kernel could not check — is refused
         # before anything is built: there is no scope yet and no process, so
         # the refusal leaves nothing behind.
-        descriptor_reason = self._descriptor_refusal(argv)
-        if descriptor_reason:
-            raise AgentAccountError(descriptor_reason)
+        executable_reason = self._executable_refusal(argv)
+        if executable_reason:
+            raise AgentAccountError(executable_reason)
         cfg = self.cfg
         home = agent_home(self.cfg, self.accounts)
         common_dirs = self._common_dirs()
@@ -1284,14 +1077,9 @@ class Launcher:
         if reason:
             raise AgentAccountError(reason)
         # The scope is created INSIDE the transition, by the agent's own user
-        # manager: a manager belongs to ONE user and answers that user and
+        # manager — a manager belongs to ONE user and answers that user and
         # nobody else, so a scope created in the developer's manager does not
-        # hold the agent's tree — MEASURED on this host: the unit was gone
-        # (`LoadState=not-found`) and the agent's process sat in the session
-        # scope systemd gives a process that changed its uid, with
-        # `memory.max` = `max`. The scope the agent's own manager creates holds
-        # the tree and the limits (`memory.max` = `536870912`, `pids.max` =
-        # `64`).
+        # hold the agent's tree (see `_in_scope`).
         inner = [
             # The admission step, as the agent: it re-checks the launcher's own
             # decision against the host, from inside the transition, and it is
@@ -1402,9 +1190,7 @@ class Launcher:
         and stopping that unit terminates it as a unit. The limits the
         root-owned host policy declares ride along as the scope's cgroup
         properties, and the kernel enforces them — `heavy` coordinates,
-        cgroups cap — ON THE UNIFIED HIERARCHY. A user manager may not
-        enforce resource control on the legacy one, and a limit that cannot be
-        applied is a promise this launch cannot keep: so a host that declares
+        cgroups cap — ON THE UNIFIED HIERARCHY, so a host that declares
         limits and cannot enforce them is REFUSED (see
         `_limits_without_a_hierarchy`).
 
@@ -1419,12 +1205,8 @@ class Launcher:
         `64`).
 
         An account with NO user manager cannot hold a scope, and then the
-        launch is a REFUSAL — with or without limits. The acceptance criterion
-        of the issue is that the agent's process tree is tracked and terminated
-        as a unit: a tree that nothing owns is a tree whose processes outlive
-        the session, and that is the lifecycle management the launch promises.
-        A cap that cannot be applied is not a cap, and a unit that cannot be
-        created is not a unit.
+        launch is a REFUSAL — with or without limits: a tree that nothing owns
+        is a tree whose processes outlive the session.
         """
         properties = self.limits.systemd_properties() if self.limits else ()
         if properties:
@@ -1474,9 +1256,7 @@ class Launcher:
     def _scope_reachable(self) -> bool:
         """Whether the agent's own user manager can hold this session's scope.
 
-        The AGENT's manager, and not the developer's: a manager belongs to ONE
-        user and answers that user and nobody else, so a scope created in the
-        developer's manager does not hold the agent's tree.
+        The AGENT's manager, and not the developer's (see `_in_scope`).
         """
         return systemd.scope_reachable(self._agent_uid())
 

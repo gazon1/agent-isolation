@@ -844,13 +844,31 @@ agent-account: /proc/self/fd/3 is a descriptor, and this launcher does not carry
 ```
 
 The name is also asked of the **kernel**: the launcher resolves it with `openat2()` and
-`RESOLVE_NO_MAGICLINKS`, so the path is walked the way the command will walk it. A
+`RESOLVE_NO_MAGICLINKS`, so the path is walked the way the kernel walks it. A
 name that reaches `/proc/self/fd` through a symlink is refused, and so is a name that
 reaches it the long way round — a link to `/proc/self/fd` followed by `../fd/66` is a
 descriptor, and no textual normalization may call it an ordinary path. The plain
 spellings (`/proc//self/fd/3`, `/proc/self/./fd/3`) are caught by the TEXT of the
 name as well, because the kernel's own answer to a magic link is the FILE behind the
 descriptor, not the name that spelled it.
+
+**A bare name is a PATH lookup, and the PATH is checked too.** `run -- make` does not
+name a file: `execvp` walks the `PATH` the agent is given, and the first element that
+carries the name is the file that runs. So the launcher asks the kernel about every
+candidate that agent's own `PATH` holds, in that order, and a candidate that is a
+descriptor — or that the kernel could not answer about — refuses the launch. A candidate
+that is not there is skipped, exactly as `execvp` skips it; a candidate that is not
+KNOWN is not, because "not known" is not "known not to be", and a `PATH` the command may
+reach is a `PATH` the launch has to be able to vouch for. The refusal names the
+candidate, so the caller sees the file that was refused and not only the name it typed.
+
+**The check is made against the HOST's view, and that is the whole of the promise.** The
+command runs inside a mount namespace, and the namespace is not the host: it has a
+private `/tmp`, a fresh `/proc`, an empty home where the developer's home was, and the
+approved trees bound at their own paths. A name that resolves on the host may therefore
+resolve to a DIFFERENT file inside — and the check cannot see that, because the
+namespace does not exist yet when it runs. What it does promise is narrower and true:
+the HOST's resolution of the name crosses no magic link.
 
 **The name is walked where the command will run.** The agent does not start in the
 developer's own directory: it starts in the tree the project names, and a RELATIVE name

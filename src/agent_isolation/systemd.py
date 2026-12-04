@@ -462,13 +462,8 @@ def manager_ready(uid: int) -> bool:
 
     It is asked about the socket and not about the unit: the unit of a
     manager that is not running is `inactive`, and the unit of a manager
-    that failed to start is `failed` — neither of them answers.
-
-    THE PATH IS NOT THE PROOF. A plain file with the manager's name in it is
-    not a manager, and a socket owned by somebody else is not this user's
-    manager — the socket may be stale, and a stale one answers nothing. So
-    the question is asked about the socket itself, which is the one question
-    `_carries_a_manager_socket` asks.
+    that failed to start is `failed` — neither of them answers. The socket
+    is the one proof, and it is asked about by `_carries_a_manager_socket`.
     """
     return _carries_a_manager_socket(agent_runtime_dir(uid), uid)
 

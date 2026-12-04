@@ -944,37 +944,52 @@ def _cleanup(vm: vm_harness.VM, session: str, pid: str, tries: int = 10) -> str:
     answer is asked again, and a state that stays `unknown` is not the end
     of the story either: the STOP is asked for anyway (the stop names the
     scope, and a scope that is there answers it even when the state query
-    could not read it), the launcher is stopped, and the scope is asked about
-    once more.
+    could not read it).
 
-    What is left — a scope nobody can read, a scope that is still running, a
-    stop that did not take — is a cleanup that could not be CONFIRMED, and it
-    is reported as one. The guest is shared: a workload left behind is a
-    workload the next case inherits, and a case that cannot tell whether its
-    own session is gone cannot judge the next one either.
+    THE SCOPE IS THE AUTHORITY, AND IT IS STOPPED FIRST. The workload is the
+    scope's — the descendants included, a descendant that made a POSIX session
+    of its own included — so the launcher is never killed in the scope's
+    place: that would end the client's wait and leave the workload running.
+
+    THE LAUNCHER IS THE CLIENT'S OWN PROCESS, and it is killed by name only
+    when it outlives the scope that should have ended it. A launch that
+    reports a cleanup it did not confirm is the failure this is here for, so
+    the launcher is waited for after the stop, and killed when the wait runs
+    out.
+
+    A cleanup is successful when BOTH hold: the scope says `stopped` — asked
+    again, through systemd, after everything else — and the launcher is
+    gone. What is left — a scope that is still running, a scope nobody can
+    read, a launcher that survived the kill — is a cleanup that could not be
+    CONFIRMED, and it is reported as one. The guest is shared: a workload
+    left behind is a workload the next case inherits, and a case that cannot
+    tell whether its own session is gone cannot judge the next one either.
     """
+    problems: list[str] = []
     state = _state(vm, session)
     for _ in range(tries):
         if state != 'unknown':
             break
         time.sleep(0.5)
         state = _state(vm, session)
-    if state == 'stopped':
-        return ''
-    if state == 'running':
-        return _stop_and_confirm(vm, session)
-    problem = _stop_and_confirm(vm, session)
-    if not problem:
-        return ''
-    # The scope cannot be read: the launcher is stopped as well, so the guest
-    # keeps no launcher process, and the scope is asked about once more.
-    _script(vm, f'kill {pid} 2>/dev/null || true')
+    if state != 'stopped':
+        problem = _stop_and_confirm(vm, session)
+        if problem:
+            problems.append(problem)
+    # The launcher waits for the scope's command, so it ends with the scope —
+    # but it may not, and then it is the client's process and nobody else's.
+    if not _wait_gone(vm, pid, tries=tries):
+        _script(vm, f'kill {pid} 2>/dev/null || true')
+        if not _wait_gone(vm, pid, tries=tries):
+            _script(vm, f'kill -9 {pid} 2>/dev/null || true')
+            if not _wait_gone(vm, pid, tries=tries):
+                problems.append(f'the launcher {pid} outlived the scope it was in')
+    # The scope is asked about once more, through systemd: a stop that took
+    # after the launcher was killed still leaves the guest clean.
     state = _state(vm, session)
-    if state == 'stopped':
-        return ''
-    if state == 'running':
-        return f'session {session} is still running after the stop ({problem})'
-    return f'session {session} is {state!r} and the stop did not take ({problem})'
+    if state != 'stopped':
+        problems.append(f'session {session} is {state!r} after the cleanup')
+    return '; '.join(problems)
 
 
 def _wait_for(vm: vm_harness.VM, pattern: str, tries: int = 30) -> str:
@@ -1053,8 +1068,6 @@ def session(host):
         problem = _cleanup(vm, session_id, pid)
         if problem:
             problems.append(problem)
-        if not _wait_gone(vm, pid):
-            problems.append(f'the launcher {pid} of session {session_id} outlived the scope')
     if problems:
         raise AssertionError('; '.join(problems))
 
@@ -1138,6 +1151,33 @@ class TestTheProcessRunnerContract:
         result = _script(vm, f'cd /tmp && {BIN} run --project {shlex.quote(wt)} -- ./alias/fd/1')
         assert result.returncode == 2, f'{result.stdout}{result.stderr}'
         assert 'descriptor' in result.stderr or 'cannot safely verify' in result.stderr, result.stderr
+
+    def test_the_check_is_made_against_the_host_and_says_so(self, host):
+        """The check is made on the HOST, and the namespace is not the host.
+
+        The namespace has a private /tmp, so a name that resolves on the host
+        resolves to NOTHING inside — and the check cannot see that, because
+        the namespace does not exist yet when it runs. So the promise is the
+        narrow one: the HOST's resolution of the name crosses no magic link.
+
+        The launcher therefore does NOT refuse such a name, and the command
+        runs against a different file than the host's. A check that claimed
+        more would be claiming something it cannot see.
+        """
+        vm, wt = host
+        marker = '/tmp/agent-host-marker'
+        vm.ssh('sh', '-c', f'echo host-only > {marker}')
+        vm.ssh('ln', '-sfn', marker, f'{wt}/alias')
+        assert _script(vm, f'test -e {wt}/alias && echo present').stdout.strip() == 'present', (
+            'the name does not resolve on the host, so the case proves nothing'
+        )
+        result = _script(
+            vm,
+            f'cd {shlex.quote(wt)} && {BIN} run --project {shlex.quote(wt)} -- '
+            f'/bin/sh -c {shlex.quote("test -e alias && echo present || echo absent")}',
+        )
+        assert result.returncode == 0, f'{result.stdout}{result.stderr}'
+        assert 'absent' in result.stdout, f'the namespace resolved the name the way the host does: {result.stdout}'
 
     def test_an_ordinary_relative_command_still_runs(self, host):
         """The refusal is about the DESCRIPTOR, not about relative names: the
