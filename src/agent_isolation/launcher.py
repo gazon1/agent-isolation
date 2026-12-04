@@ -11,7 +11,7 @@ from pathlib import Path
 
 from packaging.version import InvalidVersion, Version
 
-from . import executable, heavy, session, systemd
+from . import executable, heavy, openat2, session, systemd
 from .accounts import SystemAccounts, agent_home
 from .acl import EXEC, device_problem, may_use
 from .config import SUDO_COMMAND, Config
@@ -297,6 +297,15 @@ class Launcher:
         named: the tool is run by its absolute path under the root-owned
         shared toolchain.
 
+        THE CHECK IS PRELIMINARY, and this is the whole of it: it is made
+        about the NAME, at the moment it is made, and it is not a security
+        boundary. The file that runs is resolved again by `execvp`, after
+        sudo and the admission step and inside the namespace — so a name in
+        a directory the agent may write can be swapped in between, and the
+        check does not see it (see `executable`). What it does promise is
+        that the name was not a DESCRIPTOR when it was asked about: the
+        input is refused, not the file that will run.
+
         The SECOND refusal is the check that could not be MADE, and it says
         something else: the kernel did not answer, so the launcher does not
         know what the command runs — and "not known" is not "known not to
@@ -309,7 +318,15 @@ class Launcher:
         """
         program = argv[0]
         base = start_directory(self._writable(), self._cwd())
-        result = executable.check(program, self._path(), base)
+        try:
+            result = executable.check(program, self._path(), base)
+        except openat2.UnsupportedArchitecture as unsupported:
+            return (
+                f"{program} cannot be checked on this host: {unsupported}. The number of the "
+                "openat2 syscall is per ABI, and a number this tool does not know is not a failed "
+                "syscall — it is another syscall. So the launch is refused rather than made with a "
+                "number that may be something else entirely."
+            )
         if result.verdict == executable.SAFE:
             return ""
         named = program if result.name == program else f"{program} (PATH candidate {result.name})"

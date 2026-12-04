@@ -771,6 +771,112 @@ class TestThePathResolution:
         assert f'PATH={path}' in command, command
 
 
+#: The child process of the race: it checks the name, says what the check
+#: said, waits for the parent to swap the name, and then executes it.
+THE_RACING_CHILD = '''
+import os
+import sys
+import time
+from pathlib import Path
+
+from agent_isolation import executable
+
+link, go = sys.argv[1], sys.argv[2]
+answer = executable.check(link, "", Path(link).parent)
+sys.stdout.write(answer.verdict + "\\n")
+sys.stdout.flush()
+deadline = time.monotonic() + 30
+while not os.path.exists(go):
+    if time.monotonic() > deadline:
+        raise SystemExit("the parent never swapped the name")
+    time.sleep(0.01)
+os.execv(link, [link])
+'''
+
+
+class TestThePreliminaryCheck:
+    """WHAT THE EXECUTABLE CHECK PROMISES — AND WHAT IT DOES NOT.
+
+    The check is made about the NAME, at the moment it is made: the kernel
+    opens it with `O_PATH`, the adapter reads the answer, and the
+    descriptor is closed again. Nothing keeps it, so the file that RUNS is
+    resolved a second time — by `execvp`, after sudo, the admission step
+    and the namespace — and a name in a directory the agent may write can
+    be swapped in between.
+
+    So the promise is NOT “the file that runs is the file that was
+    checked”. It is “the name was not a descriptor when it was checked” —
+    a check of the INPUT, made against the host's filesystem, and not a
+    security boundary. These tests fix that promise: the swap the check
+    does not survive, and the answer it does give.
+    """
+
+    def _script(self, directory: Path, name: str, marker: str) -> Path:
+        """A script that says which one it is when it runs."""
+        script = directory / name
+        script.write_text(f'#!/bin/sh\necho {marker}\n', encoding='utf-8')
+        script.chmod(0o755)
+        return script
+
+    def test_the_file_that_runs_is_not_the_file_that_was_checked(self, tmp_path):
+        """THE RACE, with two processes: one checks the name, the other
+        swaps the symlink while the first is between the check and the exec.
+
+        The file that RUNS is not the file that was CHECKED — and the tool
+        does not claim it is. The check pinned nothing: it asked about a
+        name, and by the time the name was executed it was a different one.
+        That is the limit of the check, said out loud: it is a check of the
+        INPUT, made against the host's filesystem, and not a security
+        boundary (see `executable`).
+        """
+        self._script(tmp_path, 'first', 'FIRST')
+        self._script(tmp_path, 'second', 'SECOND')
+        link = tmp_path / 'tool'
+        link.symlink_to(tmp_path / 'first')
+        go = tmp_path / 'go'
+        environment = os.environ.copy()
+        source = str(Path(__file__).resolve().parent.parent / 'src')
+        environment['PYTHONPATH'] = f"{source}{os.pathsep}{environment.get('PYTHONPATH', '')}"
+        child = subprocess.Popen(
+            [sys.executable, '-c', THE_RACING_CHILD, str(link), str(go)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=environment,
+        )
+        try:
+            checked = child.stdout.readline().strip()
+            assert checked == executable.SAFE, checked
+            # The swap: the name now points at another file, and the child
+            # is about to execute it.
+            link.unlink()
+            link.symlink_to(tmp_path / 'second')
+            go.touch()
+            out, errors = child.communicate(timeout=30)
+        finally:
+            if child.poll() is None:
+                child.kill()
+        assert 'SECOND' in out, (out, errors)
+        assert 'FIRST' not in out, (out, errors)
+
+    def test_the_answer_follows_the_name_and_not_a_remembered_object(self, tmp_path):
+        """THE GUARANTEE, said plainly: the answer is about the NAME, at the
+        moment it is asked. The same name is safe while it points at a file
+        and a descriptor while it points at one — and the answer does not
+        outlive the moment it was made.
+
+        So the promise is “the name was not a descriptor when it was
+        checked”, and not “the file that runs is the file that was
+        checked”.
+        """
+        script = self._script(tmp_path, 'tool', 'TOOL')
+        link = tmp_path / 'tool-link'
+        link.symlink_to(script)
+        assert executable.check(str(link), '', tmp_path).verdict == executable.SAFE
+        link.unlink()
+        link.symlink_to('/proc/self/fd/1')
+        assert executable.check(str(link), '', tmp_path).verdict == executable.DESCRIPTOR
+
 class TestTheInstalledTool:
     """Whether the AGENT can run the step at all."""
 
@@ -789,6 +895,9 @@ class TestTheInstalledTool:
         package = root / 'lib' / 'python3.12' / 'site-packages' / 'agent_isolation'
         package.mkdir(parents=True)
         (package / '__init__.py').write_text('', encoding='utf-8')
+        # The step runs `python -I -m agent_isolation.session`, so the MODULE
+        # is part of what the agent has to be able to read.
+        (package / 'session.py').write_text('', encoding='utf-8')
         interpreter = root / 'bin' / 'python'
         interpreter.parent.mkdir(parents=True)
         interpreter.write_text('#!/bin/sh\n', encoding='utf-8')
@@ -796,6 +905,7 @@ class TestTheInstalledTool:
             path.chmod(0o755)
         interpreter.chmod(0o755)
         (package / '__init__.py').chmod(0o644)
+        (package / 'session.py').chmod(0o644)
         yield interpreter, package
         shutil.rmtree(root, ignore_errors=True)
 
@@ -818,6 +928,23 @@ class TestTheInstalledTool:
         )
         assert 'cannot run' in reason, reason
         assert str(package) in reason, reason
+
+    def test_a_step_the_agent_cannot_import_is_refused(self, installation):
+        """The step IS the module: `python -I -m agent_isolation.session`
+        imports `session.py`, so a package whose `__init__.py` is readable
+        but whose `session.py` is not is a step the agent cannot run.
+
+        The refusal belongs to the PREFLIGHT — before the control is handed
+        over to the scope — and not to a permission error deep inside the
+        transition, where it says nothing about the real cause.
+        """
+        interpreter, package = installation
+        (package / 'session.py').chmod(0o600)
+        reason = session.why_the_agent_cannot_run_the_step(
+            interpreter=interpreter, package=package, uid=2001, gids=frozenset()
+        )
+        assert 'cannot run' in reason, reason
+        assert str(package / 'session.py') in reason, reason
 
     def test_a_group_the_agent_is_in_may_read_the_tool(self, installation):
         """The agent's groups are the ones `sudo --user` gives it, so a tool

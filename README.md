@@ -861,6 +861,13 @@ spellings (`/proc//self/fd/3`, `/proc/self/./fd/3`) are caught by the TEXT of th
 name as well, because the kernel's own answer to a magic link is the FILE behind the
 descriptor, not the name that spelled it.
 
+**The syscall number is per ABI, and an ABI without one is refused.** `openat2` is 437 on
+x86 and on the architectures that take their numbers from the asm-generic table, but not
+everywhere: the MIPS tables count from 4000 (o32), 5000 (n64) and 6000 (n32), and Alpha has
+a table of its own. The launcher looks the number up for the architecture it runs on, and
+refuses an architecture whose number it does not know — because a wrong number is not a
+failed syscall, it is another syscall.
+
 **A bare name is a PATH lookup, and the PATH is checked too.** `run -- make` does not
 name a file: `execvp` walks the `PATH` the agent is given, and the first element that
 carries the name is the file that runs. So the launcher asks the kernel about every
@@ -887,6 +894,20 @@ approved trees bound at their own paths. A name that resolves on the host may th
 resolve to a DIFFERENT file inside — and the check cannot see that, because the
 namespace does not exist yet when it runs. What it does promise is narrower and true:
 the HOST's resolution of the name crosses no magic link.
+
+**The check is PRELIMINARY, and it is not a security boundary.** It says what the NAME
+resolves to AT THE MOMENT it is asked: the kernel opens the name with `O_PATH`, the
+launcher reads the answer and closes the descriptor again. Nothing keeps it, so the file
+that RUNS is resolved a second time — by `execvp`, after `sudo`, the admission step and
+bubblewrap — and a name in a directory the agent may write can be swapped in between. The
+promise is therefore about the name and about the moment: `the name was not a descriptor
+when it was checked`. It is NOT `the file that runs is the file that was checked`, and
+keeping THAT promise would mean carrying the descriptor through four boundaries, which
+this contract deliberately does not do. What the check is for is narrower, and is the
+thing this tool exists to prevent: a descriptor is refused as the INPUT executable. A tool the
+caller has to TRUST is run by absolute path under the root-owned shared toolchain, where the
+agent cannot swap the name — that is the way out of this window, and it is a way out of the
+others too.
 
 **The name is walked where the command will run.** The agent does not start in the
 developer's own directory: it starts in the tree the project names, and a RELATIVE name
@@ -1501,7 +1522,8 @@ does not count is worse than a command that never started:
 | the shared pool cannot be inspected | "I could not look" is not "it is not there". The question is asked about the pool's **entry** with `lstat`, and an entry this reader may not inspect is a refusal — the developer's own verb asks the same question the same way |
 | the host policy sets **PATH** | the policy's settings are appended to the agent's environment **last**, so they win — and the `PATH` is the launcher's: the executable check is made against the PATH the launcher builds, and the command runs with THAT one. A policy that set a `PATH` of its own would make the check answer about a file the command never reaches. A capability declares the executables it grants, and the launcher builds the `PATH` from them |
 | the host policy sets one of the **pool's own variables** — `HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`, `HEAVY_HELD` | the policy's settings are appended to the agent's environment **last**, so they win — measured on this host: `/usr/bin/env -i A=first A=second` keeps `A=second`. A policy that set one of these would move the agent off the shared budget: to a pool of its own, to a pool that does not exist, to a bigger budget than the pool has, or — with `HEAVY_HELD` — to **no budget at all**, because a command that sees its own pool named in `HEAVY_HELD` takes no slot. The pool is the tool's to configure; the policy declares what the agent may do, not which pool it counts against |
-| the agent cannot run the **admission step** | the step is what commits the launch, and it runs as the agent — so a tool the agent cannot reach cannot admit anything. The launcher refuses with the reason, instead of handing the agent a step that would die inside `sudo` with a permission error |
+| the agent cannot run the **admission step** | the step is what commits the launch, and it runs as the agent — so a tool the agent cannot reach cannot admit anything. The preflight asks about the interpreter, the package AND the module the step IS (`session.py`: the step runs `python -I -m agent_isolation.session`), so a package the agent can enter but not import is refused here and not by a permission error deep inside the transition. The launcher refuses with the reason, instead of handing the agent a step that would die inside `sudo` with a permission error |
+| the host's architecture has no `openat2` number this tool knows | the syscall number is per ABI — 437 on x86 and on the asm-generic architectures, 4437 (o32), 6437 (n32) and 5437 (n64) on the MIPS tables, 547 on Alpha — and a wrong number is not a failed syscall, it is another syscall. The launch is refused rather than made with a number that may be something else entirely |
 | the **admission step** finds the host changed | the launch was admitted against "shared" and the pool is gone, or it was admitted against "private" and the pool has appeared — or `apply` holds the lock right now. The step refuses (exit code `2`) and the launch does not happen: see [The commitment is made INSIDE the transition](#the-commitment-is-made-inside-the-transition) |
 
 A host with **no shared pool** is not a refusal: there is no budget to keep, the agent counts

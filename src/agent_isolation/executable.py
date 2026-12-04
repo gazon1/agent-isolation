@@ -13,6 +13,22 @@ the host may therefore resolve to a DIFFERENT file inside — and this check
 cannot see that, because the namespace does not exist yet when it runs.
 What it does promise is narrower and true: the HOST's resolution of the
 name crosses no magic link.
+
+AND THE CHECK IS PRELIMINARY, not a security boundary. It says what the
+NAME resolves to AT THE MOMENT it is asked: the kernel opens the name
+with `O_PATH`, the adapter reads the answer, and the descriptor is closed
+again. Nothing keeps it, so the file that RUNS is resolved a second time —
+by `execvp`, inside the namespace, after sudo and the admission step — and
+a name in a directory the agent may write can be swapped in between. So
+the promise is about the NAME and about the moment of the check, and it is
+NOT a promise that the inode the check saw is the inode that runs: keeping
+that promise would mean carrying the descriptor through sudo, the admission
+step and the namespace, and this tool does not do that.
+
+What the check is FOR is narrower, and is the thing this tool exists to
+prevent: it refuses a DESCRIPTOR as the input executable. It is a check of
+the INPUT, made against the host's filesystem — where the name is visible
+at all — and not a promise about the file that will run.
 """
 
 from __future__ import annotations

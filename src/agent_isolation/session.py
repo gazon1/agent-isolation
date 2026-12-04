@@ -207,6 +207,11 @@ def why_the_agent_cannot_run_the_step(*, interpreter: Path, package: Path, uid: 
     would die inside `sudo` with a permission error that says nothing about
     the real cause.
 
+    And the MODULE the step runs is part of the question: the step IS
+    `python -I -m agent_isolation.session`, so a package the agent may
+    enter but not import is a step the agent cannot run — and the refusal
+    belongs here, before the control is handed over to the scope.
+
     The question is asked about the AGENT's own rights — its uid and its
     groups — because those are the rights `sudo --user` gives it: the
     developer running the launcher is not the identity the step runs as.
@@ -226,6 +231,12 @@ def why_the_agent_cannot_run_the_step(*, interpreter: Path, package: Path, uid: 
         problems.append(f"{package} cannot be read by uid {uid}")
     if not may_use(package / "__init__.py", uid, gids, READ):
         problems.append(f"{package / '__init__.py'} cannot be read by uid {uid}")
+    # The MODULE the step runs is the step: `python -I -m agent_isolation.session`
+    # imports this file, so a package whose `__init__.py` is readable but whose
+    # `session.py` is not is a step the agent cannot run — and the refusal has to
+    # come here, before the control is handed over to the scope.
+    if not may_use(package / "session.py", uid, gids, READ):
+        problems.append(f"{package / 'session.py'} cannot be read by uid {uid}")
     if not problems:
         return ""
     return (
