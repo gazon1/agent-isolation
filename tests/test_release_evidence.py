@@ -1581,3 +1581,116 @@ def test_git_that_cannot_answer_about_the_history_is_refused(chain_history, tmp_
     assert baseline in str(failure.value)
 
 
+# The inputs of the product: the lock, and the tables of pyproject.toml.
+
+#: A pyproject.toml with a product half and a test half.
+PYPROJECT_BEFORE = """[project]
+name = "agent-isolation"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["click>=8.1,<9"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+"""
+
+PYPROJECT_AFTER_THE_DEPENDENCIES = PYPROJECT_BEFORE.replace(
+    'dependencies = ["click>=8.1,<9"]',
+    'dependencies = ["click>=8.1,<9", "pyyaml>=6,<7"]',
+)
+
+PYPROJECT_AFTER_THE_BACKEND = PYPROJECT_BEFORE.replace(
+    'build-backend = "hatchling.build"',
+    'build-backend = "setuptools.build_meta"',
+)
+
+PYPROJECT_AFTER_THE_PYTEST_SETTINGS = PYPROJECT_BEFORE.replace(
+    'addopts = "-ra"',
+    'addopts = "-ra --strict-markers"',
+)
+
+
+def _a_history_with_a_checkout(tmp_path, checkout_files):
+    """A baseline, a candidate, a checkout and a harness, in one history.
+
+    The checkout is the commit the baseline run happened in, so what it
+    holds is what that run really tested.
+    """
+    repo = tmp_path / 'inputs'
+    repo.mkdir()
+    run_command(['git', 'init', '-q', '-b', 'main', str(repo)])
+    _commit(
+        repo,
+        'the shared base',
+        {
+            'src/agent_isolation/cli.py': 'the product\n',
+            'tests/test_vm_install.py': 'the test\n',
+            'uv.lock': 'version = 1\n',
+            'pyproject.toml': PYPROJECT_BEFORE,
+        },
+    )
+    baseline = _commit(repo, 'the baseline product', {'docs/baseline.md': 'the baseline\n'})
+    candidate = _commit(repo, 'the candidate commit', {'docs/candidate.md': 'the candidate\n'})
+    run_command(['git', '-C', str(repo), 'tag', 'candidate/test'])
+    checkout = _commit(repo, 'the checkout the baseline ran in', checkout_files)
+    verification = _commit(repo, 'the harness commit', {'docs/harness.md': 'the harness\n'})
+    return repo, baseline, candidate, verification, checkout
+
+
+def test_a_baseline_run_with_another_lock_file_is_refused(tmp_path):
+    """The lock is what the install resolves against, so a baseline run
+    that changed it did not test the same product."""
+    repo, baseline, candidate, verification, checkout = _a_history_with_a_checkout(
+        tmp_path,
+        {'docs/checkout.md': 'the checkout\n', 'uv.lock': 'version = 2\n'},
+    )
+    log = _the_baseline_log(tmp_path, baseline, checkout)
+    record = _a_record_with_a_baseline_run(candidate, verification, baseline)
+    with pytest.raises(EvidenceError, match='did not test the baseline product') as failure:
+        check_baseline_provenance(record, repo, log)
+    assert 'uv.lock' in str(failure.value)
+
+
+@pytest.mark.parametrize(
+    'the_changed_pyproject',
+    [
+        pytest.param(PYPROJECT_AFTER_THE_DEPENDENCIES, id='the-runtime-dependencies'),
+        pytest.param(PYPROJECT_AFTER_THE_BACKEND, id='the-build-backend'),
+    ],
+)
+def test_a_baseline_run_with_another_product_configuration_is_refused(tmp_path, the_changed_pyproject):
+    """The runtime dependencies and the build backend say what the product
+    IS, so a baseline run that changed them did not test the same product -
+    even though the file itself is the same file the pytest settings live
+    in."""
+    repo, baseline, candidate, verification, checkout = _a_history_with_a_checkout(
+        tmp_path,
+        {'docs/checkout.md': 'the checkout\n', 'pyproject.toml': the_changed_pyproject},
+    )
+    log = _the_baseline_log(tmp_path, baseline, checkout)
+    record = _a_record_with_a_baseline_run(candidate, verification, baseline)
+    with pytest.raises(EvidenceError, match='did not test the baseline product') as failure:
+        check_baseline_provenance(record, repo, log)
+    assert 'pyproject.toml' in str(failure.value)
+
+
+def test_a_baseline_run_with_another_pytest_configuration_is_accepted(tmp_path):
+    """The pytest settings say how the tests are RUN, not what they test:
+    a baseline run that changed them tested the same product, and the
+    harness is compared with the harness, not with the baseline."""
+    repo, baseline, candidate, verification, checkout = _a_history_with_a_checkout(
+        tmp_path,
+        {'docs/checkout.md': 'the checkout\n', 'pyproject.toml': PYPROJECT_AFTER_THE_PYTEST_SETTINGS},
+    )
+    log = _the_baseline_log(tmp_path, baseline, checkout)
+    record = _a_record_with_a_baseline_run(candidate, verification, baseline)
+    check_baseline_provenance(record, repo, log)
+
+

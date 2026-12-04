@@ -30,9 +30,11 @@ one thing at a time.
 """
 
 import datetime
+import json
 import pathlib
 import re
 import subprocess
+import tomllib
 from enum import StrEnum
 from typing import Annotated, Literal
 
@@ -70,12 +72,28 @@ ALLOWED_DIFF_PATHS = ('tests/', 'docs/', '.github/workflows/')
 
 #: The paths that hold the PRODUCT: the thing the suites judge. A change to
 #: one of them is a change to the product, wherever the file was moved to.
-PRODUCT_PATHS = ('src/', 'install.sh', 'ansible/')
+#: The lock belongs here: the suite installs what the lock pins, so a
+#: different lock is a different product to install.
+PRODUCT_PATHS = ('src/', 'install.sh', 'ansible/', 'uv.lock')
 
-#: The paths that hold the TEST HARNESS: the tests and the pytest
-#: configuration that runs them. Two checkouts that agree on these agree on
-#: the harness that judged them.
-HARNESS_PATHS = ('tests/', 'pyproject.toml')
+#: The paths that hold the TEST HARNESS: the tests. Two checkouts that agree
+#: on these agree on the harness that judged them. The pytest configuration
+#: is harness too, but it lives in pyproject.toml, which is not one path of
+#: one meaning - see the tables below.
+HARNESS_PATHS = ('tests/',)
+
+#: The file that holds the settings of both the product and the tests.
+PYPROJECT = 'pyproject.toml'
+
+#: The tables of pyproject.toml that say what the product IS: the runtime
+#: dependencies, the build backend and the build settings. A baseline run
+#: that changed one of them did not test the same product.
+PRODUCT_TOML = (('project',), ('build-system',), ('tool', 'hatch'))
+
+#: The tables of pyproject.toml that say how the TESTS are run: the pytest
+#: settings and the dependency groups the tests are installed with. Changing
+#: them changes the harness, not the product.
+HARNESS_TOML = (('tool', 'pytest'), ('dependency-groups',))
 
 #: The line a run's log carries, so the log says which checkout produced it.
 PROVENANCE_LINE = re.compile(
@@ -733,6 +751,35 @@ def _changed_paths(repo_root: pathlib.Path, before: str, after: str) -> list[str
     return [changed for changed in result.stdout.splitlines() if changed.strip()]
 
 
+def _pyproject_sections(
+    repo_root: pathlib.Path, commit: str, sections: tuple[tuple[str, ...], ...]
+) -> str:
+    """The named tables of pyproject.toml, as git holds them at a commit.
+
+    A file that is not there is an empty set of tables, and a file that is
+    not TOML is compared as it is. Either way a difference is a difference,
+    and only the tables that were asked for are looked at: the product
+    tables and the test tables live in one file, and one file is not one
+    meaning.
+    """
+    result = _git(repo_root, 'show', f'{commit}:{PYPROJECT}')
+    if result.returncode != 0:
+        return '{}'
+    try:
+        data = tomllib.loads(result.stdout)
+    except tomllib.TOMLDecodeError:
+        return result.stdout
+    picked = {}
+    for section in sections:
+        node = data
+        for key in section:
+            node = node.get(key) if isinstance(node, dict) else None
+            if node is None:
+                break
+        picked['.'.join(section)] = node
+    return json.dumps(picked, sort_keys=True)
+
+
 def describe_candidate_identity(record: ReleaseRecord, repo_root: pathlib.Path) -> str | None:
     """Why the checkout cannot vouch for the candidate, or None when it can.
 
@@ -892,6 +939,13 @@ def check_baseline_provenance(record: ReleaseRecord, repo_root: pathlib.Path, lo
     looks like the baseline pass, and a history on its own would let a
     checkout that changed the product pass.
 
+    The PRODUCT of the checkout is what the baseline run really tested:
+    the source, the installer, the playbooks, the lock the install resolves
+    against and the tables of pyproject.toml that say what the product is.
+    The HARNESS of the checkout is what judged it: the tests, and the
+    tables of pyproject.toml that say how they are run. One file holds
+    both, so it is read table by table rather than path by path.
+
     Without this, any log that happens to carry the same test names would
     do: the baseline would prove nothing about the commit it names.
     """
@@ -917,14 +971,18 @@ def check_baseline_provenance(record: ReleaseRecord, repo_root: pathlib.Path, lo
             'so the baseline run cannot be checked here'
         )
     try:
-        product = [
-            path for path in _changed_paths(repo_root, baseline.commit, checkout_commit)
-            if path.startswith(PRODUCT_PATHS)
-        ]
-        harness = [
-            path for path in _changed_paths(repo_root, checkout_commit, record.verification_commit)
-            if path.startswith(HARNESS_PATHS)
-        ]
+        to_the_checkout = _changed_paths(repo_root, baseline.commit, checkout_commit)
+        to_the_harness = _changed_paths(repo_root, checkout_commit, record.verification_commit)
+        product = [path for path in to_the_checkout if path.startswith(PRODUCT_PATHS)]
+        harness = [path for path in to_the_harness if path.startswith(HARNESS_PATHS)]
+        if PYPROJECT in to_the_checkout and _pyproject_sections(
+            repo_root, baseline.commit, PRODUCT_TOML
+        ) != _pyproject_sections(repo_root, checkout_commit, PRODUCT_TOML):
+            product.append(f'{PYPROJECT} (the product configuration)')
+        if PYPROJECT in to_the_harness and _pyproject_sections(
+            repo_root, checkout_commit, HARNESS_TOML
+        ) != _pyproject_sections(repo_root, record.verification_commit, HARNESS_TOML):
+            harness.append(f'{PYPROJECT} (the test configuration)')
     except (OSError, CommandTimeout) as error:
         raise EvidenceError(f'git could not be asked about the baseline run: {error}') from error
     if product:
