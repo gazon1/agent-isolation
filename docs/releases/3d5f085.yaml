@@ -1,0 +1,78 @@
+# The release record for candidate 3d5f085.
+#
+# YAML, not Markdown: this file is checked by tests/test_release_evidence.py,
+# so it is a data structure. The process that produces it is
+# docs/release-checklist.md.
+schema_version: 1
+
+candidate:
+  # The commit the suites ran against, named in full.
+  commit: "3d5f08576365811830a1bebff6b9814d4b424668"
+  # The tag that names it. The two must be the same object.
+  tag: "candidate/3d5f085"
+  date: "2026-12-03"
+
+environment:
+  host_os: "Fedora Linux 44 (Workstation Edition)"
+  kernel: "7.2.10-200.fc44.x86_64"
+  docker_version: "29.9.0"
+  qemu_version: "10.2.2"
+
+suites:
+  container:
+    result: PASS
+    command: "AGENT_ISOLATION_CONTAINER_TEST=1 pytest tests/test_container_install.py -v"
+    environment:
+      image: "agent-account-vm:latest"
+      distribution: "Fedora release 45 (Forty Five), Container Image"
+      versions: "Python 3.15.2, ansible-core 2.22.0"
+    date: "2026-12-03"
+    duration_seconds: 577
+    log: "logs/3d5f085-container.txt"
+
+  vm:
+    result: FAIL
+    command: "AGENT_ISOLATION_VM_TEST=1 pytest tests/test_vm_install.py -v"
+    environment:
+      image: "Fedora-Cloud-Base-Generic-43-1.6.x86_64.qcow2"
+      distribution: "Fedora Linux 43 (Cloud Edition)"
+      versions: "guest kernel 6.17.1-300.fc43.x86_64, image sha256 846574c8a97cd2d8dc1f231062d73107cc85cbbbda56335e264a46e3a6c8ab2f"
+    date: "2026-12-03"
+    duration_seconds: 294
+    log: "logs/3d5f085-vm.txt"
+
+  process_runner:
+    result: NOT_RUN
+    command: "not defined yet - the contract suite of issue #66 does not exist"
+    date: "2026-12-03"
+    reason: "The external process-runner contract suite is not implemented yet; it is issue #66, and nothing else checks that contract."
+    accepted_risk: "The launcher/process-runner contract - argument passing, cancellation, scope cleanup, child processes, inherited descriptors - is not covered by this candidate's evidence. Accepted by the author of this record, on the ground that this candidate changes documentation and adds a file-reading test only."
+
+baseline:
+  commit: "4ffb7a9e6d2f66868453fe4fa879dbc88aa7b295"
+  suite: "vm"
+  result: FAIL
+  log: "logs/3d5f085-vm-baseline-4ffb7a9.txt"
+  matching_failures:
+    - "tests/test_vm_install.py::TestVMInstall::test_apply_and_check_work_through_the_installed_tool"
+    - "tests/test_vm_install.py::TestVMInstall::test_run_works_for_the_documented_narrow_rule_developer"
+    - "tests/test_vm_install.py::TestVMInstall::test_a_shared_toolchain_is_usable_and_the_home_stays_closed"
+    - "tests/test_vm_install.py::TestVMInstall::test_a_sigkill_during_apply_leaves_a_journal_rollback_can_use"
+  note: >-
+    The same four cases fail on the unmodified base commit, run in a separate clean
+    worktree on the same host. That shows the failures are not new in this
+    candidate; it does not make them a pass. Their cause is the guest's systemd
+    user-scope setup over SSH ("Failed to connect to user scope bus via local
+    transport") and the fixture developer not being in the group that owns the
+    shared heavy pool ("Permission denied" on
+    /var/lib/agent-account/heavy/default).
+
+release:
+  decision: HELD
+  reason: "The VM suite reports FAIL and the process-runner contract suite has not run. The container PASS is recorded separately and substitutes for neither."
+
+notes: >-
+  The suites ran against commit 3d5f08576365811830a1bebff6b9814d4b424668, the
+  implementation without this record and its logs. The record and the logs are
+  added after the run, so they cannot change what that commit did; the tested
+  commit stays reachable as the tag candidate/3d5f085.

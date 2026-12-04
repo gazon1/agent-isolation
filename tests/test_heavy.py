@@ -26,6 +26,7 @@ from agent_isolation.errors import AgentAccountError
 from agent_isolation.policy import ExecutionPlan, HostLimits
 from agent_isolation.pool import Pool
 from support.builders import SEAM, build_launcher
+from support.proc import run_command
 
 
 def make_pool(cfg, slots=4):
@@ -846,8 +847,8 @@ class TestTheAgentsSlot:
         handle = os.open(slot, os.O_RDWR)
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            busy = subprocess.run(
-                [
+            busy = run_command(
+                       [
                     str(binary),
                     '--dir', env['HEAVY_DIR'],
                     '--pool', env['HEAVY_POOL'],
@@ -855,10 +856,9 @@ class TestTheAgentsSlot:
                     '--no-skip-ci',
                     '--', 'true',
                 ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+                       timeout=30,
+                       check=False,
+                   )
         finally:
             os.close(handle)
         assert busy.returncode == 75, busy
@@ -887,7 +887,7 @@ class TestTheAgentsSlotAndTheDevelopers:
         handle = os.open(slot, os.O_RDWR)
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            busy = subprocess.run(admission, capture_output=True, text=True)
+            busy = run_command(admission, check=False)
         finally:
             os.close(handle)
         assert busy.returncode == 75, busy
@@ -901,7 +901,7 @@ class TestTheAgentsSlotAndTheDevelopers:
         limits = HostLimits(heavy_accounting='command')
         command = build_launcher(ctx, limits=limits).command(('true',))
         admission = the_heavy_command(command, binary)
-        taken = subprocess.run(admission, capture_output=True, text=True)
+        taken = run_command(admission, check=False)
         assert taken.returncode == 0, taken
         record = (heavy.pool_dir(ctx.cfg) / 'slot-0').read_text(encoding='utf-8').strip()
         assert record.isdigit(), record
@@ -1004,8 +1004,8 @@ class TestTheAccountingUnit:
         handle = os.open(slot, os.O_RDWR)
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            busy = subprocess.run(
-                [
+            busy = run_command(
+                       [
                     str(binary),
                     '--dir', env['HEAVY_DIR'],
                     '--pool', env['HEAVY_POOL'],
@@ -1013,9 +1013,8 @@ class TestTheAccountingUnit:
                     '--no-skip-ci',
                     '--', 'true',
                 ],
-                capture_output=True,
-                text=True,
-            )
+                       check=False,
+                   )
         finally:
             os.close(handle)
         assert busy.returncode == 75, busy
@@ -1049,8 +1048,8 @@ class TestTheAccountingUnit:
         handle = os.open(slot, os.O_RDWR)
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            busy = subprocess.run(
-                [
+            busy = run_command(
+                       [
                     str(binary),
                     '--dir', env['HEAVY_DIR'],
                     '--pool', env['HEAVY_POOL'],
@@ -1058,10 +1057,9 @@ class TestTheAccountingUnit:
                     '--no-skip-ci',
                     '--', 'true',
                 ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+                       timeout=30,
+                       check=False,
+                   )
         finally:
             os.close(handle)
         assert busy.returncode == 75, busy

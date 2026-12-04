@@ -9,6 +9,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The release record names the commit the suites ran against and the
+          # tag that names it, and the gate checks that they are the same
+          # object. A shallow checkout has neither the tag nor the commit, so
+          # the check would skip and prove nothing.
+          fetch-depth: 0
+          fetch-tags: true
       - name: Install uv
         uses: astral-sh/setup-uv@v5
       - name: Put uv in /usr/bin
@@ -24,6 +31,19 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - name: Install the project and its dev dependencies
         run: uv sync --locked --group dev
+      - name: Validate the release records
+        # The ONE entry point: it checks a whole record and returns it. A
+        # record the checkout cannot vouch for is a failure here, not a skip,
+        # which is why the checkout above fetches the tags and the history.
+        run: |
+          PYTHONPATH=tests uv run python -c "
+          import pathlib
+          from support.release_evidence import validate_release_record
+          root = pathlib.Path('.').resolve()
+          for path in sorted((root / 'docs' / 'releases').glob('*.yaml')):
+              validate_release_record(path, root)
+              print('ok', path.name)
+          "
       - name: Run the linter
         run: uv run ruff check tests/ src/
       - name: Check the architecture contracts

@@ -1,0 +1,493 @@
+"""The release evidence: what a release candidate claims, and what is checked.
+
+A release record is a CLAIM: "this commit passed this suite, here is the log".
+The record lives in YAML (`docs/releases/*.yaml`), because a record a machine
+has to check is a data structure, and Markdown is a presentation for a human.
+`docs/release-checklist.md` is the process that produces a record; nothing
+here parses it.
+
+Three levels, deliberately apart, so a failure names the contract that broke:
+
+* SCHEMA — the shape of the record: field names, types, enumerations, the
+  full length of a commit SHA, and the fields a given result needs.
+  `pydantic.ValidationError`.
+* EVIDENCE — the claims that point at the world: a log that exists, is a
+  regular file, is not empty and stays inside the logs directory; a tag that
+  points at the commit the suites ran against. `EvidenceError`.
+* POLICY — whether the recorded decision may follow from the results.
+  `ReleasePolicyError`.
+
+The three suites are independent: a container PASS is not a VM PASS, and a VM
+PASS is not a process-runner PASS. That is why they are three fields and not
+one.
+
+There is one entry point: `validate_release_record(path, repo_root)` runs the
+whole check, in the order a reader meets the record, and returns the record it
+checked. The individual checks stay public, because a unit test wants to break
+one thing at a time.
+"""
+
+import datetime
+import pathlib
+import re
+import subprocess
+from enum import StrEnum
+from typing import Annotated, Literal
+
+import yaml
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
+
+from support.proc import run_command
+
+#: The schema this module understands. A record with another number is refused
+#: rather than guessed at.
+SCHEMA_VERSION = 1
+
+#: The suites every record must carry, each with its own result.
+REQUIRED_SUITES = ('container', 'vm', 'process_runner')
+
+#: A commit is named in full. A short prefix is an abbreviation, and an
+#: abbreviation is not an identity.
+FULL_SHA = re.compile(r'\A[0-9a-f]{40}\Z')
+
+#: The directory the logs live in, relative to the records directory.
+LOGS_DIRNAME = 'logs'
+
+#: The tag PyYAML gives a merge key.
+MERGE_TAG = 'tag:yaml.org,2002:merge'
+
+
+def _not_blank(value: str) -> str:
+    """A string that carries something: "   " is not a value."""
+    if not value.strip():
+        raise ValueError('must not be blank')
+    return value
+
+
+#: A string field that must carry text, not just length.
+Text = Annotated[str, AfterValidator(_not_blank)]
+
+
+def _the_schema_version(value: object) -> object:
+    """The schema version, as an int and only that.
+
+    A version of "1" or True is not the version 1, and a record that means
+    something else by that field is a record this module cannot read.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value != SCHEMA_VERSION:
+        raise ValueError(f'schema_version must be the integer {SCHEMA_VERSION}, got {value!r}')
+    return value
+
+
+#: The schema version, exactly: the one this module understands, and nothing
+#: that merely looks like it.
+SchemaVersion = Annotated[Literal[SCHEMA_VERSION], BeforeValidator(_the_schema_version)]
+
+
+class _StrictLoader(yaml.SafeLoader):
+    """A safe loader that refuses a key written twice.
+
+    PyYAML keeps the LAST value of a repeated key and says nothing, so a
+    record with a duplicated field would read as if the duplicate were not
+    there. A record is a claim; a claim written twice is a mistake worth
+    naming.
+    """
+
+
+def _construct_mapping(loader: yaml.Loader, node: yaml.MappingNode, deep: bool = False) -> dict:
+    """Build a mapping, and refuse a key that appears more than once.
+
+    A merge key is not a key: it is a way of bringing in the keys of another
+    mapping, and PyYAML expands it. So the duplicates are looked for in the
+    keys the file actually spells out, and a merge that overrides a key is
+    legal YAML and is not a duplicated key.
+
+    The expansion happens AFTER the check, because expanding first would put
+    the merged keys into the mapping and make a merged key that an explicit
+    key overrides look like a duplicate.
+    """
+    seen: set = set()
+    for key_node, _value_node in node.value:
+        if key_node.tag == MERGE_TAG:
+            continue
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            already = key in seen
+        except TypeError:
+            continue
+        if already:
+            raise yaml.constructor.ConstructorError(
+                'while constructing a mapping',
+                node.start_mark,
+                f'found duplicate key {key!r}',
+                key_node.start_mark,
+            )
+        seen.add(key)
+    loader.flatten_mapping(node)
+    return loader.construct_mapping(node, deep=deep)
+
+
+_StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping)
+
+
+class SuiteResult(StrEnum):
+    """What a suite did. NOT_RUN is a result, not a pass."""
+
+    PASS = 'PASS'
+    FAIL = 'FAIL'
+    NOT_RUN = 'NOT_RUN'
+
+
+class Decision(StrEnum):
+    """What was decided about the candidate."""
+
+    RELEASED = 'RELEASED'
+    HELD = 'HELD'
+
+
+class EvidenceError(Exception):
+    """A claim that does not hold against the filesystem or against git."""
+
+
+class ReleasePolicyError(Exception):
+    """A decision that may not follow from the recorded results."""
+
+
+class Candidate(BaseModel):
+    """The commit the suites ran against, and the tag that names it."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    commit: str
+    tag: Text = Field(min_length=1)
+    date: datetime.date
+
+    @field_validator('commit')
+    @classmethod
+    def _full_sha(cls, value: str) -> str:
+        if not FULL_SHA.match(value):
+            raise ValueError(f'commit must be a full 40 character SHA, got {value!r}')
+        return value
+
+
+class HostEnvironment(BaseModel):
+    """The host the suites ran on. The versions are what a reader needs to
+    decide whether the run says anything about their own machine."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    host_os: Text = Field(min_length=1)
+    kernel: Text = Field(min_length=1)
+    docker_version: Text = Field(min_length=1)
+    qemu_version: Text = Field(min_length=1)
+
+
+class SuiteEnvironment(BaseModel):
+    """What the suite ran against: the image, its distro, and the toolchain."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    image: Text = Field(min_length=1)
+    distribution: Text = Field(min_length=1)
+    versions: Text = Field(min_length=1)
+
+
+class Suite(BaseModel):
+    """One suite's result. What it needs depends on the result.
+
+    A PASS and a FAIL are statements about a run that happened, so they carry
+    the command, the environment, the date, the duration and the log. A NOT
+    RUN never ran, so it carries a reason and an accepted risk instead. The
+    fields are optional here and required THERE, because which one applies
+    depends on the result.
+    """
+
+    model_config = ConfigDict(extra='forbid')
+
+    result: SuiteResult
+    command: Text | None = None
+    environment: SuiteEnvironment | None = None
+    date: datetime.date
+    duration_seconds: int | None = Field(default=None, ge=0)
+    log: Text | None = None
+    reason: Text | None = None
+    accepted_risk: Text | None = None
+
+    @model_validator(mode='after')
+    def _the_result_decides_the_fields(self) -> 'Suite':
+        """A run that happened carries what it ran; a run that did not carries why."""
+        if self.result in (SuiteResult.PASS, SuiteResult.FAIL):
+            missing = [
+                name
+                for name in ('command', 'environment', 'duration_seconds', 'log')
+                if getattr(self, name) is None
+            ]
+            if missing:
+                raise ValueError(f'{self.result.value} needs ' + ', '.join(missing))
+            return self
+        missing = [name for name in ('reason', 'accepted_risk') if getattr(self, name) is None]
+        if missing:
+            raise ValueError('NOT_RUN needs ' + ', '.join(missing))
+        return self
+
+
+class Suites(BaseModel):
+    """The three independent suites. Extra is forbidden: a suite that is not
+    named here is not part of the gate."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    container: Suite
+    vm: Suite
+    process_runner: Suite
+
+
+class Baseline(BaseModel):
+    """A run of the same suite on an earlier commit, kept to show that a
+    failure is not new. It is evidence about the failure, never a substitute
+    for a passing candidate.
+
+    A baseline is about a FAILURE: it says which suite failed, and the
+    failures that matched. A baseline that does not say so proves nothing,
+    so the result is a FAIL and the matching failures are not empty.
+    """
+
+    model_config = ConfigDict(extra='forbid')
+
+    commit: str
+    suite: Literal['container', 'vm', 'process_runner']
+    result: SuiteResult
+    log: Text = Field(min_length=1)
+    matching_failures: list[Text] = Field(min_length=1)
+    note: Text | None = None
+
+    @field_validator('commit')
+    @classmethod
+    def _full_sha(cls, value: str) -> str:
+        if not FULL_SHA.match(value):
+            raise ValueError(f'baseline commit must be a full 40 character SHA, got {value!r}')
+        return value
+
+    @field_validator('result')
+    @classmethod
+    def _a_baseline_is_a_failure(cls, value: SuiteResult) -> SuiteResult:
+        if value is not SuiteResult.FAIL:
+            raise ValueError('a baseline is evidence that a failure is not new, so its result must be FAIL')
+        return value
+
+
+class Release(BaseModel):
+    """The decision, and why."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    decision: Decision
+    reason: Text | None = None
+
+
+class ReleaseRecord(BaseModel):
+    """A whole release record: one candidate, three suites, one decision."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    schema_version: SchemaVersion
+    candidate: Candidate
+    environment: HostEnvironment
+    suites: Suites
+    baseline: Baseline | None = None
+    release: Release
+    notes: Text | None = None
+
+    @model_validator(mode='after')
+    def _the_baseline_is_about_this_candidate(self) -> 'ReleaseRecord':
+        """The baseline is another run, of another commit, of a named suite.
+
+        The suite it names is one of the three the record carries, so the
+        baseline and the candidate are talking about the same contract. The
+        baseline is a DIFFERENT run: another commit, and another log.
+        """
+        baseline = self.baseline
+        if baseline is None:
+            return self
+        if baseline.commit == self.candidate.commit:
+            raise ValueError('the baseline commit must be another commit than the candidate')
+        candidate_log = getattr(self.suites, baseline.suite).log
+        if candidate_log is not None and candidate_log == baseline.log:
+            raise ValueError('the baseline log is the candidate log: a baseline is another run')
+        return self
+
+
+def _load_yaml(path: pathlib.Path) -> object:
+    """The file as data, with a key written twice refused.
+
+    A file that is not YAML raises `yaml.YAMLError`, and so does a file with
+    a duplicate key.
+    """
+    return yaml.load(path.read_text(encoding='utf-8'), Loader=_StrictLoader)
+
+
+def load_release_record(path: pathlib.Path) -> ReleaseRecord:
+    """Read one record and check its shape.
+
+    A file that is not YAML raises `yaml.YAMLError`; a file that is YAML but
+    not a record raises `pydantic.ValidationError`.
+    """
+    return ReleaseRecord.model_validate(_load_yaml(path))
+
+
+def resolve_log(records_dir: pathlib.Path, value: str) -> pathlib.Path:
+    """The log a record points at, proven to be inside the logs directory.
+
+    The logs directory itself is checked BEFORE it is resolved: a symlinked
+    logs directory would otherwise become the boundary, and every log inside
+    it would look like it stays inside the records. A log inside it may not
+    be a symlink out of it either.
+
+    The path is resolved before it is compared, so a symlink inside the
+    directory that points out of it is refused too. A record may not point at
+    a file it kept somewhere else, and it may not point at nothing.
+    """
+    logs_root = records_dir / LOGS_DIRNAME
+    if logs_root.is_symlink():
+        raise EvidenceError(f'{LOGS_DIRNAME}/ must be a real directory, not a symlink')
+    if not logs_root.is_dir():
+        raise EvidenceError(f'{LOGS_DIRNAME}/ is not a directory')
+    logs_dir = logs_root.resolve()
+    pure = pathlib.PurePosixPath(value)
+    if pure.is_absolute():
+        raise EvidenceError(f'log path must be relative to the records directory, got {value!r}')
+    if '..' in pure.parts:
+        raise EvidenceError(f'log path must not climb out of the logs directory, got {value!r}')
+    target = (records_dir / pure).resolve()
+    if not target.is_relative_to(logs_dir):
+        raise EvidenceError(f'log path must stay inside {LOGS_DIRNAME}/, got {value!r}')
+    if not target.exists():
+        raise EvidenceError(f'log {value!r} does not exist')
+    if not target.is_file():
+        raise EvidenceError(f'log {value!r} is not a regular file')
+    if target.stat().st_size == 0:
+        raise EvidenceError(f'log {value!r} is empty')
+    return target
+
+
+def check_suite_evidence(name: str, suite: Suite, records_dir: pathlib.Path) -> None:
+    """What one suite's result must be able to point at.
+
+    PASS and FAIL are both statements about a run that happened, so both need
+    a log that exists and is not empty. NOT RUN never ran, so it points at
+    no log; what it carries instead is part of the record's shape, and the
+    schema has already said it is there.
+    """
+    if suite.result in (SuiteResult.PASS, SuiteResult.FAIL):
+        if suite.log is None:
+            raise EvidenceError(f'{name}: {suite.result.value} needs a retained log')
+        resolve_log(records_dir, suite.log)
+
+
+def check_evidence(record: ReleaseRecord, records_dir: pathlib.Path, repo_root: pathlib.Path) -> None:
+    """Every claim in the record that points at the world.
+
+    The logs are claims about the filesystem, the candidate identity and the
+    baseline commit are claims about the checkout. A claim the checkout cannot
+    answer is a failure here: the gate refuses a record it cannot vouch for.
+    """
+    for name in REQUIRED_SUITES:
+        check_suite_evidence(name, getattr(record.suites, name), records_dir)
+    if record.baseline is not None:
+        resolve_log(records_dir, record.baseline.log)
+    check_candidate_identity(record, repo_root)
+    if record.baseline is not None:
+        check_baseline_identity(record, repo_root)
+
+
+def check_release_policy(record: ReleaseRecord) -> None:
+    """The decision must follow from the results.
+
+    RELEASED means every suite passed. A FAIL is a failure, and a NOT RUN is
+    an uncovered risk: neither may be released. HELD is always allowed, but it
+    is a decision somebody made, so it carries a reason.
+    """
+    results = {name: getattr(record.suites, name).result for name in REQUIRED_SUITES}
+    if record.release.decision is Decision.RELEASED:
+        not_passed = sorted(name for name, result in results.items() if result is not SuiteResult.PASS)
+        if not_passed:
+            raise ReleasePolicyError(f'RELEASED while {", ".join(not_passed)} did not pass')
+        return
+    if not record.release.reason:
+        raise ReleasePolicyError('HELD needs a reason')
+
+
+def _git(repo_root: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return run_command(['git', '-C', str(repo_root), *args], timeout=30, check=False)
+
+
+def describe_candidate_identity(record: ReleaseRecord, repo_root: pathlib.Path) -> str | None:
+    """Why the checkout cannot vouch for the candidate, or None when it can.
+
+    This is the diagnosis, not the gate: it reports instead of refusing, so a
+    contributor without the tag can still see what is missing. It never
+    raises — a checkout that answers is answered here, and the answer is
+    part of the sentence.
+    """
+    if not (repo_root / '.git').exists():
+        return f'{repo_root} is not a git checkout, so the tag cannot be resolved here'
+    commit = record.candidate.commit
+    present = _git(repo_root, 'cat-file', '-e', f'{commit}^{{commit}}')
+    if present.returncode != 0:
+        return f'commit {commit} is not in this checkout, so the candidate identity cannot be checked here'
+    tag = record.candidate.tag
+    resolved = _git(repo_root, 'rev-parse', '--verify', '--quiet', f'refs/tags/{tag}^{{commit}}')
+    if resolved.returncode != 0 or not resolved.stdout.strip():
+        return f'tag {tag!r} is not in this checkout, so the candidate identity cannot be checked here'
+    tagged = resolved.stdout.strip()
+    if tagged != commit:
+        return f'tag {tag!r} points at {tagged}, not at {commit}'
+    return None
+
+
+def check_candidate_identity(record: ReleaseRecord, repo_root: pathlib.Path) -> None:
+    """The tag must name the commit the suites ran against.
+
+    A claim that could not be checked is a failure, not a pass: the gate
+    refuses a record whose identity this checkout cannot answer.
+    """
+    problem = describe_candidate_identity(record, repo_root)
+    if problem is not None:
+        raise EvidenceError(problem)
+
+
+def check_baseline_identity(record: ReleaseRecord, repo_root: pathlib.Path) -> None:
+    """The baseline commit must be in the checkout.
+
+    A baseline that compares a failure against a commit this checkout does
+    not have proves nothing, so the gate asks for the commit to be there.
+    """
+    baseline = record.baseline
+    if baseline is None:
+        return
+    if not (repo_root / '.git').exists():
+        raise EvidenceError(f'{repo_root} is not a git checkout, so the baseline commit cannot be resolved here')
+    present = _git(repo_root, 'cat-file', '-e', f'{baseline.commit}^{{commit}}')
+    if present.returncode != 0:
+        raise EvidenceError(f'baseline commit {baseline.commit} is not in this checkout, so it cannot be checked here')
+
+
+def validate_release_record(path: pathlib.Path, repo_root: pathlib.Path) -> ReleaseRecord:
+    """The one entry point: check a whole record and return it.
+
+    The order is the order a reader meets the record:
+
+    1. the file is YAML, and a key written twice is refused;
+    2. the shape of the record is the shape it claims to have;
+    3. every suite points at a log that is there;
+    4. the tag names the commit the suites ran against;
+    5. the baseline commit, if the record carries one, is in this checkout;
+    6. the decision follows from the results.
+
+    The record is returned, so a caller that got one back holds a checked
+    record rather than a promise about one.
+    """
+    record = load_release_record(path)
+    check_evidence(record, path.parent, repo_root)
+    check_release_policy(record)
+    return record

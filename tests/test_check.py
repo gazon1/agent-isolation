@@ -3,7 +3,6 @@
 import errno
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from unittest import mock
@@ -37,13 +36,14 @@ from agent_isolation.runner import Result, Runner
 from agent_isolation.systemd import SYSTEMD_RUN
 from support.builders import AGENT, DEV, SEAM, build_checker, declared_grants, module_source
 from support.fakes import FakeRunner
+from support.proc import run_command
 
 
 class TestCheck:
     def _checker(self, ctx):
         return build_checker(ctx)
 
-    def test_a_failed_sudo_probe_does_not_certify_absence_without_the_rules(self, tree, quiet):
+    def test_a_failed_sudo_probe_does_not_certify_absence_without_the_rules(self, tree, capsys):
         """P1 in `check`: `sudo -n true` answers "can it run THIS", not "does it hold
         ANY rule". Against a command-scoped grant the probe fails while the agent can
         still become root, so a failed probe without an inspected policy is UNVERIFIED
@@ -55,24 +55,26 @@ class TestCheck:
         # The rules could not be read, and the probe says "cannot sudo".
         ctx.runner.responses = ((('sudo',), Result(1, '', 'sudo: a password is required')),)
         checker.sudo_rules_verified = False
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'UNVERIFIED' in out, out
         assert 'cannot run sudo' not in out, 'a failed probe certified the boundary without the policy'
 
-    def test_a_failed_sudo_probe_is_a_pass_when_the_rules_were_read(self, tree, quiet):
+    def test_a_failed_sudo_probe_is_a_pass_when_the_rules_were_read(self, tree, capsys):
         """With the policy inspected and empty, the probe corroborates it."""
         ctx = tree.context()
         checker = self._checker(ctx)
         checker.transition_ok = True
         ctx.runner.responses = ((('sudo',), Result(1, '', 'sudo: a password is required')),)
         checker.sudo_rules_verified = True
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'cannot run sudo' in out, out
 
     @pytest.mark.parametrize(
         'out', ('', 'unexpected', 'User agent may run the following commands:')
     )
-    def test_a_malformed_successful_listing_is_unverified_not_a_pass(self, tree, quiet, out):
+    def test_a_malformed_successful_listing_is_unverified_not_a_pass(self, tree, capsys, out):
         """Final-review finding in `check`: `rc=0` with unparseable text reported PASS.
 
         An empty or unrecognised successful listing is a boundary this run did not
@@ -82,63 +84,70 @@ class TestCheck:
         ctx.runner.responses = ((('sudo', '--non-interactive', '--list'),
                                  Result(0, out, '')),)
         checker = self._checker(ctx)
-        _, stdout, _ = quiet(checker._sudo_rules)
+        checker._sudo_rules()
+        stdout = capsys.readouterr().out
         assert 'UNVERIFIED' in stdout, stdout
         assert 'holds no sudo rule' not in stdout, stdout
         assert not (checker.sudo_rules_verified)
 
-    def test_a_recognised_no_rules_listing_is_a_pass(self, tree, quiet):
+    def test_a_recognised_no_rules_listing_is_a_pass(self, tree, capsys):
         ctx = tree.context()
         ctx.runner.responses = ((('sudo', '--non-interactive', '--list'),
                                  Result(0, 'User agent is not allowed to run sudo on host.\n', '')),)
         checker = self._checker(ctx)
-        _, stdout, _ = quiet(checker._sudo_rules)
+        checker._sudo_rules()
+        stdout = capsys.readouterr().out
         assert 'holds no sudo rule' in stdout, stdout
         assert checker.sudo_rules_verified
 
-    def test_the_rules_being_unreadable_marks_the_verdict_unverified(self, tree, quiet):
+    def test_the_rules_being_unreadable_marks_the_verdict_unverified(self, tree, capsys):
         """`_sudo_rules` is what sets the flag the probe relies on."""
         ctx = tree.context()
         ctx.runner.responses = ((('sudo', '--non-interactive', '--list'),
                                  Result(1, '', 'a password is required')),)
         checker = self._checker(ctx)
-        _, out, _ = quiet(checker._sudo_rules)
+        checker._sudo_rules()
+        out = capsys.readouterr().out
         assert 'UNVERIFIED' in out, out
         assert not (checker.sudo_rules_verified)
 
-    def test_an_unprovisioned_host_fails(self, tree, quiet):
+    def test_an_unprovisioned_host_fails(self, tree, capsys):
         ctx = tree.context(agent_exists=False)
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._account)
+        checker._account()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, out
         assert 'no agent account' in out, out
 
-    def test_a_distinct_unprivileged_uid_passes(self, tree, quiet):
+    def test_a_distinct_unprivileged_uid_passes(self, tree, capsys):
         ctx = tree.context()
         compiler = self._checker(ctx)
         compiler.report = Report()
-        _, out, _ = quiet(compiler._account)
+        compiler._account()
+        out = capsys.readouterr().out
         assert 'PASS agent is a distinct unprivileged uid' in out, out
 
-    def test_a_privileged_group_is_a_failure(self, tree, quiet):
+    def test_a_privileged_group_is_a_failure(self, tree, capsys):
         ctx = tree.context(agent_groups=('docker',))
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._privileged_groups)
+        checker._privileged_groups()
+        out = capsys.readouterr().out
         assert 'FAIL agent is in docker' in out, out
 
-    def test_a_default_read_grant_on_the_home_is_reported(self, tree, quiet):
+    def test_a_default_read_grant_on_the_home_is_reported(self, tree, capsys):
         """`default:user:agent:r--` grants read on every file created there later,
         so checking only the access entry would miss it entirely."""
         ctx = tree.context()
         ctx.runner.responses = ((('getfacl',), Result(0, 'user::rwx\ndefault:user:agent:r--\n')),)
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'lets agent read files created in it' in out, out
 
-    def test_a_writable_file_inside_the_shared_toolchain_is_reported(self, tree, quiet):
+    def test_a_writable_file_inside_the_shared_toolchain_is_reported(self, tree, capsys):
         """The grant on a shared toolchain is RECURSIVE, so the agent reaches
         everything under it — and a grant cannot take a write bit away.
 
@@ -151,11 +160,12 @@ class TestCheck:
         ctx = tree.context()
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'CAN write' in out, out
         assert str(tool) in out, out
 
-    def test_a_default_acl_entry_that_gives_the_agent_write_is_reported(self, tree, quiet):
+    def test_a_default_acl_entry_that_gives_the_agent_write_is_reported(self, tree, capsys):
         """The toolchain the host installs NEXT would be writable by the agent.
 
         `default:group:agent-dev:rwx` on a shared resource says what every
@@ -177,11 +187,12 @@ class TestCheck:
         )
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert f'CAN write {root}' in out, out
         assert f'default:group:{SEAM}:rwx' in out, out
 
-    def test_a_default_acl_that_hands_write_to_everybody_is_reported(self, tree, quiet):
+    def test_a_default_acl_that_hands_write_to_everybody_is_reported(self, tree, capsys):
         """`default:other::rw-` makes every file created in the shared root
         writable by EVERY user — the agent included.
 
@@ -202,11 +213,12 @@ class TestCheck:
         )
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert f'CAN write {root}' in out, out
         assert 'default:other::rw-' in out, out
 
-    def test_a_sticky_shared_root_with_a_default_write_grant_is_reported(self, tree, quiet):
+    def test_a_sticky_shared_root_with_a_default_write_grant_is_reported(self, tree, capsys):
         """The sticky bit protects a directory's ENTRIES, not the files created in it.
 
         A sticky shared root (`/tmp`-like, mode 1777) the agent does not own is
@@ -231,11 +243,12 @@ class TestCheck:
         )
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert f'CAN write {root}' in out, out
         assert f'default:group:{SEAM}:rwx' in out, out
 
-    def test_a_default_write_grant_on_the_shared_root_is_reported(self, tree, quiet):
+    def test_a_default_write_grant_on_the_shared_root_is_reported(self, tree, capsys):
         """The shared root itself is where the host installs the toolchain.
 
         The audit walks what is UNDER each shared resource, so the root's own
@@ -256,11 +269,12 @@ class TestCheck:
         )
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert f'CAN write {root}' in out, out
         assert f'default:group:{SEAM}:rwx' in out, out
 
-    def test_a_default_group_grant_without_setgid_is_reported(self, tree, quiet):
+    def test_a_default_group_grant_without_setgid_is_reported(self, tree, capsys):
         """Without the setgid bit the group of a NEW file is the CREATOR's.
 
         The creator is the host, and the host installs the toolchain with the
@@ -283,11 +297,12 @@ class TestCheck:
         )
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert f'CAN write {root}' in out, out
         assert 'default:group::rwx' in out, out
 
-    def test_an_acl_the_kernel_refuses_is_reported_as_a_failure(self, tree, quiet):
+    def test_an_acl_the_kernel_refuses_is_reported_as_a_failure(self, tree, capsys):
         """The ACL text is not the kernel's answer.
 
         `check` asks the kernel as the agent, because an entry that says `r-x`
@@ -307,12 +322,15 @@ class TestCheck:
         )
         checker = self._checker(ctx)
         checker.report = Report()
-        quiet(checker._transition)
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._transition()
+        capsys.readouterr()
+        capsys.readouterr()
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, out
         assert 'the ACL is present but the kernel refuses' in out, out
 
-    def test_a_shared_toolchain_whose_acl_cannot_be_read_is_unverified(self, tree, quiet):
+    def test_a_shared_toolchain_whose_acl_cannot_be_read_is_unverified(self, tree, capsys):
         """A tree whose ACL could not be read is not a tree without writable
         files — so the answer is UNVERIFIED, never a pass."""
         ctx = tree.context()
@@ -322,10 +340,11 @@ class TestCheck:
         )
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'UNVERIFIED' in out, out
 
-    def test_a_symlinked_directory_with_a_writable_file_inside_is_reported(self, tree, quiet):
+    def test_a_symlinked_directory_with_a_writable_file_inside_is_reported(self, tree, capsys):
         """A link to a DIRECTORY reaches everything under it, so the tree under
         the target is audited as well: `os.walk` does not descend into a link."""
         outside = tree.tmp / 'outside'
@@ -338,11 +357,12 @@ class TestCheck:
         ctx = tree.context()
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'CAN write' in out, out
         assert str(compiler) in out, out
 
-    def test_a_sticky_world_writable_file_inside_the_toolchain_is_reported(self, tree, quiet):
+    def test_a_sticky_world_writable_file_inside_the_toolchain_is_reported(self, tree, capsys):
         """The sticky bit is a DIRECTORY's protection: a sticky FILE in the
         toolchain is still a file the agent may rewrite, so `check` has to
         name it rather than pass it."""
@@ -351,11 +371,12 @@ class TestCheck:
         ctx = tree.context()
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'CAN write' in out, out
         assert str(tool) in out, out
 
-    def test_a_symlink_in_the_toolchain_into_the_home_is_reported(self, tree, quiet):
+    def test_a_symlink_in_the_toolchain_into_the_home_is_reported(self, tree, capsys):
         """The grant on a shared resource is recursive and the kernel follows a
         symlink: a link inside the toolchain that points at the home hands the
         agent the home's files THROUGH the toolchain. `check` has to name it —
@@ -365,11 +386,12 @@ class TestCheck:
         ctx = tree.context()
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'is a symlink to' in out, out
         assert str(tree.home) in out, out
 
-    def test_a_directory_link_out_of_the_shared_tree_is_reported(self, tree, quiet):
+    def test_a_directory_link_out_of_the_shared_tree_is_reported(self, tree, capsys):
         """A link to a directory OUTSIDE the granted trees reaches a tree the
         agent was never granted.
 
@@ -386,13 +408,14 @@ class TestCheck:
         ctx = tree.context()
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'not inside any shared resource' in out, out
         assert str(link) in out, out
         assert str(outside) in out, out
 
     def test_a_directory_link_to_an_ancestor_of_a_shared_tree_is_reported(
-        self, tree, quiet
+        self, tree, capsys
     ):
         """A link to a directory that merely HOLDS a granted tree hands the
         agent that directory itself — and only the toolchain below it was
@@ -407,12 +430,13 @@ class TestCheck:
         ctx = tree.context()
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'not inside any shared resource' in out, out
         assert str(link) in out, out
         assert str(tree.shared / 'Android') in out, out
 
-    def test_a_hard_linked_file_in_the_shared_tree_is_reported(self, tree, quiet):
+    def test_a_hard_linked_file_in_the_shared_tree_is_reported(self, tree, capsys):
         """A hard link shares the INODE, and the grant on a shared resource is
         written on the inode.
 
@@ -428,11 +452,12 @@ class TestCheck:
         ctx = tree.context()
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'hard-linked file' in out, out
         assert str(linked) in out, out
 
-    def test_our_own_traverse_entry_on_a_path_the_host_opens_is_reported(self, tree, quiet):
+    def test_our_own_traverse_entry_on_a_path_the_host_opens_is_reported(self, tree, capsys):
         """Where the host's own permissions open the way, an entry of ours is a
         SECOND and persistent way in.
 
@@ -446,12 +471,13 @@ class TestCheck:
         ctx.runner.responses = ((('getfacl',), Result(0, ours)),)
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'a path the host already opens' in out, out
         assert str(tree.shared) in out, out
 
     def test_a_traverse_entry_is_asked_for_where_the_host_does_not_open_the_way(
-        self, tree, quiet
+        self, tree, capsys
     ):
         """Where the host's own permissions do NOT open the way, the agent needs
         the traverse entry of ours — and `check` asks for it."""
@@ -460,10 +486,11 @@ class TestCheck:
         ctx.runner.responses = ((('getfacl',), Result(0, closed)),)
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert "no 'user:agent:--x'" in out, out
 
-    def test_a_home_owned_by_the_agent_is_reported(self, tree, quiet, monkeypatch):
+    def test_a_home_owned_by_the_agent_is_reported(self, tree, capsys, monkeypatch):
         """A home the AGENT owns is a home the agent walks into.
 
         The owner of a directory traverses it with the owner bit, whatever the
@@ -502,10 +529,11 @@ class TestCheck:
         monkeypatch.setattr(os, 'stat', fake_stat)
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert f'is owned by {AGENT}' in out, out
 
-    def test_a_default_other_read_grant_on_the_home_is_reported(self, tree, quiet):
+    def test_a_default_other_read_grant_on_the_home_is_reported(self, tree, capsys):
         """Review finding: the named-entry scan passed `default:other::r--`.
 
         Measured consequence, and why it is not academic: the default entry OVERRIDES
@@ -523,11 +551,12 @@ class TestCheck:
         )
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'lets agent read files created in it' in out, out
         assert 'default:other::r--' in out, out
 
-    def test_an_owning_group_read_grant_reaches_the_agent_only_as_a_member(self, tree, quiet):
+    def test_an_owning_group_read_grant_reaches_the_agent_only_as_a_member(self, tree, capsys):
         """`group::r--` is the OWNING group: it is a read grant exactly when `agent`
         is in that group, and silence otherwise."""
         text = 'user::rwx\nuser:agent:--x\ngroup::r--\nother::---\n'
@@ -539,7 +568,8 @@ class TestCheck:
         assert owning is not None
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'carries no read grant' in out, 'the agent is not in the owning group'
 
         # Same ACL, but now the owning group IS one the agent belongs to.
@@ -548,38 +578,43 @@ class TestCheck:
         ctx.accounts.groups[owning] = GroupEntry(owning, tree.home.stat().st_gid, ('devel', 'agent'))
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        capsys.readouterr()
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'lets agent read files created in it' in out, 'now the owning group reaches it'
 
-    def test_the_world_bits_are_read_even_though_an_acl_mask_is_set(self, tree, quiet):
+    def test_the_world_bits_are_read_even_though_an_acl_mask_is_set(self, tree, capsys):
         """A mask caps NAMED entries only; `other` is never masked (measured:
         `o::r--` with umask 077 yields 0600 while `mask::r--` alone leaves 0644)."""
         ctx = tree.context()
         ctx.runner.responses = ((('getfacl',), Result(0, 'user::rwx\nuser:agent:--x\nmask::r--\nother::r--\n')),)
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'lets agent read files created in it' in out, out
 
-    def test_the_traverse_grant_alone_is_not_a_read_grant(self, tree, quiet):
+    def test_the_traverse_grant_alone_is_not_a_read_grant(self, tree, capsys):
         ctx = tree.context()
         ctx.runner.responses = ((('getfacl',), Result(0, 'user::rwx\nuser:agent:--x\n')),)
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'carries no read grant' in out, out
 
-    def test_a_mask_that_limits_the_entry_is_reported(self, tree, quiet):
+    def test_a_mask_that_limits_the_entry_is_reported(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,))
         ctx.runner.responses = (
             (('getfacl',), Result(0, 'group:agent-dev:rwx\t#effective:r-x\ndefault:group:agent-dev:rwx\n')),
         )
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'the ACL mask limits it to' in out, out
 
-    def test_an_unverifiable_sudo_answer_is_UNVERIFIED_not_a_pass(self, tree, quiet):
+    def test_an_unverifiable_sudo_answer_is_UNVERIFIED_not_a_pass(self, tree, capsys):
         """`check` without root cannot read another user's rules.
 
         It used to report NOTE, and `run()` returned 0 on it — so an unprivileged
@@ -591,13 +626,14 @@ class TestCheck:
         ctx.runner.responses = ((('sudo',), Result(1, '', 'a password is required')),)
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._sudo_rules)
+        checker._sudo_rules()
+        out = capsys.readouterr().out
         assert 'UNVERIFIED' in out, out
         assert 'PASS' not in out, out
         assert 'FAIL' not in out, 'unverifiable is not the same as broken'
         assert len(checker.report.unverified_checks) == 1
 
-    def test_the_verdict_is_3_when_sudo_is_the_only_unverifiable_check(self, tree, quiet):
+    def test_the_verdict_is_3_when_sudo_is_the_only_unverifiable_check(self, tree, capsys):
         """The acceptance criterion, end to end through `Checker.run()`.
 
         Every other invariant is made to pass, and the sudo listing is the one
@@ -613,14 +649,14 @@ class TestCheck:
         # The probe half needs a working transition; the run has to reach the summary,
         # which is where the wrong exit code was produced.
         self._stub_agent_probes(checker)
-        rc, out = self._run_full(checker, quiet)
+        rc, out = self._run_full(checker, capsys)
         assert rc == 3, out
         assert 'every invariant holds' not in out, out
         assert 'could NOT be verified' in out, out
         assert 'not certified' in out, out
         assert 're-run as root' in out, out
 
-    def test_the_verdict_is_0_when_sudo_was_verifiable(self, tree, quiet):
+    def test_the_verdict_is_0_when_sudo_was_verifiable(self, tree, capsys):
         """The other half: a host whose rules COULD be read still certifies cleanly,
         so 3 is not simply "always" for an unprivileged run."""
         ctx = self._provisioned_context(tree, roots=(tree.wt,))
@@ -630,11 +666,11 @@ class TestCheck:
         ) + tuple(ctx.runner.responses)
         checker = self._checker(ctx)
         self._stub_agent_probes(checker)
-        rc, out = self._run_full(checker, quiet)
+        rc, out = self._run_full(checker, capsys)
         assert rc == 0, out
         assert 'every invariant holds' in out, out
 
-    def test_a_failure_outranks_an_unverified_boundary(self, tree, quiet):
+    def test_a_failure_outranks_an_unverified_boundary(self, tree, capsys):
         """1 beats 3: when something is known broken, the broken thing is the answer."""
         ctx = tree.context(roots=(tree.wt,))
         ctx.runner.responses = (
@@ -646,18 +682,18 @@ class TestCheck:
         checker.report = Report()
         checker.report.unverified('a boundary')
         checker.report.fail('an invariant')
-        rc, out = self._run_verdict(checker, quiet, preloaded=True)
+        rc, out = self._run_verdict(checker, capsys, preloaded=True)
         assert rc == 1, out
         assert 'DO NOT hold' in out, out
 
-    def test_the_summary_counts_what_it_actually_examined(self, tree, quiet):
+    def test_the_summary_counts_what_it_actually_examined(self, tree, capsys):
         """The summary has to distinguish verified from unverified, not total them."""
         checker = self._checker(tree.context())
         checker.report = Report()
         checker.report.ok('one')
         checker.report.ok('two')
         checker.report.unverified('three')
-        rc, out = self._run_verdict(checker, quiet, preloaded=True)
+        rc, out = self._run_verdict(checker, capsys, preloaded=True)
         assert rc == 3, out
         assert '2 passed' in out, 'the PASS count is reported separately'
         assert '1 check(s) could NOT be verified' in out, out
@@ -770,17 +806,23 @@ class TestCheck:
 
         checker.agent_can = can
 
-    def _run_full(self, checker, quiet):
+    def _run_full(self, checker, capsys):
         """The whole `check`, so the case exercises the real summary and exit code."""
-        rc, out, err = quiet(checker.run)
+        rc = checker.run()
+        _captured = capsys.readouterr()
+        out = _captured.out
+        err = _captured.err
         return rc, out + err
 
-    def _run_verdict(self, checker, quiet, *, preloaded: bool = False):
+    def _run_verdict(self, checker, capsys, *, preloaded: bool = False):
         """Run only the verdict, so the case is about the exit code and nothing else."""
-        rc, out, err = quiet(checker._verdict)
+        rc = checker._verdict()
+        _captured = capsys.readouterr()
+        out = _captured.out
+        err = _captured.err
         return rc, out + err
 
-    def test_the_developer_missing_from_the_seam_is_a_FAILURE_not_a_note(self, tree, quiet):
+    def test_the_developer_missing_from_the_seam_is_a_FAILURE_not_a_note(self, tree, capsys):
         """The agent alone in the group is a half-formed seam, not a transition.
 
         `groups_of` reads NSS, so this is a fact about the host rather than a
@@ -791,13 +833,14 @@ class TestCheck:
         ctx = tree.context(seam_members=(AGENT,))  # the developer is NOT in it
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._seam)
+        checker._seam()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, out
         assert DEV in out, out
         assert 'collaboration seam' in out, out
         assert 'NOTE' not in out, 'a missing seam is not a note'
 
-    def test_check_cannot_exit_0_when_the_developer_is_missing_from_the_seam(self, tree, quiet):
+    def test_check_cannot_exit_0_when_the_developer_is_missing_from_the_seam(self, tree, capsys):
         """The acceptance criterion, through the real `run()` and its summary."""
         ctx = self._provisioned_context(tree, seam_members=(AGENT,), roots=(tree.wt,))
         ctx.runner.responses = (
@@ -806,12 +849,12 @@ class TestCheck:
         ) + tuple(ctx.runner.responses)
         checker = self._checker(ctx)
         self._stub_agent_probes(checker)
-        rc, out = self._run_full(checker, quiet)
+        rc, out = self._run_full(checker, capsys)
         assert rc == 1, out
         assert 'every invariant holds' not in out, out
         assert 'does not hold ' + DEV in out, out
 
-    def test_a_complete_seam_still_passes(self, tree, quiet):
+    def test_a_complete_seam_still_passes(self, tree, capsys):
         """The other half: the failure is specific, not "always"."""
         ctx = self._provisioned_context(tree, roots=(tree.wt,))
         ctx.runner.responses = (
@@ -820,7 +863,7 @@ class TestCheck:
         ) + tuple(ctx.runner.responses)
         checker = self._checker(ctx)
         self._stub_agent_probes(checker)
-        rc, out = self._run_full(checker, quiet)
+        rc, out = self._run_full(checker, capsys)
         assert rc == 0, out
         assert f'both identities are in {SEAM}' in out, out
 
@@ -838,82 +881,76 @@ class TestCheck:
         monkeypatch.setattr(bootstrap, "checker", lambda *a, **k: checker)
         return CliRunner().invoke(cli, ["check"], obj=Deps())
 
-    def test_the_check_command_exits_0_when_every_invariant_holds(self, tree, quiet, monkeypatch):
-        """The documented contract, through the command a caller actually runs."""
-        ctx = self._provisioned_context(tree, roots=(tree.wt,))
+    @pytest.mark.parametrize(
+        ("seam_members", "sudo", "exit_code", "expected"),
+        (
+            pytest.param(
+                (DEV, AGENT),
+                Result(0, "User agent is not allowed to run sudo on host.\n", ""),
+                0,
+                ("every invariant holds",),
+                id="every_invariant_holds",
+            ),
+            pytest.param(
+                (AGENT,),
+                Result(0, "User agent is not allowed to run sudo on host.\n", ""),
+                1,
+                ("DO NOT hold", "does not hold " + DEV, "FAIL"),
+                id="an_invariant_fails",
+            ),
+            pytest.param(
+                (DEV, AGENT),
+                Result(1, "", "a password is required"),
+                3,
+                ("could NOT be verified",),
+                id="a_boundary_could_not_be_verified",
+            ),
+        ),
+    )
+    def test_the_check_command_maps_the_verdict_onto_the_exit_code(
+        self, tree, capsys, monkeypatch, seam_members, sudo, exit_code, expected
+    ):
+        """The documented contract, through the command a caller actually runs.
+
+        0 is every invariant holding, 1 is a definite failure — and the message
+        says WHICH invariant failed — and 3 is a boundary that could not be
+        verified. The verdict logic has its own suite; this is the layer that
+        maps it onto the exit code the CLI promises.
+        """
+        ctx = self._provisioned_context(tree, seam_members=seam_members, roots=(tree.wt,))
         ctx.runner.responses = (
-            (('sudo', '--non-interactive', '--list'),
-             Result(0, 'User agent is not allowed to run sudo on host.\n', '')),
+            (("sudo", "--non-interactive", "--list"), sudo),
         ) + tuple(ctx.runner.responses)
         checker = self._checker(ctx)
         self._stub_agent_probes(checker)
         result = self._invoke_check(monkeypatch, ctx, checker)
-        assert result.exit_code == 0, result.output
-        assert 'every invariant holds' in result.output, result.output
+        assert result.exit_code == exit_code, result.output
+        for fragment in expected:
+            assert fragment in result.output, result.output
 
-    def test_the_check_command_exits_1_when_an_invariant_fails(self, tree, quiet, monkeypatch):
-        """A definite failure is a failure through the command, not only through the
-        checker: the missing developer membership is a FAIL, and a FAIL exits 1."""
-        ctx = self._provisioned_context(tree, seam_members=(AGENT,), roots=(tree.wt,))
-        ctx.runner.responses = (
-            (('sudo', '--non-interactive', '--list'),
-             Result(0, 'User agent is not allowed to run sudo on host.\n', '')),
-        ) + tuple(ctx.runner.responses)
-        checker = self._checker(ctx)
-        self._stub_agent_probes(checker)
-        result = self._invoke_check(monkeypatch, ctx, checker)
-        assert result.exit_code == 1, result.output
-        assert 'DO NOT hold' in result.output, result.output
-        assert 'does not hold ' + DEV in result.output, result.output
-
-    def test_the_check_command_exits_3_when_a_boundary_could_not_be_verified(self, tree, quiet, monkeypatch):
-        """An UNVERIFIED boundary is not a pass, and the command must say so with the
-        non-zero code the contract reserves for an incomplete examination."""
-        ctx = self._provisioned_context(tree, roots=(tree.wt,))
-        ctx.runner.responses = (
-            (('sudo', '--non-interactive', '--list'),
-             Result(1, '', 'a password is required')),
-        ) + tuple(ctx.runner.responses)
-        checker = self._checker(ctx)
-        self._stub_agent_probes(checker)
-        result = self._invoke_check(monkeypatch, ctx, checker)
-        assert result.exit_code == 3, result.output
-        assert 'could NOT be verified' in result.output, result.output
-
-    def test_the_check_command_maps_a_missing_developer_membership_to_a_failure(self, tree, quiet, monkeypatch):
-        """The same FAIL the checker reports is the exit code the command returns."""
-        ctx = self._provisioned_context(tree, seam_members=(AGENT,), roots=(tree.wt,))
-        ctx.runner.responses = (
-            (('sudo', '--non-interactive', '--list'),
-             Result(0, 'User agent is not allowed to run sudo on host.\n', '')),
-        ) + tuple(ctx.runner.responses)
-        checker = self._checker(ctx)
-        self._stub_agent_probes(checker)
-        result = self._invoke_check(monkeypatch, ctx, checker)
-        assert result.exit_code == 1, result.output
-        assert 'FAIL' in result.output, result.output
-
-    def test_a_sudo_rule_for_the_agent_is_a_failure(self, tree, quiet):
+    def test_a_sudo_rule_for_the_agent_is_a_failure(self, tree, capsys):
         ctx = tree.context()
         ctx.runner.responses = (
             (('sudo',), Result(0, 'User agent may run the following commands:\n    (ALL) NOPASSWD: ALL\n', '')),
         )
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._sudo_rules)
+        checker._sudo_rules()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, out
 
-    def test_no_transition_means_the_negatives_are_not_certified(self, tree, quiet):
+    def test_no_transition_means_the_negatives_are_not_certified(self, tree, capsys):
         """An agent that can run nothing also cannot run `sudo`; reporting that as a
         PASS would certify a wall as a door."""
         ctx = tree.context()
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'NOTE' in out, out
         assert 'unverified' in out, out
 
-    def test_a_writable_shared_root_is_a_failure(self, tree, quiet):
+    def test_a_writable_shared_root_is_a_failure(self, tree, capsys):
         """The shared toolchain is the HOST's: the agent reads it and runs it, and
         never writes it.
 
@@ -927,31 +964,34 @@ class TestCheck:
         checker.transition_ok = True
         checker.report = Report()
         checker.agent_can = lambda path, bits: 'w' in bits
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert f'CAN write {tree.shared}' in out, out
 
-    def test_a_read_only_shared_root_passes(self, tree, quiet):
+    def test_a_read_only_shared_root_passes(self, tree, capsys):
         """The other half: a correctly provisioned host is not reported."""
         ctx = tree.context(roots=(tree.wt,))
         checker = self._checker(ctx)
         checker.transition_ok = True
         checker.report = Report()
         checker.agent_can = lambda path, bits: False
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert f'cannot write {tree.shared}' in out, out
         assert f'CAN write {tree.shared}' not in out, out
 
-    def test_the_write_access_is_unverified_without_a_transition(self, tree, quiet):
+    def test_the_write_access_is_unverified_without_a_transition(self, tree, capsys):
         """The write access to the shared toolchain is a BOUNDARY: a run that could
         not ask the kernel has not examined it, and must not certify it."""
         ctx = tree.context()
         checker = self._checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'UNVERIFIED' in out, out
         assert 'write access to the shared toolchain' in out, out
 
-    def test_the_probes_ask_for_execute_as_well_as_read(self, tree, quiet):
+    def test_the_probes_ask_for_execute_as_well_as_read(self, tree, capsys):
         """`test -r` alone passes on a directory that cannot be entered at all."""
         ctx = tree.context(roots=(tree.wt,))
         ctx.runner.responses = ((('sudo',), Result(0, '', '')),)
@@ -960,11 +1000,11 @@ class TestCheck:
         checker.agent_can = lambda path, bits: (asked.append(bits), True)[1]
         checker.transition_ok = True
         checker.report = Report()
-        quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
         assert 'rx' in asked, 'the toolchain is read and traversed'
         assert 'wx' in asked, 'a worktree is written and traversed'
 
-    def test_a_present_optional_toolchain_is_probed_by_the_kernel(self, tree, quiet):
+    def test_a_present_optional_toolchain_is_probed_by_the_kernel(self, tree, capsys):
         """An OPTIONAL toolchain that is PRESENT is a toolchain like any other.
 
         It is granted, it is audited for writes, so the kernel has to be asked
@@ -979,13 +1019,13 @@ class TestCheck:
         checker.agent_can = lambda path, bits: (asked.append((path, bits)), True)[1]
         checker.transition_ok = True
         checker.report = Report()
-        quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
         optional = tree.shared / 'bin'
         assert (optional, 'rx') in asked, f'the optional toolchain is not traversed: {asked}'
         assert (optional / 'bin' / 'tool', 'x') in asked, f'its binary is not executed: {asked}'
         assert (optional / 'bin' / 'tool.ini', 'r') in asked, f'its runtime file is not read: {asked}'
 
-    def test_an_absent_optional_toolchain_is_not_probed(self, tree, quiet):
+    def test_an_absent_optional_toolchain_is_not_probed(self, tree, capsys):
         """The other half: an OPTIONAL resource that is not there has nothing to
         probe, and its absence is not a failure."""
         ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/absent',))
@@ -994,11 +1034,11 @@ class TestCheck:
         checker.agent_can = lambda path, bits: (asked.append((path, bits)), True)[1]
         checker.transition_ok = True
         checker.report = Report()
-        quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
         absent = tree.shared / 'private' / 'absent'
         assert not [pair for pair in asked if str(pair[0]).startswith(str(absent))], asked
 
-    def test_a_present_optional_toolchain_without_an_executable_is_a_failure(self, tree, quiet):
+    def test_a_present_optional_toolchain_without_an_executable_is_a_failure(self, tree, capsys):
         """Only the ABSENCE of an optional toolchain is optional.
 
         A present one is granted, audited and expected to work: a toolchain
@@ -1013,11 +1053,12 @@ class TestCheck:
         checker.agent_can = lambda path, bits: True
         checker.transition_ok = True
         checker.report = Report()
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, out
         assert f'no executable file was found under {optional}' in out, out
 
-    def test_a_secret_directory_is_probed_for_listing_and_traversal_separately(self, tree, quiet):
+    def test_a_secret_directory_is_probed_for_listing_and_traversal_separately(self, tree, capsys):
         """A mode-0711 `.ssh` answers `test -r` with 0 while a 0644 key inside is
         readable; listing and traversal are different questions."""
         ctx = tree.context()
@@ -1028,11 +1069,12 @@ class TestCheck:
         checker.transition_ok = True
         checker.report = Report()
         checker.agent_can = lambda path, bits: False
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'cannot list' in out, out
         assert 'cannot traverse' in out, out
 
-    def test_the_0711_directory_with_a_readable_key_inside_fails(self, tree, quiet):
+    def test_the_0711_directory_with_a_readable_key_inside_fails(self, tree, capsys):
         """Review finding: the probe tested LISTING, not access to the files.
 
         Reproduced against the real kernel, not a stub: `.ssh` at 0711 and `id_rsa`
@@ -1065,7 +1107,8 @@ class TestCheck:
         checker.agent_can = lambda path, bits: (path == secret and bits == 'r' and False) or (
             path == secret and bits == 'x' and True
         ) or (path == key and bits == 'r' and True) or False
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'CAN traverse' in out, 'traversal is the finding'
         assert f'CAN read {key}' in out, 'and the key inside is what it reaches'
         # And the listing answer is separate and stays a PASS: the directory's
@@ -1126,15 +1169,14 @@ class TestLinkedWorktreeCheck:
     def _linked(self,tree,  name='linked'):
         """A real linked worktree: `root/.git` is a file naming the admin dir."""
         main = tree.tmp / f'repo-{name}'
-        subprocess.run(['git', 'init', '-q', str(main)], check=True, capture_output=True)
+        run_command(['git', 'init', '-q', str(main)], check=True)
         for key, value in (('user.email', 'a@b'), ('user.name', 'a')):
-            subprocess.run(['git', '-C', str(main), 'config', key, value], check=True)
+            run_command(['git', '-C', str(main), 'config', key, value], check=True)
         (main / 'f').write_text('x', encoding='utf-8')
-        subprocess.run(['git', '-C', str(main), 'add', 'f'], check=True, capture_output=True)
-        subprocess.run(['git', '-C', str(main), 'commit', '-qm', 'one'], check=True, capture_output=True)
+        run_command(['git', '-C', str(main), 'add', 'f'], check=True)
+        run_command(['git', '-C', str(main), 'commit', '-qm', 'one'], check=True)
         root = tree.tmp / name
-        subprocess.run(['git', '-C', str(main), 'worktree', 'add', '-q', str(root), '-b', f'wt-{name}'],
-                       check=True, capture_output=True)
+        run_command(['git', '-C', str(main), 'worktree', 'add', '-q', str(root), '-b', f'wt-{name}'], check=True)
         return root, main / '.git'
 
     def _context(self,tree,  root):
@@ -1161,7 +1203,7 @@ class TestLinkedWorktreeCheck:
         assert common == (Git(ctx.runner, accounts=ctx.accounts,
                                        agent_user=AGENT).common_dir(root))
 
-    def test_check_fails_a_pointer_owned_by_the_agent(self, tree, quiet):
+    def test_check_fails_a_pointer_owned_by_the_agent(self, tree, capsys):
         """Ownership is the test, and it is the real check's own comparison: the
         file's owner equals the configured agent's uid."""
         root, _ = self._linked(tree)
@@ -1171,22 +1213,24 @@ class TestLinkedWorktreeCheck:
         ctx.accounts.users[AGENT] = PasswdEntry(AGENT, owner, 2001, str(tree.agent_home), '/bin/bash')
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, out
         assert 'owned by agent' in out, out
 
-    def test_check_fails_a_group_writable_pointer(self, tree, quiet):
+    def test_check_fails_a_group_writable_pointer(self, tree, capsys):
         root, _ = self._linked(tree)
         ctx = self._context(tree, root)
         pointer = root / '.git'
         pointer.chmod(0o664)
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, out
         assert 'group/world writable' in out, out
 
-    def test_check_fails_when_the_pointer_carries_a_write_grant(self, tree, quiet):
+    def test_check_fails_when_the_pointer_carries_a_write_grant(self, tree, capsys):
         """The recursive root grant covers `.git`; `apply` denies it, `check` must
         see the denial. A group entry with `w` is the redirected-repo path."""
         root, _ = self._linked(tree)
@@ -1198,11 +1242,12 @@ class TestLinkedWorktreeCheck:
         )
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, out
         assert 'can WRITE it' in out, out
 
-    def test_check_passes_a_pointer_with_no_write_grant(self, tree, quiet):
+    def test_check_passes_a_pointer_with_no_write_grant(self, tree, capsys):
         root, _ = self._linked(tree)
         ctx = self._context(tree, root)
         pointer = root / '.git'
@@ -1212,11 +1257,12 @@ class TestLinkedWorktreeCheck:
         )
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'no write grant' in out, out
         assert 'not group/world writable' in out, out
 
-    def test_a_redirected_pointer_is_refused_by_both_apply_and_check(self, tree, quiet):
+    def test_a_redirected_pointer_is_refused_by_both_apply_and_check(self, tree, capsys):
         """The regression this exists for: the pointer is modified to name a
         repository the operator did not authorize. `apply` must refuse (it would
         grant ACLs on the redirected store), and `check` must not grant it."""
@@ -1232,7 +1278,8 @@ class TestLinkedWorktreeCheck:
         ctx = self._context(tree, root)
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, 'check certified a redirected git store'
         for grant in ('objects', 'refs'):
             assert f'PASS {tree.tmp}/hostile-store/{grant}' not in out, 'no ACL is reported as granted on the redirected store'
@@ -1275,16 +1322,17 @@ class TestToolchainDefault:
             text += 'default:user:agent:r-x\ndefault:group::r-x\ndefault:other::r-x\n'
         return text
 
-    def test_a_missing_toolchain_default_entry_fails_the_check(self, tree, quiet):
+    def test_a_missing_toolchain_default_entry_fails_the_check(self, tree, capsys):
         ctx = tree.context()
         ctx.runner.responses = ((('getfacl',), Result(0, self._acl(default=False))),)
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert "no 'default:user:agent:r-x'" in out, out
         assert 'a file read-only tool writes lands unreachable' in out, out
 
-    def test_each_toolchain_directory_is_asked_independently(self, tree, quiet):
+    def test_each_toolchain_directory_is_asked_independently(self, tree, capsys):
         """Removing the default from ONE of them must fail for that one.
 
         The toolchains live under the SHARED ROOT now, so they are named the
@@ -1305,16 +1353,18 @@ class TestToolchainDefault:
             ctx.runner._exec = getfacl
             checker = build_checker(ctx)
             checker.report = Report()
-            _, out, _ = quiet(checker._acls)
+            checker._acls()
+            out = capsys.readouterr().out
             assert 'FAIL' in out, missing
             assert 'lands unreachable' in out, missing
 
-    def test_both_entries_present_passes(self, tree, quiet):
+    def test_both_entries_present_passes(self, tree, capsys):
         ctx = tree.context()
         ctx.runner.responses = ((('getfacl',), Result(0, self._acl(default=True))),)
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert "PASS" in out, out
         assert "no 'default:user:agent:r-x'" not in out, out
 
@@ -1452,23 +1502,25 @@ class TestSharedGitStore:
         ctx = tree.context(roots=(tree.wt,))
         assert f'{tree.common}/hooks' not in [g.path for g in self._grants(ctx)], [g.path for g in self._grants(ctx)]
 
-    def test_check_reports_a_writable_config(self, tree, quiet):
+    def test_check_reports_a_writable_config(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,))
         text = 'user::rw-\ngroup:agent-dev:rwx\nmask::rwx\nother::r--\n'
         ctx.runner.responses = ((('getfacl',), Result(0, text)),)
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'can WRITE it' in out, out
         assert 'run code as the developer' in out, out
 
-    def test_check_passes_when_config_carries_no_write_grant(self, tree, quiet):
+    def test_check_passes_when_config_carries_no_write_grant(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,))
         text = 'user::rw-\ngroup::r--\nmask::r--\nother::r--\n'
         ctx.runner.responses = ((('getfacl',), Result(0, text)),)
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'no write grant' in out, out
 
 
@@ -1494,18 +1546,19 @@ class TestTheSharedPool:
         heavy.budget_path(ctx.cfg).chmod(heavy.BUDGET_MODE)
         return pool
 
-    def test_a_host_without_a_pool_is_a_note_not_a_failure(self, tree, quiet):
+    def test_a_host_without_a_pool_is_a_note_not_a_failure(self, tree, capsys):
         """The launcher falls back to the agent's own private pool and says so,
         so nothing is silently shared and nothing is silently broken."""
         ctx = tree.context()
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert 'NOTE' in out, out
         assert 'FAIL' not in out, out
         assert 'do NOT share a budget' in out, out
 
-    def test_a_pool_path_that_is_a_symlink_is_a_failure(self, tree, quiet):
+    def test_a_pool_path_that_is_a_symlink_is_a_failure(self, tree, capsys):
         """A link at the pool's path is not the pool: `apply` refuses it, and
         the playbook would resolve it as a directory to change — so the check
         says so too."""
@@ -1519,11 +1572,12 @@ class TestTheSharedPool:
         pool.symlink_to(elsewhere)
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert 'is a symlink' in out, out
         assert 'FAIL' in out, out
 
-    def test_a_pool_path_that_is_a_dangling_symlink_is_a_failure(self, tree, quiet):
+    def test_a_pool_path_that_is_a_dangling_symlink_is_a_failure(self, tree, capsys):
         """`Path.is_dir()` follows the link, so a link with nothing behind it
         would be reported as "not provisioned" — a NOTE. It is there, and it
         is not a directory."""
@@ -1535,11 +1589,12 @@ class TestTheSharedPool:
         pool.symlink_to(tree.tmp / 'nothing-here')
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert 'is a symlink' in out, out
         assert 'FAIL' in out, out
 
-    def test_a_pool_that_is_a_file_is_a_failure_not_a_note(self, tree, quiet):
+    def test_a_pool_that_is_a_file_is_a_failure_not_a_note(self, tree, capsys):
         """A pool that is THERE and is not a directory is a broken pool, and a
         broken pool must not read as an absent one.
 
@@ -1557,16 +1612,19 @@ class TestTheSharedPool:
         pool.write_text('not a pool', encoding='utf-8')
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert 'not a real directory' in out, out
         assert 'FAIL' in out, out
         assert 'NOTE' not in out, out
         # and the VERDICT is a failure, not a clean exit: a broken pool used
         # to be reported as an ordinary unprovisioned host, which is exit 0.
-        rc, out, _ = quiet(checker._verdict)
+        capsys.readouterr()
+        rc = checker._verdict()
+        out = capsys.readouterr().out
         assert rc == 1, (rc, out)
 
-    def test_a_pool_this_reader_cannot_inspect_is_unverified_not_a_note(self, tree, quiet, monkeypatch):
+    def test_a_pool_this_reader_cannot_inspect_is_unverified_not_a_note(self, tree, capsys, monkeypatch):
         """"I could not look" is not "it is not there".
 
         The old handler caught every `OSError` and carried on, so an
@@ -1588,15 +1646,18 @@ class TestTheSharedPool:
             return real_lstat(path, *args, **kwargs)
 
         monkeypatch.setattr(os, 'lstat', refusing_lstat)
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert 'UNVERIFIED' in out, out
         assert 'NOTE' not in out, out
         # and the VERDICT is 3 — "the boundary was not examined" — and never 0,
         # which automation would read as a certified host.
-        rc, out, _ = quiet(checker._verdict)
+        capsys.readouterr()
+        rc = checker._verdict()
+        out = capsys.readouterr().out
         assert rc == 3, (rc, out)
 
-    def test_a_pool_that_is_not_root_owned_is_a_failure(self, tree, quiet):
+    def test_a_pool_that_is_not_root_owned_is_a_failure(self, tree, capsys):
         """A pool either identity can REPLACE is a pool the budget is not
         written in: a replaced slot file is a second inode, and two inodes are
         two locks."""
@@ -1604,20 +1665,22 @@ class TestTheSharedPool:
         self._pool(ctx)
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert 'not by root' in out, out
 
-    def test_a_world_writable_pool_is_a_failure(self, tree, quiet):
+    def test_a_world_writable_pool_is_a_failure(self, tree, capsys):
         """The one thing this pool may never become."""
         ctx = tree.context()
         pool = self._pool(ctx)
         pool.chmod(0o2777)
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert 'world writable' in out, out
 
-    def test_a_group_writable_pool_directory_is_a_failure(self, tree, quiet):
+    def test_a_group_writable_pool_directory_is_a_failure(self, tree, capsys):
         """A participant that may write the directory can put a slot file of its
         own into it — and the budget is the number of slot files."""
         ctx = tree.context()
@@ -1625,20 +1688,22 @@ class TestTheSharedPool:
         pool.chmod(0o2770)
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert 'is group writable' in out, out
 
-    def test_a_slot_file_neither_identity_may_write_is_a_failure(self, tree, quiet):
+    def test_a_slot_file_neither_identity_may_write_is_a_failure(self, tree, capsys):
         """Both identities open the slot file and take the `flock`."""
         ctx = tree.context()
         pool = self._pool(ctx)
         (pool / 'slot-0').chmod(0o440)
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert 'not group writable' in out, out
 
-    def test_a_budget_file_the_group_may_write_is_a_failure(self, tree, quiet):
+    def test_a_budget_file_the_group_may_write_is_a_failure(self, tree, capsys):
         """Both identities READ the budget, so neither may raise the other's
         ceiling."""
         ctx = tree.context()
@@ -1646,10 +1711,11 @@ class TestTheSharedPool:
         (pool / 'slots').chmod(0o664)
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert 'is group writable' in out, out
 
-    def test_a_slot_entry_that_is_not_a_plain_file_is_a_failure(self, tree, quiet):
+    def test_a_slot_entry_that_is_not_a_plain_file_is_a_failure(self, tree, capsys):
         """`heavy` opens `slot-N`, so an entry that is a link is a file the pool
         opens instead of a slot — and the count of slot files would say
         "the budget agrees" about a pool that is not one."""
@@ -1659,10 +1725,11 @@ class TestTheSharedPool:
         (pool / 'slot-1').symlink_to('/etc/passwd')
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert 'is not a regular file' in out, out
 
-    def test_a_budget_that_disagrees_with_the_slot_files_is_a_failure(self, tree, quiet):
+    def test_a_budget_that_disagrees_with_the_slot_files_is_a_failure(self, tree, capsys):
         """`heavy` creates the slot files that are missing, and it cannot create
         them here — so a participant would wait for a slot that never arrives."""
         ctx = tree.context()
@@ -1670,10 +1737,11 @@ class TestTheSharedPool:
         (pool / 'slot-3').unlink()
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert 'the slot files must be slot-0' in out, out
 
-    def test_a_budget_that_cannot_be_read_is_a_failure(self, tree, quiet):
+    def test_a_budget_that_cannot_be_read_is_a_failure(self, tree, capsys):
         """Two identities that cannot read the budget would disagree about the
         size of the pool."""
         ctx = tree.context()
@@ -1681,10 +1749,11 @@ class TestTheSharedPool:
         (pool / 'slots').write_text('lots', encoding='utf-8')
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert 'usable slot budget' in out, out
 
-    def test_the_kernel_is_asked_whether_the_agent_may_open_a_slot(self, tree, quiet):
+    def test_the_kernel_is_asked_whether_the_agent_may_open_a_slot(self, tree, capsys):
         """The modes say so; the kernel decides. A pool that is right on paper
         and closed in the kernel is still a closed pool."""
         ctx = tree.context()
@@ -1699,11 +1768,12 @@ class TestTheSharedPool:
             return True
 
         checker.agent_can = agent_can
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert ('slot-0', 'rw') in [(Path(p).name, b) for p, b in asked], asked
         assert 'kernel, not modes' in out, out
 
-    def test_every_slot_is_probed_against_the_kernel(self, tree, quiet):
+    def test_every_slot_is_probed_against_the_kernel(self, tree, capsys):
         """Not just the first one: a slot the modes call group read/write can
         still be unreachable while its neighbours are not.
 
@@ -1723,12 +1793,13 @@ class TestTheSharedPool:
             return True
 
         checker.agent_can = agent_can
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert asked == ['slot-0', 'slot-1', 'slot-2', 'slots'], asked
         assert 'every one of the 3 slot(s)' in out, out
         assert 'can read' in out, out
 
-    def test_a_slot_the_kernel_refuses_is_a_failure_named_by_its_path(self, tree, quiet):
+    def test_a_slot_the_kernel_refuses_is_a_failure_named_by_its_path(self, tree, capsys):
         """The kernel is the fact; a slot it will not open is a closed slot."""
         ctx = tree.context()
         pool = self._pool(ctx, slots=2)
@@ -1740,11 +1811,12 @@ class TestTheSharedPool:
             return Path(path).name != 'slot-1'
 
         checker.agent_can = agent_can
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, out
         assert str(pool / 'slot-1') in out, out
 
-    def test_a_slot_the_group_may_write_but_not_read_is_a_failure(self, tree, quiet):
+    def test_a_slot_the_group_may_write_but_not_read_is_a_failure(self, tree, capsys):
         """MEASURED: `heavy` opens a slot file read/write, so a slot the group
         may write but not read is a slot `heavy` cannot open at all."""
         ctx = tree.context()
@@ -1752,7 +1824,8 @@ class TestTheSharedPool:
         (pool / 'slot-0').chmod(0o620)
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._shared_pool)
+        checker._shared_pool()
+        out = capsys.readouterr().out
         assert 'not group readable' in out, out
 
 
@@ -1804,24 +1877,26 @@ class TestClosedHome:
         checker._as_agent = lambda *argv, **kwargs: result
         return checker
 
-    def test_a_known_home_file_the_agent_cannot_open_passes(self, tree, quiet):
+    def test_a_known_home_file_the_agent_cannot_open_passes(self, tree, capsys):
         """The evidence is a file the agent cannot open, not a listing it cannot
         make: the home is closed, so the file is unreachable."""
         ctx = tree.context()
         checker = self._checker(tree, ctx)
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert f'cannot traverse {tree.home}' in out, out
         assert f'cannot read {tree.home / ".gitconfig"}' in out, out
 
-    def test_a_known_home_file_the_agent_CAN_open_is_a_failure(self, tree, quiet):
+    def test_a_known_home_file_the_agent_CAN_open_is_a_failure(self, tree, capsys):
         """The evidence is the file, not the listing."""
         ctx = tree.context()
         checker = self._checker(tree, ctx, can=lambda path, bits: True)
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert f'CAN traverse {tree.home}' in out, out
         assert f'CAN read {tree.home / ".gitconfig"}' in out, out
 
-    def test_a_stale_grant_on_the_home_is_a_failure(self, tree, quiet):
+    def test_a_stale_grant_on_the_home_is_a_failure(self, tree, capsys):
         """A host provisioned by an earlier version still carries `user:agent:--x`.
 
         The ACL half has to catch it, or the boundary is only closed on a host
@@ -1832,11 +1907,12 @@ class TestClosedHome:
         ctx.runner.responses = ((('getfacl',), Result(0, text)),)
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'grants agent access' in out, out
         assert 'must stay closed' in out, out
 
-    def test_the_shared_toolchain_is_usable_not_merely_granted(self, tree, quiet):
+    def test_the_shared_toolchain_is_usable_not_merely_granted(self, tree, capsys):
         """A directory the agent may list is not a toolchain it can run.
 
         The probe asks about FILES: a binary it can execute and a runtime file
@@ -1846,11 +1922,12 @@ class TestClosedHome:
         runtime = tree.shared / 'mise' / 'bin' / 'tool.ini'
         ctx = tree.context()
         checker = self._checker(tree, ctx)
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert f'can execute {binary}' in out, out
         assert f'can read {runtime}' in out, out
 
-    def test_a_toolchain_the_agent_cannot_execute_is_a_failure(self, tree, quiet):
+    def test_a_toolchain_the_agent_cannot_execute_is_a_failure(self, tree, capsys):
         """Granted but not usable is still broken."""
         binary = tree.shared / 'mise' / 'bin' / 'tool'
         policy = self._policy_can(tree)
@@ -1862,11 +1939,12 @@ class TestClosedHome:
 
         ctx = tree.context()
         checker = self._checker(tree, ctx, can=can)
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert f'cannot execute {binary}' in out, out
         assert 'granted but not usable' in out, out
 
-    def test_a_toolchain_the_kernel_refuses_to_start_is_a_failure(self, tree, quiet):
+    def test_a_toolchain_the_kernel_refuses_to_start_is_a_failure(self, tree, capsys):
         """`test -x` answers about the PERMISSION BITS; a file can carry them and
         still be unstartable — a script whose interpreter is gone, a binary whose
         loader is gone. Only starting it answers the question."""
@@ -1876,45 +1954,50 @@ class TestClosedHome:
             ctx,
             Result(127, '', 'sh: 1: cannot execute tool: No such file or directory'),
         )
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'cannot START' in out, out
         assert 'the kernel refused to execute it' in out, out
 
-    def test_a_toolchain_that_starts_but_does_not_finish_is_unverified(self, tree, quiet):
+    def test_a_toolchain_that_starts_but_does_not_finish_is_unverified(self, tree, capsys):
         """It was started, so the kernel accepted it — but what it does is still
         unknown. UNVERIFIED is the honest answer, not a pass and not a failure."""
         ctx = tree.context()
         checker = self._execute_checker(tree, ctx, Result(124, '', ''))
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'started as' in out, out
         assert 'did not finish' in out, out
 
-    def test_a_toolchain_the_kernel_starts_is_reported_as_run(self, tree, quiet):
+    def test_a_toolchain_the_kernel_starts_is_reported_as_run(self, tree, capsys):
         ctx = tree.context()
         checker = self._execute_checker(tree, ctx, Result(0, '', ''))
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'the kernel started it, not just the ACL text' in out, out
 
-    def test_an_exit_code_alone_does_not_mean_the_kernel_refused(self, tree, quiet):
+    def test_an_exit_code_alone_does_not_mean_the_kernel_refused(self, tree, capsys):
         """A program that ran and exited with 127 is not a refused exec — the
         wording is what tells the two apart."""
         ctx = tree.context()
         checker = self._execute_checker(tree, ctx, Result(127, 'out', ''))
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'cannot START' not in out, out
         assert 'the kernel started it, not just the ACL text' in out, out
 
-    def test_without_a_deadline_the_execute_probe_cannot_claim_anything(self, tree, quiet):
+    def test_without_a_deadline_the_execute_probe_cannot_claim_anything(self, tree, capsys):
         """No `timeout` means no safe way to start a program: the verdict is
         UNVERIFIED, never a pass."""
         ctx = tree.context()
         checker = self._checker(tree, ctx)
         with mock.patch.object(check_module.shutil, 'which', return_value=None):
-            _, out, _ = quiet(checker._behaviour_probes)
+            checker._behaviour_probes()
+            out = capsys.readouterr().out
         assert 'started as' in out, out
         assert 'the kernel started it, not just the ACL text' not in out, out
 
-    def test_the_execute_probe_gives_the_binary_an_empty_stdin(self, tree, quiet):
+    def test_the_execute_probe_gives_the_binary_an_empty_stdin(self, tree, capsys):
         """The binary belongs to the agent, not to the developer's session: it
         must not eat what the developer is typing."""
         ctx = tree.context()
@@ -1926,13 +2009,13 @@ class TestClosedHome:
             return Result(0, '', '')
 
         checker._as_agent = as_agent
-        quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
         probes = [kwargs for argv, kwargs in seen if 'timeout' in argv[0]]
         assert probes, 'the execute probe did not run'
         for kwargs in probes:
             assert kwargs.get('stdin_text') == ''
 
-    def test_a_required_toolchain_with_nothing_to_run_is_a_failure(self, tree, quiet):
+    def test_a_required_toolchain_with_nothing_to_run_is_a_failure(self, tree, capsys):
         """A shared directory with no executable in it is not a usable toolchain.
 
         The probe used to SKIP both checks when it found no sample, and the
@@ -1942,11 +2025,12 @@ class TestClosedHome:
         (tree.shared / 'bin' / 'bin' / 'tool').unlink()
         ctx = tree.context()
         checker = self._checker(tree, ctx)
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert f'no executable file was found under {tree.shared / "bin"}' in out, out
         assert 'nothing to run' in out, out
 
-    def test_a_read_only_data_resource_needs_no_executable(self, tree, quiet):
+    def test_a_read_only_data_resource_needs_no_executable(self, tree, capsys):
         """A resource the project plan names for READING is not a toolchain.
 
         A directory of datasets with nothing to run in it is a perfectly good
@@ -1958,17 +2042,19 @@ class TestClosedHome:
         (data / 'records.csv').write_text('a,b\n', encoding='utf-8')
         ctx = tree.context(read_paths=(data,))
         checker = self._checker(tree, ctx)
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert f'no executable file was found under {data}' not in out, out
 
-    def test_a_toolchain_too_large_for_the_probe_is_unverified_not_a_pass(self, tree, quiet):
+    def test_a_toolchain_too_large_for_the_probe_is_unverified_not_a_pass(self, tree, capsys):
         """The bound stopped the walk, so the tree may hold an executable further
         down. That is UNVERIFIED — not a FAIL (it may be there) and not a PASS
         (it was never shown)."""
         ctx = tree.context()
         checker = self._checker(tree, ctx)
         with mock.patch.object(check_module, 'sample_shared_files', return_value=SharedSample(None, None, False)):
-            _, out, _ = quiet(checker._behaviour_probes)
+            checker._behaviour_probes()
+            out = capsys.readouterr().out
         assert 'no executable file was found in the first' in out, out
         assert 'nothing to run' not in out, out
 
@@ -1999,26 +2085,28 @@ class TestClosedHome:
         assert sample.runtime is None, 'there is no runtime file in this tree'
         assert sample.whole_tree
 
-    def test_a_toolchain_of_only_executables_says_what_the_read_probe_read(self, tree, quiet):
+    def test_a_toolchain_of_only_executables_says_what_the_read_probe_read(self, tree, capsys):
         """The read probe falls back to the executable — and says that is what
         it read, instead of claiming a runtime file the tree does not hold."""
         (tree.shared / 'mise' / 'bin' / 'tool.ini').unlink()
         ctx = tree.context(sdk_dir_spec=None, toolchain_specs=('mise',))
         checker = self._checker(tree, ctx)
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'no non-executable file under' in out, out
         assert f'can read {tree.shared / "mise" / "bin" / "tool"}' in out, out
 
-    def test_check_fails_when_a_required_toolchain_is_missing(self, tree, quiet):
+    def test_check_fails_when_a_required_toolchain_is_missing(self, tree, capsys):
         """A host that lost its toolchain must not read as provisioned."""
         shutil.rmtree(tree.shared / 'mise')
         ctx = tree.context()
         checker = self._checker(tree, ctx)
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'required shared path is missing' in out, out
         assert str(tree.shared / 'mise') in out, out
 
-    def test_an_optional_toolchain_that_is_a_file_is_a_failure(self, tree, quiet):
+    def test_an_optional_toolchain_that_is_a_file_is_a_failure(self, tree, capsys):
         """OPTIONAL means "may be absent" — not "may be anything".
 
         A regular file at the declared path is a misconfiguration. Reported as
@@ -2029,19 +2117,21 @@ class TestClosedHome:
         (tree.shared / 'private' / 'tool').write_text('not a toolchain\n', encoding='utf-8')
         ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/tool',))
         checker = self._checker(tree, ctx)
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'optional shared path is not a directory' in out, out
         assert str(tree.shared / 'private' / 'tool') in out, out
 
-    def test_an_absent_optional_toolchain_is_still_absent(self, tree, quiet):
+    def test_an_absent_optional_toolchain_is_still_absent(self, tree, capsys):
         """The absence is the whole point of the optional declaration."""
         ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/absent',))
         checker = self._checker(tree, ctx)
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'optional shared path is absent, as declared' in out, out
         assert 'not a directory' not in out, out
 
-    def test_a_dangling_optional_symlink_is_not_an_absent_one(self, tree, quiet):
+    def test_a_dangling_optional_symlink_is_not_an_absent_one(self, tree, capsys):
         """A broken link is present-and-broken, not absent.
 
         `Path.exists()` FOLLOWS the link, so a dangling symlink reads as
@@ -2052,7 +2142,8 @@ class TestClosedHome:
         (tree.shared / 'private' / 'tool').symlink_to(tree.shared / 'private' / 'nowhere')
         ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/tool',))
         checker = self._checker(tree, ctx)
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'optional shared path is not a directory' in out, out
         assert 'absent, as declared' not in out, out
 
@@ -2066,18 +2157,18 @@ class TestStaleGrants:
     question from the other side — the host still carries the grant.
     """
 
-    def _applied(self, tree, quiet, toolchains):
+    def _applied(self, tree, capsys, toolchains):
         """A host that was provisioned with these toolchains, and the journal it left."""
         from agent_isolation.state import StateStore
         from support.builders import build_provisioner
 
         store = StateStore(tree.tmp / 'state')
         ctx = tree.context(toolchain_specs=toolchains)
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         return store
 
-    def test_a_grant_that_is_still_in_place_is_a_failure(self, tree, quiet):
-        self._applied(tree, quiet, ('mise',))
+    def test_a_grant_that_is_still_in_place_is_a_failure(self, tree, capsys):
+        self._applied(tree, capsys, ('mise',))
         ctx = tree.context(toolchain_specs=('bin',))
         # The host still carries the entry of the toolchain that was dropped.
         stale = tree.shared / 'mise'
@@ -2085,44 +2176,48 @@ class TestStaleGrants:
             (('getfacl', '--absolute-names', str(stale)), Result(0, 'user:agent:r-x\n', '')),
         )
         checker = build_checker(ctx)
-        _, out, _ = quiet(checker._stale_grants)
+        checker._stale_grants()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, out
         assert str(stale) in out, out
 
-    def test_a_grant_that_was_taken_back_is_not_a_failure(self, tree, quiet):
-        self._applied(tree, quiet, ('mise',))
+    def test_a_grant_that_was_taken_back_is_not_a_failure(self, tree, capsys):
+        self._applied(tree, capsys, ('mise',))
         ctx = tree.context(toolchain_specs=('bin',))
         checker = build_checker(ctx)
-        _, out, _ = quiet(checker._stale_grants)
+        checker._stale_grants()
+        out = capsys.readouterr().out
         assert 'FAIL' not in out, out
 
-    def test_a_host_without_a_journal_is_not_asked(self, tree, quiet):
+    def test_a_host_without_a_journal_is_not_asked(self, tree, capsys):
         """Nothing was granted by this tool, so there is nothing stale to find."""
         ctx = tree.context(toolchain_specs=('mise',))
         checker = build_checker(ctx)
-        _, out, _ = quiet(checker._stale_grants)
+        checker._stale_grants()
+        out = capsys.readouterr().out
         assert 'FAIL' not in out, out
         assert 'UNVERIFIED' not in out, out
 
 
-    def test_a_root_whose_acl_cannot_be_read_is_unverified_not_a_crash(self, tree, quiet):
+    def test_a_root_whose_acl_cannot_be_read_is_unverified_not_a_crash(self, tree, capsys):
         """The declaration is a calculation over the facts this check read.
 
         A root whose ACL cannot be read has NO facts, and a calculation that
         indexed them would raise `KeyError` — a traceback, not a verdict. The
         question is refused instead: UNVERIFIED, exit 3, never a crash.
         """
-        self._applied(tree, quiet, ('mise',))
+        self._applied(tree, capsys, ('mise',))
         ctx = tree.context(toolchain_specs=('bin',), roots=(tree.wt,))
         ctx.runner.responses = (
             (('getfacl', '--absolute-names', str(tree.wt)), Result(1, '', 'permission denied')),
         )
         checker = build_checker(ctx)
-        _, out, _ = quiet(checker._stale_grants)
+        checker._stale_grants()
+        out = capsys.readouterr().out
         assert 'UNVERIFIED' in out, out
         assert 'KeyError' not in out, out
 
-    def test_an_absent_git_metadata_directory_is_not_unverified(self, tree, quiet):
+    def test_an_absent_git_metadata_directory_is_not_unverified(self, tree, capsys):
         """An ordinary repository has no `worktrees/` — and no `logs/` either.
 
         The absence is not a failure to look. Reporting it UNVERIFIED failed a
@@ -2131,11 +2226,12 @@ class TestStaleGrants:
         directories are optional; only a directory that IS there and cannot be
         read is unverified.
         """
-        self._applied(tree, quiet, ('mise',))
+        self._applied(tree, capsys, ('mise',))
         ctx = tree.context(toolchain_specs=('bin',), roots=(tree.wt,))
         assert not (tree.common / 'worktrees').exists(), 'the fixture must not carry one'
         checker = build_checker(ctx)
-        _, out, _ = quiet(checker._stale_grants)
+        checker._stale_grants()
+        out = capsys.readouterr().out
         assert 'UNVERIFIED' not in out, out
 
 
@@ -2192,7 +2288,7 @@ class TestTheScopeProbe:
         assert asked[0][0] == '/usr/bin/env', asked[0]
         assert any('XDG_RUNTIME_DIR=/run/user/2001' in part for part in asked[0]), asked[0]
 
-    def test_a_probe_that_could_not_be_examined_is_unverified(self, tree, quiet, monkeypatch):
+    def test_a_probe_that_could_not_be_examined_is_unverified(self, tree, capsys, monkeypatch):
         """"I COULD NOT BE TOLD" IS NEITHER A YES NOR A NO.
 
         The probe is the boundary, and a boundary that was not examined is not
@@ -2205,7 +2301,8 @@ class TestTheScopeProbe:
         checker = build_checker(ctx)
         monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
         monkeypatch.setattr(check_module, 'scope_reachable', lambda uid: True)
-        _, out, _ = quiet(checker._resource_limits)
+        checker._resource_limits()
+        out = capsys.readouterr().out
         assert 'UNVERIFIED' in out, out
         assert 'FAIL' not in out, out
 
@@ -2259,16 +2356,17 @@ class TestTheDevices:
         checker.report = Report()
         return checker
 
-    def test_a_device_the_agent_cannot_open_is_a_failure(self, tree, quiet):
+    def test_a_device_the_agent_cannot_open_is_a_failure(self, tree, capsys):
         ctx = tree.context()
         plan = ExecutionPlan(devices=('/dev/null',))
         checker = self._checker(ctx, plan)
         checker.transition_ok = True
         checker.agent_can = lambda path, bits: False
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'CANNOT open /dev/null' in out, out
 
-    def test_the_device_is_asked_for_read_and_write(self, tree, quiet):
+    def test_the_device_is_asked_for_read_and_write(self, tree, capsys):
         """THE CAPABILITY IS READ/WRITE — and the kernel is asked for both bits,
         so a node the agent may only read is a node the check refuses too."""
         ctx = tree.context()
@@ -2282,21 +2380,23 @@ class TestTheDevices:
             return False
 
         checker.agent_can = can
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'rw' in asked, asked
         assert 'CANNOT open /dev/null read/write' in out, out
 
-    def test_a_device_the_agent_can_open_passes(self, tree, quiet):
+    def test_a_device_the_agent_can_open_passes(self, tree, capsys):
         ctx = tree.context()
         plan = ExecutionPlan(devices=('/dev/null',))
         checker = self._checker(ctx, plan)
         checker.transition_ok = True
         checker.agent_can = lambda path, bits: path == Path('/dev/null')
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'can open /dev/null read/write' in out, out
         assert 'CANNOT open /dev/null' not in out, out
 
-    def test_a_path_that_is_not_a_device_is_a_failure(self, tree, quiet, tmp_path):
+    def test_a_path_that_is_not_a_device_is_a_failure(self, tree, capsys, tmp_path):
         """`--dev-bind` binds what the path RESOLVES to, so a path under /dev
         that points at an ordinary file would put that file in the namespace."""
         path = tmp_path / 'not-a-device'
@@ -2306,23 +2406,26 @@ class TestTheDevices:
         checker = self._checker(ctx, plan)
         checker.transition_ok = True
         checker.agent_can = lambda path, bits: True
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'not a device node' in out, out
 
-    def test_a_device_this_host_does_not_have_is_a_failure(self, tree, quiet):
+    def test_a_device_this_host_does_not_have_is_a_failure(self, tree, capsys):
         ctx = tree.context()
         plan = ExecutionPlan(devices=('/dev/agent-isolation-has-no-such-device',))
         checker = self._checker(ctx, plan)
         checker.transition_ok = True
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'this host does not have' in out, out
 
-    def test_the_devices_are_unverified_without_a_transition(self, tree, quiet):
+    def test_the_devices_are_unverified_without_a_transition(self, tree, capsys):
         """A device the agent cannot be asked about is a device that was NOT
         examined — and a plan that names one has to be reported as such."""
         ctx = tree.context()
         plan = ExecutionPlan(devices=('/dev/null',))
         checker = self._checker(ctx, plan)
-        _, out, _ = quiet(checker._behaviour_probes)
+        checker._behaviour_probes()
+        out = capsys.readouterr().out
         assert 'UNVERIFIED' in out, out
         assert 'devices the plan names' in out, out

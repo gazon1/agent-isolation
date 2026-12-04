@@ -1,0 +1,728 @@
+"""The release evidence is a claim, so the claim is checked.
+
+`docs/release-checklist.md` is the process that produces a record. This module
+is the gate that keeps it honest. The record is YAML (`docs/releases/*.yaml`):
+a file a machine has to check is a data structure, and Markdown is a
+presentation for a human. Nothing here parses prose.
+
+Three levels, each with its own error, so a failure names the broken contract:
+
+* schema — the shape of the record (pydantic.ValidationError);
+* evidence — the claims that point at the filesystem and at git (EvidenceError);
+* policy — whether the decision may follow from the results (ReleasePolicyError).
+
+`validate_release_record` is the ONE entry point: it checks a whole record and
+returns it. The individual checks stay public, because a unit test wants to
+break one thing at a time.
+
+Every record is its own test case, so one bad record does not hide the others.
+"""
+
+import pathlib
+import re
+import tempfile
+
+import pytest
+import yaml
+from hypothesis import given
+from hypothesis import strategies as st
+from pydantic import ValidationError
+
+from support.proc import run_command
+from support.release_evidence import (
+    LOGS_DIRNAME,
+    REQUIRED_SUITES,
+    SCHEMA_VERSION,
+    EvidenceError,
+    ReleasePolicyError,
+    ReleaseRecord,
+    check_baseline_identity,
+    check_candidate_identity,
+    check_evidence,
+    check_release_policy,
+    check_suite_evidence,
+    describe_candidate_identity,
+    load_release_record,
+    resolve_log,
+    validate_release_record,
+)
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+RECORDS_DIR = REPO_ROOT / 'docs' / 'releases'
+CHECKLIST = REPO_ROOT / 'docs' / 'release-checklist.md'
+
+
+def _stem(path: pathlib.Path) -> str:
+    """The record's name, so a failing test says which candidate failed."""
+    return path.stem
+
+
+#: Every release record in the repository. The list is read once, so every
+#: test case below is one candidate.
+RECORD_PATHS = sorted(RECORDS_DIR.glob('*.yaml'))
+
+
+@pytest.fixture(scope='session')
+def records():
+    """Every record, loaded and checked against the schema."""
+    return [(path, load_release_record(path)) for path in RECORD_PATHS]
+
+
+@pytest.fixture
+def records_dir(tmp_path):
+    """A records directory holding the logs a record points at."""
+    logs = tmp_path / LOGS_DIRNAME
+    logs.mkdir()
+    (logs / 'container.txt').write_text('container log\n')
+    (logs / 'vm.txt').write_text('vm log\n')
+    (logs / 'process-runner.txt').write_text('process runner log\n')
+    (logs / 'baseline-vm.txt').write_text('baseline vm log\n')
+    (logs / 'empty.txt').write_text('')
+    outside = tmp_path / 'outside.txt'
+    outside.write_text('a log kept outside the logs directory\n')
+    (logs / 'link.txt').symlink_to(outside)
+    return tmp_path
+
+
+@pytest.fixture
+def checkout(tmp_path):
+    """A git checkout with one commit and the tag that names it.
+
+    The identity of a candidate is a claim about git, so a test that wants to
+    break it needs a checkout to break it in.
+    """
+    repo = tmp_path / 'checkout'
+    repo.mkdir()
+    run_command(['git', 'init', '-q', '-b', 'main', str(repo)])
+    run_command(
+        [
+            'git', '-C', str(repo),
+            '-c', 'user.name=Release Evidence',
+            '-c', 'user.email=evidence@example.com',
+            'commit', '-q', '--allow-empty', '-m', 'the candidate commit',
+        ]
+    )
+    commit = run_command(['git', '-C', str(repo), 'rev-parse', 'HEAD']).stdout.strip()
+    run_command(['git', '-C', str(repo), 'tag', 'candidate/test'])
+    return repo, commit
+
+
+def _valid_data(commit: str = 'a' * 40, tag: str = 'candidate/aaaaaaaa'):
+    """A record that passes every level, to break one thing at a time."""
+    return {
+        'schema_version': SCHEMA_VERSION,
+        'candidate': {
+            'commit': commit,
+            'tag': tag,
+            'date': '2026-12-03',
+        },
+        'environment': {
+            'host_os': 'Fedora Linux 44',
+            'kernel': '7.2.10-200.fc44.x86_64',
+            'docker_version': '29.9.0',
+            'qemu_version': '10.2.2',
+        },
+        'suites': {
+            'container': {
+                'result': 'PASS',
+                'command': 'AGENT_ISOLATION_CONTAINER_TEST=1 pytest tests/test_container_install.py -v',
+                'environment': {
+                    'image': 'agent-account-vm:latest',
+                    'distribution': 'Fedora 45',
+                    'versions': 'Python 3.15.2, ansible-core 2.22.0',
+                },
+                'date': '2026-12-03',
+                'duration_seconds': 577,
+                'log': 'logs/container.txt',
+            },
+            'vm': {
+                'result': 'PASS',
+                'command': 'AGENT_ISOLATION_VM_TEST=1 pytest tests/test_vm_install.py -v',
+                'environment': {
+                    'image': 'fedora43-cloud.qcow2',
+                    'distribution': 'Fedora 43',
+                    'versions': 'kernel 6.17.1-300.fc43.x86_64',
+                },
+                'date': '2026-12-03',
+                'duration_seconds': 294,
+                'log': 'logs/vm.txt',
+            },
+            'process_runner': {
+                'result': 'PASS',
+                'command': 'pytest tests/test_process_runner.py -v',
+                'environment': {
+                    'image': 'the host',
+                    'distribution': 'Fedora 44',
+                    'versions': 'Python 3.14.8',
+                },
+                'date': '2026-12-03',
+                'duration_seconds': 60,
+                'log': 'logs/process-runner.txt',
+            },
+        },
+        'release': {'decision': 'RELEASED'},
+    }
+
+
+def _baseline_data(commit: str = 'b' * 40, suite: str = 'vm') -> dict:
+    """A baseline: another commit, another run, of a named suite."""
+    return {
+        'commit': commit,
+        'suite': suite,
+        'result': 'FAIL',
+        'log': 'logs/baseline-vm.txt',
+        'matching_failures': ['tests/test_vm_install.py::TestVMInstall::test_apply_and_check_work'],
+    }
+
+
+def _write_record(records_dir: pathlib.Path, data, name: str = 'record.yaml') -> pathlib.Path:
+    """A record on disk, so the entry point has a file to read."""
+    path = records_dir / name
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding='utf-8')
+    return path
+
+
+def _suite_evidence(data, records_dir):
+    """The filesystem claims alone, without the claims about git."""
+    record = ReleaseRecord.model_validate(data)
+    for name in REQUIRED_SUITES:
+        check_suite_evidence(name, getattr(record.suites, name), records_dir)
+    if record.baseline is not None:
+        resolve_log(records_dir, record.baseline.log)
+    return record
+
+
+# The records in the repository.
+
+
+def test_there_is_a_record_to_check():
+    """An empty directory would make every other test here pass by default."""
+    assert RECORD_PATHS, f'no release record in {RECORDS_DIR}'
+
+
+def test_the_records_directory_holds_yaml_only():
+    """The records directory holds the records and their logs, and nothing else.
+
+    A record is YAML and a log is a file under `logs/`. Any other file beside
+    them is a second source of truth that nothing checks.
+    """
+    leftovers = sorted(
+        path.name
+        for path in RECORDS_DIR.iterdir()
+        if path.name != LOGS_DIRNAME and path.suffix != '.yaml'
+    )
+    assert not leftovers, f'the records directory holds only YAML records and {LOGS_DIRNAME}/: {leftovers}'
+
+
+@pytest.mark.parametrize('path', RECORD_PATHS, ids=_stem)
+def test_record_loads_and_matches_the_schema(path):
+    record = load_release_record(path)
+    assert record.schema_version == SCHEMA_VERSION
+
+
+@pytest.mark.parametrize('path', RECORD_PATHS, ids=_stem)
+def test_record_names_its_candidate(path):
+    record = load_release_record(path)
+    assert record.candidate.commit and record.candidate.tag
+    assert record.candidate.date
+
+
+@pytest.mark.parametrize('path', RECORD_PATHS, ids=_stem)
+def test_record_carries_the_three_independent_suites(path):
+    """Container, VM and process-runner are three results, not one. A record
+    without the third is incomplete, not passing."""
+    record = load_release_record(path)
+    assert set(type(record.suites).model_fields) == set(REQUIRED_SUITES)
+
+
+@pytest.mark.parametrize('path', RECORD_PATHS, ids=_stem)
+def test_record_evidence_is_real(path):
+    """Every claim that points at a file points at a file that exists."""
+    record = load_release_record(path)
+    for name in REQUIRED_SUITES:
+        check_suite_evidence(name, getattr(record.suites, name), RECORDS_DIR)
+    if record.baseline is not None:
+        resolve_log(RECORDS_DIR, record.baseline.log)
+
+
+@pytest.mark.parametrize('path', RECORD_PATHS, ids=_stem)
+def test_record_decision_follows_the_policy(path):
+    """RELEASED only when every suite passed; HELD otherwise."""
+    record = load_release_record(path)
+    check_release_policy(record)
+
+
+@pytest.mark.parametrize('path', RECORD_PATHS, ids=_stem)
+def test_the_record_validates_as_a_whole(path):
+    """The one entry point, on the record the repository actually ships.
+
+    The CI checkout fetches the tags and the whole history for exactly this
+    check: a checkout that cannot answer the identity of the candidate has
+    nothing to say about it, so the claim is a failure here rather than a
+    skip.
+    """
+    record = validate_release_record(path, REPO_ROOT)
+    assert record.candidate.commit
+
+
+@pytest.mark.parametrize('path', RECORD_PATHS, ids=_stem)
+def test_the_candidate_identity_can_be_described(path):
+    """The local diagnosis: a checkout that cannot answer says why.
+
+    This is the one place a skip belongs. The gate above refuses; a
+    contributor without the tag in their clone gets a sentence, not a red
+    build that means nothing.
+    """
+    record = load_release_record(path)
+    problem = describe_candidate_identity(record, REPO_ROOT)
+    if problem is not None:
+        pytest.skip(problem)
+
+
+# The schema refuses a record that does not have the shape.
+
+
+SCHEMA_CASES = [
+    pytest.param(lambda d: d.__setitem__('unexpected', 1), id='unknown-field'),
+    pytest.param(lambda d: d.pop('candidate'), id='missing-candidate'),
+    pytest.param(lambda d: d['candidate'].__setitem__('commit', 'abc1234'), id='short-sha'),
+    pytest.param(lambda d: d['candidate'].__setitem__('date', '2026-13-40'), id='impossible-date'),
+    pytest.param(lambda d: d['candidate'].pop('tag'), id='missing-tag'),
+    pytest.param(lambda d: d['suites'].pop('vm'), id='missing-vm-suite'),
+    pytest.param(lambda d: d['suites'].pop('process_runner'), id='missing-process-runner-suite'),
+    pytest.param(lambda d: d['suites'].__setitem__('perf', {}), id='unknown-suite'),
+    pytest.param(lambda d: d['suites']['container'].__setitem__('result', 'OK'), id='unknown-result'),
+    pytest.param(lambda d: d['suites']['container'].pop('result'), id='missing-result'),
+    pytest.param(lambda d: d['suites']['container'].__setitem__('duration_seconds', -1), id='negative-duration'),
+    # The schema version is the version this module understands, and only it.
+    pytest.param(lambda d: d.__setitem__('schema_version', 0), id='schema-version-zero'),
+    pytest.param(lambda d: d.__setitem__('schema_version', 2), id='schema-version-two'),
+    pytest.param(lambda d: d.__setitem__('schema_version', '1'), id='schema-version-as-a-string'),
+    pytest.param(lambda d: d.__setitem__('schema_version', True), id='schema-version-as-a-boolean'),
+    pytest.param(lambda d: d.__setitem__('schema_version', None), id='schema-version-null'),
+    # A run that happened carries what it ran.
+    pytest.param(lambda d: d['suites']['container'].pop('command'), id='pass-without-a-command'),
+    pytest.param(lambda d: d['suites']['container'].pop('environment'), id='pass-without-an-environment'),
+    pytest.param(lambda d: d['suites']['container'].pop('duration_seconds'), id='pass-without-a-duration'),
+    pytest.param(lambda d: d['suites']['container'].pop('log'), id='pass-without-a-log'),
+    pytest.param(lambda d: d['suites']['vm'].pop('log'), id='fail-without-a-log'),
+    # A run that did not happen carries why.
+    pytest.param(
+        lambda d: d['suites']['process_runner'].update({'result': 'NOT_RUN', 'reason': None}),
+        id='not-run-without-a-reason',
+    ),
+    pytest.param(
+        lambda d: d['suites']['process_runner'].update({'result': 'NOT_RUN', 'accepted_risk': None}),
+        id='not-run-without-an-accepted-risk',
+    ),
+    # A string that carries nothing is not a value.
+    pytest.param(lambda d: d['candidate'].__setitem__('tag', '   '), id='blank-candidate-tag'),
+    pytest.param(lambda d: d['suites']['container'].__setitem__('command', '  '), id='blank-command'),
+    pytest.param(lambda d: d['suites']['container']['environment'].__setitem__('image', ' '), id='blank-environment'),
+    pytest.param(lambda d: d['suites']['container'].__setitem__('log', ' '), id='blank-log'),
+    pytest.param(
+        lambda d: d['suites']['process_runner'].update({'result': 'NOT_RUN', 'reason': '  '}),
+        id='blank-reason',
+    ),
+    pytest.param(
+        lambda d: d['suites']['process_runner'].update({'result': 'NOT_RUN', 'accepted_risk': '  '}),
+        id='blank-accepted-risk',
+    ),
+    pytest.param(lambda d: d['release'].__setitem__('reason', '  '), id='blank-release-reason'),
+    pytest.param(lambda d: d.__setitem__('notes', '  '), id='blank-notes'),
+    # A baseline is evidence about a failure: a named suite, a failure, and
+    # the failures that matched.
+    pytest.param(lambda d: d.__setitem__('baseline', _baseline_data(suite='perf')), id='baseline-unknown-suite'),
+    pytest.param(
+        lambda d: d.__setitem__('baseline', {**_baseline_data(), 'result': 'PASS'}), id='baseline-not-a-failure'
+    ),
+    pytest.param(
+        lambda d: d.__setitem__('baseline', {**_baseline_data(), 'matching_failures': []}),
+        id='baseline-without-matching-failures',
+    ),
+    pytest.param(
+        lambda d: d.__setitem__('baseline', {**_baseline_data(), 'matching_failures': ['  ']}),
+        id='baseline-with-a-blank-matching-failure',
+    ),
+    pytest.param(
+        lambda d: d.__setitem__('baseline', _baseline_data(commit='a' * 40)), id='baseline-on-the-candidate-commit'
+    ),
+    pytest.param(
+        lambda d: d.__setitem__('baseline', {**_baseline_data(), 'log': 'logs/vm.txt'}),
+        id='baseline-with-the-candidate-log',
+    ),
+]
+
+
+@pytest.mark.parametrize('mutate', SCHEMA_CASES)
+def test_the_schema_refuses_a_broken_record(mutate):
+    data = _valid_data()
+    mutate(data)
+    with pytest.raises(ValidationError):
+        ReleaseRecord.model_validate(data)
+
+
+def _the_template() -> dict:
+    """The YAML template of the checklist, as data.
+
+    The checklist is the process that produces a record, so its template has
+    to speak the same language as the gate. A template that drifted away from
+    the model is a record nobody can write.
+    """
+    text = CHECKLIST.read_text(encoding='utf-8')
+    blocks = re.findall(r'```yaml\n(.*?)```', text, re.DOTALL)
+    assert blocks, f'{CHECKLIST} has no YAML template'
+    return yaml.safe_load(blocks[0])
+
+
+def test_the_checklist_template_is_valid_yaml():
+    """A template that is not YAML is not a template."""
+    assert isinstance(_the_template(), dict)
+
+
+def test_the_checklist_template_speaks_the_conditional_suite_model():
+    """The template shows the fields each result carries, and only those."""
+    template = _the_template()
+    for name in REQUIRED_SUITES:
+        suite = template['suites'][name]
+        assert suite['result'] in ('PASS', 'FAIL', 'NOT_RUN'), f'{name}: {suite["result"]!r}'
+        if suite['result'] == 'NOT_RUN':
+            assert suite.get('reason'), f'{name}: a NOT_RUN needs a reason'
+            assert suite.get('accepted_risk'), f'{name}: a NOT_RUN needs an accepted risk'
+            continue
+        assert suite.get('command'), f'{name}: a run needs its command'
+        assert suite.get('environment'), f'{name}: a run needs its environment'
+        assert 'duration_seconds' in suite, f'{name}: a run needs its duration'
+        assert suite.get('log'), f'{name}: a run needs its log'
+
+
+def test_a_not_run_suite_may_carry_no_run_details():
+    """A suite that never ran has no command and no log to point at."""
+    data = _valid_data()
+    data['suites']['process_runner'] = {
+        'result': 'NOT_RUN',
+        'date': '2026-12-03',
+        'reason': 'the contract suite does not exist yet',
+        'accepted_risk': 'the contract is not covered by this candidate',
+    }
+    record = ReleaseRecord.model_validate(data)
+    assert record.suites.process_runner.result.value == 'NOT_RUN'
+
+
+def test_a_file_that_is_not_yaml_is_refused(tmp_path):
+    broken = tmp_path / 'broken.yaml'
+    broken.write_text('candidate: [unclosed\n')
+    with pytest.raises(yaml.YAMLError):
+        load_release_record(broken)
+
+
+def test_a_key_written_twice_is_refused(tmp_path):
+    """PyYAML keeps the last value of a repeated key and says nothing, so a
+    record with a duplicated field would read as if it were not there."""
+    repeated = tmp_path / 'repeated.yaml'
+    repeated.write_text('schema_version: 1\nschema_version: 2\n', encoding='utf-8')
+    with pytest.raises(yaml.YAMLError):
+        load_release_record(repeated)
+
+
+def test_a_key_written_twice_inside_a_section_is_refused(tmp_path):
+    """The refusal is about the file, not about one level of it."""
+    nested = tmp_path / 'nested.yaml'
+    nested.write_text('candidate:\n  tag: candidate/a\n  tag: candidate/b\n', encoding='utf-8')
+    with pytest.raises(yaml.YAMLError):
+        load_release_record(nested)
+
+
+# A merge key is legal YAML, and the loader has to survive it.
+
+
+MERGE_RECORD = """\
+schema_version: 1
+candidate:
+  commit: {commit}
+  tag: candidate/test
+  date: "2026-12-03"
+environment:
+  host_os: "Fedora Linux 44"
+  kernel: "7.2.10-200.fc44.x86_64"
+  docker_version: "29.9.0"
+  qemu_version: "10.2.2"
+suites:
+  container:
+    <<: &passed
+      result: PASS
+      command: "pytest tests/test_container_install.py -v"
+      environment:
+        image: "agent-account-vm:latest"
+        distribution: "Fedora 45"
+        versions: "Python 3.15.2"
+      date: "2026-12-03"
+      duration_seconds: 577
+      log: "logs/container.txt"
+  vm:
+    <<: *passed
+    log: "logs/vm.txt"
+  process_runner:
+    <<: *passed
+    log: "logs/process-runner.txt"
+release:
+  decision: RELEASED
+"""
+
+
+def test_a_merge_key_is_read_as_a_merge(tmp_path):
+    """A merge key brings in the keys of another mapping. PyYAML needs the
+    expansion before it constructs a key, and a loader that does its own
+    checking must not stand in the way of that."""
+    path = tmp_path / 'merged.yaml'
+    path.write_text(MERGE_RECORD.format(commit='a' * 40), encoding='utf-8')
+    record = load_release_record(path)
+    assert record.suites.container.log == 'logs/container.txt'
+    assert record.suites.vm.log == 'logs/vm.txt'
+    assert record.suites.vm.result.value == 'PASS'
+    assert record.suites.vm.duration_seconds == 577
+
+
+def test_a_duplicate_key_next_to_a_merge_is_refused(tmp_path):
+    """The merge is not a key, but the keys written beside it are. A key
+    written twice is still a key written twice."""
+    path = tmp_path / 'merged-twice.yaml'
+    text = MERGE_RECORD.format(commit='a' * 40).replace(
+        '    <<: *passed\n    log: "logs/vm.txt"\n',
+        '    <<: *passed\n    log: "logs/vm.txt"\n    log: "logs/container.txt"\n',
+    )
+    path.write_text(text, encoding='utf-8')
+    with pytest.raises(yaml.YAMLError):
+        load_release_record(path)
+
+
+# The evidence layer refuses a claim that does not hold against the disk.
+
+
+EVIDENCE_CASES = [
+    pytest.param(lambda d: d['suites']['container'].__setitem__('log', 'logs/missing.txt'), id='log-does-not-exist'),
+    pytest.param(lambda d: d['suites']['container'].__setitem__('log', 'logs/empty.txt'), id='empty-log'),
+    pytest.param(lambda d: d['suites']['container'].__setitem__('log', 'logs'), id='log-is-a-directory'),
+    pytest.param(lambda d: d['suites']['container'].__setitem__('log', '../outside.txt'), id='path-traversal'),
+    pytest.param(lambda d: d['suites']['container'].__setitem__('log', '/etc/passwd'), id='absolute-path'),
+    pytest.param(lambda d: d['suites']['container'].__setitem__('log', 'logs/link.txt'), id='symlink-outside'),
+]
+
+
+@pytest.mark.parametrize('mutate', EVIDENCE_CASES)
+def test_the_evidence_layer_refuses_an_unbacked_claim(mutate, records_dir):
+    data = _valid_data()
+    mutate(data)
+    with pytest.raises(EvidenceError):
+        _suite_evidence(data, records_dir)
+
+
+def test_a_logs_directory_that_is_a_symlink_is_refused(tmp_path):
+    """A symlinked logs directory would move the boundary with it, and every
+    log inside it would look like it stays inside the records."""
+    records = tmp_path / 'records'
+    records.mkdir()
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'container.txt').write_text('a log kept outside the records\n')
+    (records / LOGS_DIRNAME).symlink_to(outside)
+    with pytest.raises(EvidenceError):
+        resolve_log(records, f'{LOGS_DIRNAME}/container.txt')
+
+
+def test_a_baseline_log_that_is_not_there_is_refused(records_dir):
+    """The baseline is evidence about a failure, so it points at a log too."""
+    data = _valid_data()
+    data['baseline'] = {**_baseline_data(), 'log': 'logs/missing.txt'}
+    with pytest.raises(EvidenceError):
+        _suite_evidence(data, records_dir)
+
+
+# The policy layer refuses a decision the results do not support.
+
+
+POLICY_CASES = [
+    pytest.param(lambda d: d['suites']['vm'].__setitem__('result', 'FAIL'), id='fail-with-released'),
+    pytest.param(
+        lambda d: d['suites']['vm'].update(
+            {'result': 'NOT_RUN', 'log': None, 'reason': 'not run yet', 'accepted_risk': 'risk accepted'}
+        ),
+        id='not-run-with-released',
+    ),
+    pytest.param(lambda d: d.__setitem__('release', {'decision': 'HELD'}), id='held-without-a-reason'),
+]
+
+
+@pytest.mark.parametrize('mutate', POLICY_CASES)
+def test_the_policy_layer_refuses_an_unsupported_decision(mutate, records_dir):
+    data = _valid_data()
+    mutate(data)
+    record = ReleaseRecord.model_validate(data)
+    with pytest.raises(ReleasePolicyError):
+        check_release_policy(record)
+
+
+def test_a_passing_candidate_may_be_released():
+    record = ReleaseRecord.model_validate(_valid_data())
+    check_release_policy(record)
+    assert record.release.decision.value == 'RELEASED'
+
+
+def test_a_failing_candidate_may_be_held_with_a_reason():
+    data = _valid_data()
+    data['suites']['vm']['result'] = 'FAIL'
+    data['release'] = {'decision': 'HELD', 'reason': 'the VM suite failed'}
+    record = ReleaseRecord.model_validate(data)
+    check_release_policy(record)
+    assert record.release.decision.value == 'HELD'
+
+
+def test_a_not_run_candidate_may_be_held_with_a_reason_and_a_risk():
+    data = _valid_data()
+    data['suites']['process_runner'].update(
+        {'result': 'NOT_RUN', 'log': None, 'reason': 'the suite does not exist yet', 'accepted_risk': 'the risk is accepted'}
+    )
+    data['release'] = {'decision': 'HELD', 'reason': 'the process-runner suite has not run'}
+    record = ReleaseRecord.model_validate(data)
+    check_release_policy(record)
+    assert record.release.decision.value == 'HELD'
+
+
+def test_check_evidence_accepts_a_record_whose_claims_hold(checkout, records_dir):
+    """The level between the schema and the policy: the claims about the
+    filesystem and about the checkout, in one call."""
+    repo, commit = checkout
+    record = ReleaseRecord.model_validate(_valid_data(commit, 'candidate/test'))
+    check_evidence(record, records_dir, repo)
+
+
+def test_check_evidence_refuses_a_claim_that_does_not_hold(checkout, records_dir):
+    repo, commit = checkout
+    data = _valid_data(commit, 'candidate/test')
+    data['suites']['container']['log'] = 'logs/missing.txt'
+    record = ReleaseRecord.model_validate(data)
+    with pytest.raises(EvidenceError):
+        check_evidence(record, records_dir, repo)
+
+
+# The identity of the candidate is checked against git.
+
+
+def test_the_tag_and_the_commit_are_one_object(checkout):
+    """The tag and the commit are one object. A tag that points somewhere else
+    is not the candidate."""
+    repo, commit = checkout
+    record = ReleaseRecord.model_validate(_valid_data(commit, 'candidate/test'))
+    check_candidate_identity(record, repo)
+
+
+def test_a_tag_that_names_another_commit_is_refused(checkout):
+    repo, _commit = checkout
+    other = 'c' * 40
+    run_command(
+        [
+            'git', '-C', str(repo),
+            '-c', 'user.name=Release Evidence',
+            '-c', 'user.email=evidence@example.com',
+            'commit', '-q', '--allow-empty', '-m', 'another commit',
+        ]
+    )
+    run_command(['git', '-C', str(repo), 'tag', 'candidate/other'])
+    record = ReleaseRecord.model_validate(_valid_data(other, 'candidate/other'))
+    with pytest.raises(EvidenceError):
+        check_candidate_identity(record, repo)
+
+
+def test_a_tag_that_is_not_in_the_checkout_is_refused(checkout):
+    repo, commit = checkout
+    record = ReleaseRecord.model_validate(_valid_data(commit, 'candidate/absent'))
+    with pytest.raises(EvidenceError):
+        check_candidate_identity(record, repo)
+
+
+def test_a_commit_that_is_not_in_the_checkout_is_refused(checkout):
+    repo, _commit = checkout
+    record = ReleaseRecord.model_validate(_valid_data('d' * 40, 'candidate/test'))
+    with pytest.raises(EvidenceError):
+        check_candidate_identity(record, repo)
+
+
+def test_a_checkout_without_git_metadata_is_refused(tmp_path):
+    plain = tmp_path / 'plain'
+    plain.mkdir()
+    record = ReleaseRecord.model_validate(_valid_data())
+    with pytest.raises(EvidenceError):
+        check_candidate_identity(record, plain)
+
+
+def test_a_baseline_commit_that_is_not_in_the_checkout_is_refused(checkout):
+    repo, commit = checkout
+    data = _valid_data(commit, 'candidate/test')
+    data['baseline'] = _baseline_data(commit='e' * 40)
+    record = ReleaseRecord.model_validate(data)
+    with pytest.raises(EvidenceError):
+        check_baseline_identity(record, repo)
+
+
+# The entry point: one call, one verdict.
+
+
+def test_the_entry_point_returns_the_checked_record(checkout, records_dir):
+    repo, commit = checkout
+    path = _write_record(records_dir, _valid_data(commit, 'candidate/test'))
+    record = validate_release_record(path, repo)
+    assert record.candidate.commit == commit
+
+
+def test_the_entry_point_refuses_a_record_it_cannot_vouch_for(checkout, records_dir):
+    """The gate does not skip what it cannot check: an unverifiable claim is a
+    failure, because a record nobody can vouch for is not evidence."""
+    repo, _commit = checkout
+    path = _write_record(records_dir, _valid_data('f' * 40, 'candidate/absent'))
+    with pytest.raises(EvidenceError):
+        validate_release_record(path, repo)
+
+
+def test_the_entry_point_refuses_a_duplicate_key(checkout, records_dir):
+    repo, commit = checkout
+    path = records_dir / 'record.yaml'
+    path.write_text(
+        yaml.safe_dump(_valid_data(commit, 'candidate/test'), sort_keys=False) + 'notes: one\nnotes: two\n',
+        encoding='utf-8',
+    )
+    with pytest.raises(yaml.YAMLError):
+        validate_release_record(path, repo)
+
+
+def test_the_entry_point_refuses_an_unsupported_decision(checkout, records_dir):
+    repo, commit = checkout
+    data = _valid_data(commit, 'candidate/test')
+    data['suites']['vm']['result'] = 'FAIL'
+    path = _write_record(records_dir, data)
+    with pytest.raises(ReleasePolicyError):
+        validate_release_record(path, repo)
+
+
+# Properties that hold for every record, whatever it says.
+
+
+@given(st.permutations(tuple(_valid_data())))
+def test_a_record_does_not_depend_on_the_order_of_its_keys(order):
+    data = _valid_data()
+    reordered = {key: data[key] for key in order}
+    assert ReleaseRecord.model_validate(reordered) == ReleaseRecord.model_validate(data)
+
+
+def test_a_record_survives_a_round_trip():
+    record = ReleaseRecord.model_validate(_valid_data())
+    assert ReleaseRecord.model_validate(record.model_dump(mode='json')) == record
+
+
+@given(path=st.sampled_from(['../outside.txt', 'logs/../../outside.txt', '/etc/passwd', 'logs/./../../x.txt']))
+def test_a_log_path_that_climbs_out_is_refused(path):
+    """A record may not point at a log kept outside the logs directory."""
+    with tempfile.TemporaryDirectory() as tmp:
+        records_dir = pathlib.Path(tmp)
+        (records_dir / LOGS_DIRNAME).mkdir()
+        with pytest.raises(EvidenceError):
+            resolve_log(records_dir, path)

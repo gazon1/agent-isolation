@@ -1,0 +1,28 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.8, pytest-9.2.0, pluggy-1.7.0 -- $REPO/.venv/bin/python
+cachedir: .pytest_cache
+hypothesis profile 'default'
+rootdir: $REPO
+configfile: pyproject.toml
+plugins: cov-7.1.0, hypothesis-6.170.27
+collecting ... collected 16 items
+
+tests/test_container_install.py::TestContainerInstall::test_a_fresh_install_succeeds_and_is_root_owned PASSED [  6%]
+tests/test_container_install.py::TestContainerInstall::test_the_dependencies_came_from_the_lock PASSED [ 12%]
+tests/test_container_install.py::TestContainerInstall::test_the_ansible_entry_points_actually_run PASSED [ 18%]
+tests/test_container_install.py::TestContainerInstall::test_the_collections_are_where_resolve_ansible_looks PASSED [ 25%]
+tests/test_container_install.py::TestContainerInstall::test_the_console_script_runs_for_an_unprivileged_user PASSED [ 31%]
+tests/test_container_install.py::TestContainerInstall::test_the_installed_code_is_not_the_checkout PASSED [ 37%]
+tests/test_container_install.py::TestContainerInstall::test_an_upgrade_keeps_working_and_leaves_no_staging_dir PASSED [ 43%]
+tests/test_container_install.py::TestContainerInstall::test_a_broken_lock_fails_the_install_and_keeps_the_old_tree PASSED [ 50%]
+tests/test_container_install.py::TestContainerInstall::test_uninstall_removes_code_and_leaves_no_staging_dirs PASSED [ 56%]
+tests/test_container_install.py::TestContainerInstall::test_the_host_directory_modes_are_out_of_scope_here PASSED [ 62%]
+tests/test_container_install.py::TestTheSharedPoolAcrossUsers::test_the_two_identities_count_against_the_same_budget PASSED [ 68%]
+tests/test_container_install.py::TestTheSharedPoolAcrossUsers::test_both_identities_may_open_a_slot_and_write_into_it PASSED [ 75%]
+tests/test_container_install.py::TestTheSharedPoolAcrossUsers::test_neither_identity_may_extend_the_pool PASSED [ 81%]
+tests/test_container_install.py::TestTheSharedPoolAcrossUsers::test_neither_identity_may_replace_a_slot_file PASSED [ 87%]
+tests/test_container_install.py::TestTheSharedPoolAcrossUsers::test_neither_identity_may_raise_the_ceiling PASSED [ 93%]
+tests/test_container_install.py::TestTheSharedPoolAcrossUsers::test_the_pool_directory_is_never_world_writable PASSED [100%]
+
+======================== 16 passed in 577.56s (0:09:37) ========================
+EXIT=0

@@ -26,10 +26,15 @@ import os
 import pathlib
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
+import warnings
+
+from support.proc import CommandTimeout, run_command
 
 #: Where a Cloud image is cached between runs.
 CACHE_DIR = pathlib.Path(os.environ.get('AGENT_ISOLATION_VM_CACHE', '~/.cache/isolation-vm')).expanduser()
@@ -53,11 +58,26 @@ DEFAULT_IMAGE_SIZE = 583335936
 
 
 class VMUnavailable(RuntimeError):
-    """The host cannot provide a VM — reported as a skip, never as a failure."""
+    """The host cannot provide a VM at all — a PREREQUISITE is missing.
+
+    Reported as a SKIP: no KVM, no qemu. The suite was asked for, but the
+    host never got as far as trying.
+    """
+
+
+class VMFailure(RuntimeError):
+    """The host was asked for a VM and could not deliver it — a FAILURE.
+
+    The prerequisites were there and the run still did not happen: the image
+    could not be fetched, qemu refused to start, the guest never became
+    reachable. That is a broken environment, not a missing one, and it must
+    not read as "this suite was skipped".
+    """
+
 
 
 def _run(argv, **kwargs):
-    return subprocess.run(argv, capture_output=True, text=True, check=False, **kwargs)
+    return run_command(argv, check=False, **kwargs)
 
 
 def probe_host() -> str:
@@ -98,10 +118,10 @@ def _image_path() -> pathlib.Path:
     if override:
         path = pathlib.Path(override).expanduser()
         if not path.is_file():
-            raise VMUnavailable(f'AGENT_ISOLATION_VM_IMAGE is not a file: {path}')
+            raise VMFailure(f'AGENT_ISOLATION_VM_IMAGE is not a file: {path}')
         expected = os.environ.get('AGENT_ISOLATION_VM_IMAGE_SHA256')
         if expected and _digest(path) != expected.lower():
-            raise VMUnavailable(f'{path} does not match AGENT_ISOLATION_VM_IMAGE_SHA256')
+            raise VMFailure(f'{path} does not match AGENT_ISOLATION_VM_IMAGE_SHA256')
         return path
 
     url = os.environ.get('AGENT_ISOLATION_VM_IMAGE_URL', DEFAULT_IMAGE_URL)
@@ -127,12 +147,12 @@ def _image_path() -> pathlib.Path:
     ], timeout=3600)
     if result.returncode != 0 or not partial.is_file():
         partial.unlink(missing_ok=True)
-        raise VMUnavailable(f'cannot download the VM image from {url}: {result.stderr.strip()}')
+        raise VMFailure(f'cannot download the VM image from {url}: {result.stderr.strip()}')
     if expected:
         actual = _digest(partial)
         if actual != expected.lower():
             partial.unlink(missing_ok=True)
-            raise VMUnavailable(
+            raise VMFailure(
                 f'the downloaded image from {url} is corrupt: sha256 {actual}, expected {expected}'
             )
     partial.rename(path)
@@ -159,19 +179,35 @@ class VM:
     def __enter__(self) -> 'VM':
         return self.start()
 
-    def __exit__(self, *exc_info) -> None:
-        self.stop()
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.stop(original=exc)
 
     def start(self) -> 'VM':
+        """Boot the guest, and leave nothing behind when the boot fails.
+
+        The context manager cannot clean up after a start that raised: its
+        exit runs only when the body completed. A start that fails after qemu
+        was launched therefore has to clean up after itself, or a qemu keeps
+        running and a workdir stays on disk long after the test that made
+        them is gone.
+        """
+        try:
+            return self._start()
+        except BaseException as failure:
+            self._cleanup_after_failed_start(failure)
+            raise
+
+    def _start(self) -> 'VM':
         reason = probe_host()
         if reason:
+            # No KVM, no qemu: a missing prerequisite, and the caller skips.
             raise VMUnavailable(reason)
         base = _image_path()
         overlay = self.workdir / 'disk.qcow2'
         created = _run(['qemu-img', 'create', '-q', '-f', 'qcow2', '-F', 'qcow2',
                         '-b', str(base), str(overlay)])
         if created.returncode != 0:
-            raise VMUnavailable(f'cannot create the disk overlay: {created.stderr.strip()}')
+            raise VMFailure(f'cannot create the disk overlay: {created.stderr.strip()}')
 
         seed = self._seed_iso()
         argv = [
@@ -189,25 +225,200 @@ class VM:
         ]
         started = _run(argv)
         if started.returncode != 0:
-            raise VMUnavailable(f'qemu refused to start: {started.stderr.strip()}')
-        self._process = int((self.workdir / 'qemu.pid').read_text().strip())
+            raise VMFailure(f'qemu refused to start: {started.stderr.strip()}')
+        # The pid is read as early as possible, but it is not trusted: the
+        # pidfile is written by qemu itself and can be missing or unreadable
+        # exactly when the boot is going wrong. The fallback finds qemu again
+        # by the workdir in its command line.
+        self._process = self._read_pidfile()
         self._wait_for_ssh()
         return self
 
-    def stop(self) -> None:
+    def _cleanup_after_failed_start(self, failure: BaseException) -> None:
+        """Undo a start that failed, without hiding why it failed.
+
+        The caller has to see the original exception: a qemu that could not
+        be killed is worth knowing about, but it is not the reason the boot
+        failed. So a cleanup problem is attached to the original exception as
+        a note instead of replacing it.
+        """
+        for what, action in (('stop qemu', self.stop_qemu), ('remove the workdir', self.remove_workdir)):
+            try:
+                action()
+            except Exception as error:
+                failure.add_note(f'the failed start could not {what}: {error!r}')
+
+    def stop(self, *, original: BaseException | None = None) -> None:
+        """Shut the guest down and clean up, whatever goes wrong on the way.
+
+        The three steps are independent of each other: an SSH that hangs must
+        not keep qemu running, and a qemu that will not die must not be taken
+        for a stopped one - its workdir stays, because the workdir belongs to
+        a running guest. A cleanup problem is raised when there is no other
+        error to report, and attached to the error that is already on its way
+        when there is one, so that neither of the two is lost.
+        """
+        try:
+            self._power_off()
+        except Exception as error:
+            # A guest that does not power off cleanly is not a cleanup
+            # failure: the kill below is what guarantees it is gone. The
+            # reason is still reported, because it says something about the
+            # guest.
+            warnings.warn(f'the guest did not power off cleanly: {error}', stacklevel=2)
+        problems = []
+        for what, action in (('stop qemu', self.stop_qemu), ('remove the workdir', self.remove_workdir)):
+            try:
+                action()
+            except Exception as error:
+                problems.append(f'could not {what}: {error}')
+        if not problems:
+            return
+        summary = 'the VM was not cleaned up completely: ' + '; '.join(problems)
+        if original is not None:
+            # The error that is already on its way stays the primary one; the
+            # cleanup problem rides along as a note.
+            original.add_note(summary)
+            return
+        in_flight = sys.exc_info()[1]
+        if in_flight is None:
+            raise RuntimeError(summary)
+        raise RuntimeError(summary) from in_flight
+
+    def _power_off(self) -> None:
+        """Ask the guest to power off, and give it time to do so.
+
+        A refused or unreachable SSH is not an error here: the kill that
+        follows is what guarantees the guest is gone. An SSH that hangs is
+        reported, because it says something about the guest.
+        """
+        if not self._is_alive():
+            return
+        # A clean poweroff first: an abrupt kill can leave the overlay with a
+        # dirty journal, which makes a failure look like an image problem.
+        _run(self._ssh_argv() + ['sudo', 'poweroff'], timeout=30)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if not self._is_alive():
+                return
+            time.sleep(1)
+
+    def stop_qemu(self) -> None:
+        """Return only when this VM's QEMU process is confirmed dead.
+
+        Both handles are used: the pid is the precise one, and the marker
+        finds the process again when the pidfile could not be read. A qemu
+        that is still running is an error, not a return: the caller has to
+        know that the guest is still there.
+        """
+        pids = []
         if self._process is not None:
-            # A clean poweroff first: an abrupt kill can leave the overlay with a
-            # dirty journal, which makes a failure look like an image problem.
-            _run(self._ssh_argv() + ['sudo', 'poweroff'], timeout=30)
-            deadline = time.time() + 30
-            while time.time() < deadline:
-                if _run(['kill', '-0', str(self._process)]).returncode != 0:
-                    break
-                time.sleep(1)
-            _run(['kill', '-9', str(self._process)])
-            self._process = None
-        if self._owned_tmp:
-            shutil.rmtree(self.workdir, ignore_errors=True)
+            pids.append(self._process)
+        for pid in self._qemu_pids():
+            if pid not in pids:
+                pids.append(pid)
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                continue
+            except OSError as error:
+                raise RuntimeError(f'cannot kill qemu (pid {pid}): {error}') from error
+        deadline = time.time() + 10
+        alive = [pid for pid in pids if self._pid_alive(pid)]
+        while alive and time.time() < deadline:
+            time.sleep(0.2)
+            alive = [pid for pid in pids if self._pid_alive(pid)]
+        if alive:
+            raise RuntimeError(f'qemu did not die: pids {alive}')
+        self._process = None
+
+    def remove_workdir(self) -> None:
+        """Remove only after the VM is confirmed stopped.
+
+        The workdir holds the overlay and the seed of the guest, so removing
+        it under a running qemu would leave a guest without its disk. A VM
+        that does not own its workdir never removes it either.
+        """
+        if self._is_alive():
+            raise RuntimeError(f'the VM is still running: {self.workdir} was not removed')
+        if not self._owned_tmp:
+            return
+        try:
+            shutil.rmtree(self.workdir)
+        except FileNotFoundError:
+            # Already gone: a failed start removes it, and stopping twice is
+            # allowed.
+            return
+
+    def _read_pidfile(self) -> int | None:
+        """The pid qemu wrote, when it can be read at all."""
+        try:
+            return int((self.workdir / 'qemu.pid').read_text().strip())
+        except (OSError, ValueError):
+            return None
+
+    def _qemu_pids(self) -> list[int]:
+        """Every qemu process that belongs to this VM.
+
+        The pidfile is the reliable handle, but it is missing exactly when the
+        boot went wrong. The workdir path is unique to one VM and appears in
+        qemu's own command line (the pidfile lives inside it), so a pattern
+        match finds the process even when the pidfile could not be read. The
+        command line is checked as well, so an unrelated process that merely
+        mentions the path is never killed.
+        """
+        try:
+            found = _run(['pgrep', '-f', str(self.workdir)], timeout=10)
+        except OSError:
+            return []
+        pids = []
+        for line in found.stdout.split():
+            try:
+                pid = int(line)
+            except ValueError:
+                continue
+            if self._is_this_vm_qemu(pid):
+                pids.append(pid)
+        return pids
+
+    def _is_this_vm_qemu(self, pid: int) -> bool:
+        """Whether this pid is the qemu of this VM."""
+        try:
+            raw = pathlib.Path(f'/proc/{pid}/cmdline').read_bytes()
+        except OSError:
+            return False
+        command = raw.replace(b'\0', b' ').decode(errors='replace')
+        return 'qemu-system' in command and str(self.workdir) in command
+
+    def _pid_alive(self, pid: int) -> bool:
+        """Whether a pid is still running. A zombie counts as gone.
+
+        qemu is daemonised, so it is normally not a child of this process and
+        leaves no corpse behind. Where it is (a container whose PID 1 is the
+        test runner re-parents it), a killed qemu stays in the table as a
+        zombie, and a zombie is not running.
+        """
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            # It exists, it just is not ours to signal.
+            return True
+        except OSError:
+            return False
+        try:
+            state = pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
+        except (OSError, IndexError):
+            return True
+        return state != 'Z'
+
+    def _is_alive(self) -> bool:
+        """Whether qemu is still running for this VM."""
+        if self._process is not None:
+            return self._pid_alive(self._process)
+        return bool(self._qemu_pids())
 
     # -- access -----------------------------------------------------------
 
@@ -216,7 +427,7 @@ class VM:
         key = self.workdir / 'id_ed25519'
         generated = _run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)])
         if generated.returncode != 0:
-            raise VMUnavailable(f'cannot generate an SSH key: {generated.stderr.strip()}')
+            raise VMFailure(f'cannot generate an SSH key: {generated.stderr.strip()}')
         public = key.with_suffix('.pub').read_text(encoding='utf-8').strip()
         seed_dir = self.workdir / 'seed'
         seed_dir.mkdir()
@@ -247,7 +458,7 @@ class VM:
         built = _run(['genisoimage', '-quiet', '-output', str(iso), '-volid', 'cidata',
                       '-joliet', '-rock', str(seed_dir / 'user-data'), str(seed_dir / 'meta-data')])
         if built.returncode != 0:
-            raise VMUnavailable(f'cannot build the cloud-init seed: {built.stderr.strip()}')
+            raise VMFailure(f'cannot build the cloud-init seed: {built.stderr.strip()}')
         return iso
 
     def _ssh_argv(self) -> list[str]:
@@ -265,19 +476,45 @@ class VM:
     def _wait_for_ssh(self) -> None:
         deadline = time.time() + self.boot_timeout
         while time.time() < deadline:
-            probe = _run(self._ssh_argv() + ['true'], timeout=15)
-            if probe.returncode == 0:
+            try:
+                probe = _run(self._ssh_argv() + ['true'], timeout=15)
+            except CommandTimeout:
+                # A probe that hangs is a guest that is not ready yet, not a
+                # boot that is over.
+                probe = None
+            if probe is not None and probe.returncode == 0:
                 # cloud-init may still be finishing; `--wait` makes the first
                 # command deterministic rather than racing the seed.
-                _run(self._ssh_argv() + ['sudo', 'cloud-init', 'status', '--wait'], timeout=300)
+                self._wait_for_cloud_init()
                 return
-            if self._process is not None and _run(['kill', '-0', str(self._process)]).returncode != 0:
+            if not self._is_alive():
                 break
             time.sleep(3)
         tail = ''
         if self.console.is_file():
             tail = '\n'.join(self.console.read_text(errors='replace').splitlines()[-25:])
-        raise VMUnavailable(f'the VM did not become reachable in {self.boot_timeout}s\n{tail}')
+        raise VMFailure(f'the VM did not become reachable in {self.boot_timeout}s\n{tail}')
+
+    def _wait_for_cloud_init(self) -> None:
+        """Let cloud-init finish, and insist that it did.
+
+        A guest that answers SSH but did not finish configuring itself is not
+        a usable VM, and calling it ready only moves the failure to a later
+        and more confusing command. The host was asked for a working guest
+        and did not deliver one, so this is a FAILURE and not a missing
+        prerequisite.
+        """
+        argv = self._ssh_argv() + ['sudo', 'cloud-init', 'status', '--wait']
+        try:
+            configured = _run(argv, timeout=300)
+        except CommandTimeout as timeout:
+            raise VMFailure(f'cloud-init did not finish within {timeout.timeout}s in the guest') from timeout
+        if configured.returncode == 0:
+            return
+        raise VMFailure(
+            f'cloud-init failed in the guest (exit code {configured.returncode})\n'
+            f'--- stdout ---\n{configured.stdout}\n--- stderr ---\n{configured.stderr}'
+        )
 
     def ssh(self, *argv: str, timeout: int = 1800, check: bool = True) -> subprocess.CompletedProcess:
         """Run a command in the guest. `check` raises with the guest's own output.
@@ -313,12 +550,60 @@ class VM:
             f'tar -C {destination} -xf -',
         ]
         producer = subprocess.Popen(tar_argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        consumer = subprocess.run(scp_argv, stdin=producer.stdout,
-                                  capture_output=True, text=True, check=False)
-        producer.stdout.close()
-        _, producer_err = producer.communicate()
+        consumer = None
+        consumer_error: Exception | None = None
+        try:
+            consumer = run_command(scp_argv, stdin=producer.stdout, check=False)
+        except Exception as error:
+            consumer_error = error
+        finally:
+            # The producer writes into a pipe the consumer reads. If the
+            # consumer dies, the producer blocks on a full pipe for ever, so
+            # it is stopped and reaped on every path, not only the happy one.
+            if producer.stdout is not None:
+                producer.stdout.close()
+            producer_err = self._reap_producer(producer)
+        if consumer_error is not None:
+            raise AssertionError(
+                f'cannot copy {source} into the VM: '
+                f'{producer_err} {consumer_error}'
+            ) from consumer_error
         if producer.returncode != 0 or consumer.returncode != 0:
             raise AssertionError(
                 f'cannot copy {source} into the VM: '
-                f'{producer_err.decode(errors="replace")} {consumer.stderr}'
+                f'{producer_err} {consumer.stderr}'
             )
+
+    def _reap_producer(self, producer: subprocess.Popen) -> str:
+        """Stop the tar producer and collect what it said.
+
+        A tar that keeps writing into a pipe nobody reads blocks for ever,
+        so it is terminated, killed if it does not go, and always waited for:
+        a child that is not reaped stays in the process table. Nothing here
+        raises, because the caller's own error is the one that matters; the
+        text is added to it instead.
+        """
+        problems = []
+        if producer.poll() is None:
+            try:
+                producer.terminate()
+                producer.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                try:
+                    producer.kill()
+                    producer.wait(timeout=10)
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    problems.append(f'the tar producer could not be killed: {error}')
+            except OSError as error:
+                problems.append(f'the tar producer could not be stopped: {error}')
+        stderr = b''
+        if producer.stderr is not None:
+            if producer.poll() is None:
+                problems.append('the tar producer is still running and its output was not collected')
+            else:
+                stderr = producer.stderr.read()
+            producer.stderr.close()
+        text = stderr.decode(errors='replace')
+        if problems:
+            text = f'{text} {"; ".join(problems)}'.strip()
+        return text

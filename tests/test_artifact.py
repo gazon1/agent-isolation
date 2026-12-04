@@ -13,7 +13,6 @@ and validation logic is what is under test, not the packaging toolchain.
 import hashlib
 import os
 import pathlib
-import subprocess
 import sys
 import threading
 import zipfile
@@ -22,6 +21,7 @@ from unittest import mock
 import pytest
 
 from agent_isolation import artifact
+from support.proc import run_command
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -155,12 +155,12 @@ def prepare(project, out, uv):
 def run_cli(project, out, uv):
     """Run the component as the shell runs it and capture what it says."""
     def _run(**env):
-        return subprocess.run(
-            [sys.executable, '-m', 'agent_isolation.artifact',
+        return run_command(
+                   [sys.executable, '-m', 'agent_isolation.artifact',
              '--project', str(project), '--out-dir', str(out), '--uv', str(uv)],
-            capture_output=True, text=True, check=False,
-            env=dict(os.environ, PYTHONPATH=str(REPO_ROOT / 'src'), **env),
-        )
+                   check=False,
+                   env=dict(os.environ, PYTHONPATH=str(REPO_ROOT / 'src'), **env),
+               )
     return _run
 
 
@@ -609,12 +609,7 @@ class TestPrivilege:
             'from agent_isolation import artifact;'
             'print(artifact._is_real_root())'
         )
-        result = subprocess.run(
-            ['unshare', '--user', '--map-root-user', sys.executable, '-c', script],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        result = run_command(['unshare', '--user', '--map-root-user', sys.executable, '-c', script], check=False)
         if result.returncode != 0:
             pytest.skip(f'cannot create a user namespace here: {result.stderr.strip()}')
         assert result.stdout.strip() == 'False', result.stdout
@@ -712,13 +707,13 @@ class TestCommandLine:
     def test_a_build_tool_that_cannot_be_started_fails_without_a_traceback(self, tmp_path, project, out):
         """A missing or unrunnable build tool is an operational failure: the
         installer must get a diagnostic, not an OSError traceback."""
-        result = subprocess.run(
-            [sys.executable, '-m', 'agent_isolation.artifact',
+        result = run_command(
+                     [sys.executable, '-m', 'agent_isolation.artifact',
              '--project', str(project), '--out-dir', str(out),
              '--uv', str(tmp_path / 'no-such-uv')],
-            capture_output=True, text=True, check=False,
-            env=dict(os.environ, PYTHONPATH=str(REPO_ROOT / 'src')),
-        )
+                     check=False,
+                     env=dict(os.environ, PYTHONPATH=str(REPO_ROOT / 'src')),
+                 )
         assert result.returncode != 0
         assert 'Traceback' not in result.stderr
         assert 'artifact:' in result.stderr

@@ -26,6 +26,7 @@ from agent_isolation.state import (
 )
 from agent_isolation.sudoers_fs import FileIdentity
 from support.builders import AGENT, DEV, SEAM, build_provisioner
+from support.proc import run_command
 
 #: The `passwd --status` answers that cannot be read as a state.
 UNREADABLE_PASSWD_STATUS = {
@@ -117,8 +118,6 @@ class TestStateStore:
     def test_two_processes_cannot_hold_the_lock_at_once(self, tree):
         """`flock` is per open-file-description, so this is the REAL property; an
         in-process check alone would pass even if the lock were a no-op."""
-        import subprocess
-
         child = textwrap.dedent(f'''
             from agent_isolation.state import StateStore
             from agent_isolation.errors import AgentAccountError
@@ -130,10 +129,10 @@ class TestStateStore:
         ''')
         store = StateStore(tree.tmp / 'state')
         with store.lock():
-            held = subprocess.run([sys.executable, '-c', child], capture_output=True, text=True)
+            held = run_command([sys.executable, '-c', child], check=False)
         assert held.stdout.strip() == 'REFUSED', f'a competing process acquired the held lock: {held.stderr[:200]}'
 
-        free = subprocess.run([sys.executable, '-c', child], capture_output=True, text=True)
+        free = run_command([sys.executable, '-c', child], check=False)
         assert free.stdout.strip() == 'ACQUIRED', 'the lock never became available again'
 
     def test_the_journal_file_survives_a_competing_writer(self, tree):
@@ -192,11 +191,11 @@ class TestStateStore:
 
 
 class TestJournal:
-    def test_a_new_account_is_recorded_as_created_before_the_playbook_runs(self, tree, quiet):
+    def test_a_new_account_is_recorded_as_created_before_the_playbook_runs(self, tree, capsys):
         ctx = tree.context(agent_exists=False, seam_exists=False)
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
-        quiet(provisioner.apply)
+        provisioner.apply()
 
         saved = State.from_json(store.path.read_text())
         assert saved.owned['user'] == 'created'
@@ -205,25 +204,28 @@ class TestJournal:
         # The playbook is what creates it, so the record must already exist.
         assert ctx.ansible.calls
 
-    def test_an_existing_account_is_adopted_not_owned(self, tree, quiet):
+    def test_an_existing_account_is_adopted_not_owned(self, tree, capsys):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
-        quiet(provisioner.apply)
+        provisioner.apply()
 
         saved = State.from_json(store.path.read_text())
         assert saved.owned['user'] == 'adopted'
 
-    def test_a_preexisting_group_is_adopted_and_an_absent_one_is_created(self, tree, quiet):
+    def test_a_preexisting_group_is_adopted_and_an_absent_one_is_created(self, tree, capsys):
         ctx = tree.context(seam_exists=False)
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
+        capsys.readouterr()
         saved = State.from_json(store.path.read_text())
         assert saved.owned['group'] == 'created'
 
         ctx = tree.context(seam_exists=True)
         store = StateStore(tree.tmp / 'other-state')
-        quiet(build_provisioner(ctx, store).apply)
+        capsys.readouterr()
+        build_provisioner(ctx, store).apply()
+        capsys.readouterr()
         saved = State.from_json(store.path.read_text())
         assert saved.owned['group'] == 'adopted'
 
@@ -276,10 +278,10 @@ class TestJournal:
         assert original.grants[0].path == '/a'
         assert original.removed_groups[0].group == 'docker'
 
-    def test_a_membership_that_existed_before_is_recorded(self, tree, quiet):
+    def test_a_membership_that_existed_before_is_recorded(self, tree, capsys):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         saved = State.from_json(store.path.read_text())
         assert saved.was_member(DEV, SEAM), 'devel was already a member'
         assert not (saved.was_member(AGENT, SEAM) and False)
@@ -294,12 +296,12 @@ class TestJournal:
         primary = [r for r in plan.removed if r.primary]
         assert [r.group for r in primary] == ['docker']
 
-    def test_the_password_state_is_recorded_before_the_lock(self, tree, quiet):
+    def test_the_password_state_is_recorded_before_the_lock(self, tree, capsys):
         ctx = tree.context()
         ctx.runner.responses = ((('passwd', '--status'), Result(0, 'agent P 01/01/2026\n', '')),)
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
-        quiet(provisioner.apply)
+        provisioner.apply()
         saved = State.from_json(store.path.read_text())
         assert saved.passwd == 'P'
 
@@ -331,13 +333,16 @@ class TestJournalBaseline:
         state = record_removed_group(state, 'docker', 969, False)
         assert len(state.removed_groups) == 1
 
-    def test_a_second_apply_writes_the_first_observation_and_not_the_second(self, tree, quiet):
+    def test_a_second_apply_writes_the_first_observation_and_not_the_second(self, tree, capsys):
         """End to end: the journal file keeps the baseline across two applies."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
+        capsys.readouterr()
         first = State.from_json(store.path.read_text())
-        quiet(build_provisioner(ctx, store).apply)
+        capsys.readouterr()
+        build_provisioner(ctx, store).apply()
+        capsys.readouterr()
         second = State.from_json(store.path.read_text())
         assert first.passwd == second.passwd
         assert first.observed_members == second.observed_members
@@ -392,7 +397,7 @@ class TestPasswordState:
         assert 'password state' in str(caught.value), str(caught.value)
 
     @pytest.mark.parametrize(('index', 'code'), list(enumerate(('P', 'NP'))))
-    def test_the_original_state_is_journalled_for_P_and_NP(self, tree, quiet, index, code):
+    def test_the_original_state_is_journalled_for_P_and_NP(self, tree, capsys, index, code):
         # A fresh store per state: `record_passwd` is first-write-wins by design, so
         # reusing one would record the FIRST baseline and prove nothing about NP.
         ctx = tree.context()
@@ -400,16 +405,16 @@ class TestPasswordState:
             (('passwd', '--status'), Result(0, f'agent {code} 01/01/2026\n', '')),
         )
         store = StateStore(tree.tmp / f'state-{index}')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         saved = State.from_json(store.path.read_text())
         assert code == saved.passwd
 
-    def test_an_unreadable_state_refuses_apply_before_any_write(self, tree, quiet):
+    def test_an_unreadable_state_refuses_apply_before_any_write(self, tree, capsys):
         ctx = tree.context()
         ctx.runner.responses = ((('passwd', '--status'), Result(1, '', 'passwd: permission denied')),)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert ctx.ansible.calls == [], 'the playbook ran before the state was known'
         assert not ((tree.tmp / 'sudoers').exists())
 

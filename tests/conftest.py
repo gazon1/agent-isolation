@@ -1,12 +1,15 @@
 """The fixtures every test module can ask for.
 
-Two, and both are about the TEST's own machine, not the tool's:
+One, and it is about the TEST's own machine, not the tool's:
 
 * `tree` — the filesystem a test works on: the developer's home, the agent's
   home, one worktree and its common git dir. Function scoped, because a test
   that writes to it must not see another test's leftovers.
-* `quiet` — run something that prints and hand back what it printed, captured
-  by pytest's own `capsys` instead of a hand-rolled redirect.
+
+Output is captured by pytest itself: a test asks for `capsys` (or `capfd`
+when a subprocess inherits the pytest file descriptors) and reads what the
+call printed. There is no wrapper around the capture — the fixture would only
+decide, on the test's behalf, which stream to look at.
 
 And two more about the KERNEL's answer, for the shared pool's retirement:
 
@@ -21,6 +24,19 @@ import pytest
 from support.builders import Tree
 
 
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Keep the outcome of a test phase on the item itself.
+
+    A fixture that runs after the test needs to know whether the test failed —
+    that is the moment the diagnostics are worth collecting. pytest reports
+    the outcome, but nothing hangs it off the item for a fixture to read.
+    """
+    outcome = yield
+    report = outcome.get_result()
+    item.aa_report = report
+
+
 @pytest.fixture
 def tree(tmp_path, monkeypatch):
     """The on-disk tree a test starts from. See `support.builders.Tree`.
@@ -32,22 +48,6 @@ def tree(tmp_path, monkeypatch):
     tree = Tree(tmp_path)
     monkeypatch.chdir(tree.wt)
     return tree
-
-
-@pytest.fixture
-def quiet(capsys):
-    """Run `fn` and return `(result, stdout, stderr)`.
-
-    The capture is pytest's; this only says WHICH call is the interesting one.
-    """
-
-    def run(fn, *args, **kwargs):
-        capsys.readouterr()  # anything printed before this call is not this call's
-        result = fn(*args, **kwargs)
-        captured = capsys.readouterr()
-        return result, captured.out, captured.err
-
-    return run
 
 
 @pytest.fixture

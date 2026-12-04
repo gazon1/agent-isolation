@@ -33,6 +33,7 @@ from agent_isolation.policy import ExecutionPlan, read_manifest
 from agent_isolation.runner import Runner
 from support.builders import build_launcher, declared_grants, make_context
 from support.fakes import AGENT, FakeDeviceReader, device_facts
+from support.proc import run_command
 
 
 def _namespace_works() -> bool:
@@ -48,12 +49,11 @@ def _namespace_works() -> bool:
     one can hold the other.
     """
     try:
-        result = subprocess.run(
-            [BWRAP, "--unshare-user", "--die-with-parent", *runtime_baseline(), "--proc", "/proc", "--dev", "/dev", "true"],
-            capture_output=True,
-            timeout=60,
-            check=False,
-        )
+        result = run_command(
+                     [BWRAP, "--unshare-user", "--die-with-parent", *runtime_baseline(), "--proc", "/proc", "--dev", "/dev", "true"],
+                     timeout=60,
+                     check=False,
+                 )
     except (OSError, subprocess.SubprocessError):
         return False
     return result.returncode == 0
@@ -99,13 +99,7 @@ def mounts(argv):
 def inside(command, script):
     """Run a script INSIDE the namespace the launcher built."""
     argv, env = namespace_of(command)
-    return subprocess.run(
-        [*argv, "--", "/bin/sh", "-c", script],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    return run_command([*argv, "--", "/bin/sh", "-c", script], env=env, check=False)
 
 
 def plan_for(tree):
@@ -132,7 +126,7 @@ def _undeclared_host_directory(argv):
 
 
 def _git(cwd, *args):
-    subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True)
+    run_command(['git', *args], cwd=cwd, check=True)
 
 
 @dataclass
@@ -925,7 +919,7 @@ class TestTheGitWorkflow:
 
 
 def _git_out(cwd, *args):
-    result = subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True)
+    result = run_command(['git', *args], cwd=cwd, check=True)
     return result.stdout
 
 
