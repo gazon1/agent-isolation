@@ -107,12 +107,15 @@ $ uv run pytest --ff                   # the failures of the last run, first
 
    1. the YAML, with a key written twice refused;
    2. the schema (the shape of the record);
-   3. the logs each suite points at;
-   4. the tag and the commit, which must be the same object;
-   5. the harness commit the suites ran from, which must be in this checkout;
-   6. the baseline commit, when the record carries one, and every failure it
-      claims to match, which must fail in both logs;
-   7. the decision, against the results it follows from.
+   3. the records directory itself — it must BE the `docs/releases/` of this
+      checkout, and neither it nor `docs/` may be a symlink;
+   4. the logs each suite points at;
+   5. the tag and the commit, which must be the same object;
+   6. the harness commit the suites ran from, which must be in this checkout;
+   7. the baseline commit, when the record carries one: it must be in this
+      checkout AND an ancestor of the candidate commit, and every failure it
+      claims to match must fail in both logs;
+   8. the decision, against the results it follows from.
 
    A claim the checkout cannot answer is a failure, not a skip: CI fetches the
    tags and the whole history for exactly this check. The individual checks stay
@@ -125,7 +128,9 @@ $ uv run pytest --ff                   # the failures of the last run, first
 
 If a suite fails on a candidate and the same failure reproduces on an earlier
 commit, record that run as a `baseline`: it shows the failure is not new. It
-does not make the candidate pass.
+does not make the candidate pass. The earlier commit has to be an ANCESTOR of
+the candidate — the gate asks git — so the comparison says something about
+what the candidate changed.
 
 ## The record
 
@@ -236,10 +241,15 @@ failure names the contract that broke:
 * **evidence** — the claims that point at the world: a log that exists, is a
   regular file, is not empty, stays inside `docs/releases/logs/` and cannot
   climb out of it; the `logs/` directory itself is a real directory and not
-  a symlink; a `NOT_RUN` with a reason and an accepted risk; a tag that
-  points at the candidate commit; the harness commit the suites ran from,
-  which must be in this checkout; every baseline matching failure, which
-  must fail in the candidate log AND in the baseline log.
+  a symlink; the records directory is a real directory and not a symlink,
+  and it is the `docs/releases/` of the checkout that reads the record; a
+  `NOT_RUN` with a reason and an accepted risk; a tag that points at the
+  candidate commit; the harness commit the suites ran from, which must be in
+  this checkout; the baseline commit, which must be in this checkout AND an
+  ancestor of the candidate commit — a commit from another branch or from
+  after the candidate says nothing about what the candidate changed; every
+  baseline matching failure, which must fail in the candidate log AND in the
+  baseline log.
 * **policy** — whether the decision may follow from the results:
   `RELEASED` only when all three suites are `PASS`; `HELD` otherwise, with
   a reason.
