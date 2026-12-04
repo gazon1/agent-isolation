@@ -1965,6 +1965,16 @@ for an unprivileged user, no build artifact is root-owned, `apply`/`check` succe
 the installed tool, an upgrade leaves no staging directory behind, a failed upgrade leaves
 the previous tree working, and `--uninstall` removes code without touching the account.
 
+What the suite asserts is not the same as what a run has CONFIRMED. The recorded run of 2026-12-04 — [the record](docs/verification-records/2026-12-04.md) — confirmed the install, the copy that runs, the account, the launcher hand-off and the rollback that restores the ACL state it captured. It did **not** confirm the `apply`/`check` case: on that image the agent's systemd user manager is never started, so `check` cannot create the scope the launcher needs (`systemd-run failed: Failed to connect to user scope bus via local transport`). The case is still in the suite and still fails there — it is a gap of that environment, written down in §3 of the record, not a claim quietly made here.
+
+The **host lifecycle** — a fresh provision, an idempotent re-apply, `check`, the
+launcher's hand-off, git inside an authorized worktree, a rollback that restores the ACL
+state it captured, a failure that leaves a host half-provisioned, a rollback that cannot
+finish and keeps its journal, and a verdict that could not be taken — is verified on the
+same guest, in `tests/test_vm_install.py::TestVMHostLifecycle`. The procedure those cases
+follow, the evidence labels and the phase matrix are in
+**[docs/verification.md](docs/verification.md)**.
+
 ## Layout
 
 ```
@@ -2013,6 +2023,10 @@ tests/test_launcher_live.py   the production launcher's hand-off on a real host 
 tests/vm_harness.py           the cloud-init/KVM harness that suite uses
 tests/test_release_evidence.py  the release records in docs/releases, checked
 tests/support/release_evidence.py  the release record model, the three checks, and the one entry point
+docs/verification.md          how the claims are proven on a host: the evidence labels, the
+                              procedure, the phase matrix and the recorded evidence
+docs/verification-records/    the dated record of a run: the environment, the observed verdicts
+                              and what the run did not prove
 install.sh                    the root-owned install
 docs/release-checklist.md     the process that produces a release record
 docs/releases/                one YAML record per release candidate, and its logs
