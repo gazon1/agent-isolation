@@ -73,6 +73,10 @@ $ uv run pytest --ff                   # the failures of the last run, first
    commits: the checkout it names has to hold the baseline product and the
    same harness the record names. Without that line, any log that happens to
    carry the same test names would do, and the baseline would prove nothing.
+   The product the checkout has to hold includes its INPUTS: the lock and the
+   runtime and build tables of `pyproject.toml`. A different lock installs a
+   different product, and a different runtime dependency or build backend
+   builds a different one.
 6. **The baseline sits in a chain.** The commits a baseline names have to
    be in ONE history: the baseline commit an ancestor of the checkout the
    baseline log names, and that checkout an ancestor of the harness commit.
@@ -155,7 +159,9 @@ $ uv run pytest --ff                   # the failures of the last run, first
       holds the baseline product and the same harness the record names, and
       that is in the history of that harness: the baseline commit has to be
       an ancestor of the checkout, and the checkout an ancestor of the
-      harness;
+      harness; the product that checkout has to hold includes `uv.lock`
+      and the runtime and build tables of `pyproject.toml` - the pytest
+      settings of the same file are harness;
    8. the decision, against the results it follows from.
 
    A claim the checkout cannot answer is a failure, not a skip: CI fetches the
@@ -315,7 +321,10 @@ failure names the contract that broke:
   baseline matching failure, which must fail in the candidate log AND in the
   baseline log; the baseline log itself, which must name the baseline it
   reproduces and the checkout it ran in, and that checkout must hold the
-  baseline product and the same harness the record names; the chain of those
+  baseline product and the same harness the record names - the product
+  includes `uv.lock` and the runtime and build tables of `pyproject.toml`,
+  and the pytest settings of that same file are read as harness, because one
+  file is not one meaning; the chain of those
   commits, which git has to confirm — the baseline commit an ancestor of the
   checkout, the checkout an ancestor of the harness, and a git that cannot
   answer is a failure rather than a pass; and the set of
