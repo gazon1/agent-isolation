@@ -15,7 +15,7 @@ candidate:
 # The checkout the suites ran FROM: the harness, the fixtures and the
 # subprocess helper that produced the evidence. The candidate above is the
 # product; this is the version of the tests that judged it.
-verification_commit: "1b5de63e7dc1e1d686e5e657012699b2bc22a59c"
+verification_commit: "710c32f512b5f328fc4f20072b4ae7d23d057faa"
 
 environment:
   host_os: "Fedora Linux 44 (Workstation Edition)"
@@ -31,8 +31,8 @@ suites:
       image: "agent-account-vm:latest"
       distribution: "Fedora release 45 (Forty Five), Container Image"
       versions: "Python 3.15.2, ansible-core 2.22.0"
-    date: "2026-12-03"
-    duration_seconds: 577
+    date: "2026-12-04"
+    duration_seconds: 800
     log: "logs/3d5f085-container.txt"
 
   vm:
@@ -42,13 +42,13 @@ suites:
       image: "Fedora-Cloud-Base-Generic-43-1.6.x86_64.qcow2"
       distribution: "Fedora Linux 43 (Cloud Edition)"
       versions: "guest kernel 6.17.1-300.fc43.x86_64, image sha256 846574c8a97cd2d8dc1f231062d73107cc85cbbbda56335e264a46e3a6c8ab2f"
-    date: "2026-12-03"
-    duration_seconds: 294
+    date: "2026-12-04"
+    duration_seconds: 533
     log: "logs/3d5f085-vm.txt"
 
   process_runner:
     result: NOT_RUN
-    date: "2026-12-03"
+    date: "2026-12-04"
     reason: "The external process-runner contract suite is not implemented yet; it is issue #66, and nothing else checks that contract."
     accepted_risk: "The launcher/process-runner contract - argument passing, cancellation, scope cleanup, child processes, inherited descriptors - is not covered by this candidate's evidence. Accepted by the author of this record, on the ground that this candidate changes documentation and adds a file-reading test only."
 
@@ -79,7 +79,8 @@ notes: >-
   The suites ran against commit 3d5f08576365811830a1bebff6b9814d4b424668, the
   implementation without this record and its logs. The record and the logs are
   added after the run, so they cannot change what that commit did; the tested
-  commit stays reachable as the tag candidate/3d5f085. The harness, the
-  fixtures and the subprocess helper that produced the evidence are the ones
-  of the checkout named by verification_commit. The baseline log was produced
-  in a separate clean worktree on the same host, from the base commit.
+  commit stays reachable as the tag candidate/3d5f085. Between that commit
+  and the harness named by verification_commit no product code changed - only
+  the tests, the fixtures and the release tooling - so the product the suites
+  judged is the product the candidate names. The baseline log was produced in
+  a separate clean worktree on the same host, from the base commit.
