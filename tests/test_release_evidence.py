@@ -42,6 +42,7 @@ from support.release_evidence import (
     check_evidence,
     check_logs_directory,
     check_matching_failures,
+    check_records_directory,
     check_release_policy,
     check_suite_evidence,
     check_verification_identity,
@@ -72,15 +73,13 @@ def records():
     return [(path, load_release_record(path)) for path in RECORD_PATHS]
 
 
-@pytest.fixture
-def records_dir(tmp_path):
-    """A records directory holding the logs a record points at.
+def _write_the_logs(records_dir: pathlib.Path) -> pathlib.Path:
+    """The logs a record points at, as a verbose pytest run leaves them.
 
-    The logs look like what a verbose pytest run leaves: every test with
-    its id and its result. That is what the gate reads when it checks the
-    failures a baseline claims to match.
+    Every test with its id and its result: that is what the gate reads when
+    it checks the failures a baseline claims to match.
     """
-    logs = tmp_path / LOGS_DIRNAME
+    logs = records_dir / LOGS_DIRNAME
     logs.mkdir()
     (logs / 'container.txt').write_text(
         'tests/test_container_install.py::TestContainer::test_the_container_runs PASSED\n'
@@ -99,10 +98,42 @@ def records_dir(tmp_path):
         'tests/test_vm_install.py::TestVMInstall::test_the_guest_installs PASSED\n'
     )
     (logs / 'empty.txt').write_text('')
-    outside = tmp_path / 'outside.txt'
+    outside = records_dir / 'outside.txt'
     outside.write_text('a log kept outside the logs directory\n')
     (logs / 'link.txt').symlink_to(outside)
-    return tmp_path
+    return records_dir
+
+
+@pytest.fixture
+def records_dir(tmp_path):
+    """A records directory holding the logs a record points at."""
+    return _write_the_logs(tmp_path)
+
+
+@pytest.fixture
+def records_checkout(tmp_path):
+    """A checkout whose own docs/releases/ holds the logs.
+
+    A record belongs to the docs/releases/ of the checkout that reads it, so
+    the entry point is checked where the record actually lives.
+    """
+    repo = tmp_path / 'checkout'
+    repo.mkdir()
+    run_command(['git', 'init', '-q', '-b', 'main', str(repo)])
+    run_command(
+        [
+            'git', '-C', str(repo),
+            '-c', 'user.name=Release Evidence',
+            '-c', 'user.email=evidence@example.com',
+            'commit', '-q', '--allow-empty', '-m', 'the candidate commit',
+        ]
+    )
+    commit = run_command(['git', '-C', str(repo), 'rev-parse', 'HEAD']).stdout.strip()
+    run_command(['git', '-C', str(repo), 'tag', 'candidate/test'])
+    records = repo / 'docs' / 'releases'
+    records.mkdir(parents=True)
+    _write_the_logs(records)
+    return repo, commit, records
 
 
 @pytest.fixture
@@ -836,34 +867,154 @@ def test_a_baseline_commit_that_is_not_in_the_checkout_is_refused(checkout):
         check_baseline_identity(record, repo)
 
 
+@pytest.fixture
+def history(tmp_path):
+    """A checkout with a history: an ancestor, the candidate, and a branch.
+
+    A baseline is a claim about the history, so a test that wants to break
+    it needs a history to break it in.
+    """
+    repo = tmp_path / 'history'
+    repo.mkdir()
+    run_command(['git', 'init', '-q', '-b', 'main', str(repo)])
+
+    def commit(message: str) -> str:
+        run_command(
+            [
+                'git', '-C', str(repo),
+                '-c', 'user.name=Release Evidence',
+                '-c', 'user.email=evidence@example.com',
+                'commit', '-q', '--allow-empty', '-m', message,
+            ]
+        )
+        return run_command(['git', '-C', str(repo), 'rev-parse', 'HEAD']).stdout.strip()
+
+    ancestor = commit('the commit before the candidate')
+    candidate = commit('the candidate commit')
+    run_command(['git', '-C', str(repo), 'tag', 'candidate/test'])
+    descendant = commit('a commit after the candidate')
+    run_command(['git', '-C', str(repo), 'checkout', '-q', '-b', 'other', ancestor])
+    unrelated = commit('a commit on another branch')
+    run_command(['git', '-C', str(repo), 'checkout', '-q', 'main'])
+    return repo, ancestor, candidate, descendant, unrelated
+
+
+def _a_record_with_a_baseline(commit: str, baseline: str) -> ReleaseRecord:
+    """A record whose vm suite failed, with a baseline about that failure."""
+    data = _a_baseline_about(
+        _valid_data(commit, 'candidate/test'),
+        'tests/test_vm_install.py::TestVMInstall::test_apply_and_check_work',
+    )
+    data['baseline']['commit'] = baseline
+    return ReleaseRecord.model_validate(data)
+
+
+def test_a_baseline_that_is_an_ancestor_of_the_candidate_is_accepted(history):
+    """A baseline says the failure was there BEFORE the candidate, so the
+    commit it names has to be an ancestor of the candidate commit."""
+    repo, ancestor, candidate, _descendant, _unrelated = history
+    record = _a_record_with_a_baseline(candidate, ancestor)
+    check_baseline_identity(record, repo)
+
+
+def test_a_baseline_that_is_a_descendant_of_the_candidate_is_refused(history):
+    """A commit that comes AFTER the candidate says nothing about what the
+    candidate changed, however convincing the record looks."""
+    repo, _ancestor, candidate, descendant, _unrelated = history
+    record = _a_record_with_a_baseline(candidate, descendant)
+    with pytest.raises(EvidenceError, match='not an ancestor'):
+        check_baseline_identity(record, repo)
+
+
+def test_a_baseline_from_an_unrelated_branch_is_refused(history):
+    """A commit from another branch is not evidence of a pre-existing
+    failure: the two versions it compares are not related at all."""
+    repo, _ancestor, candidate, _descendant, unrelated = history
+    record = _a_record_with_a_baseline(candidate, unrelated)
+    with pytest.raises(EvidenceError, match='not an ancestor'):
+        check_baseline_identity(record, repo)
+
 # The entry point: one call, one verdict.
 
 
-def test_the_entry_point_returns_the_checked_record(checkout, records_dir):
-    repo, commit = checkout
-    path = _write_record(records_dir, _valid_data(commit, 'candidate/test'))
+def test_the_entry_point_returns_the_checked_record(records_checkout):
+    repo, commit, records = records_checkout
+    path = _write_record(records, _valid_data(commit, 'candidate/test'))
     record = validate_release_record(path, repo)
     assert record.candidate.commit == commit
 
 
-def test_the_entry_point_refuses_a_record_it_cannot_vouch_for(checkout, records_dir):
+def test_the_entry_point_refuses_a_record_it_cannot_vouch_for(records_checkout):
     """The gate does not skip what it cannot check: an unverifiable claim is a
     failure, because a record nobody can vouch for is not evidence."""
-    repo, _commit = checkout
-    path = _write_record(records_dir, _valid_data('f' * 40, 'candidate/absent'))
+    repo, _commit, records = records_checkout
+    path = _write_record(records, _valid_data('f' * 40, 'candidate/absent'))
     with pytest.raises(EvidenceError):
         validate_release_record(path, repo)
 
 
-def test_the_entry_point_refuses_a_symlinked_record(checkout, records_dir):
+def test_the_entry_point_refuses_a_symlinked_record(records_checkout):
     """A record is a real file: a symlink would point at a second source
     of truth that nothing checks."""
-    repo, commit = checkout
-    real = _write_record(records_dir, _valid_data(commit, 'candidate/test'))
-    link = records_dir / 'linked.yaml'
+    repo, commit, records = records_checkout
+    real = _write_record(records, _valid_data(commit, 'candidate/test'))
+    link = records / 'linked.yaml'
     link.symlink_to(real)
     with pytest.raises(EvidenceError):
         validate_release_record(link, repo)
+
+
+def test_the_records_directory_of_the_checkout_is_accepted(records_checkout):
+    """The records directory of the checkout is the one the gate expects."""
+    repo, _commit, records = records_checkout
+    check_records_directory(records, repo)
+
+def test_the_entry_point_refuses_a_record_kept_outside_the_releases_directory(records_checkout):
+    """A record belongs to the docs/releases/ of the checkout that reads it.
+
+    A record kept somewhere else is not this checkout's record at all, and
+    reading it as if it were would let a second source of truth in.
+    """
+    repo, commit, _records = records_checkout
+    elsewhere = repo / 'docs' / 'elsewhere'
+    elsewhere.mkdir()
+    path = _write_record(elsewhere, _valid_data(commit, 'candidate/test'))
+    with pytest.raises(EvidenceError, match='docs/releases'):
+        validate_release_record(path, repo)
+
+
+def test_the_entry_point_refuses_a_symlinked_releases_directory(records_checkout):
+    """A symlinked docs/releases/ would move the whole boundary with it.
+
+    Every log inside it would look like it stayed inside the records, so the
+    directory itself is checked before anything inside it is read.
+    """
+    repo, commit, records = records_checkout
+    outside = repo / 'outside'
+    outside.mkdir()
+    for child in sorted(records.iterdir()):
+        child.replace(outside / child.name)
+    records.rmdir()
+    records.symlink_to(outside, target_is_directory=True)
+    path = records / 'record.yaml'
+    path.write_text(yaml.safe_dump(_valid_data(commit, 'candidate/test'), sort_keys=False), encoding='utf-8')
+    with pytest.raises(EvidenceError, match='symlink'):
+        validate_release_record(path, repo)
+
+
+def test_the_entry_point_refuses_a_symlinked_parent_directory(records_checkout):
+    """The records directory is checked by its place, not only by its type.
+
+    A symlinked docs/ puts the records somewhere else, and a directory that
+    is a real directory in the wrong place is still the wrong place.
+    """
+    repo, _commit, _records = records_checkout
+    outside = repo / 'outside-docs'
+    outside.mkdir()
+    (repo / 'docs').rename(outside / 'docs')
+    (repo / 'docs').symlink_to(outside / 'docs')
+    with pytest.raises(EvidenceError, match='docs'):
+        validate_release_record(outside / 'docs' / 'releases' / 'record.yaml', repo)
 
 
 def test_the_diagnosis_never_raises_when_git_cannot_be_run(checkout, monkeypatch):
@@ -886,9 +1037,9 @@ def test_the_diagnosis_never_raises_when_git_cannot_be_run(checkout, monkeypatch
         check_candidate_identity(record, repo)
 
 
-def test_the_entry_point_refuses_a_duplicate_key(checkout, records_dir):
-    repo, commit = checkout
-    path = records_dir / 'record.yaml'
+def test_the_entry_point_refuses_a_duplicate_key(records_checkout):
+    repo, commit, records = records_checkout
+    path = records / 'record.yaml'
     path.write_text(
         yaml.safe_dump(_valid_data(commit, 'candidate/test'), sort_keys=False) + 'notes: one\nnotes: two\n',
         encoding='utf-8',
@@ -897,11 +1048,11 @@ def test_the_entry_point_refuses_a_duplicate_key(checkout, records_dir):
         validate_release_record(path, repo)
 
 
-def test_the_entry_point_refuses_an_unsupported_decision(checkout, records_dir):
-    repo, commit = checkout
+def test_the_entry_point_refuses_an_unsupported_decision(records_checkout):
+    repo, commit, records = records_checkout
     data = _valid_data(commit, 'candidate/test')
     data['suites']['vm']['result'] = 'FAIL'
-    path = _write_record(records_dir, data)
+    path = _write_record(records, data)
     with pytest.raises(ReleasePolicyError):
         validate_release_record(path, repo)
 

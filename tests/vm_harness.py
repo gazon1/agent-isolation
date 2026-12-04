@@ -309,25 +309,38 @@ class VM:
                 action()
             except Exception as error:
                 problems.append(f'could not {what}: {error}')
+        power_off_note = None
         if power_off_problem is not None:
+            power_off_note = f'the guest did not power off cleanly: {power_off_problem}'
+        if not problems:
+            # The cleanup worked, so the poweroff problem is a warning.
+            if power_off_note is None:
+                return
             if original is not None:
                 # The error that is already on its way stays the primary
                 # one, and the reason rides along as a note.
-                original.add_note(f'the guest did not power off cleanly: {power_off_problem}')
-            else:
-                warnings.warn(f'the guest did not power off cleanly: {power_off_problem}', stacklevel=2)
-        if not problems:
+                original.add_note(power_off_note)
+                return
+            warnings.warn(power_off_note, stacklevel=2)
             return
         summary = 'the VM was not cleaned up completely: ' + '; '.join(problems)
         if original is not None:
             # The error that is already on its way stays the primary one; the
             # cleanup problem rides along as a note.
             original.add_note(summary)
+            if power_off_note is not None:
+                original.add_note(power_off_note)
             return
+        # A failed cleanup is the more serious problem, so it is the error
+        # that leaves; the poweroff reason rides along as a note. The
+        # warning comes last, and only when there is nothing to raise.
+        cleanup_error = RuntimeError(summary)
+        if power_off_note is not None:
+            cleanup_error.add_note(power_off_note)
         in_flight = sys.exc_info()[1]
         if in_flight is None:
-            raise RuntimeError(summary)
-        raise RuntimeError(summary) from in_flight
+            raise cleanup_error
+        raise cleanup_error from in_flight
 
     def _power_off(self) -> None:
         """Ask the guest to power off, and give it time to do so.

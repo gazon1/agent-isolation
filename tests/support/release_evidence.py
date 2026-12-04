@@ -388,19 +388,51 @@ def load_release_record(path: pathlib.Path) -> ReleaseRecord:
 
 
 def check_logs_directory(records_dir: pathlib.Path) -> None:
-    """The logs directory must be a real directory, whatever the record says.
+    """The records directory and the logs directory must be real directories.
 
     A symlinked logs/ would move the boundary with it, so every log inside
     it would look like it stays inside the records. The directory is
     therefore checked on its own, not only when a log is looked up: a
     record whose suites all say NOT_RUN points at no log at all, and the
     boundary may not be a symlink there either.
+
+    The boundary is counted FROM the records directory, so that directory is
+    checked too: a symlinked records/ would move the whole boundary with
+    it, and every log inside it would look like it stayed inside.
     """
+    if records_dir.is_symlink():
+        raise EvidenceError(f'{records_dir.name}/ must be a real directory, not a symlink')
+    if not records_dir.is_dir():
+        raise EvidenceError(f'{records_dir.name}/ is not a directory')
     logs_root = records_dir / LOGS_DIRNAME
     if logs_root.is_symlink():
         raise EvidenceError(f'{LOGS_DIRNAME}/ must be a real directory, not a symlink')
     if not logs_root.is_dir():
         raise EvidenceError(f'{LOGS_DIRNAME}/ is not a directory')
+
+
+def check_records_directory(records_dir: pathlib.Path, repo_root: pathlib.Path) -> None:
+    """The records directory must be the one this checkout has.
+
+    A record is read from docs/releases/ of the checkout that reads it. A
+    symlinked docs/ or a symlinked docs/releases/ would move the whole
+    boundary with it, so a record could be read from a directory that only
+    looks like the one - and a record kept somewhere else is not this
+    checkout's record at all. The directory is therefore checked by its
+    type and by its place, before anything inside it is read.
+    """
+    if records_dir.is_symlink():
+        raise EvidenceError(f'{records_dir.name}/ must be a real directory, not a symlink')
+    if not records_dir.is_dir():
+        raise EvidenceError(f'{records_dir.name}/ is not a directory')
+    docs = repo_root / 'docs'
+    if docs.is_symlink():
+        raise EvidenceError('docs/ must be a real directory, not a symlink')
+    expected = docs / 'releases'
+    if records_dir.resolve() != expected.resolve():
+        raise EvidenceError(
+            f'a record lives in docs/releases/ of this checkout, not in {records_dir}'
+        )
 
 
 def resolve_log(records_dir: pathlib.Path, value: str) -> pathlib.Path:
@@ -594,10 +626,19 @@ def check_verification_identity(record: ReleaseRecord, repo_root: pathlib.Path) 
 
 
 def check_baseline_identity(record: ReleaseRecord, repo_root: pathlib.Path) -> None:
-    """The baseline commit must be in the checkout.
+    """The baseline commit must be in the checkout, and must come BEFORE the
+    candidate.
 
     A baseline that compares a failure against a commit this checkout does
     not have proves nothing, so the gate asks for the commit to be there.
+
+    And a baseline says "this failure was there before", which is a claim
+    about the history: the commit it names has to be an ANCESTOR of the
+    commit the suites ran against. A commit from another branch, or a
+    commit that comes after the candidate, says nothing about what the
+    candidate changed - and a record that reads like evidence of a
+    pre-existing failure while comparing unrelated versions is worse than
+    no baseline at all.
     """
     baseline = record.baseline
     if baseline is None:
@@ -610,6 +651,21 @@ def check_baseline_identity(record: ReleaseRecord, repo_root: pathlib.Path) -> N
         raise EvidenceError(f'git could not be asked about the baseline commit: {error}') from error
     if present.returncode != 0:
         raise EvidenceError(f'baseline commit {baseline.commit} is not in this checkout, so it cannot be checked here')
+    try:
+        ancestry = _git(repo_root, 'merge-base', '--is-ancestor', baseline.commit, record.candidate.commit)
+    except (OSError, CommandTimeout) as error:
+        raise EvidenceError(f'git could not be asked whether the baseline commit is an ancestor: {error}') from error
+    if ancestry.returncode == 0:
+        return
+    if ancestry.returncode == 1:
+        raise EvidenceError(
+            f'baseline commit {baseline.commit} is not an ancestor of the candidate commit '
+            f'{record.candidate.commit}, so the comparison says nothing about what the candidate changed'
+        )
+    raise EvidenceError(
+        f'baseline commit {baseline.commit} and candidate commit {record.candidate.commit} '
+        'could not be compared, so the baseline cannot be checked here'
+    )
 
 
 def validate_release_record(path: pathlib.Path, repo_root: pathlib.Path) -> ReleaseRecord:
@@ -623,8 +679,9 @@ def validate_release_record(path: pathlib.Path, repo_root: pathlib.Path) -> Rele
     3. every suite points at a log that is there;
     4. the tag names the commit the suites ran against;
     5. the harness commit the suites ran from is in this checkout;
-    6. the baseline commit, if the record carries one, is in this checkout,
-       and every failure it claims to match fails in both logs;
+    6. the baseline commit, if the record carries one, is in this checkout
+       and comes before the candidate, and every failure it claims to match
+       fails in both logs;
     7. the decision follows from the results.
 
     The record is returned, so a caller that got one back holds a checked
@@ -632,6 +689,7 @@ def validate_release_record(path: pathlib.Path, repo_root: pathlib.Path) -> Rele
     """
     if path.is_symlink():
         raise EvidenceError(f'{path.name} is a symlink: a record is a real file')
+    check_records_directory(path.parent, repo_root)
     record = load_release_record(path)
     check_evidence(record, path.parent, repo_root)
     check_release_policy(record)

@@ -116,6 +116,31 @@ def test_a_warning_does_not_skip_the_cleanup():
     assert not workdir.exists(), 'the warning skipped the workdir removal'
 
 
+def test_a_cleanup_failure_is_not_hidden_behind_a_warning(tmp_path):
+    """The more serious problem is the one that leaves.
+
+    Under warnings-as-errors the poweroff warning would become an exception
+    and the error about the guest that would not die would be lost behind it.
+    So the cleanup problem is raised, and the poweroff reason rides along as
+    a note.
+    """
+    vm = vm_harness.VM(workdir=tmp_path)
+
+    def a_guest_that_does_not_power_off():
+        raise RuntimeError('the guest did not power off')
+
+    def a_qemu_that_does_not_stop():
+        raise RuntimeError('qemu did not die')
+
+    vm._power_off = a_guest_that_does_not_power_off
+    vm.stop_qemu = a_qemu_that_does_not_stop
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        with pytest.raises(RuntimeError, match='not cleaned up completely') as caught:
+            vm.stop()
+
+    assert any('did not power off cleanly' in note for note in caught.value.__notes__)
+
 def test_a_missing_curl_is_a_missing_prerequisite_only_when_a_download_is_needed(
     tmp_path, monkeypatch
 ):
