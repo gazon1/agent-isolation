@@ -529,7 +529,7 @@ class TestTheArgvIsTheOneThatRuns:
         # command it hands over must be the sandbox.
         from agent_isolation import session
 
-        _, _, _, handed = session._parse(step)
+        handed = session._parse(step).command
         assert handed[0] == BWRAP, handed
 
     def test_the_agents_own_argv_is_not_rewritten_on_the_way(self, launched):

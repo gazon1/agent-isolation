@@ -360,31 +360,34 @@ class TestTheLaunch:
         with pytest.raises(AgentAccountError, match='no systemd user manager'):
             launcher.command(('true',))
 
-    def test_the_stopping_instruction_names_the_scope(self, tree, capsys):
-        """MEASURED on this host: `systemctl --user stop agent-session-999999`
-        answers "Failed to stop agent-session-999999.service" — a bare name is
-        resolved as a SERVICE, and the unit is a scope.
+    def test_the_step_is_handed_the_session_it_publishes(self, tree, capsys):
+        """THE STEP PUBLISHES THE SESSION, not the launcher.
 
-        So the scope is named with its suffix where it is reported, and the
-        SUPPORTED way to stop a session names the session by the handle the
-        caller already has — the session id — instead of making the caller
-        compose a raw `sudo … systemctl` line (agent-isolation #66).
+        The launcher speaks BEFORE the transition, where the scope may still
+        be refused — and a client that was handed the id of a session that
+        does not exist has to guess whether to keep polling. The step runs
+        INSIDE the scope, so there the session exists: it is the one that
+        publishes the name the client can stop.
+
+        So the launcher hands the step the session's own name, and says
+        nothing about a session itself.
         """
         launcher = build_launcher(tree.context(), scope=lambda: True, execvp=lambda name, argv: None)
+        command = launcher.command(('true',))
+        assert '--session' in command, command
+        assert command[command.index('--session') + 1] == launcher.session.value, command
         launcher.run(('true',))
         err = capsys.readouterr().err
-        assert f'{launcher.unit}.scope' in err, err
-        assert f'session {launcher.session.value} --stop' in err, err
-        assert 'systemctl --user stop ' not in err, err
+        assert 'session:' not in err, err
 
-    def test_the_scope_is_reported_before_the_handover(self, tree, capsys, unified):
-        launcher = build_launcher(
-            tree.context(), scope=lambda: True, limits=LIMITS, execvp=lambda name, argv: None
-        )
-        launcher.run(('true',))
-        err = capsys.readouterr().err
-        assert launcher.unit in err, err
-        assert 'MemoryMax=1G' in err, err
+    def test_the_limits_reach_the_step_that_reports_them(self, tree, unified):
+        """The limits the scope carries are the limits the step publishes:
+        the client is told what its session is capped at, and the step is the
+        one that speaks — from inside the scope."""
+        launcher = build_launcher(tree.context(), scope=lambda: True, limits=LIMITS)
+        command = launcher.command(('true',))
+        assert '--limit' in command, command
+        assert 'MemoryMax=1G' in command, command
 
     @pytest.mark.parametrize(
         'hierarchy,which',

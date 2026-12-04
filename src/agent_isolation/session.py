@@ -43,9 +43,9 @@ import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
-from . import heavy
+from . import heavy, systemd
 from .acl import EXEC, READ, may_use
 from .errors import SELF_NAME, AgentAccountError, eprint
 
@@ -62,7 +62,27 @@ REFUSAL_EXIT = 2
 CANNOT_EXECUTE_EXIT = 126
 
 
-def step_argv(*, lock: Path, pool: Path, decision: Decision) -> list[str]:
+class Step(NamedTuple):
+    """What the step was told: the check to make, and the session to publish."""
+
+    lock: Path
+    pool: Path
+    decision: Decision
+    session_id: str
+    agent: str
+    limits: tuple[tuple[str, str], ...]
+    command: list[str]
+
+
+def step_argv(
+    *,
+    lock: Path,
+    pool: Path,
+    decision: Decision,
+    session_id: str = "",
+    agent: str = "",
+    limits: Sequence[tuple[str, str]] = (),
+) -> list[str]:
     """The argv of the admission step, as the launcher builds it.
 
     The interpreter is `sys.executable` — the tool's own, never a PATH
@@ -89,7 +109,52 @@ def step_argv(*, lock: Path, pool: Path, decision: Decision) -> list[str]:
         str(pool),
         "--decision",
         decision,
+        *_session_arguments(session_id=session_id, agent=agent, limits=limits),
     ]
+
+
+def _session_arguments(*, session_id: str, agent: str, limits: Sequence[tuple[str, str]]) -> list[str]:
+    """The step's own arguments about the session it runs in.
+
+    They travel as ARGV, like the paths of the check: the environment is
+    built for the agent's command, and a variable that command may rewrite is
+    not an instruction to the step.
+    """
+    arguments: list[str] = []
+    if session_id:
+        arguments += ["--session", session_id]
+    if agent:
+        arguments += ["--agent", agent]
+    for name, value in limits:
+        arguments += ["--limit", f"{name}={value}"]
+    return arguments
+
+
+def _publish(step: Step) -> None:
+    """The lines the session publishes, from inside its own scope.
+
+    THE SCOPE EXISTS NOW: the step runs inside it, so the session it names is
+    a session the client can stop. The launcher cannot publish these lines
+    itself -- it would publish them BEFORE the transition, where the scope may
+    still be refused -- and a client that was handed the id of a session that
+    does not exist has to guess whether to keep polling.
+
+    So the id is published HERE, before the check and before the hand-over:
+    a refusal that happens after the scope was created still leaves the
+    client a session it can ask about, and a launch that never reached the
+    scope leaves it none.
+    """
+    if not step.session_id:
+        return
+    eprint(f"{SELF_NAME}: session: {step.session_id}")
+    unit = systemd.scope_name(systemd.unit_name(systemd.SessionId(step.session_id)))
+    limits = ", ".join(f"{name}={value}" for name, value in step.limits)
+    eprint(
+        f"{SELF_NAME}: systemd scope: {unit} "
+        f"(the agent's process tree is one unit, in {step.agent}'s own user manager; "
+        f"stop it with `{SELF_NAME} session {step.session_id} --stop`)"
+        + (f" — limits: {limits}" if limits else "")
+    )
 
 
 def admit(*, lock: Path, pool: Path, decision: Decision) -> None:
@@ -177,30 +242,35 @@ def _ancestors(directory: Path) -> list[Path]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """The step's entry point: check, and hand the command over.
+    """The step's entry point: publish the session, check, hand the command over.
 
     The command is handed over with `exec`, so the step's process BECOMES
     the sandbox: one process tree, one pid, and the agent's uid holds the
     session from the first instruction to the last. That is what the
     provisioning side's own precondition looks for.
+
+    THE SESSION IS PUBLISHED HERE, and not by the launcher: the step runs
+    INSIDE the scope, so the session it names is one the client can really
+    stop (see `_publish`).
     """
     try:
-        lock, pool, decision, command = _parse(argv)
+        step = _parse(argv)
     except ValueError as error:
         eprint(f"{SELF_NAME}: the admission step was called wrong: {error}")
         return REFUSAL_EXIT
+    _publish(step)
     try:
-        admit(lock=lock, pool=pool, decision=decision)
+        admit(lock=step.lock, pool=step.pool, decision=step.decision)
     except AgentAccountError as error:
         eprint(f"{SELF_NAME}: {error}")
         return REFUSAL_EXIT
-    if not command:
+    if not step.command:
         eprint(f"{SELF_NAME}: the admission step has no command to hand over to")
         return REFUSAL_EXIT
     try:
-        os.execv(command[0], command)
+        os.execv(step.command[0], step.command)
     except OSError as error:
-        eprint(f"{SELF_NAME}: cannot start {command[0]} ({error.strerror or error})")
+        eprint(f"{SELF_NAME}: cannot start {step.command[0]} ({error.strerror or error})")
         return CANNOT_EXECUTE_EXIT
     return CANNOT_EXECUTE_EXIT  # pragma: no cover - execv does not return
 
@@ -216,6 +286,9 @@ def _parse(argv: Sequence[str] | None) -> tuple[Path, Path, Decision, list[str]]
     lock: Path | None = None
     pool: Path | None = None
     decision: str | None = None
+    session_id = ""
+    agent = ""
+    limits: list[tuple[str, str]] = []
     command: list[str] = []
     index = 0
     while index < len(arguments):
@@ -223,7 +296,7 @@ def _parse(argv: Sequence[str] | None) -> tuple[Path, Path, Decision, list[str]]
         if item == "--":
             command = arguments[index + 1 :]
             break
-        if item in ("--lock", "--pool", "--decision"):
+        if item in ("--lock", "--pool", "--decision", "--session", "--agent", "--limit"):
             if index + 1 >= len(arguments):
                 raise ValueError(f"{item} needs a value")
             value = arguments[index + 1]
@@ -231,8 +304,17 @@ def _parse(argv: Sequence[str] | None) -> tuple[Path, Path, Decision, list[str]]
                 lock = Path(value)
             elif item == "--pool":
                 pool = Path(value)
-            else:
+            elif item == "--decision":
                 decision = value
+            elif item == "--session":
+                session_id = value
+            elif item == "--agent":
+                agent = value
+            else:
+                name, separator, limit = value.partition("=")
+                if not separator or not name or not limit:
+                    raise ValueError(f"--limit needs a name=value pair, not {value!r}")
+                limits.append((name, limit))
             index += 2
             continue
         raise ValueError(f"unexpected argument {item!r}")
@@ -240,7 +322,9 @@ def _parse(argv: Sequence[str] | None) -> tuple[Path, Path, Decision, list[str]]
         raise ValueError("--lock, --pool and --decision are all required")
     if decision not in ("shared", "private"):
         raise ValueError(f"--decision must be 'shared' or 'private', not {decision!r}")
-    return lock, pool, decision, command  # type: ignore[return-value]
+    if session_id and not systemd.is_session_id(session_id):
+        raise ValueError(f"--session is not a session id: {session_id!r}")
+    return Step(lock, pool, decision, session_id, agent, tuple(limits), command)
 
 
 if __name__ == "__main__":  # pragma: no cover - the step's own entry point

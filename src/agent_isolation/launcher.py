@@ -39,10 +39,15 @@ from .state import lock_path
 #: them would move the agent off the shared budget: to a pool of its own, to
 #: a pool that does not exist, or (with `HEAVY_HELD`) to no budget at all.
 #:
+#: `PATH` belongs to the launcher for the same reason, and for one more:
+#: the executable check is made against the PATH the launcher builds, so a
+#: policy that set a PATH of its own would make the check answer about a file
+#: the command never reaches.
+#:
 #: The policy declares what the agent may DO, not which pool it counts
 #: against, so a policy that sets one of these is refused (see
 #: `_reserved_setting_refusal`).
-RESERVED_SETTINGS = frozenset({"HEAVY_DIR", "HEAVY_POOL", "HEAVY_SLOTS", "HEAVY_HELD"})
+RESERVED_SETTINGS = frozenset({"HEAVY_DIR", "HEAVY_POOL", "HEAVY_SLOTS", "HEAVY_HELD", "PATH"})
 
 #: The executable a command will run: the verdicts, the names that name a
 #: descriptor, and the PATH candidates a bare name resolves to. The policy
@@ -684,8 +689,19 @@ class Launcher:
         if self.plan is None:
             return ""
         for setting in self.plan.settings:
-            if setting.name not in RESERVED_SETTINGS:
+            if setting.name.upper() not in RESERVED_SETTINGS:
                 continue
+            if setting.name.upper() == "PATH":
+                return (
+                    f"the host policy sets PATH={setting.value!r} for the agent, but the PATH is the "
+                    "launcher's: the executable check was made against the PATH the launcher builds, "
+                    "and the command runs with THAT one — a policy that set a PATH of its own would "
+                    "make the check answer about a file the command never reaches. The policy's "
+                    "settings are appended last, so such a setting would win (measured on this host: "
+                    "`/usr/bin/env -i A=first A=second` keeps A=second). Remove it from the policy: a "
+                    "capability declares the executables it grants, and the launcher builds the PATH "
+                    "from them."
+                )
             return (
                 f"the host policy sets {setting.name}={setting.value!r} for the agent, but that "
                 "variable is the launcher's: HEAVY_DIR, HEAVY_POOL and HEAVY_SLOTS say which pool the "
@@ -950,6 +966,9 @@ class Launcher:
             lock=lock_path(self.cfg.state_dir),
             pool=heavy.pool_dir(self.cfg),
             decision="shared" if self.pool is not None else "private",
+            session_id=self.session.value,
+            agent=self.cfg.agent_user,
+            limits=self.limits.systemd_properties() if self.limits else (),
         )
 
     def _no_host_is_being_changed_underneath(self) -> None:
@@ -1260,21 +1279,6 @@ class Launcher:
         """
         return systemd.scope_reachable(self._agent_uid())
 
-    def _stop_hint(self) -> str:
-        """The command that stops this session's unit.
-
-        The scope lives in the AGENT's own user manager, so the developer's
-        `systemctl --user` cannot stop it — a manager answers one user. The
-        SUPPORTED way to stop a session is `agent-account session <id>
-        --stop`: it asks that manager the way the manager answers, and it
-        reports whether the tree is really gone afterwards — which a raw
-        `systemctl stop` cannot.
-
-        The id is this session's own name, and the launch prints it, so the
-        caller can name the session it started without parsing anything.
-        """
-        return f"{SELF_NAME} session {self.session.value} --stop"
-
     def _cwd(self) -> Path | None:
         """Where the developer was, when that is still knowable.
 
@@ -1300,18 +1304,11 @@ class Launcher:
             f"{SELF_NAME}: filesystem isolation: {MECHANISM} "
             "(mount namespace: the developer's home is hidden, the approved trees are bound)"
         )
-        if self.unit:
-            # The session's NAME, on a line of its own: a client that has to
-            # cancel this session later must not have to parse the report
-            # around it to find the id.
-            eprint(f"{SELF_NAME}: session: {self.session.value}")
-            limits = ", ".join(f"{name}={value}" for name, value in self.limits.systemd_properties()) if self.limits else ""
-            eprint(
-                f"{SELF_NAME}: systemd scope: {systemd.scope_name(self.unit)} "
-                f"(the agent's process tree is one unit, in {self.cfg.agent_user}'s own user manager; "
-                f"stop it with `{self._stop_hint()}`)"
-                + (f" — limits: {limits}" if limits else "")
-            )
+        # THE SESSION'S NAME IS NOT PUBLISHED HERE. The step publishes it,
+        # from inside the scope: the launcher speaks before the transition,
+        # where the scope may still be refused, and a client that was handed
+        # the id of a session that does not exist has to guess whether to
+        # keep polling (see `session._publish`).
         if self.pool is None:
             eprint(
                 f"{SELF_NAME}: heavy: this host has no shared pool, so the agent counts "

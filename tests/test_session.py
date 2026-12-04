@@ -24,10 +24,10 @@ from pathlib import Path
 import pytest
 
 from agent_isolation import executable, heavy, session
-from agent_isolation.errors import AgentAccountError
+from agent_isolation.errors import SELF_NAME, AgentAccountError
 from agent_isolation.launcher import Launcher
 from agent_isolation.namespace import BWRAP
-from agent_isolation.policy import ExecutionPlan
+from agent_isolation.policy import ExecutionPlan, HostLimits
 from support.builders import build_launcher
 
 
@@ -214,11 +214,16 @@ class TestTheConcurrentLifecycle:
 
     def test_a_launch_on_a_quiet_host_is_admitted(self, tree):
         """Nothing changed: the step checks, finds nothing, and hands the
-        command over."""
+        command over.
+
+        The step publishes the session FROM INSIDE the scope, so the id is on
+        stderr before the command runs.
+        """
         _, step = self._step_of(tree)
         result = self._run(step)
         assert result.returncode == 0, result
-        assert result.stderr == '', result.stderr
+        session_id = step[step.index('--session') + 1]
+        assert f'{SELF_NAME}: session: {session_id}' in result.stderr, result.stderr
 
 
 class TestTheTransition:
@@ -249,10 +254,10 @@ class TestTheTransition:
         module = command.index(session.MODULE)
         # The WHOLE tail after the module name, exactly as the step receives it:
         # `--lock ... --decision private -- bwrap <sandbox> ...`.
-        lock, pool, decision, handed = session._parse(command[module + 1:])
-        assert decision == 'private', handed
-        assert str(lock) and str(pool)
-        assert handed == [BWRAP, *command[command.index(BWRAP) + 1:]], handed
+        step = session._parse(command[module + 1:])
+        assert step.decision == 'private', step.command
+        assert str(step.lock) and str(step.pool)
+        assert step.command == [BWRAP, *command[command.index(BWRAP) + 1:]], step.command
 
     def test_the_step_names_the_launchers_decision(self, tree):
         """A host with a shared pool counts against it; a host without one
@@ -859,7 +864,206 @@ class TestTheStepItself:
         assert 'cannot start' in capsys.readouterr().err
 
     def test_the_arguments_are_parsed_by_hand(self):
-        lock, pool, decision, command = session._parse(
+        step = session._parse(
             ['--lock', '/a', '--pool', '/b', '--decision', 'shared', '--', 'make', 'all']
         )
-        assert (str(lock), str(pool), decision, command) == ('/a', '/b', 'shared', ['make', 'all'])
+        assert (str(step.lock), str(step.pool), step.decision, step.command) == (
+            '/a',
+            '/b',
+            'shared',
+            ['make', 'all'],
+        )
+
+    def test_a_session_that_is_not_an_id_is_refused(self):
+        """The id reaches systemd as a unit name, and systemd takes a unit
+        name for what it is: so the step checks the name before it is used,
+        and a name that is not an id never becomes a unit."""
+        with pytest.raises(ValueError, match='not a session id'):
+            session._parse(
+                [
+                    '--lock',
+                    '/a',
+                    '--pool',
+                    '/b',
+                    '--decision',
+                    'shared',
+                    '--session',
+                    'not-an-id',
+                    '--',
+                    'make',
+                ]
+            )
+
+    def test_a_limit_without_a_value_is_refused(self):
+        with pytest.raises(ValueError, match='name=value'):
+            session._parse(
+                [
+                    '--lock',
+                    '/a',
+                    '--pool',
+                    '/b',
+                    '--decision',
+                    'shared',
+                    '--limit',
+                    'MemoryMax',
+                    '--',
+                    'make',
+                ]
+            )
+
+class TestThePublication:
+    """WHERE THE SESSION'S NAME IS PUBLISHED.
+
+    The launcher speaks BEFORE the transition: sudo may not run, the user
+    manager may not answer, the scope may never be created — and a client
+    that was handed the id of a session that does not exist has to guess
+    whether to keep polling.
+
+    So the id is published by the STEP, which runs INSIDE the scope: there
+    the session exists, and the agent's command has not started yet.
+    """
+
+    def _step_of(self, tree):
+        ctx = tree.context()
+        command = build_launcher(ctx).command(('make',))
+        return ctx, the_step_argv(command)
+
+    def _run(self, step):
+        return subprocess.run(
+            [*step, '/bin/true'],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def test_the_step_publishes_the_session_from_inside_the_scope(self, tree):
+        """The id is on stderr, with the scope it names and the way to stop
+        it: the step is inside the scope, so the session it names is one the
+        client can really stop."""
+        _, step = self._step_of(tree)
+        result = self._run(step)
+        assert result.returncode == 0, result
+        session_id = step[step.index('--session') + 1]
+        assert f'{SELF_NAME}: session: {session_id}' in result.stderr, result.stderr
+        assert (
+            f'{SELF_NAME}: systemd scope: agent-session-{session_id}.scope' in result.stderr
+        ), result.stderr
+        assert f'{SELF_NAME} session {session_id} --stop' in result.stderr, result.stderr
+        assert 'systemctl --user stop ' not in result.stderr, result.stderr
+
+    def test_a_refusal_inside_the_scope_still_leaves_the_session_published(self, tree):
+        """The scope EXISTS — the step is IN it — so a refusal that happens
+        after that still leaves the client a session it can ask about."""
+        ctx, step = self._step_of(tree)
+        handle = hold_the_state_lock(ctx.cfg.state_dir)
+        try:
+            result = self._run(step)
+        finally:
+            os.close(handle)
+        assert result.returncode == 2, result
+        session_id = step[step.index('--session') + 1]
+        assert f'{SELF_NAME}: session: {session_id}' in result.stderr, result.stderr
+
+    def test_the_session_is_published_before_the_command_starts(self, tree):
+        """A command that cannot start is still a PUBLISHED session: the id
+        comes before the hand-over, not after it — so the client is never left
+        with a session it cannot name."""
+        _, step = self._step_of(tree)
+        result = subprocess.run(
+            [*step, '/nonexistent/command'],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 126, result
+        session_id = step[step.index('--session') + 1]
+        assert f'{SELF_NAME}: session: {session_id}' in result.stderr, result.stderr
+
+    def test_the_launcher_publishes_no_session_of_its_own(self, tree, capsys):
+        """The launcher speaks before the transition, where the scope may
+        still be refused — so it says nothing about a session."""
+        launcher = build_launcher(
+            tree.context(), scope=lambda: True, execvp=lambda name, argv: None
+        )
+        launcher.run(('true',))
+        err = capsys.readouterr().err
+        assert 'session:' not in err, err
+
+    def test_the_session_reaches_the_step_by_argv(self, tree):
+        """The id travels as an ARGUMENT, like the paths of the check: the
+        environment is built for the agent's command, and a variable that
+        command may rewrite is not an instruction to the step."""
+        launcher = build_launcher(tree.context(), scope=lambda: True)
+        command = launcher.command(('make',))
+        assert '--session' in command, command
+        assert command[command.index('--session') + 1] == launcher.session.value, command
+        step = session._parse(command[command.index(session.MODULE) + 1:])
+        assert step.session_id == launcher.session.value, step.session_id
+
+
+class TestThePolicyMayNotSetThePath:
+    """THE PATH IS THE LAUNCHER'S.
+
+    The executable check is made against the PATH the launcher builds, and
+    the command runs with THAT one — so a policy that set a PATH of its own
+    would make the check answer about a file the command never reaches. The
+    policy's settings are appended LAST (MEASURED on this host:
+    '/usr/bin/env -i A=first A=second' keeps 'A=second'), so such a setting
+    would win.
+    """
+
+    def test_a_policy_path_is_refused(self, tree):
+        """A capability declares the executables it grants, and the launcher
+        builds the PATH from them."""
+        plan = ExecutionPlan(settings=(('PATH', '/some/other/dir'),))
+        with pytest.raises(AgentAccountError, match='PATH'):
+            build_launcher(tree.context(), plan=plan).command(('make',))
+
+    def test_the_refusal_names_the_owner(self, tree):
+        plan = ExecutionPlan(settings=(('PATH', '/some/other/dir'),))
+        with pytest.raises(AgentAccountError) as refusal:
+            build_launcher(tree.context(), plan=plan).command(('make',))
+        assert "the PATH is the launcher's" in str(refusal.value), refusal.value
+
+    def test_the_name_is_compared_the_way_the_policy_normalizes_it(self, tree):
+        """The policy normalizes every setting name to upper case, so there
+        is ONE spelling of this variable — and a plan that spells it
+        differently is refused too."""
+        plan = ExecutionPlan(settings=(('path', '/some/other/dir'),))
+        with pytest.raises(AgentAccountError, match='PATH'):
+            build_launcher(tree.context(), plan=plan).command(('make',))
+
+    def test_the_ordinary_settings_still_work(self, tree):
+        """The refusal is about the launcher's own variables, not about the
+        policy's settings in general."""
+        plan = ExecutionPlan(settings=(('ANDROID_HOME', '/opt/android'),))
+        command = build_launcher(tree.context(), plan=plan).command(('make',))
+        assert 'ANDROID_HOME=/opt/android' in command, command
+
+    def test_a_policy_ci_still_works_under_the_command_unit(self, tree):
+        """'CI' is a setting the policy is there to fix — under the unit
+        'command', where the launcher holds the slot itself."""
+        ctx = tree.context()
+        make_pool(ctx.cfg, slots=2)
+        heavy_for_the_agent(tree)
+        plan = ExecutionPlan(settings=(('CI', '1'),))
+        limits = HostLimits(heavy_accounting='command')
+        command = build_launcher(ctx, plan=plan, limits=limits).command(('make',))
+        assert 'CI=1' in command, command
+
+    def test_the_check_and_the_environment_use_one_path(self, tree, monkeypatch):
+        """One value: the PATH the executable was checked against is the PATH
+        the command is given — so the check answers about the file that
+        really runs."""
+        seen = []
+        real = executable.check
+
+        def check(program, path_value, base):
+            seen.append(path_value)
+            return real(program, path_value, base)
+
+        monkeypatch.setattr(executable, 'check', check)
+        launcher = build_launcher(tree.context())
+        command = launcher.command(('make',))
+        assert seen == [launcher._path()], seen
+        assert f'PATH={seen[0]}' in command, command

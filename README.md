@@ -508,7 +508,7 @@ resources:
 |---|---|
 | `capabilities.<name>.executables` | absolute paths of the commands the agent may **find on its `PATH`** — not an execution allowlist, see below |
 | `capabilities.<name>.devices` | absolute **device nodes** under `/dev` the agent may open — and the agent has to be able to open it, see [the devices](#the-devices-a-capability-the-agent-has-to-have) |
-| `capabilities.<name>.settings` | environment variables the host fixes for the agent (a name and a literal, never an expansion). The pool's own variables — `HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`, `HEAVY_HELD` — may not be set here: they are the launcher's, and a policy that set one would move the agent off the shared budget |
+| `capabilities.<name>.settings` | environment variables the host fixes for the agent (a name and a literal, never an expansion). The pool's own variables — `HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`, `HEAVY_HELD` — may not be set here: they are the launcher's, and a policy that set one would move the agent off the shared budget. `PATH` may not be set here either: the executable check is made against the PATH the launcher builds, and the command runs with THAT one — a capability declares the executables it grants, and the launcher builds the PATH from them |
 | `resources.<name>.paths[].path` | an absolute path, or one relative to the project (`..` is refused, and the resolved path must still be inside the project). The path must exist and be a directory: the plan may not promise a grant that `apply` will not write. Every directory of the path must be one only the host can change: owned by root, by the owner of the host policy, or by the owner of the project tree (inside the project tree only), and not writable by group or other — a group-writable directory is refused everywhere, inside the project tree as well, because the agent is in the group of the developer. The one exception to the write rule is a **sticky** directory: there only the owner of an entry may replace that entry, so the entry below it must be one the host owns |
 | `resources.<name>.paths[].mode` | `read-only` or `read-write` |
 | `resources.<name>.git_common_dir` | `read-write` — a **declaration** that this profile covers the project tree and the shared Git directory that serves it. The ACL layer grants that directory for every authorized root anyway, so the field records the boundary; it does not control the grant |
@@ -749,10 +749,10 @@ Nothing in it opens a second way in: `run` stays the only supported transition.
 | What | The contract |
 |---|---|
 | the command | an **argv vector**: `agent-account run --project DIR -- CMD [ARGS...]`. No shell is involved, so nothing is word-split, globbed or interpreted; a client that wants a shell asks for one by name (`-- /bin/sh -c '…'`) |
-| the session | the client does **not** name it: the launcher mints the id — 32 lowercase hexadecimal characters — and prints it on a line of its own (`agent-account: session: <id>`). A client that could name the session could hand the same name to two launches, and a name that names two sessions stops the wrong one. The client keeps the id it is given, and that id is the ONLY handle it needs afterwards |
+| the session | the client does **not** name it: the launcher mints the id — 32 lowercase hexadecimal characters — and it is published on a line of its own (`agent-account: session: <id>`) **by the admission step, from inside the scope** — so the id the client is given names a session that exists. A client that could name the session could hand the same name to two launches, and a name that names two sessions stops the wrong one. The client keeps the id it is given, and that id is the ONLY handle it needs afterwards |
 | the project | `--project DIR` names the ONE authorized worktree the launch is for. It is the tree the manifest is resolved against, and the launch refuses a project the host policy does not authorize (exit `2`) |
 | the working directory | the effective cwd is the **caller's own directory when it is inside a tree this launch may write**, the first such tree otherwise, and `/` when there is none. A client that selects a project therefore starts the launch **with its working directory inside that project**: the cwd is then the project's own path, and it is visible inside the namespace **at that same path**, because the project tree is bound there. MEASURED on this host: `run --project /tmp/probe-wt -- pwd` from `/tmp` printed `/tmp/probe-wt`, and from `/tmp/probe-wt/sub` printed `/tmp/probe-wt/sub` — with the project's own files listed inside the namespace |
-| the environment | the launcher **builds** the environment — `env -i` plus the names the host policy fixes — and the command inherits that. There is deliberately **no** environment passthrough: a client cannot add a variable, and a token in the caller's shell cannot reach a descendant |
+| the environment | the launcher **builds** the environment — `env -i` plus the names the host policy fixes — and the command inherits that. The **PATH** in it is the launcher's own: the executable check is made against the PATH the launcher builds, and the command runs with THAT one — so the host policy may not set a PATH of its own (see [Descriptors are refused](#descriptors-are-refused)). There is deliberately **no** environment passthrough: a client cannot add a variable, and a token in the caller's shell cannot reach a descendant |
 | the descriptors | **refused** — see [Descriptors are refused](#descriptors-are-refused) |
 
 ### What the client gets back
@@ -815,11 +815,20 @@ existed before. A journal line proves that a scope *once ran* — it does not pr
 today's answer means the tree ended normally, so a manager that says `error` is never
 read as `stopped`.
 
-The **session id** is the client's handle, and the launcher prints it on a line of its
-own — `agent-account: session: <id>` — so a client that wraps the launcher in a process
-of its own (a shell, `uv run`, a supervisor) has the name without parsing the report
-around it. The pid is not the handle: it is the launcher's own pid, and a client that
-took the pid of a wrapper instead would name nothing at all.
+The **session id** is the client's handle, and it is published on a line of its own —
+`agent-account: session: <id>` — so a client that wraps the launcher in a process of its
+own (a shell, `uv run`, a supervisor) has the name without parsing the report around it.
+
+**It is published by the ADMISSION STEP, from inside the scope.** The launcher speaks
+before the transition, where the scope may still be refused — `sudo` may not run, the
+agent's user manager may not answer — and a client that was handed the id of a session
+that does not exist has to guess whether to keep polling. Inside the scope the session
+exists, and the agent's command has not started yet: so the id is published before the
+work begins, and a refusal that comes after that (the admission check itself) still
+leaves the client a session it can ask about.
+
+The pid is not the handle: it is the launcher's own pid, and a client that took the pid
+of a wrapper instead would name nothing at all.
 
 **The launcher's exit is not the session's end**, and the scope is what says so. MEASURED on
 this host: a launcher killed outright (`SIGKILL`) left a descendant that had made a
@@ -861,6 +870,15 @@ that is not there is skipped, exactly as `execvp` skips it; a candidate that is 
 KNOWN is not, because "not known" is not "known not to be", and a `PATH` the command may
 reach is a `PATH` the launch has to be able to vouch for. The refusal names the
 candidate, so the caller sees the file that was refused and not only the name it typed.
+
+**The check FAILS CLOSED, on purpose.** `execvp` would stop at the FIRST element of the
+`PATH` that carries the name, so a descriptor in a LATER element is a file this command
+never reaches — refusing it anyway is a POLICY, not a hole: the agent may put a file of
+its own into a directory it may write, and the launch cannot know what it will put there
+later. So a `PATH` that holds a descriptor anywhere refuses the launch, even where the
+command would have run something else today. It is the conservative side of the promise:
+the launch vouches for the whole `PATH` it hands over, not only for the element the
+command happens to pick.
 
 **The check is made against the HOST's view, and that is the whole of the promise.** The
 command runs inside a mount namespace, and the namespace is not the host: it has a
@@ -920,9 +938,10 @@ that answers to an id is the session that was given it. The pid is not lost by t
 stays in the launch's report as **diagnostic** information about where the session came
 from, and it is simply not what the client names.
 
-The client does not get to name the session: the launcher mints the id and prints it. A
-client that could choose the name could hand the same name to two launches, and the
-stop would land on the wrong one — so the name is minted where it is minted once.
+The client does not get to name the session: the launcher mints the id, and the admission
+step publishes it from inside the scope. A client that could choose the name could hand
+the same name to two launches, and the stop would land on the wrong one — so the name is
+minted where it is minted once.
 
 The limit that is left is the obvious one: there is **no lookup**. An id a client did
 not write down cannot be asked about later — the tool keeps no registry of sessions, and
@@ -1480,6 +1499,7 @@ does not count is worse than a command that never started:
 | an ancestor really holds a slot of the shared pool, and the unit is `build` | the marker exempts **every** heavy build the agent runs, so one ancestor's slot would cover an unlimited number of concurrent agent builds. The session may not be launched under a held slot in this unit: launch the agent **outside** the `heavy` run that holds the slot, or declare the unit `command`, where the session is the workload the ancestor's slot covers |
 | the shared pool's path is a file, a link or a device | it is a **broken** pool, not an absent one. `Path.is_dir()` follows links and answers False for every error it meets, so a broken pool used to look exactly like a host with no shared pool — and the agent then counted against a private pool while the developer counted against the shared one, which is the budget neither of them was counting |
 | the shared pool cannot be inspected | "I could not look" is not "it is not there". The question is asked about the pool's **entry** with `lstat`, and an entry this reader may not inspect is a refusal — the developer's own verb asks the same question the same way |
+| the host policy sets **PATH** | the policy's settings are appended to the agent's environment **last**, so they win — and the `PATH` is the launcher's: the executable check is made against the PATH the launcher builds, and the command runs with THAT one. A policy that set a `PATH` of its own would make the check answer about a file the command never reaches. A capability declares the executables it grants, and the launcher builds the `PATH` from them |
 | the host policy sets one of the **pool's own variables** — `HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`, `HEAVY_HELD` | the policy's settings are appended to the agent's environment **last**, so they win — measured on this host: `/usr/bin/env -i A=first A=second` keeps `A=second`. A policy that set one of these would move the agent off the shared budget: to a pool of its own, to a pool that does not exist, to a bigger budget than the pool has, or — with `HEAVY_HELD` — to **no budget at all**, because a command that sees its own pool named in `HEAVY_HELD` takes no slot. The pool is the tool's to configure; the policy declares what the agent may do, not which pool it counts against |
 | the agent cannot run the **admission step** | the step is what commits the launch, and it runs as the agent — so a tool the agent cannot reach cannot admit anything. The launcher refuses with the reason, instead of handing the agent a step that would die inside `sudo` with a permission error |
 | the **admission step** finds the host changed | the launch was admitted against "shared" and the pool is gone, or it was admitted against "private" and the pool has appeared — or `apply` holds the lock right now. The step refuses (exit code `2`) and the launch does not happen: see [The commitment is made INSIDE the transition](#the-commitment-is-made-inside-the-transition) |
@@ -1547,6 +1567,13 @@ than the pool has, or, with `HEAVY_HELD`, to **no budget at all**, because a com
 its own pool named in `HEAVY_HELD` takes no slot. So a policy that sets one of them is
 **refused**, and the refusal names the way out: remove it — the pool is the tool's to
 configure, and the policy declares what the agent may do, not which pool it counts against.
+
+The **PATH** is the launcher's for the same reason, and for one more: the executable check
+is made against the PATH the launcher builds, and the command runs with THAT one — so a
+policy that set a PATH of its own would make the check answer about a file the command
+never reaches. So a policy that sets `PATH` is refused too, with the same way out:
+remove it — a capability declares the executables it grants, and the launcher builds the
+PATH from them.
 
 **The unit decides whether the SESSION takes a slot; the KERNEL decides whether the
 marker is passed on — and in the unit `build` it never is.** Measured on `heavy` v0.1.2: a
@@ -1725,6 +1752,11 @@ agent-account: filesystem isolation: bubblewrap (mount namespace: the developer'
 agent-account: session: 9f2c1d4b7a6e5f3081b2c3d4e5f60718
 agent-account: systemd scope: agent-session-9f2c1d4b7a6e5f3081b2c3d4e5f60718.scope (the agent's process tree is one unit, in agent's own user manager; stop it with `agent-account session 9f2c1d4b7a6e5f3081b2c3d4e5f60718 --stop`) — limits: CPUQuota=50%, MemoryHigh=512M, MemoryMax=1G, MemorySwapMax=0, TasksMax=64
 ```
+
+The two lines about the session are printed by the **admission step**, from inside the
+scope: the launcher speaks before the transition, where the scope may still be refused,
+and a client that was handed the id of a session that does not exist has to guess
+whether to keep polling.
 
 **Why the AGENT's manager and not the developer's.** A manager belongs to ONE user and answers
 that user and nobody else, so a scope created in the developer's manager does not hold the
@@ -2034,7 +2066,9 @@ Exit codes: `0` every invariant holds **and** every security boundary was verifi
 least one security boundary could not be examined — so the host is **not** certified.
 
 `session ID` is the lifecycle of a launched session: the id is the one the launcher
-minted and printed (`agent-account: session: <id>`), and the client does not name it. It
+minted and published (`agent-account: session: <id>`) — the admission step publishes it,
+from inside the scope, so the id names a session that really exists — and the client does
+not name it. It
 prints ONE word — `running`, `stopped` or `unknown` — and
 `unknown` is never `stopped`, so the verb exits `3` when it could not tell — which includes
 the first moments of a launch, whose scope is created during it. With `--stop` it
