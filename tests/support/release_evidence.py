@@ -62,14 +62,33 @@ MERGE_TAG = 'tag:yaml.org,2002:merge'
 PYTEST_RESULT = re.compile(r'^(?P<id>\S+::\S+)\s+(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b')
 
 #: The paths that may change between the candidate and the harness commit:
-#: the tests and the release tooling, the documentation, and the logs. The
-#: product is everything else, and a product that changed after the
-#: candidate is not the product the suites judged.
-ALLOWED_DIFF_PATHS = ('tests/', 'docs/')
+#: the tests and the release tooling, the documentation, the logs, and the CI
+#: workflow that checks them - the gate is part of the evidence, not of the
+#: product. The product is everything else, and a product that changed after
+#: the candidate is not the product the suites judged.
+ALLOWED_DIFF_PATHS = ('tests/', 'docs/', '.github/workflows/')
+
+#: The paths that hold the PRODUCT: the thing the suites judge. A change to
+#: one of them is a change to the product, wherever the file was moved to.
+PRODUCT_PATHS = ('src/', 'install.sh', 'ansible/')
+
+#: The paths that hold the TEST HARNESS: the tests and the pytest
+#: configuration that runs them. Two checkouts that agree on these agree on
+#: the harness that judged them.
+HARNESS_PATHS = ('tests/', 'pyproject.toml')
 
 #: The line a run's log carries, so the log says which checkout produced it.
 PROVENANCE_LINE = re.compile(
     r'^release evidence: verification_commit=(?P<commit>[0-9a-f]{40}) tree=(?P<tree>clean|dirty)$',
+    re.MULTILINE,
+)
+
+#: The line a BASELINE run's log carries: the baseline it reproduces and the
+#: checkout it ran in. A baseline is a claim about two commits, so its log
+#: names both.
+BASELINE_PROVENANCE_LINE = re.compile(
+    r'^release evidence: baseline_commit=(?P<baseline>[0-9a-f]{40}) '
+    r'verification_commit=(?P<commit>[0-9a-f]{40}) tree=(?P<tree>clean|dirty)$',
     re.MULTILINE,
 )
 
@@ -520,16 +539,21 @@ def _uncommitted(repo_root: pathlib.Path) -> bool:
     return bool(result.stdout.strip())
 
 
-def describe_the_run(repo_root: pathlib.Path) -> str:
+def describe_the_run(repo_root: pathlib.Path, baseline_commit: str | None = None) -> str:
     """The line a run's log carries: which checkout produced it.
 
     The commit is the one the checkout is at, and the tree says whether
     anything in it was uncommitted. The caller asks git BEFORE the run, so
     the line describes the run and not the state the run left behind.
+
+    A BASELINE run names two commits: the baseline it reproduces and the
+    checkout it ran in. The gate asks git about both.
     """
     commit = _head_commit(repo_root)
     tree = 'dirty' if _uncommitted(repo_root) else 'clean'
-    return f'release evidence: verification_commit={commit} tree={tree}'
+    if baseline_commit is None:
+        return f'release evidence: verification_commit={commit} tree={tree}'
+    return f'release evidence: baseline_commit={baseline_commit} verification_commit={commit} tree={tree}'
 
 
 def read_the_run(log: pathlib.Path) -> tuple[str, str]:
@@ -539,6 +563,8 @@ def read_the_run(log: pathlib.Path) -> tuple[str, str]:
     log that does not say where it came from cannot be tied to a harness.
     """
     text = log.read_text(encoding='utf-8', errors='replace')
+    if BASELINE_PROVENANCE_LINE.search(text):
+        raise EvidenceError(f'the log {log.name} names a baseline, so it is not the log of a suite run')
     found = PROVENANCE_LINE.findall(text)
     if not found:
         raise EvidenceError(f'the log {log.name} does not say which checkout produced it')
@@ -546,6 +572,22 @@ def read_the_run(log: pathlib.Path) -> tuple[str, str]:
     trees = {tree for _commit, tree in found}
     if len(commits) > 1 or len(trees) > 1:
         raise EvidenceError(f'the log {log.name} says more than one checkout produced it')
+    return found[0]
+
+
+def read_the_baseline_run(log: pathlib.Path) -> tuple[str, str, str]:
+    """What a baseline log says: the baseline, the checkout, the tree.
+
+    A baseline log that does not say which baseline it reproduces cannot be
+    tied to one, and a log that says two different baselines is not a run
+    of anything in particular.
+    """
+    text = log.read_text(encoding='utf-8', errors='replace')
+    found = BASELINE_PROVENANCE_LINE.findall(text)
+    if not found:
+        raise EvidenceError(f'the baseline log {log.name} does not say which baseline it reproduces')
+    if len({(baseline, commit, tree) for baseline, commit, tree in found}) > 1:
+        raise EvidenceError(f'the baseline log {log.name} says more than one baseline produced it')
     return found[0]
 
 
@@ -606,6 +648,8 @@ def check_evidence(record: ReleaseRecord, records_dir: pathlib.Path, repo_root: 
     """
     check_filesystem_evidence(record, records_dir)
     check_git_evidence(record, repo_root)
+    if record.baseline is not None:
+        check_baseline_provenance(record, repo_root, resolve_log(records_dir, record.baseline.log))
 
 
 def check_matching_failures(record: ReleaseRecord, records_dir: pathlib.Path) -> None:
@@ -672,6 +716,21 @@ def check_release_policy(record: ReleaseRecord) -> None:
 
 def _git(repo_root: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
     return run_command(['git', '-C', str(repo_root), *args], timeout=30, check=False)
+
+
+def _changed_paths(repo_root: pathlib.Path, before: str, after: str) -> list[str]:
+    """The paths that differ between two commits.
+
+    Renames are NOT detected: with --no-renames git reports the file that
+    went away and the file that appeared, so a product file that was MOVED
+    into the tests directory is still a change of the product.
+    """
+    result = _git(repo_root, 'diff', '--no-renames', '--name-only', before, after)
+    if result.returncode != 0:
+        raise EvidenceError(
+            f'git could not be asked what changed between {before} and {after}: {result.stderr.strip()}'
+        )
+    return [changed for changed in result.stdout.splitlines() if changed.strip()]
 
 
 def describe_candidate_identity(record: ReleaseRecord, repo_root: pathlib.Path) -> str | None:
@@ -759,15 +818,12 @@ def check_verification_identity(record: ReleaseRecord, repo_root: pathlib.Path) 
             'could not be compared, so the harness cannot be checked here'
         )
     try:
-        changed = _git(repo_root, 'diff', '--name-only', candidate, record.verification_commit)
+        changed = _changed_paths(repo_root, candidate, record.verification_commit)
     except (OSError, CommandTimeout) as error:
         raise EvidenceError(
             f'git could not be asked what changed between the candidate and the harness: {error}'
         ) from error
-    forbidden = sorted(
-        path for path in changed.stdout.splitlines()
-        if path.strip() and not path.startswith(ALLOWED_DIFF_PATHS)
-    )
+    forbidden = sorted(path for path in changed if not path.startswith(ALLOWED_DIFF_PATHS))
     if forbidden:
         raise EvidenceError(
             f'between the candidate {candidate} and the harness {record.verification_commit} '
@@ -818,6 +874,64 @@ def check_baseline_identity(record: ReleaseRecord, repo_root: pathlib.Path) -> N
     )
 
 
+def check_baseline_provenance(record: ReleaseRecord, repo_root: pathlib.Path, log: pathlib.Path) -> None:
+    """The baseline log must name the baseline it reproduces and the checkout
+    that produced it, and that checkout must hold the baseline's product and
+    the same harness.
+
+    A baseline says two things at once: the failure was there BEFORE the
+    candidate, and the harness that saw it there is the harness that judged
+    the candidate. The record names the baseline commit, the log says which
+    baseline it reproduced and which checkout produced it, and git is asked
+    whether that checkout really holds that product and that harness.
+
+    Without this, any log that happens to carry the same test names would
+    do: the baseline would prove nothing about the commit it names.
+    """
+    baseline = record.baseline
+    if baseline is None:
+        return
+    baseline_commit, checkout_commit, tree = read_the_baseline_run(log)
+    if tree != 'clean':
+        raise EvidenceError('the baseline run was made in a dirty tree, so it is not a run of a commit')
+    if baseline_commit != baseline.commit:
+        raise EvidenceError(
+            f'the baseline log reproduces {baseline_commit}, not the baseline {baseline.commit} the record names'
+        )
+    if not (repo_root / '.git').exists():
+        raise EvidenceError(f'{repo_root} is not a git checkout, so the baseline run cannot be checked here')
+    try:
+        present = _git(repo_root, 'cat-file', '-e', f'{checkout_commit}^{{commit}}')
+    except (OSError, CommandTimeout) as error:
+        raise EvidenceError(f'git could not be asked about the checkout the baseline log names: {error}') from error
+    if present.returncode != 0:
+        raise EvidenceError(
+            f'the checkout {checkout_commit} the baseline log names is not in this checkout, '
+            'so the baseline run cannot be checked here'
+        )
+    try:
+        product = [
+            path for path in _changed_paths(repo_root, baseline.commit, checkout_commit)
+            if path.startswith(PRODUCT_PATHS)
+        ]
+        harness = [
+            path for path in _changed_paths(repo_root, checkout_commit, record.verification_commit)
+            if path.startswith(HARNESS_PATHS)
+        ]
+    except (OSError, CommandTimeout) as error:
+        raise EvidenceError(f'git could not be asked about the baseline run: {error}') from error
+    if product:
+        raise EvidenceError(
+            'the baseline run did not test the baseline product: ' + ', '.join(sorted(product))
+            + f' changed between the baseline {baseline.commit} and the checkout {checkout_commit}'
+        )
+    if harness:
+        raise EvidenceError(
+            'the baseline ran with a different harness: ' + ', '.join(sorted(harness))
+            + f' changed between the checkout {checkout_commit} and the harness {record.verification_commit}'
+        )
+
+
 def validate_release_record(path: pathlib.Path, repo_root: pathlib.Path) -> ReleaseRecord:
     """The one entry point: check a whole record and return it.
 
@@ -846,3 +960,22 @@ def validate_release_record(path: pathlib.Path, repo_root: pathlib.Path) -> Rele
     check_evidence(record, path.parent, repo_root)
     check_release_policy(record)
     return record
+
+
+def validate_release_records(repo_root: pathlib.Path) -> list[ReleaseRecord]:
+    """Every record in this checkout - and there must be one.
+
+    A gate that walks the records it finds checks NOTHING when there are
+    none: an empty directory, a directory that is not there, or a record
+    that was deleted by accident all look like a clean run. So the set is
+    checked before it is walked: a checkout without a record has not been
+    checked, and says so.
+
+    This repository carries a record, so an empty set is a mistake here and
+    not a state to be tolerated.
+    """
+    records_dir = repo_root / 'docs' / 'releases'
+    paths = sorted(records_dir.glob('*.yaml'))
+    if not paths:
+        raise EvidenceError(f'no release record in {records_dir}: the gate checked nothing')
+    return [validate_release_record(path, repo_root) for path in paths]

@@ -32,17 +32,18 @@ jobs:
       - name: Install the project and its dev dependencies
         run: uv sync --locked --group dev
       - name: Validate the release records
-        # The ONE entry point: it checks a whole record and returns it. A
-        # record the checkout cannot vouch for is a failure here, not a skip,
-        # which is why the checkout above fetches the tags and the history.
+        # The ONE entry point: it checks every record in the checkout and
+        # returns them. A record the checkout cannot vouch for is a failure
+        # here, not a skip, which is why the checkout above fetches the tags
+        # and the history. A checkout WITHOUT a record is a failure too: a
+        # gate that finds nothing to check has checked nothing.
         run: |
           PYTHONPATH=tests uv run python -c "
           import pathlib
-          from support.release_evidence import validate_release_record
+          from support.release_evidence import validate_release_records
           root = pathlib.Path('.').resolve()
-          for path in sorted((root / 'docs' / 'releases').glob('*.yaml')):
-              validate_release_record(path, root)
-              print('ok', path.name)
+          for record in validate_release_records(root):
+              print('ok', record.candidate.tag)
           "
       - name: Run the linter
         run: uv run ruff check tests/ src/

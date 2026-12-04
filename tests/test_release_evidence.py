@@ -38,6 +38,7 @@ from support.release_evidence import (
     ReleasePolicyError,
     ReleaseRecord,
     check_baseline_identity,
+    check_baseline_provenance,
     check_candidate_identity,
     check_evidence,
     check_logs_directory,
@@ -50,9 +51,11 @@ from support.release_evidence import (
     describe_candidate_identity,
     describe_the_run,
     load_release_record,
+    read_the_baseline_run,
     read_the_run,
     resolve_log,
     validate_release_record,
+    validate_release_records,
 )
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -1269,4 +1272,205 @@ def test_a_harness_that_does_not_come_after_the_candidate_is_refused(history):
     record = _a_record_with_a_harness(candidate, unrelated)
     with pytest.raises(EvidenceError, match='does not come after'):
         check_verification_identity(record, repo)
+
+
+# The fifth round: a renamed product, a baseline tied to the commits it
+# reproduces, a set of records that may not be empty, and the CI that walks it.
+
+
+def test_a_product_renamed_into_the_tests_is_still_a_product_change(harness_history):
+    """A rename is a change of the product, wherever the file went.
+
+    With renames detected, git reports only the NEW name, so a file moved
+    from src/ into tests/ looks like a change of the evidence. It is a
+    change of the product, and the suites judged the other one.
+    """
+    repo, candidate = harness_history
+    (repo / 'tests').mkdir()
+    run_command(['git', '-C', str(repo), 'mv', 'src/agent_isolation/cli.py', 'tests/cli.py'])
+    harness = _commit(repo, 'the harness commit', {})
+    record = _a_record_with_a_harness(candidate, harness)
+    with pytest.raises(EvidenceError, match='the product changed'):
+        check_verification_identity(record, repo)
+
+
+@pytest.fixture
+def baseline_history(tmp_path):
+    """A baseline product, a checkout that runs it, and the harness.
+
+    The baseline is a claim about a RUN: of the baseline product, by the
+    harness the record names. The chain here is that claim, made true.
+    """
+    repo = tmp_path / 'baseline'
+    repo.mkdir()
+    run_command(['git', 'init', '-q', '-b', 'main', str(repo)])
+    baseline = _commit(repo, 'the baseline product', {'src/agent_isolation/cli.py': 'the product\n'})
+    candidate = _commit(repo, 'the candidate commit', {'docs/candidate.md': 'the candidate\n'})
+    run_command(['git', '-C', str(repo), 'tag', 'candidate/test'])
+    checkout = _commit(repo, 'the baseline checkout', {'tests/test_vm_install.py': 'the test\n'})
+    harness = _commit(repo, 'the harness commit', {'docs/notes.md': 'the notes\n'})
+    return repo, baseline, candidate, checkout, harness
+
+
+def _the_baseline_log(records_dir: pathlib.Path, baseline: str, checkout: str, tree: str = 'clean') -> pathlib.Path:
+    """A baseline log: which baseline it reproduces, and where it ran."""
+    logs = records_dir / LOGS_DIRNAME
+    logs.mkdir(exist_ok=True)
+    log = logs / 'baseline-vm.txt'
+    log.write_text(
+        f'release evidence: baseline_commit={baseline} verification_commit={checkout} tree={tree}\n'
+        'tests/test_vm_install.py::TestVMInstall::test_apply_and_check_work FAILED\n',
+        encoding='utf-8',
+    )
+    return log
+
+
+def _a_record_with_a_baseline_run(candidate: str, harness: str, baseline: str) -> ReleaseRecord:
+    """A record whose vm suite failed, with a baseline and a harness."""
+    data = _a_baseline_about(
+        _valid_data(candidate, 'candidate/test'),
+        'tests/test_vm_install.py::TestVMInstall::test_apply_and_check_work',
+    )
+    data['verification_commit'] = harness
+    data['baseline']['commit'] = baseline
+    return ReleaseRecord.model_validate(data)
+
+
+def test_a_baseline_run_that_names_its_commits_is_accepted(baseline_history, tmp_path):
+    """The baseline log names the baseline it reproduces and the checkout it
+    ran in, and git says the checkout holds that product and that harness."""
+    repo, baseline, candidate, checkout, harness = baseline_history
+    log = _the_baseline_log(tmp_path, baseline, checkout)
+    record = _a_record_with_a_baseline_run(candidate, harness, baseline)
+    check_baseline_provenance(record, repo, log)
+
+
+def test_a_baseline_log_without_a_provenance_is_refused(baseline_history, tmp_path):
+    """A log that does not say which baseline it reproduces proves nothing:
+    any log with the same test names would do."""
+    repo, baseline, candidate, _checkout, harness = baseline_history
+    log = tmp_path / LOGS_DIRNAME / 'baseline-vm.txt'
+    log.parent.mkdir()
+    log.write_text(
+        'tests/test_vm_install.py::TestVMInstall::test_apply_and_check_work FAILED\n',
+        encoding='utf-8',
+    )
+    record = _a_record_with_a_baseline_run(candidate, harness, baseline)
+    with pytest.raises(EvidenceError, match='does not say which baseline'):
+        check_baseline_provenance(record, repo, log)
+
+
+def test_a_baseline_log_that_names_another_baseline_is_refused(baseline_history, tmp_path):
+    """The log reproduces one baseline; the record names another. The two
+    have to be the same."""
+    repo, baseline, candidate, checkout, harness = baseline_history
+    other = _commit(repo, 'another baseline', {'docs/other.md': 'another\n'})
+    log = _the_baseline_log(tmp_path, other, checkout)
+    record = _a_record_with_a_baseline_run(candidate, harness, baseline)
+    with pytest.raises(EvidenceError, match='reproduces'):
+        check_baseline_provenance(record, repo, log)
+
+
+def test_a_baseline_run_of_another_product_is_refused(baseline_history, tmp_path):
+    """The checkout the baseline ran in must hold the baseline product, or
+    the baseline is a run of something else."""
+    repo, baseline, candidate, _checkout, harness = baseline_history
+    other_product = _commit(repo, 'another product', {'src/agent_isolation/cli.py': 'another product\n'})
+    log = _the_baseline_log(tmp_path, baseline, other_product)
+    record = _a_record_with_a_baseline_run(candidate, harness, baseline)
+    with pytest.raises(EvidenceError, match='did not test the baseline product'):
+        check_baseline_provenance(record, repo, log)
+
+
+def test_a_baseline_run_with_another_harness_is_refused(baseline_history, tmp_path):
+    """The baseline must have been judged by the harness the record names:
+    the failure it matches is a failure that harness saw."""
+    repo, baseline, candidate, checkout, harness = baseline_history
+    other_harness = _commit(repo, 'another harness', {'tests/test_vm_install.py': 'another test\n'})
+    log = _the_baseline_log(tmp_path, baseline, checkout)
+    record = _a_record_with_a_baseline_run(candidate, harness, baseline)
+    record.verification_commit = other_harness
+    with pytest.raises(EvidenceError, match='ran with a different harness'):
+        check_baseline_provenance(record, repo, log)
+
+
+def test_a_baseline_run_in_another_checkout_is_refused(baseline_history, tmp_path):
+    """A checkout this one does not have cannot be checked, so the baseline
+    cannot be vouched for here."""
+    repo, baseline, candidate, _checkout, harness = baseline_history
+    log = _the_baseline_log(tmp_path, baseline, 'f' * 40)
+    record = _a_record_with_a_baseline_run(candidate, harness, baseline)
+    with pytest.raises(EvidenceError, match='not in this checkout'):
+        check_baseline_provenance(record, repo, log)
+
+
+def test_a_baseline_run_in_a_dirty_tree_is_refused(baseline_history, tmp_path):
+    """A run from a dirty tree is not a run of any commit."""
+    repo, baseline, candidate, checkout, harness = baseline_history
+    log = _the_baseline_log(tmp_path, baseline, checkout, tree='dirty')
+    record = _a_record_with_a_baseline_run(candidate, harness, baseline)
+    with pytest.raises(EvidenceError, match='dirty tree'):
+        check_baseline_provenance(record, repo, log)
+
+
+def test_the_baseline_provenance_is_read_back_from_the_log(tmp_path):
+    log = _the_baseline_log(tmp_path, 'a' * 40, 'b' * 40)
+    assert read_the_baseline_run(log) == ('a' * 40, 'b' * 40, 'clean')
+
+
+def test_a_baseline_log_is_not_the_log_of_a_suite_run(tmp_path):
+    """The two lines are told apart: a baseline run names a baseline, and a
+    suite run does not."""
+    log = tmp_path / 'baseline-vm.txt'
+    log.write_text(
+        f'release evidence: baseline_commit={"a" * 40} verification_commit={"b" * 40} tree=clean\n',
+        encoding='utf-8',
+    )
+    with pytest.raises(EvidenceError, match='names a baseline'):
+        read_the_run(log)
+
+
+def test_a_log_that_carries_both_lines_is_refused(tmp_path):
+    """A log that says both is not a log of one thing."""
+    log = tmp_path / 'both.txt'
+    log.write_text(
+        f'release evidence: baseline_commit={"a" * 40} verification_commit={"b" * 40} tree=clean\n'
+        + f'release evidence: verification_commit={"b" * 40} tree=clean\n',
+        encoding='utf-8',
+    )
+    with pytest.raises(EvidenceError, match='names a baseline'):
+        read_the_run(log)
+
+
+def test_a_checkout_without_a_record_is_refused(tmp_path):
+    """A gate that finds no record has checked nothing, and says so."""
+    repo = tmp_path / 'no-record'
+    repo.mkdir()
+    with pytest.raises(EvidenceError, match='checked nothing'):
+        validate_release_records(repo)
+
+
+def test_a_checkout_with_an_empty_records_directory_is_refused(tmp_path):
+    """An empty directory is the same case: the walk found nothing."""
+    repo = tmp_path / 'empty-records'
+    (repo / 'docs' / 'releases').mkdir(parents=True)
+    with pytest.raises(EvidenceError, match='checked nothing'):
+        validate_release_records(repo)
+
+
+def test_the_records_of_the_repository_are_checked_as_a_whole():
+    """The set the CI walks is checked, not walked past."""
+    checked = validate_release_records(REPO_ROOT)
+    assert {record.candidate.tag for record in checked} == {record.candidate.tag for _path, record in records}
+
+
+def test_the_ci_checks_every_record_it_finds():
+    """The CI has to call the gate that refuses an empty set.
+
+    A loop over whatever the directory happens to hold is a loop that holds
+    nothing, and it looks exactly like a clean run.
+    """
+    workflow = (REPO_ROOT / '.github' / 'workflows' / 'tests.yml').read_text(encoding='utf-8')
+    assert 'validate_release_records' in workflow
+    assert 'glob(' not in workflow
 

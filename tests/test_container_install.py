@@ -47,6 +47,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 import warnings
 from collections.abc import Callable, Sequence
@@ -449,6 +450,7 @@ class TestContainerInstall:
 TAKE_A_SLOT = '''
 import fcntl, os, sys
 slot, hold = sys.argv[1], float(sys.argv[2])
+marker = sys.argv[3] if len(sys.argv) > 3 else None
 fd = os.open(slot, os.O_RDWR)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -457,6 +459,11 @@ except OSError:
     raise SystemExit(0)
 os.ftruncate(fd, 0)
 os.write(fd, str(os.getpid()).encode() + b"\\n")
+if marker:
+    # The lock is HELD. Say so, so the case can wait for the lock instead
+    # of hoping that a fixed delay was long enough.
+    with open(marker, "w") as handle:
+        handle.write(str(os.getpid()))
 print("taken")
 if hold:
     import time
@@ -497,6 +504,39 @@ class TestTheSharedPoolAcrossUsers:
         )
         container.sh("cat > /tmp/take.py <<'EOF'\n" + TAKE_A_SLOT + "EOF")
 
+    def _wait_for_the_holder(self, container, marker: str, timeout: float = 60.0) -> None:
+        """Wait until the holder says it holds the slot.
+
+        The holder writes its PID into the marker once it has the lock. The
+        case waits for THAT: a fixed sleep is a hope, and on a loaded host
+        the hope is wrong.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            answer = container.sh(f'cat {marker}', check=False)
+            if answer.returncode == 0 and answer.stdout.strip():
+                return
+            time.sleep(0.2)
+        pytest.fail('the developer never took the slot')
+
+    def _wait_for_the_release(self, container, timeout: float = 60.0) -> None:
+        """Wait until the slot is free again.
+
+        The holder holds the lock, and a case that ends while it still runs
+        leaves a busy slot behind. The slot is free when a participant can
+        take it again.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            answer = container.sh(
+                f'sudo runuser -u {BUILDER} -- python3 /tmp/take.py {self.POOL}/slot-0 0',
+                check=False,
+            )
+            if answer.stdout.strip() == 'taken':
+                return
+            time.sleep(0.2)
+        pytest.fail('the holder of the slot never released it')
+
     def test_the_two_identities_count_against_the_same_budget(self, container):
         """The whole point of the shared pool: a slot taken by the developer is
         a slot the agent cannot take.
@@ -506,19 +546,24 @@ class TestTheSharedPoolAcrossUsers:
         one holds the lock, not because it is a different user.
         """
         self._provision(container)
-        # The developer takes the slot and holds it for a few seconds.
+        marker = '/tmp/slot-held'
+        # The developer takes the slot and holds it. It SAYS so - the marker
+        # is written once the lock is held - so the case waits for the lock
+        # instead of hoping that a second was enough. The holder is detached
+        # and quiet, so it outlives the shell that started it.
         container.sh(
-            f'sudo runuser -u {BUILDER} -- python3 /tmp/take.py {self.POOL}/slot-0 5 & '
-            'sleep 1; true'
+            f'sudo runuser -u {BUILDER} -- setsid python3 /tmp/take.py {self.POOL}/slot-0 5 {marker} '
+            '>/tmp/holder.log 2>&1 &'
         )
         try:
+            self._wait_for_the_holder(container, marker)
             answer = text(
                 container,
                 f'sudo runuser -u agent -- python3 /tmp/take.py {self.POOL}/slot-0 0',
             )
             assert answer == 'busy', answer
         finally:
-            container.sh('sleep 5')
+            self._wait_for_the_release(container)
 
     def test_both_identities_may_open_a_slot_and_write_into_it(self, container):
         """The slot files are group read/write, so both identities can open them,

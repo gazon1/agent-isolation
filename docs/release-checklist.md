@@ -5,6 +5,11 @@ docker nor KVM — so a green CI run says nothing about the privileged paths the
 cover. This file is the process that turns those suites into a **reviewable
 record** for a release candidate.
 
+The records themselves ARE checked in CI: the workflow validates every record
+of the checkout before it runs the tests, and it refuses a checkout that
+carries no record at all. A record that is not in the tree is not checked, so
+the record and its logs are part of the change and belong in the review.
+
 The record itself is YAML: [`docs/releases/<candidate>.yaml`](releases). A file
 a machine has to check is a data structure, and Markdown is a presentation for a
 human — so this document is the instruction, and
@@ -62,6 +67,15 @@ $ uv run pytest --ff                   # the failures of the last run, first
    the gate compares it with the `verification_commit` the record names. A
    record that names a harness is a declaration; the line in the log is the
    fact, and the two have to be the same.
+5. **A baseline log names the baseline it reproduces.** A baseline run writes
+   one line into its log — `release evidence: baseline_commit=<sha>
+   verification_commit=<sha> tree=clean` — and the gate asks git about both
+   commits: the checkout it names has to hold the baseline product and the
+   same harness the record names. Without that line, any log that happens to
+   carry the same test names would do, and the baseline would prove nothing.
+6. **A checkout without a record has not been checked.** CI walks the records
+   of the checkout and refuses an empty set: a gate that finds nothing to
+   check says so, instead of passing.
 
 ## The steps
 
@@ -128,8 +142,10 @@ $ uv run pytest --ff                   # the failures of the last run, first
       tooling, the documentation and the logs may have changed between the
       two;
    7. the baseline commit, when the record carries one: it must be in this
-      checkout AND an ancestor of the candidate commit, and every failure it
-      claims to match must fail in both logs;
+      checkout AND an ancestor of the candidate commit, every failure it
+      claims to match must fail in both logs, and the baseline log must name
+      the baseline it reproduces and the checkout it ran in — a checkout that
+      holds the baseline product and the same harness the record names;
    8. the decision, against the results it follows from.
 
    A claim the checkout cannot answer is a failure, not a skip: CI fetches the
@@ -139,13 +155,24 @@ $ uv run pytest --ff                   # the failures of the last run, first
    and any `NOT_RUN` mean `HELD`, and a `HELD` carries a reason.
 10. **Commit the record with the release.** The record and the logs are added
     after the run, so they cannot change what the tested commit did. The
-    tested commit stays reachable under its tag.
+    tested commit stays reachable under its tag. They are part of the change
+    the reviewer reads: a record in another branch is not evidence for this
+    one.
 
 If a suite fails on a candidate and the same failure reproduces on an earlier
 commit, record that run as a `baseline`: it shows the failure is not new. It
 does not make the candidate pass. The earlier commit has to be an ANCESTOR of
 the candidate — the gate asks git — so the comparison says something about
 what the candidate changed.
+
+The baseline run needs a checkout of its own, and that checkout has to hold
+the BASELINE product and the SAME harness the candidate was judged by:
+otherwise the comparison is between two different things. In practice: take
+the harness commit, check the baseline commit out beside it, copy the tests
+and the pytest configuration from the harness into that checkout, commit it,
+and run the suite there with `AGENT_ISOLATION_BASELINE_COMMIT=<baseline sha>`.
+The run writes both commits into its log, and the gate checks them against
+git.
 
 ## The record
 
@@ -264,11 +291,17 @@ failure names the contract that broke:
   must not say the tree was dirty; the harness commit the suites ran from,
   which must be in this checkout, must come after the candidate, and must
   have changed nothing but the tests, the release tooling, the documentation
-  and the logs; the baseline commit, which must be in this checkout AND an
+  and the logs; a file moved out of the product is a change of the
+  product: the changed paths are asked for WITHOUT rename detection, so a
+  file moved from `src/` into `tests/` is still the product changing; the
+  baseline commit, which must be in this checkout AND an
   ancestor of the candidate commit — a commit from another branch or from
   after the candidate says nothing about what the candidate changed; every
   baseline matching failure, which must fail in the candidate log AND in the
-  baseline log.
+  baseline log; the baseline log itself, which must name the baseline it
+  reproduces and the checkout it ran in, and that checkout must hold the
+  baseline product and the same harness the record names; and the set of
+  records: a checkout without a record has not been checked.
 * **policy** — whether the decision may follow from the results:
   `RELEASED` only when all three suites are `PASS`; `HELD` otherwise, with
   a reason.

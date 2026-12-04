@@ -19,6 +19,7 @@ And two more about the KERNEL's answer, for the shared pool's retirement:
   that may not.
 """
 
+import os
 import pathlib
 
 import pytest
@@ -33,6 +34,11 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 #: run left behind.
 _the_run: str | None = None
 
+#: The baseline a run reproduces, when the run IS a baseline run. A baseline
+#: log names two commits - the baseline and the checkout it ran in - and the
+#: gate asks git about both.
+BASELINE_COMMIT = 'AGENT_ISOLATION_BASELINE_COMMIT'
+
 
 def pytest_sessionstart(session):
     """Say which checkout this run is from, before anything runs.
@@ -43,7 +49,7 @@ def pytest_sessionstart(session):
     """
     global _the_run
     try:
-        _the_run = describe_the_run(REPO_ROOT)
+        _the_run = describe_the_run(REPO_ROOT, os.environ.get(BASELINE_COMMIT))
     except Exception:
         # A checkout without git cannot say which commit it is, so it says
         # nothing: a log without the line is a log the gate refuses.
@@ -73,8 +79,7 @@ def pytest_runtest_makereport(item, call):
     fails afterwards must not overwrite the reason the case failed.
     """
     outcome = yield
-    report = outcome.get_result()
-    item.aa_report = report
+    outcome.get_result()
     if call.excinfo is not None and getattr(item, 'aa_error', None) is None:
         item.aa_error = call.excinfo.value
 
