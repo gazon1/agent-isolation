@@ -94,7 +94,7 @@ class TestTheLingeringIsRestored:
     recorded is not one to guess at.
     """
 
-    def _rollback(self, tree, quiet, baseline: str | None):
+    def _rollback(self, tree, capsys, baseline: str | None):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         state = State(owned={'user': 'adopted', 'group': 'adopted'})
@@ -102,37 +102,38 @@ class TestTheLingeringIsRestored:
             state = record_linger(state, baseline)
         store.save(state)
         rollback = build_rollback(ctx, store)
-        _, out, err = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
-        return ctx, out, err
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        captured = capsys.readouterr()
+        return ctx, captured.out, captured.err
 
-    def test_a_baseline_of_yes_leaves_the_manager_alone(self, tree, quiet):
+    def test_a_baseline_of_yes_leaves_the_manager_alone(self, tree, capsys):
         """The manager pre-existed: it may be serving other processes of that
         account, and it is not this tool's to stop."""
-        ctx, _out, err = self._rollback(tree, quiet, 'yes')
+        ctx, _out, err = self._rollback(tree, capsys, 'yes')
         assert ctx.ansible.variables['agent_linger_baseline'] == 'yes'
         assert 'already lingering before apply' in err, err
 
-    def test_a_baseline_of_no_turns_the_lingering_off(self, tree, quiet):
-        ctx, _out, _err = self._rollback(tree, quiet, 'no')
+    def test_a_baseline_of_no_turns_the_lingering_off(self, tree, capsys):
+        ctx, _out, _err = self._rollback(tree, capsys, 'no')
         assert ctx.ansible.variables['agent_linger_baseline'] == 'no'
 
-    def test_an_unknown_baseline_is_not_guessed_at(self, tree, quiet):
+    def test_an_unknown_baseline_is_not_guessed_at(self, tree, capsys):
         """The state was never recorded, so it is not restored — and the
         rollback says so instead of passing over it in silence."""
-        ctx, _out, err = self._rollback(tree, quiet, 'unknown')
+        ctx, _out, err = self._rollback(tree, capsys, 'unknown')
         assert ctx.ansible.variables['agent_linger_baseline'] == 'unknown'
         assert 'never recorded' in err, err
 
-    def test_a_record_without_a_baseline_is_not_guessed_at(self, tree, quiet):
+    def test_a_record_without_a_baseline_is_not_guessed_at(self, tree, capsys):
         """A record written before the baseline existed says the same thing."""
-        ctx, _out, err = self._rollback(tree, quiet, None)
+        ctx, _out, err = self._rollback(tree, capsys, None)
         assert ctx.ansible.variables['agent_linger_baseline'] == 'unknown'
         assert 'never recorded' in err, err
 
-    def test_the_marker_that_is_read_back_is_named(self, tree, quiet):
+    def test_the_marker_that_is_read_back_is_named(self, tree, capsys):
         """The playbook looks for the marker systemd keeps, and it looks for
         the very path the baseline was read from."""
-        ctx, _out, _err = self._rollback(tree, quiet, 'no')
+        ctx, _out, _err = self._rollback(tree, capsys, 'no')
         assert ctx.ansible.variables['agent_linger_marker_path'].endswith(f'/{AGENT}')
 
 
@@ -157,36 +158,39 @@ class TestAnUnknownLingeringKeepsTheAccount:
         store.save(State(version=version, owned=owned or {'user': 'created', 'group': 'created'}))
         return ctx, store
 
-    def test_the_plan_refuses_to_remove_the_account(self, tree, quiet):
+    def test_the_plan_refuses_to_remove_the_account(self, tree, capsys):
         ctx, store = self._saved(tree)
         plan = build_rollback(ctx, store).build_plan()
         assert plan.account.remove_user is False
         assert plan.account.restorable is False
         assert plan.destroy_journal is False
 
-    def test_the_playbook_is_told_not_to_remove_the_account(self, tree, quiet):
+    def test_the_playbook_is_told_not_to_remove_the_account(self, tree, capsys):
         ctx, store = self._saved(tree)
         rollback = build_rollback(ctx, store)
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        capsys.readouterr()
         assert not ctx.ansible.variables['agent_remove_user']
         assert ctx.ansible.variables['agent_linger_baseline'] == 'unknown'
 
-    def test_the_journal_is_kept(self, tree, quiet):
+    def test_the_journal_is_kept(self, tree, capsys):
         """Nothing is destroyed until every step could run, and a step that
         could not be run is the journal's own survival."""
         ctx, store = self._saved(tree)
-        complete, _out, err = quiet(build_rollback(ctx, store).run)
+        complete = build_rollback(ctx, store).run()
+        err = capsys.readouterr().err
         assert not complete, 'a rollback that cannot restore the account is not complete'
         assert store.exists(), 'the journal was destroyed'
         assert 'was kept' in err, err
 
-    def test_the_message_says_what_to_restore_by_hand(self, tree, quiet):
+    def test_the_message_says_what_to_restore_by_hand(self, tree, capsys):
         ctx, store = self._saved(tree)
-        _complete, _out, err = quiet(build_rollback(ctx, store).run)
+        build_rollback(ctx, store).run()
+        err = capsys.readouterr().err
         assert 'never recorded' in err, err
         assert 'by hand' in err, err
 
-    def test_the_marker_of_a_lingering_account_is_left_alone(self, tree, quiet, monkeypatch):
+    def test_the_marker_of_a_lingering_account_is_left_alone(self, tree, capsys, monkeypatch):
         """The marker belongs to systemd, and it is not this tool's to remove
         by hand: the rollback does not touch the file itself."""
         marker_dir = tree.tmp / 'linger'
@@ -194,18 +198,20 @@ class TestAnUnknownLingeringKeepsTheAccount:
         (marker_dir / AGENT).write_text('', encoding='utf-8')
         monkeypatch.setattr(systemd, 'LINGER_DIR', marker_dir)
         ctx, store = self._saved(tree)
-        quiet(build_rollback(ctx, store).run)
+        build_rollback(ctx, store).run()
+        capsys.readouterr()
         assert (marker_dir / AGENT).exists(), 'the marker was removed'
 
-    def test_a_running_manager_is_not_stopped(self, tree, quiet):
+    def test_a_running_manager_is_not_stopped(self, tree, capsys):
         """A manager this script did not start is not this script's to stop —
         the baseline says nothing about it, so nothing is asked of it."""
         ctx, store = self._saved(tree)
         rollback = build_rollback(ctx, store)
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        capsys.readouterr()
         assert ctx.ansible.variables['agent_linger_baseline'] == 'unknown'
 
-    def test_an_adopted_account_is_a_restore_that_cannot_be_confirmed(self, tree, quiet):
+    def test_an_adopted_account_is_a_restore_that_cannot_be_confirmed(self, tree, capsys):
         """The apply enables the lingering for an ADOPTED account too, so an
         unknown baseline is just as much of an unknown there: the journal is
         kept, because nothing can confirm that the account is back."""
@@ -214,7 +220,7 @@ class TestAnUnknownLingeringKeepsTheAccount:
         assert plan.account.restorable is False
         assert plan.destroy_journal is False
 
-    def test_a_journal_of_the_old_version_keeps_the_account_too(self, tree, quiet):
+    def test_a_journal_of_the_old_version_keeps_the_account_too(self, tree, capsys):
         """A journal written before the baseline existed is migrated to
         "unknown" — and the account it created is kept, exactly as it is for
         any other unknown."""
@@ -223,55 +229,60 @@ class TestAnUnknownLingeringKeepsTheAccount:
         assert plan.account.remove_user is False
         assert plan.destroy_journal is False
 
-    def test_a_baseline_of_no_still_removes_the_account(self, tree, quiet):
+    def test_a_baseline_of_no_still_removes_the_account(self, tree, capsys):
         """THE CONTROL: a recorded baseline is a baseline, and the rollback
         behaves as it always did."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'no'))
         rollback = build_rollback(ctx, store)
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        capsys.readouterr()
         assert ctx.ansible.variables['agent_remove_user']
         assert ctx.ansible.variables['agent_linger_baseline'] == 'no'
 
-    def test_a_baseline_of_yes_still_removes_the_account(self, tree, quiet):
+    def test_a_baseline_of_yes_still_removes_the_account(self, tree, capsys):
         """The control for the other baseline: the manager pre-existed, so
         only the account is this tool's to remove."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'yes'))
         rollback = build_rollback(ctx, store)
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        capsys.readouterr()
         assert ctx.ansible.variables['agent_remove_user']
         assert ctx.ansible.variables['agent_linger_baseline'] == 'yes'
 
 
 class TestRollback:
-    def test_nothing_to_roll_back_without_a_record(self, tree, quiet):
+    def test_nothing_to_roll_back_without_a_record(self, tree, capsys):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        _, out, _ = quiet(build_rollback(ctx, store).run)
+        build_rollback(ctx, store).run()
+        out = capsys.readouterr().out
         assert 'nothing to roll back' in out, out
 
-    def test_an_adopted_account_is_kept(self, tree, quiet):
+    def test_an_adopted_account_is_kept(self, tree, capsys):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'user': 'adopted', 'group': 'adopted'}))
         rollback = build_rollback(ctx, store)
-        _, _, err = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        _captured = capsys.readouterr()
+        err = _captured.err
         assert 'this script adopted it rather than created it' in err, err
         assert not (ctx.ansible.variables['agent_remove_user'])
 
-    def test_a_created_account_is_removed_through_the_playbook(self, tree, quiet):
+    def test_a_created_account_is_removed_through_the_playbook(self, tree, capsys):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'no'))
         rollback = build_rollback(ctx, store)
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         assert ctx.ansible.variables['agent_remove_user']
         assert ctx.ansible.variables['agent_remove_group']
 
-    def test_the_manager_of_the_account_is_named_so_that_it_can_be_stopped(self, tree, quiet):
+    def test_the_manager_of_the_account_is_named_so_that_it_can_be_stopped(self, tree, capsys):
         """The manager runs in the unit systemd names after the account's uid,
         and it has to be stopped before the account goes — so the rollback
         tells the playbook which uid it is talking about."""
@@ -279,10 +290,11 @@ class TestRollback:
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'user': 'created', 'group': 'created'}))
         rollback = build_rollback(ctx, store)
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        capsys.readouterr()
         assert ctx.ansible.variables['agent_account_uid'] == ctx.accounts.passwd(AGENT).uid
 
-    def test_a_privileged_group_taken_away_comes_back(self, tree, quiet):
+    def test_a_privileged_group_taken_away_comes_back(self, tree, capsys):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         state = State(owned={'user': 'adopted', 'group': 'adopted'})
@@ -290,12 +302,12 @@ class TestRollback:
         store.save(state)
         rollback = build_rollback(ctx, store)
         ctx.accounts.groups['docker'] = GroupEntry('docker', 969, ())
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         updates = ctx.ansible.variables['agent_user_updates']
         restored = [u for u in updates if 'docker' in (u.get('groups') or [])]
         assert restored, 'a group the account held before apply belongs back'
 
-    def test_the_restored_groups_do_not_name_the_seam_group(self, tree, quiet):
+    def test_the_restored_groups_do_not_name_the_seam_group(self, tree, capsys):
         """Found on a live host, not by any unit test before it.
 
         Rollback deletes the collaboration group FIRST, so any `groups` list that still names it
@@ -313,7 +325,7 @@ class TestRollback:
         ctx.accounts.groups['docker'] = GroupEntry('docker', 969, ())
         ctx.accounts.groups['kvm'] = GroupEntry('kvm', 36, ())
         rollback = build_rollback(ctx, store)
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
 
         updates = ctx.ansible.variables['agent_user_updates']
         grouped = [u for u in updates if u.get('groups') is not None]
@@ -321,7 +333,7 @@ class TestRollback:
         assert SEAM not in grouped[0]['groups'], 'the seam is being deleted in the same run'
         assert {'docker', 'kvm'} == set(grouped[0]['groups'])
 
-    def test_a_restored_group_is_visible_as_a_single_update(self, tree, quiet):
+    def test_a_restored_group_is_visible_as_a_single_update(self, tree, capsys):
         """Two updates each naming the seam is the exact shape that failed live."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
@@ -330,10 +342,11 @@ class TestRollback:
         store.save(state)
         ctx.accounts.groups['wheel'] = GroupEntry('wheel', 10, ())
         rollback = build_rollback(ctx, store)
-        _, out, _ = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        out = capsys.readouterr().out
         assert 'returning agent to wheel' in out, out
 
-    def test_a_primary_group_taken_away_comes_back_as_the_primary_group(self, tree, quiet):
+    def test_a_primary_group_taken_away_comes_back_as_the_primary_group(self, tree, capsys):
         """An adopted account whose PRIMARY gid was `docker` must not come back with
         `docker` in the supplementary list: `usermod -G` cannot restore a primary
         gid, so the boundary would be permanently changed for that account.
@@ -345,7 +358,8 @@ class TestRollback:
         store.save(state)
         ctx.accounts.groups['docker'] = GroupEntry('docker', 969, ())
         rollback = build_rollback(ctx, store)
-        _, out, _ = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        out = capsys.readouterr().out
 
         updates = ctx.ansible.variables['agent_user_updates']
         assert 'primary_group' in str(updates), 'a primary gid is restored as a primary gid'
@@ -355,7 +369,7 @@ class TestRollback:
         for update in updates:
             assert 'docker' not in (update.get('groups') or []), 'a primary gid restored through -G is the wrong facet'
 
-    def test_a_primary_group_whose_gid_is_gone_is_skipped(self, tree, quiet):
+    def test_a_primary_group_whose_gid_is_gone_is_skipped(self, tree, capsys):
         """The gid may have been deleted since apply. Naming a group that no longer
         exists aborts the whole task, taking the restorable groups with it."""
         ctx = tree.context()
@@ -364,11 +378,11 @@ class TestRollback:
         state = record_removed_group(state, 'vanished', 4242, True)
         store.save(state)
         rollback = build_rollback(ctx, store)
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         updates = ctx.ansible.variables['agent_user_updates']
         assert not (any(u.get('primary_group') for u in updates)), 'a group that is gone cannot be restored'
 
-    def test_a_primary_group_recreated_with_same_name_but_different_gid_is_not_restored(self, tree, quiet):
+    def test_a_primary_group_recreated_with_same_name_but_different_gid_is_not_restored(self, tree, capsys):
         """A same-named group recreated with a different GID is a different identity.
         Rollback must not silently restore the old name as the primary group."""
         ctx = tree.context()
@@ -378,12 +392,13 @@ class TestRollback:
         store.save(state)
         ctx.accounts.groups['docker'] = GroupEntry('docker', 970, ())  # same name, different GID
         rollback = build_rollback(ctx, store)
-        _, out, _ = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        out = capsys.readouterr().out
         updates = ctx.ansible.variables['agent_user_updates']
         assert not any(u.get('primary_group') == 'docker' for u in updates), updates
         assert 'primary group to docker' not in out, out
 
-    def test_a_primary_group_renamed_but_gid_retained_is_not_restored_by_old_name(self, tree, quiet):
+    def test_a_primary_group_renamed_but_gid_retained_is_not_restored_by_old_name(self, tree, capsys):
         """If the recorded GID exists only under a different name, the old name cannot
         be restored honestly; rollback must skip it."""
         ctx = tree.context()
@@ -395,11 +410,11 @@ class TestRollback:
         ctx.accounts.groups.pop('docker', None)
         ctx.accounts.groups['docker-renamed'] = GroupEntry('docker-renamed', 969, ())
         rollback = build_rollback(ctx, store)
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         updates = ctx.ansible.variables['agent_user_updates']
         assert not any(u.get('primary_group') for u in updates), updates
 
-    def test_primary_and_supplementary_restorations_are_both_emitted(self, tree, quiet):
+    def test_primary_and_supplementary_restorations_are_both_emitted(self, tree, capsys):
         """One adopted account can have held `docker` as its primary AND `wheel` as
         a supplementary membership; both have to come back, through their own facet."""
         ctx = tree.context()
@@ -411,7 +426,7 @@ class TestRollback:
         ctx.accounts.groups['docker'] = GroupEntry('docker', 969, ())
         ctx.accounts.groups['wheel'] = GroupEntry('wheel', 10, ())
         rollback = build_rollback(ctx, store)
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
 
         updates = ctx.ansible.variables['agent_user_updates']
         assert any(u.get('primary_group') == 'docker' for u in updates)
@@ -419,7 +434,7 @@ class TestRollback:
         assert len(supplementary) == 1
         assert 'wheel' in supplementary[0]['groups'], supplementary[0]['groups']
 
-    def test_a_primary_group_that_is_still_in_place_costs_no_update(self, tree, quiet):
+    def test_a_primary_group_that_is_still_in_place_costs_no_update(self, tree, capsys):
         """Rollback runs against a host that may not have lost it. Re-declaring an
         unchanged primary group is noise that hides a real change."""
         ctx = tree.context()
@@ -427,11 +442,11 @@ class TestRollback:
         state = State(owned={'user': 'adopted', 'group': 'created'})
         store.save(state)
         rollback = build_rollback(ctx, store)
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         updates = ctx.ansible.variables['agent_user_updates']
         assert not (any(u.get('primary_group') for u in updates))
 
-    def test_an_adopted_account_is_restored_across_every_recorded_facet(self, tree, quiet):
+    def test_an_adopted_account_is_restored_across_every_recorded_facet(self, tree, capsys):
         """The whole adopted-account case in one run: a primary privileged group, a
         supplementary one, the seam this script added, and a lockable password.
 
@@ -454,7 +469,7 @@ class TestRollback:
         ctx.accounts.groups['audio'] = GroupEntry('audio', 63, (AGENT,))
 
         rollback = build_rollback(ctx, store)
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         updates = ctx.ansible.variables['agent_user_updates']
 
         assert any(u.get('primary_group') == 'docker' for u in updates), 'the primary gid was not restored'
@@ -469,31 +484,36 @@ class TestRollback:
         # The group this script created IS removed.
         assert ctx.ansible.variables['agent_remove_group']
 
-    def test_the_password_lock_is_undone_for_an_adopted_account(self, tree, quiet):
+    def test_the_password_lock_is_undone_for_an_adopted_account(self, tree, capsys):
         ctx = tree.context()
         ctx.runner.responses = ((('passwd', '--status'), Result(0, 'agent L 01/01/2026\n', '')),)
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'user': 'adopted', 'group': 'adopted'}, passwd='P'))
         rollback = build_rollback(ctx, store)
-        _, out, _ = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        out = capsys.readouterr().out
         assert 'unlocking' in out, out
         assert any(u.get('password_lock') is False for u in ctx.ansible.variables['agent_user_updates'])
 
-    def test_a_worktree_this_script_never_provisioned_is_kept(self, tree, quiet):
+    def test_a_worktree_this_script_never_provisioned_is_kept(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'user': 'adopted'}))
         rollback = build_rollback(ctx, store)
-        _, _, err = quiet(rollback.run)
+        rollback.run()
+        _captured = capsys.readouterr()
+        err = _captured.err
         assert 'never provisioned it' in err, err
 
-    def test_a_recorded_target_that_is_gone_is_noted_not_fatal(self, tree, quiet):
+    def test_a_recorded_target_that_is_gone_is_noted_not_fatal(self, tree, capsys):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         state = State(owned={'user': 'adopted'})
         state = record_target(state, str(tree.tmp / 'gone'), 'tree', None)
         store.save(state)
-        _, _, err = quiet(build_rollback(ctx, store).run)
+        build_rollback(ctx, store).run()
+        _captured = capsys.readouterr()
+        err = _captured.err
         assert 'no longer exists' in err, err
 
     def test_a_node_snapshot_is_never_scrubbed(self, tree):
@@ -505,7 +525,7 @@ class TestRollback:
         rollback._scrub(str(tree.wt), TargetRecord(kind='node', dump='x.acl'))
         assert ctx.runner.executed == [], 'a node record must not scrub anything'
 
-    def test_a_tree_snapshot_scrubs_a_path_created_after_it(self, tree, quiet):
+    def test_a_tree_snapshot_scrubs_a_path_created_after_it(self, tree, capsys):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         covered = tree.wt / 'old'
@@ -514,12 +534,12 @@ class TestRollback:
         new.write_text('y', encoding='utf-8')
         name = store.write_dump(str(tree.wt), f'# file: {tree.wt}\n# file: {covered}\n')
         rollback = build_rollback(ctx, store)
-        quiet(rollback._scrub, str(tree.wt), TargetRecord(kind='tree', dump=name))
+        rollback._scrub(str(tree.wt), TargetRecord(kind='tree', dump=name))
         scrubbed = ' '.join(ctx.runner.commands())
         assert str(new) in scrubbed, scrubbed
         assert str(covered) not in scrubbed, 'a covered path is restored, not scrubbed'
 
-    def test_the_scrub_tolerates_a_path_that_vanished(self, tree, quiet):
+    def test_the_scrub_tolerates_a_path_that_vanished(self, tree, capsys):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         name = store.write_dump(str(tree.wt), f'# file: {tree.wt}\n')
@@ -527,7 +547,7 @@ class TestRollback:
         ctx.runner.responses = ((('setfacl',), Result(1, '', 'No such file or directory')),)
         rollback = build_rollback(ctx, store)
         # tolerate=True means a non-zero rc does not abort the rollback.
-        quiet(rollback._scrub, str(tree.wt), TargetRecord(kind='tree', dump=name))
+        rollback._scrub(str(tree.wt), TargetRecord(kind='tree', dump=name))
 
 
 class TestTheSharedPool:
@@ -538,28 +558,28 @@ class TestTheSharedPool:
     the account.
     """
 
-    def test_a_pool_this_tool_created_is_removed(self, tree, quiet, the_kernel_sees_every_process):
+    def test_a_pool_this_tool_created_is_removed(self, tree, capsys, the_kernel_sees_every_process):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
         rollback = build_rollback(ctx, store)
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
         assert ctx.ansible.variables['agent_heavy_remove_base'] is True
         assert ctx.ansible.variables['agent_heavy_pool'] == str(pool_dir(ctx.cfg))
         assert ctx.ansible.variables['agent_heavy_base'] == str(base_dir(ctx.cfg))
 
-    def test_a_pool_that_predates_apply_is_kept(self, tree, quiet, the_kernel_sees_every_process):
+    def test_a_pool_that_predates_apply_is_kept(self, tree, capsys, the_kernel_sees_every_process):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'heavy-pool': 'adopted', 'heavy-base': 'adopted'}))
         rollback = build_rollback(ctx, store)
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         assert ctx.ansible.variables['agent_heavy_remove_pool'] is False
         assert ctx.ansible.variables['agent_heavy_remove_base'] is False
         assert ctx.ansible.variables['agent_heavy_base'] == str(base_dir(ctx.cfg)), 'the path is still named: the removal is what is refused'
 
-    def test_a_pool_of_ours_under_a_base_that_is_not_ours_is_removed_alone(self, tree, quiet, the_kernel_sees_every_process):
+    def test_a_pool_of_ours_under_a_base_that_is_not_ours_is_removed_alone(self, tree, capsys, the_kernel_sees_every_process):
         """The two directories have separate lifetimes, so they have separate
         ownership records: the base predated `apply`, the pool did not. The pool
         goes; the base stays exactly as it was found."""
@@ -567,11 +587,11 @@ class TestTheSharedPool:
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'adopted'}))
         rollback = build_rollback(ctx, store)
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
         assert ctx.ansible.variables['agent_heavy_remove_base'] is False, 'the base is the host\'s own'
 
-    def test_the_pool_alone_is_enough_to_roll_back(self, tree, quiet, the_kernel_sees_every_process):
+    def test_the_pool_alone_is_enough_to_roll_back(self, tree, capsys, the_kernel_sees_every_process):
         """The account is gone and nothing else was recorded — but the pool is
         still this tool's, so the rollback must not answer 'nothing to roll back'."""
         ctx = tree.context()
@@ -579,11 +599,12 @@ class TestTheSharedPool:
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'heavy-pool': 'created'}))
         rollback = build_rollback(ctx, store)
-        _, out, _ = quiet(rollback.run)
+        rollback.run()
+        out = capsys.readouterr().out
         assert 'nothing to roll back' not in out, out
         assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
 
-    def test_the_pool_is_removed_before_the_record_is_destroyed(self, tree, quiet, the_kernel_sees_every_process):
+    def test_the_pool_is_removed_before_the_record_is_destroyed(self, tree, capsys, the_kernel_sees_every_process):
         """The record is the last thing to go: a failed removal must leave the
         journal behind, or the next rollback finds nothing to remove."""
         ctx = tree.context()
@@ -602,11 +623,11 @@ class TestTheSharedPool:
             inner(variables, check=check)
 
         ctx.ansible.run = watched
-        quiet(rollback.run)
+        rollback.run()
         assert seen == [True], 'the record must still be there when the playbook is asked to remove the pool'
         assert not store.exists(), 'and it is gone afterwards'
 
-    def test_a_pool_that_is_in_use_is_not_removed(self, tree, quiet, the_kernel_sees_every_process):
+    def test_a_pool_that_is_in_use_is_not_removed(self, tree, capsys, the_kernel_sees_every_process):
         """Removing a slot file somebody holds does not take the lock away from
         them: their build keeps running against an inode nobody else can open,
         and the next pool with a fresh file of the same name is a second lock
@@ -627,13 +648,13 @@ class TestTheSharedPool:
             fcntl.flock(handle, fcntl.LOCK_EX)
             rollback = build_rollback(ctx, store)
             with pytest.raises(AgentAccountError) as caught:
-                quiet(rollback.run)
+                rollback.run()
             assert 'in use' in str(caught.value), str(caught.value)
             assert not ctx.ansible.calls, 'nothing was played: the host is untouched'
         finally:
             handle.close()
 
-    def test_a_quiescent_pool_is_removed(self, tree, quiet, the_kernel_sees_every_process):
+    def test_a_quiescent_pool_is_removed(self, tree, capsys, the_kernel_sees_every_process):
         """The refusal is about a pool that is IN USE: a pool nobody holds is
         removed as before, and its slot files are locked while the playbook
         removes them, so a participant cannot arrive in the gap."""
@@ -644,11 +665,11 @@ class TestTheSharedPool:
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
         rollback = build_rollback(ctx, store)
-        quiet(rollback.run)
+        rollback.run()
         assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
 
     def test_the_pool_is_closed_to_new_participants_while_the_playbook_removes_it(
-        self, tree, quiet, the_kernel_sees_every_process
+        self, tree, capsys, the_kernel_sees_every_process
     ):
         """The FILE is the admission point, and the removal is one of the two
         operations that need it: a slot only its owner may open is a slot no
@@ -673,11 +694,11 @@ class TestTheSharedPool:
 
         ctx.ansible.run = watched
         rollback = build_rollback(ctx, store)
-        quiet(rollback.run)
+        rollback.run()
         assert seen.get('mode') == 0o600, seen
 
     def test_a_pool_that_cannot_be_proven_free_is_not_removed(
-        self, tree, quiet, the_kernel_cannot_see_every_process
+        self, tree, capsys, the_kernel_cannot_see_every_process
     ):
         """A file that cannot be proven free is not a free file, and a pool
         that cannot be proven free is not removed."""
@@ -689,12 +710,12 @@ class TestTheSharedPool:
         store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
         rollback = build_rollback(ctx, store)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(rollback.run)
+            rollback.run()
         assert 'cannot be proven' in str(caught.value), str(caught.value)
         assert not ctx.ansible.calls, 'nothing was played: the host is untouched'
 
     def test_a_participant_that_has_opened_a_slot_is_refused_before_anything_changes(
-        self, tree, quiet, monkeypatch
+        self, tree, capsys, monkeypatch
     ):
         """A participant that has OPENED a slot and is waiting for the lock is
         not stopped by a lock that is held — so the preflight has to look at
@@ -720,7 +741,7 @@ class TestTheSharedPool:
             store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
             rollback = build_rollback(ctx, store)
             with pytest.raises(AgentAccountError) as caught:
-                quiet(rollback.run)
+                rollback.run()
             assert 'still has a pool file open' in str(caught.value), str(caught.value)
             assert not ctx.ansible.calls, 'nothing was played: the host is untouched'
             assert not ctx.runner.executed, 'and nothing was changed either'
@@ -729,7 +750,7 @@ class TestTheSharedPool:
             holder.wait()
 
     def test_a_dry_run_asks_the_same_question_and_changes_nothing(
-        self, tree, quiet, monkeypatch
+        self, tree, capsys, monkeypatch
     ):
         """A dry run cannot close the pool to new participants — that would
         change the host it is only reporting about — so it asks the SAME
@@ -750,7 +771,7 @@ class TestTheSharedPool:
             store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
             rollback = build_rollback(ctx, store)
             with pytest.raises(AgentAccountError) as caught:
-                quiet(rollback.run)
+                rollback.run()
             assert 'still has a pool file open' in str(caught.value), str(caught.value)
             assert not ctx.ansible.calls, 'nothing was played'
             assert stat.S_IMODE(slot.stat().st_mode) != 0o600, 'and no mode was changed'
@@ -758,7 +779,7 @@ class TestTheSharedPool:
             holder.kill()
             holder.wait()
 
-    def test_the_pool_is_closed_before_the_first_acl_is_restored(self, tree, quiet, the_kernel_sees_every_process):
+    def test_the_pool_is_closed_before_the_first_acl_is_restored(self, tree, capsys, the_kernel_sees_every_process):
         """The preflight IS the retirement, and it happens FIRST: the pool is
         closed to participants before the rollback restores anything, so no
         participant can slip in between the check and the removal."""
@@ -781,7 +802,7 @@ class TestTheSharedPool:
 
         ctx.runner.run = watched
         rollback = build_rollback(ctx, store)
-        quiet(rollback.run)
+        rollback.run()
         assert seen.get('mode') == 0o600, seen
 
 
@@ -835,20 +856,20 @@ class TestTheRunningAgent:
         ]
         assert not mutations, mutations
 
-    def test_rollback_proceeds_when_the_agent_has_nothing_running(self, tree, quiet):
+    def test_rollback_proceeds_when_the_agent_has_nothing_running(self, tree, capsys):
         """A quiet agent is the normal case: the rollback of an account that
         nobody is using."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'heavy-pool': 'created'}))
-        quiet(build_rollback(ctx, store).run)
+        build_rollback(ctx, store).run()
         assert ctx.ansible.calls, 'the playbook ran'
 
 
 class TestPasswordRollback:
     """Rollback restores the ORIGINAL state, and never unlocks what it did not lock."""
 
-    def _rollback(self, tree, quiet, baseline: str, current: str):
+    def _rollback(self, tree, capsys, baseline: str, current: str):
         """Returns (the playbook's account updates, stdout + stderr).
 
         Both streams: the restoration message is stdout, the `nullok` caution is
@@ -859,10 +880,13 @@ class TestPasswordRollback:
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'user': 'adopted', 'group': 'adopted'}, passwd=baseline))
         rollback = build_rollback(ctx, store)
-        _, out, err = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        _captured = capsys.readouterr()
+        out = _captured.out
+        err = _captured.err
         return ctx.ansible.variables['agent_user_updates'], out + err
 
-    def test_a_baseline_of_NP_is_restored_to_empty_not_unlocked(self, tree, quiet):
+    def test_a_baseline_of_NP_is_restored_to_empty_not_unlocked(self, tree, capsys):
         """Restoring NP is correct — it is what was there — but it must be loud,
         because the account returns to a state `nullok` treats as a login.
 
@@ -870,7 +894,7 @@ class TestPasswordRollback:
         refuses that with "unlocking the user's password would result in a
         passwordless account", because a passwordless `L` carries no hash to restore.
         """
-        updates, out = self._rollback(tree, quiet, 'NP', 'L')
+        updates, out = self._rollback(tree, capsys, 'NP', 'L')
         assert any(u.get('password_unlock_to_empty') is True for u in updates), \
             'NP must be restored with an empty password'
         assert not any(u.get('password_lock') is False for u in updates), \
@@ -889,45 +913,49 @@ class TestPasswordRollback:
         assert '- usermod' in playbook
         assert '--password ", "' not in playbook, 'the empty password must not be a shell string'
 
-    def test_a_baseline_of_L_is_never_unlocked(self, tree, quiet):
+    def test_a_baseline_of_L_is_never_unlocked(self, tree, capsys):
         """The regression: an account locked BEFORE this tool must stay locked."""
-        updates, out = self._rollback(tree, quiet, 'L', 'L')
+        updates, out = self._rollback(tree, capsys, 'L', 'L')
         assert not any(u.get('password_lock') is False for u in updates), \
             'rollback unlocked an account that was locked before apply'
         assert 'unlocking' not in out
 
-    def test_an_already_unlocked_account_is_not_unlocked_again(self, tree, quiet):
+    def test_an_already_unlocked_account_is_not_unlocked_again(self, tree, capsys):
         """The account was never locked, so there is nothing to undo — and
         unlocking it again would be a change nobody asked for."""
-        updates, _ = self._rollback(tree, quiet, 'P', 'P')
+        updates, _ = self._rollback(tree, capsys, 'P', 'P')
         assert not any(u.get('password_lock') is False for u in updates)
 
-    def test_a_dry_run_plans_the_restore_from_the_journaled_baseline(self, tree, quiet):
+    def test_a_dry_run_plans_the_restore_from_the_journaled_baseline(self, tree, capsys):
         """`rollback --dry-run` runs unprivileged and must not read password state
         the plan does not need: the journal already holds the original baseline."""
         ctx = tree.context(dry_run=True)
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'user': 'adopted', 'group': 'adopted'}, passwd='NP'))
         rollback = build_rollback(ctx, store)
-        _, out, err = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        _captured = capsys.readouterr()
+        out = _captured.out
+        err = _captured.err
         updates = ctx.ansible.variables['agent_user_updates']
         assert any(u.get('password_unlock_to_empty') is True for u in updates), updates
         assert 'passwd' not in ' '.join(ctx.runner.commands()), ctx.runner.commands()
         assert 'dry-run' in (out + err), out + err
 
-    def test_a_dry_run_plans_an_unlock_from_the_journaled_baseline(self, tree, quiet):
+    def test_a_dry_run_plans_an_unlock_from_the_journaled_baseline(self, tree, capsys):
         """The usable-password baseline plans the unlock the live run would perform."""
         ctx = tree.context(dry_run=True)
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'user': 'adopted', 'group': 'adopted'}, passwd='P'))
         rollback = build_rollback(ctx, store)
-        _, out, _ = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        out = capsys.readouterr().out
         updates = ctx.ansible.variables['agent_user_updates']
         assert any(u.get('password_lock') is False for u in updates), updates
         assert 'dry-run' in out, out
         assert 'unlocking' not in out, out
 
-    def test_a_dry_run_over_an_unreadable_sudoers_keeps_the_rule(self, tree, quiet):
+    def test_a_dry_run_over_an_unreadable_sudoers_keeps_the_rule(self, tree, capsys):
         """A rootless dry-run cannot read a root-owned sudoers file, so it cannot plan
         the removal — the full rollback path must keep the rule and say so, not fail."""
         ctx = tree.context(dry_run=True)
@@ -937,12 +965,15 @@ class TestPasswordRollback:
         store = StateStore(tree.tmp / 'state')
         store.save(record_linger(State(owned={'user': 'adopted', 'group': 'adopted', 'sudoers': 'created'}, passwd='L'), 'yes'))
         rollback = build_rollback(ctx, store)
-        restorable, out, err = quiet(rollback.run)
+        restorable = rollback.run()
+        _captured = capsys.readouterr()
+        out = _captured.out
+        err = _captured.err
         assert 'cannot read' in (out + err), out + err
         assert sudoers.exists(), 'a rootless dry-run must not remove a sudoers file it cannot read'
         assert restorable, 'a kept rule is not a failed rollback'
 
-    def test_sudoers_changed_after_fact_collection_is_not_removed(self, tree, quiet):
+    def test_sudoers_changed_after_fact_collection_is_not_removed(self, tree, capsys):
         """Execution must re-read sudoers content before removal; a drift after fact
         collection must not cause deletion of unexpected content."""
         ctx = tree.context()
@@ -957,11 +988,14 @@ class TestPasswordRollback:
         plan = rollback.build_plan(facts)
         sudoers.write_text('agent ALL=(ALL) ALL\n', encoding='utf-8')  # drift after collection
 
-        _, out, err = quiet(rollback._execute_sudoers, plan.sudoers)
+        rollback._execute_sudoers(plan.sudoers)
+        _captured = capsys.readouterr()
+        out = _captured.out
+        err = _captured.err
         assert sudoers.exists(), 'drifted sudoers content must not be removed'
         assert 'not what this script wrote' in (out + err), out + err
 
-    def test_sudoers_unreadable_at_execution_time_is_not_removed(self, tree, quiet):
+    def test_sudoers_unreadable_at_execution_time_is_not_removed(self, tree, capsys):
         """A real rollback must not trust stale collected content if the execution-time
         sudoers read fails with PermissionError."""
         ctx = tree.context()
@@ -978,24 +1012,30 @@ class TestPasswordRollback:
         # The file becomes unreadable AFTER the facts were collected: the
         # execution reads it again, and it cannot.
         sudoers.chmod(0o000)
-        _, out, err = quiet(rollback._execute_sudoers, plan.sudoers)
+        rollback._execute_sudoers(plan.sudoers)
+        _captured = capsys.readouterr()
+        out = _captured.out
+        err = _captured.err
         assert sudoers.exists(), 'unverifiable sudoers content must not be removed'
         assert 'cannot verify its current content' in (out + err), out + err
 
-    def test_a_journal_without_a_password_baseline_is_incomplete_not_guessed(self, tree, quiet):
+    def test_a_journal_without_a_password_baseline_is_incomplete_not_guessed(self, tree, capsys):
         """No recorded original means the step cannot be planned or performed
         honestly; the rollback must not guess a baseline and unlock or lock."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'user': 'adopted', 'group': 'adopted'}))
         rollback = build_rollback(ctx, store)
-        restorable, out, err = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        restorable = rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        _captured = capsys.readouterr()
+        out = _captured.out
+        err = _captured.err
         assert not restorable, 'no baseline means the step cannot be resolved, so the rollback is incomplete'
         assert 'no password baseline' in (out + err), out + err
         updates = ctx.ansible.variables['agent_user_updates']
         assert not any('password' in u for u in updates), updates
 
-    def test_a_rollback_without_a_password_baseline_is_incomplete_and_keeps_the_journal(self, tree, quiet):
+    def test_a_rollback_without_a_password_baseline_is_incomplete_and_keeps_the_journal(self, tree, capsys):
         """An unresolvable step is an incomplete rollback: the journal is kept, the
         success line does not print, and the command reports the incompleteness instead
         of announcing a rollback it did not run to its end."""
@@ -1003,13 +1043,16 @@ class TestPasswordRollback:
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'user': 'adopted', 'group': 'adopted'}))
         rollback = build_rollback(ctx, store)
-        restorable, out, err = quiet(rollback.run)
+        restorable = rollback.run()
+        _captured = capsys.readouterr()
+        out = _captured.out
+        err = _captured.err
         assert not restorable, 'a rollback that could not restore is not complete'
         assert 'no password baseline' in (out + err), out + err
         assert '=== rolled back' not in out, out
         assert store.exists(), 'an incomplete rollback must keep the journal'
 
-    def test_an_adopted_account_that_disappeared_needs_no_password_baseline(self, tree, quiet):
+    def test_an_adopted_account_that_disappeared_needs_no_password_baseline(self, tree, capsys):
         """An adopted account deleted after apply has no password state left to
         restore, so the cleanup is complete without a baseline: the journal is not
         retained for a step that no longer applies."""
@@ -1019,12 +1062,15 @@ class TestPasswordRollback:
         state = record_target(state, str(tree.tmp / 'gone'), 'tree', None)
         store.save(state)
         rollback = build_rollback(ctx, store)
-        restorable, out, _err = quiet(rollback.run)
+        restorable = rollback.run()
+        _captured = capsys.readouterr()
+        out = _captured.out
+        _err = _captured.err
         assert restorable, 'an account that is already gone needs no password baseline'
         assert '=== rolled back' in out, out
         assert not store.exists(), 'a complete cleanup does not keep the journal'
 
-    def test_a_baseline_of_P_with_a_drifted_state_is_incomplete_not_lost(self, tree, quiet):
+    def test_a_baseline_of_P_with_a_drifted_state_is_incomplete_not_lost(self, tree, capsys):
         """A password state that is neither the recorded baseline nor the lock this
         tool applied is a drift, not a success: the rollback must retain the journal
         instead of discarding the recovery record."""
@@ -1033,12 +1079,15 @@ class TestPasswordRollback:
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'user': 'adopted', 'group': 'adopted'}, passwd='P'))
         rollback = build_rollback(ctx, store)
-        restorable, _out, _err = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        restorable = rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        _captured = capsys.readouterr()
+        _out = _captured.out
+        _err = _captured.err
         assert not restorable, 'a drifted password state cannot be restored, so the rollback is incomplete'
         updates = ctx.ansible.variables['agent_user_updates']
         assert not any('password' in u for u in updates), updates
 
-    def test_a_baseline_of_NP_with_a_drifted_state_is_incomplete_not_lost(self, tree, quiet):
+    def test_a_baseline_of_NP_with_a_drifted_state_is_incomplete_not_lost(self, tree, capsys):
         """Baseline NP with a usable-password state drifted in: the same policy, the
         other direction of the mismatch."""
         ctx = tree.context()
@@ -1046,7 +1095,10 @@ class TestPasswordRollback:
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'user': 'adopted', 'group': 'adopted'}, passwd='NP'))
         rollback = build_rollback(ctx, store)
-        restorable, _out, _err = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        restorable = rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        _captured = capsys.readouterr()
+        _out = _captured.out
+        _err = _captured.err
         assert not restorable, 'a drifted password state cannot be restored, so the rollback is incomplete'
         updates = ctx.ansible.variables['agent_user_updates']
         assert not any('password' in u for u in updates), updates
@@ -1178,7 +1230,7 @@ class TestRollbackCli:
         monkeypatch.setattr(bootstrap, "rollback", lambda deps, cfg, runner, st: Rollback(cfg, runner, ctx.accounts, ctx.ansible, st))
         return CliRunner().invoke(cli, ["rollback"], obj=Deps())
 
-    def test_the_rollback_command_exits_0_when_the_rollback_completes(self, tree, quiet, monkeypatch):
+    def test_the_rollback_command_exits_0_when_the_rollback_completes(self, tree, capsys, monkeypatch):
         """A rollback that ran to its end is a success through the command."""
         ctx = tree.context()
         ctx.runner.responses = ((('passwd', '--status'), Result(0, 'agent L 01/01/2026\n', '')),)
@@ -1187,7 +1239,7 @@ class TestRollbackCli:
         result = self._invoke_rollback(monkeypatch, ctx, store)
         assert result.exit_code == 0, result.output
 
-    def test_the_rollback_command_exits_nonzero_when_the_rollback_is_incomplete(self, tree, quiet, monkeypatch):
+    def test_the_rollback_command_exits_nonzero_when_the_rollback_is_incomplete(self, tree, capsys, monkeypatch):
         """An unresolvable step is an incomplete rollback: the command must not report
         success, so it exits non-zero and keeps the journal."""
         ctx = tree.context()
@@ -1206,37 +1258,37 @@ class TestTheSudoersFileIsRemovedOnlyWhenItIsOurs:
     says the bytes are the ones that were written.
     """
 
-    def _installed(self, tree, quiet):
+    def _installed(self, tree, capsys):
         """A host where `apply` installed the rule — and the record of it."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         return ctx, store
 
-    def _rolled_back(self, ctx, store, quiet):
+    def _rolled_back(self, ctx, store, capsys):
         """The rollback's own decision about the rule, and what it said."""
         rollback = build_rollback(ctx, store)
         facts = rollback.collect_facts()
         plan = rollback.build_plan(facts)
-        _result, _out, err = quiet(rollback._execute_sudoers, plan.sudoers)
-        return err
+        _result = rollback._execute_sudoers(plan.sudoers)
+        return capsys.readouterr().err
 
-    def test_the_rule_this_tool_wrote_is_removed(self, tree, quiet):
-        ctx, store = self._installed(tree, quiet)
-        self._rolled_back(ctx, store, quiet)
+    def test_the_rule_this_tool_wrote_is_removed(self, tree, capsys):
+        ctx, store = self._installed(tree, capsys)
+        self._rolled_back(ctx, store, capsys)
         assert not ctx.cfg.sudoers_path.exists(), 'the rule this tool wrote was kept'
 
-    def test_a_file_that_replaced_ours_is_kept(self, tree, quiet):
+    def test_a_file_that_replaced_ours_is_kept(self, tree, capsys):
         """The very same rule in ANOTHER file: a look-alike is not ours."""
-        ctx, store = self._installed(tree, quiet)
+        ctx, store = self._installed(tree, capsys)
         path = ctx.cfg.sudoers_path
         path.unlink()
         path.write_text(ctx.cfg.sudoers_rule + '\n', encoding='utf-8')
-        err = self._rolled_back(ctx, store, quiet)
+        err = self._rolled_back(ctx, store, capsys)
         assert path.exists(), 'the file of somebody else was removed'
         assert 'not the one this script created' in err, err
 
-    def test_an_adopted_file_is_kept(self, tree, quiet):
+    def test_an_adopted_file_is_kept(self, tree, capsys):
         """A file this tool did not write is not this tool's to remove."""
         ctx = tree.context()
         path = ctx.cfg.sudoers_path
@@ -1244,18 +1296,18 @@ class TestTheSudoersFileIsRemovedOnlyWhenItIsOurs:
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'user': 'adopted', 'group': 'adopted'},
                          sudoers=SudoersRecord(ownership='adopted')))
-        err = self._rolled_back(ctx, store, quiet)
+        err = self._rolled_back(ctx, store, capsys)
         assert path.exists(), 'an adopted file was removed'
         assert 'adopted' in err, err
 
-    def test_a_file_that_is_taken_over_before_the_removal_is_kept(self, tree, quiet, monkeypatch):
+    def test_a_file_that_is_taken_over_before_the_removal_is_kept(self, tree, capsys, monkeypatch):
         """The name is taken over between the check and the removal.
 
         The removal does not unlink the name where it stands: the file is moved
         onto a name of the tool's own first, and what moved is looked at. So
         the file of somebody else is put back and kept.
         """
-        ctx, store = self._installed(tree, quiet)
+        ctx, store = self._installed(tree, capsys)
         path = ctx.cfg.sudoers_path
         real_rename = os.rename
         # The file of somebody else exists before the one it takes over, so
@@ -1271,11 +1323,11 @@ class TestTheSudoersFileIsRemovedOnlyWhenItIsOurs:
             return real_rename(source, destination, *args, **kwargs)
 
         monkeypatch.setattr(os, 'rename', taking_rename)
-        err = self._rolled_back(ctx, store, quiet)
+        err = self._rolled_back(ctx, store, capsys)
         assert path.read_text(encoding='utf-8') == 'somebody else\n', 'the file of somebody else was removed'
         assert 'kept' in err, err
 
-    def test_a_record_that_names_no_file_keeps_it(self, tree, quiet):
+    def test_a_record_that_names_no_file_keeps_it(self, tree, capsys):
         """A record written before this tool kept an identity names no file.
 
         The claim cannot be confirmed, and a rollback that cannot confirm it
@@ -1287,6 +1339,6 @@ class TestTheSudoersFileIsRemovedOnlyWhenItIsOurs:
         path.write_text(ctx.cfg.sudoers_rule + '\n', encoding='utf-8')
         store = StateStore(tree.tmp / 'state')
         store.save(State.from_json('{"version": 1, "owned": {"sudoers": "created"}}'))
-        err = self._rolled_back(ctx, store, quiet)
+        err = self._rolled_back(ctx, store, capsys)
         assert path.exists(), 'a file that could not be confirmed was removed'
         assert 'cannot confirm which file it created' in err, err

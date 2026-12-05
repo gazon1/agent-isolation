@@ -95,7 +95,7 @@ class TestTheToolchainRefusals:
 class TestThePreflightRefusesBeforeTheFirstWrite:
     """A refusal that is knowable is asked while the host is still untouched."""
 
-    def _refused(self, tree, quiet):
+    def _refused(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,))
         target = tree.tmp / 'real-sudoers'
         target.write_text(ctx.cfg.sudoers_rule, encoding='utf-8')
@@ -104,13 +104,13 @@ class TestThePreflightRefusesBeforeTheFirstWrite:
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': link})
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         return State.from_json(store.path.read_text()) if store.path.exists() else State()
 
-    def test_a_refused_rule_leaves_nothing_behind(self, tree, quiet):
+    def test_a_refused_rule_leaves_nothing_behind(self, tree, capsys):
         """Not one record, not one snapshot: the rule is checked before the
         journal is written at all."""
-        saved = self._refused(tree, quiet)
+        saved = self._refused(tree, capsys)
         assert not saved.owned, saved.owned
         assert not saved.targets, saved.targets
 
@@ -118,33 +118,33 @@ class TestThePreflightRefusesBeforeTheFirstWrite:
 class TestTheDecisionsAreTheSameOnEveryPath:
     """The dry run and the real apply decide the SAME thing."""
 
-    def _variables(self, tree, quiet, **kwargs):
+    def _variables(self, tree, capsys, **kwargs):
         ctx = tree.context(roots=(tree.wt,), **kwargs)
         store = StateStore(tree.tmp / ('state' if not kwargs.get('dry_run') else 'dry-state'))
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         return ctx, ctx.ansible.calls[0]['variables']
 
-    def test_the_plan_and_the_apply_agree(self, tree, quiet):
-        _dry, planned = self._variables(tree, quiet, dry_run=True)
-        _wet, applied = self._variables(tree, quiet)
+    def test_the_plan_and_the_apply_agree(self, tree, capsys):
+        _dry, planned = self._variables(tree, capsys, dry_run=True)
+        _wet, applied = self._variables(tree, capsys)
         for key in ('agent_home', 'agent_create_user', 'agent_user_updates', 'agent_uid', 'agent_gid'):
             assert planned.get(key) == applied.get(key), key
 
-    def test_the_plan_and_the_apply_agree_about_a_new_account(self, tree, quiet):
+    def test_the_plan_and_the_apply_agree_about_a_new_account(self, tree, capsys):
         """A new account carries the RESERVED numbers, and both paths reserve
         the same ones."""
-        _dry, planned = self._variables(tree, quiet, dry_run=True, agent_exists=False)
-        _wet, applied = self._variables(tree, quiet, agent_exists=False)
+        _dry, planned = self._variables(tree, capsys, dry_run=True, agent_exists=False)
+        _wet, applied = self._variables(tree, capsys, agent_exists=False)
         assert planned['agent_create_user'] is True
         assert planned['agent_uid'] == applied['agent_uid'], 'the plan reserved another uid'
         assert planned['agent_gid'] == applied['agent_gid'], 'the plan reserved another gid'
         assert planned['agent_user_updates'] == applied['agent_user_updates']
 
-    def test_the_journal_records_what_the_decision_says(self, tree, quiet):
+    def test_the_journal_records_what_the_decision_says(self, tree, capsys):
         """The pure decision and the applied result are the same answer."""
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         saved = State.from_json(store.path.read_text())
         expected = dict(account_ownership(False, True, True))
         assert {key: saved.owned.get(key) for key in expected} == expected

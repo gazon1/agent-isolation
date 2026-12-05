@@ -4,7 +4,6 @@ import errno
 import os
 import pathlib
 import pwd
-import subprocess
 import sys
 import tempfile
 
@@ -17,6 +16,7 @@ from agent_isolation.policy import ExecutionPlan
 from agent_isolation.runner import TRUSTED_PATH, Result, Runner
 from agent_isolation.systemd import SYSTEMD_RUN
 from support.builders import AGENT, DEV, build_launcher
+from support.proc import run_command
 
 
 def scope_of(command):
@@ -901,13 +901,11 @@ class TestTheIdentityOfDescendants:
         """What the descendants of the launched process inherit: the uid and the
         supplementary groups of the process that started them, and nothing of
         the environment around it."""
-        result = subprocess.run(
-            ['/usr/bin/env', '-i', 'sh', '-c', 'id -u; id -G; echo "${AGENT_TEST_SECRET:-}"'],
-            capture_output=True,
-            text=True,
-            env=dict(os.environ, AGENT_TEST_SECRET='do-not-leak'),
-            check=True,
-        )
+        result = run_command(
+                     ['/usr/bin/env', '-i', 'sh', '-c', 'id -u; id -G; echo "${AGENT_TEST_SECRET:-}"'],
+                     env=dict(os.environ, AGENT_TEST_SECRET='do-not-leak'),
+                     check=True,
+                 )
         uid, groups, secret = result.stdout.splitlines()
         assert uid == str(os.getuid()), result.stdout
         assert set(groups.split()) == {str(group) for group in os.getgroups()}, result.stdout
@@ -930,13 +928,11 @@ class TestTheIdentityOfDescendants:
         except KeyError:
             pytest.skip(f'the {AGENT} account is not on this host to transition to')
 
-        result = subprocess.run(
-            ['sudo', '--non-interactive', f'--user={AGENT}', '--', '/usr/bin/env', '-i', 'sh', '-c', 'id -u; echo "${AGENT_TEST_SECRET:-}"'],
-            capture_output=True,
-            text=True,
-            env=dict(os.environ, AGENT_TEST_SECRET='do-not-leak'),
-            check=True,
-        )
+        result = run_command(
+                     ['sudo', '--non-interactive', f'--user={AGENT}', '--', '/usr/bin/env', '-i', 'sh', '-c', 'id -u; echo "${AGENT_TEST_SECRET:-}"'],
+                     env=dict(os.environ, AGENT_TEST_SECRET='do-not-leak'),
+                     check=True,
+                 )
         uid, secret = result.stdout.splitlines()
         assert uid == str(agent_uid), result.stdout
         assert secret == '', result.stdout

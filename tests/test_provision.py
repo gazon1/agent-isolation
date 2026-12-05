@@ -134,7 +134,7 @@ class TestSudoPreflight:
             provisioner.audit_sudo(preflight=True)
         assert 'cannot be verified' in str(caught.value), str(caught.value)
 
-    def test_an_unverifiable_FINAL_audit_is_only_a_warning(self, tree, quiet):
+    def test_an_unverifiable_FINAL_audit_is_only_a_warning(self, tree, capsys):
         """Symmetry, deliberately broken: after provisioning there is nothing left to
         refuse, so the same unreadable answer is a note, not a failure."""
         ctx = tree.context()
@@ -143,7 +143,9 @@ class TestSudoPreflight:
             (('sudo', '--non-interactive', '--user=agent'), Result(1, '', '')),
         )
         provisioner = build_provisioner(ctx, StateStore(tree.tmp / 'state'))
-        _, _, err = quiet(provisioner.audit_sudo)
+        provisioner.audit_sudo()
+        _captured = capsys.readouterr()
+        err = _captured.err
         assert 'unverified' in err, err
 
     def test_a_missing_account_predicted_as_present_is_still_audited(self, tree):
@@ -170,7 +172,7 @@ class TestSudoPreflight:
         asked = [argv for argv in ctx.runner.executed if argv and argv[0] == 'sudo']
         assert asked == [], 'a fresh host was probed for sudo'
 
-    def test_no_acl_grant_is_declared_before_the_preflight_passes(self, tree, quiet):
+    def test_no_acl_grant_is_declared_before_the_preflight_passes(self, tree, capsys):
         """The ordering, from the plan the playbook is handed: phase 1 carries no
         ACL grants at all, and phase 2 — the only one that grants worktree access —
         is never reached when the preflight refuses."""
@@ -180,11 +182,11 @@ class TestSudoPreflight:
             (('sudo', '--non-interactive', '--list'), Result(0, 'User agent is not allowed to run sudo\n', '')),
         )
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         assert len(ctx.ansible.calls) == 2
         assert ctx.ansible.calls[0]['variables']['agent_acl_grants'] == [], 'phase 1 must grant nothing'
 
-    def test_a_failing_preflight_grants_nothing_at_all(self, tree, quiet):
+    def test_a_failing_preflight_grants_nothing_at_all(self, tree, capsys):
         """The whole point: a host whose agent holds a sudo rule is left untouched —
         no phase 2, so no worktree grant was ever written."""
         ctx = tree.context(roots=(tree.wt,))
@@ -193,7 +195,7 @@ class TestSudoPreflight:
         )
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert ctx.ansible.calls == [], 'no playbook ran, so no grant was written'
         writes = [
             argv for argv in ctx.runner.executed
@@ -201,7 +203,7 @@ class TestSudoPreflight:
         ]
         assert writes == [], 'a refused host was modified'
 
-    def test_the_preflight_runs_before_the_sudoers_rule_is_installed(self, tree, quiet):
+    def test_the_preflight_runs_before_the_sudoers_rule_is_installed(self, tree, capsys):
         """An adopted account holding a rule must be refused before the tool writes
         its own rule — a written sudoers file is a change to the host."""
         ctx = tree.context()
@@ -210,7 +212,7 @@ class TestSudoPreflight:
         )
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert not ((tree.tmp / 'sudoers').exists()), 'the sudoers rule was written before the audit'
 
 
@@ -244,7 +246,7 @@ class TestGetfaclFailure:
         assert 'cannot read ACLs' in str(caught.value), str(caught.value)
 
     @pytest.mark.parametrize(('label', 'result'), sorted(SNAPSHOT_FAILURES.items()))
-    def test_the_snapshot_refuses_every_failure(self, tree, quiet, label, result):
+    def test_the_snapshot_refuses_every_failure(self, tree, capsys, label, result):
         """A snapshot that could not be read cannot be restored from, and a partial
         one would make `rollback` reintroduce a grant.
 
@@ -259,21 +261,22 @@ class TestGetfaclFailure:
         ctx.runner.responses = ((('getfacl', '--absolute-names', '--physical'), result),)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert 'could not snapshot' in str(caught.value), str(caught.value)
 
     @pytest.mark.parametrize(('label', 'result'), sorted(GETFACL_FAILURES.items()))
-    def test_check_reports_every_failure_as_a_failure(self, tree, quiet, label, result):
+    def test_check_reports_every_failure_as_a_failure(self, tree, capsys, label, result):
         """`check` must not print PASS on a target it could not read."""
         ctx = tree.context(roots=(tree.wt,))
         ctx.runner.responses = ((('getfacl',), result),)
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, out
         assert 'cannot read ACLs' in out, out
 
-    def test_a_valid_empty_answer_is_still_an_answer(self, tree, quiet):
+    def test_a_valid_empty_answer_is_still_an_answer(self, tree, capsys):
         """The distinction the fix has to keep: output that PARSES but carries no
         named entry is a real ACL, not a failure."""
         ctx = tree.context(roots=(tree.wt,))
@@ -283,10 +286,11 @@ class TestGetfaclFailure:
         )
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert 'cannot read ACLs' not in out, out
 
-    def test_the_snapshot_accepts_a_real_recursive_dump(self, tree, quiet):
+    def test_the_snapshot_accepts_a_real_recursive_dump(self, tree, capsys):
         """`# file:` headed output is what `--recursive` prints, and it must not be
         mistaken for garbage."""
         ctx = tree.context(roots=(tree.wt,))
@@ -296,7 +300,7 @@ class TestGetfaclFailure:
                           f'\n# file: {tree.wt}/sub\nuser::rwx\ngroup::r-x\nother::---\n')),
         )
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         assert store.path.exists(), 'the apply recorded its snapshot'
 
     def _unreadable_only_at(self, ctx, path):
@@ -311,7 +315,7 @@ class TestGetfaclFailure:
 
         ctx.runner._exec = exec_
 
-    def test_the_home_preflight_refuses_an_unreadable_acl(self, tree, quiet):
+    def test_the_home_preflight_refuses_an_unreadable_acl(self, tree, capsys):
         """An ACL that could not be read is not an ACL with nothing in it.
 
         The home's mode does not tell whether a named entry hands a group of
@@ -324,12 +328,12 @@ class TestGetfaclFailure:
         store = StateStore(tree.tmp / 'state')
         self._unreadable_only_at(ctx, tree.home)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'cannot read ACLs' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_the_shared_preflight_refuses_an_unreadable_acl(self, tree, quiet):
+    def test_the_shared_preflight_refuses_an_unreadable_acl(self, tree, capsys):
         """The same question about the shared root, and the same answer.
 
         The shared root is where the host installs the toolchain, so an
@@ -341,7 +345,7 @@ class TestGetfaclFailure:
         store = StateStore(tree.tmp / 'state')
         self._unreadable_only_at(ctx, tree.shared)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'cannot read ACLs' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
@@ -382,7 +386,7 @@ class TestSharedRefusal:
              Result(0, 'User agent is not allowed to run sudo\n', '')),
         )
 
-    def test_a_world_writable_shared_root_is_refused_before_any_write(self, tree, quiet):
+    def test_a_world_writable_shared_root_is_refused_before_any_write(self, tree, capsys):
         """The shared root belongs to the HOST: the agent reads and runs the
         toolchain and never writes it.
 
@@ -394,7 +398,7 @@ class TestSharedRefusal:
         tree.shared.chmod(0o777)
         ctx, store = self._provision(tree)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'must not be writable by the agent' in message, message
         assert str(tree.shared) in message, message
@@ -405,16 +409,16 @@ class TestSharedRefusal:
         ]
         assert writes == [], 'a refused host was modified'
 
-    def test_a_sticky_world_writable_directory_is_not_refused(self, tree, quiet):
+    def test_a_sticky_world_writable_directory_is_not_refused(self, tree, capsys):
         """`/tmp` is world-writable on purpose, and its sticky bit is what keeps
         it harmless: there, only the owner of an entry may rename it."""
         tree.shared.chmod(0o1777)
         ctx, store = self._provision(tree)
         self._clean_sudo(ctx)
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         assert len(ctx.ansible.calls) == 2, 'the host was provisioned'
 
-    def test_a_sticky_world_writable_file_inside_the_toolchain_is_refused(self, tree, quiet):
+    def test_a_sticky_world_writable_file_inside_the_toolchain_is_refused(self, tree, capsys):
         """The sticky bit protects the ENTRIES of a DIRECTORY — it says nothing
         about a regular file.
 
@@ -427,14 +431,14 @@ class TestSharedRefusal:
         tool.chmod(0o1666)
         ctx, store = self._provision(tree)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'must not be writable by the agent' in message, message
         assert str(tool) in message, message
         assert 'world-writable' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_hard_linked_file_in_the_shared_tree_is_refused(self, tree, quiet):
+    def test_a_hard_linked_file_in_the_shared_tree_is_refused(self, tree, capsys):
         """A hard link shares the INODE, and the grant on a shared resource is
         written on the inode.
 
@@ -450,14 +454,14 @@ class TestSharedRefusal:
         os.link(secret, linked)
         ctx, store = self._provision(tree)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'hard-linked file' in message, message
         assert str(linked) in message, message
         assert 'copy the file instead of linking it' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_sticky_directory_the_agent_owns_is_refused(self, tree, quiet):
+    def test_a_sticky_directory_the_agent_owns_is_refused(self, tree, capsys):
         """The sticky bit protects an entry against everyone but the DIRECTORY's
         owner — so a sticky directory the AGENT owns is a directory the agent
         may empty and refill, and the toolchain files in it are replaceable.
@@ -477,14 +481,14 @@ class TestSharedRefusal:
                                                ctx.accounts.users[DEV].home, '/bin/bash')
         ctx.accounts.users[AGENT] = PasswdEntry(AGENT, owner, 2001, str(tree.agent_home), '/bin/bash')
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'must not be writable by the agent' in message, message
         assert str(owned) in message, message
         assert f'is owned by {AGENT}' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_group_writable_shared_root_the_agent_is_in_is_refused(self, tree, quiet):
+    def test_a_group_writable_shared_root_the_agent_is_in_is_refused(self, tree, capsys):
         """A shared root of `root:developers 0775` hands the agent the directory.
 
         The agent keeps its non-privileged supplementary groups, so the group
@@ -496,13 +500,13 @@ class TestSharedRefusal:
         ctx, store = self._provision(tree)
         _own_as(ctx, 'devs', AGENT, tree.shared)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'must not be writable by the agent' in message, message
         assert 'group-writable' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_group_writable_shared_root_the_agent_is_not_in_is_not_refused(self, tree, quiet):
+    def test_a_group_writable_shared_root_the_agent_is_not_in_is_not_refused(self, tree, capsys):
         """The same mode, a group the agent is not in: the group bit is nobody's
         write bit, and refusing it would refuse every shared root on a host
         that has one."""
@@ -510,10 +514,10 @@ class TestSharedRefusal:
         ctx, store = self._provision(tree)
         _own_as(ctx, 'devs', DEV, tree.shared)
         self._clean_sudo(ctx)
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         assert len(ctx.ansible.calls) == 2, 'the host was provisioned'
 
-    def test_a_named_acl_entry_that_gives_the_agent_write_is_refused(self, tree, quiet):
+    def test_a_named_acl_entry_that_gives_the_agent_write_is_refused(self, tree, capsys):
         """The mode is not the whole answer: `user:agent:rw-` hands the agent
         the directory whatever the bits say, and an ACL grant cannot take a
         write bit away."""
@@ -526,12 +530,12 @@ class TestSharedRefusal:
             )),
         )
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'must not be writable by the agent' in message, message
         assert f'user:{AGENT}:rw-' in message, message
 
-    def test_a_default_acl_entry_that_gives_the_agent_write_is_refused(self, tree, quiet):
+    def test_a_default_acl_entry_that_gives_the_agent_write_is_refused(self, tree, capsys):
         """The toolchain the host installs NEXT would be writable by the agent.
 
         `default:group:agent-dev:rwx` on a shared resource says what every
@@ -551,13 +555,13 @@ class TestSharedRefusal:
             (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
         )
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'must not be writable by the agent' in message, message
         assert f'default:group:{SEAM}:rwx' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_default_acl_that_hands_write_to_everybody_is_refused(self, tree, quiet):
+    def test_a_default_acl_that_hands_write_to_everybody_is_refused(self, tree, capsys):
         """`default:other::rw-` makes every file created in the shared root
         writable by EVERY user — the agent included.
 
@@ -577,13 +581,13 @@ class TestSharedRefusal:
             (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
         )
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'must not be writable by the agent' in message, message
         assert 'default:other::rw-' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_default_acl_that_hands_write_to_the_owning_group_is_refused(self, tree, quiet):
+    def test_a_default_acl_that_hands_write_to_the_owning_group_is_refused(self, tree, capsys):
         """`default:group::rwx` hands write to the group that owns the files
         created in the shared root — and the agent is in the seam group.
 
@@ -603,13 +607,13 @@ class TestSharedRefusal:
             (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
         )
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'must not be writable by the agent' in message, message
         assert 'default:group::rwx' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_default_group_grant_without_setgid_is_refused(self, tree, quiet):
+    def test_a_default_group_grant_without_setgid_is_refused(self, tree, capsys):
         """Without the setgid bit the group of a NEW file is the CREATOR's.
 
         The creator is the host, and the host installs the toolchain with the
@@ -632,13 +636,13 @@ class TestSharedRefusal:
             (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
         )
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'must not be writable by the agent' in message, message
         assert 'default:group::rwx' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_default_group_grant_with_setgid_follows_the_directory_group(self, tree, quiet):
+    def test_a_default_group_grant_with_setgid_follows_the_directory_group(self, tree, capsys):
         """With the setgid bit the group of a new file is PINNED to the
         directory's own group — so a directory the agent is not in hands it
         nothing, and refusing it would refuse every shared root on a host that
@@ -658,10 +662,10 @@ class TestSharedRefusal:
             (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
         )
         self._clean_sudo(ctx)
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         assert len(ctx.ansible.calls) == 2, 'the host was provisioned'
 
-    def test_a_sticky_shared_root_with_a_default_write_grant_is_refused(self, tree, quiet):
+    def test_a_sticky_shared_root_with_a_default_write_grant_is_refused(self, tree, capsys):
         """The sticky bit does not say anything about the CONTENTS of a file.
 
         A sticky directory (`/tmp`-like) protects its ENTRIES: an entry may only
@@ -687,13 +691,13 @@ class TestSharedRefusal:
             (('getfacl',), Result(0, 'user::rwx\ngroup::r-x\nmask::r-x\nother::r-x\n', '')),
         )
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'must not be writable by the agent' in message, message
         assert f'default:group:{SEAM}:rwx' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_world_writable_file_inside_the_toolchain_is_refused(self, tree, quiet):
+    def test_a_world_writable_file_inside_the_toolchain_is_refused(self, tree, capsys):
         """The grant on a shared toolchain is RECURSIVE: the agent reaches
         everything under it. A grant cannot take a write bit away, so a
         world-writable file INSIDE the toolchain stays writable — and a
@@ -708,14 +712,14 @@ class TestSharedRefusal:
         tool.chmod(0o777)
         ctx, store = self._provision(tree)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'must not be writable by the agent' in message, message
         assert str(tool) in message, message
         assert 'world-writable' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_group_writable_directory_inside_the_toolchain_is_refused(self, tree, quiet):
+    def test_a_group_writable_directory_inside_the_toolchain_is_refused(self, tree, capsys):
         """The same file, writable through the group the agent is in: the agent
         keeps its supplementary groups, so the group bit is a real write bit
         for it."""
@@ -724,12 +728,12 @@ class TestSharedRefusal:
         ctx, store = self._provision(tree)
         _own_as(ctx, 'devs', AGENT, directory)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'must not be writable by the agent' in message, message
         assert 'group-writable' in message, message
 
-    def test_a_toolchain_whose_acl_cannot_be_read_is_refused(self, tree, quiet):
+    def test_a_toolchain_whose_acl_cannot_be_read_is_refused(self, tree, capsys):
         """A tree whose ACL could not be read is NOT a tree without writable
         files: the mode bits do not say whether a named entry hands the agent
         write.
@@ -744,12 +748,12 @@ class TestSharedRefusal:
              Result(1, '', 'getfacl: cannot open directory')),
         )
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'cannot read ACLs' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_toolchain_with_a_directory_that_cannot_be_listed_is_refused(self, tree, quiet):
+    def test_a_toolchain_with_a_directory_that_cannot_be_listed_is_refused(self, tree, capsys):
         """A tree the walk could not read is NOT a tree without writable files.
 
         The mode bits do not say whether a named entry hands the agent write,
@@ -766,14 +770,14 @@ class TestSharedRefusal:
         try:
             ctx, store = self._provision(tree)
             with pytest.raises(AgentAccountError) as caught:
-                quiet(build_provisioner(ctx, store).apply)
+                build_provisioner(ctx, store).apply()
             assert 'could not be read' in str(caught.value), str(caught.value)
             assert ctx.ansible.calls == [], 'a refused host was not provisioned'
         finally:
             hidden.chmod(0o755)
 
     def test_an_inaccessible_intermediate_directory_is_refused_not_read_as_absent(
-        self, tree, quiet, monkeypatch
+        self, tree, capsys, monkeypatch
     ):
         """An intermediate that cannot be inspected is not an intermediate that is
         not there.
@@ -802,14 +806,14 @@ class TestSharedRefusal:
 
         monkeypatch.setattr(os, 'stat', refusing_stat)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'cannot be inspected' in message, message
         assert str(intermediate) in message, message
         writes = [argv for argv in ctx.runner.executed if argv and argv[0] == 'setfacl']
         assert writes == [], 'a refused host was not provisioned'
 
-    def test_a_symlink_in_the_toolchain_to_a_writable_target_is_refused(self, tree, quiet):
+    def test_a_symlink_in_the_toolchain_to_a_writable_target_is_refused(self, tree, capsys):
         """A symlink inside the toolchain is weighed by its TARGET.
 
         The dump of the tree is `--physical`: it says nothing about a link,
@@ -833,14 +837,14 @@ class TestSharedRefusal:
              Result(0, f'user::rw-\ngroup::r--\nuser:{AGENT}:rw-\nmask::rwx\nother::r--\n', '')),
         )
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'must not be writable by the agent' in message, message
         assert 'is a symlink to' in message, message
         assert f'user:{AGENT}:rw-' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_symlinked_directory_with_a_writable_file_inside_is_refused(self, tree, quiet):
+    def test_a_symlinked_directory_with_a_writable_file_inside_is_refused(self, tree, capsys):
         """A link to a DIRECTORY reaches everything under that directory.
 
         The walk does not descend into a link, so a writable file under the
@@ -857,14 +861,14 @@ class TestSharedRefusal:
         link.symlink_to(outside)
         ctx, store = self._provision(tree)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'must not be writable by the agent' in message, message
         assert str(compiler) in message, message
         assert 'world-writable' in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_symlink_in_the_toolchain_into_the_home_is_refused(self, tree, quiet):
+    def test_a_symlink_in_the_toolchain_into_the_home_is_refused(self, tree, capsys):
         """The grant on a shared resource is recursive and the kernel follows a
         symlink: a link inside the toolchain that points at the home hands the
         agent the home's files THROUGH the toolchain, whatever the home says
@@ -873,13 +877,13 @@ class TestSharedRefusal:
         link.symlink_to(tree.home)
         ctx, store = self._provision(tree)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert "must not reach into the developer's home" in message, message
         assert str(tree.home) in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_world_traversable_home_is_refused(self, tree, quiet):
+    def test_a_world_traversable_home_is_refused(self, tree, capsys):
         """The old grant on the home is removed by this apply — but on a home
         that is world-traversable (0755) the agent keeps the ORDINARY traverse
         permission, and every world-readable file under it (`.gitconfig`,
@@ -892,13 +896,13 @@ class TestSharedRefusal:
         tree.home.chmod(0o755)
         ctx, store = self._provision(tree)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert "must not be traversable" in message, message
         assert str(tree.home) in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_home_traversable_through_the_seam_group_is_refused(self, tree, quiet):
+    def test_a_home_traversable_through_the_seam_group_is_refused(self, tree, capsys):
         """0750 is closed enough — unless the owning group is one the agent is
         IN, and `apply` puts the agent in the seam group itself. The home may
         then be walked into as soon as the apply is done, so it is refused."""
@@ -906,12 +910,12 @@ class TestSharedRefusal:
         ctx, store = self._provision(tree)
         _own_as(ctx, SEAM, DEV, tree.home)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert "must not be traversable" in message, message
         assert SEAM in message, message
 
-    def test_a_home_owned_by_the_agent_is_refused(self, tree, quiet, monkeypatch):
+    def test_a_home_owned_by_the_agent_is_refused(self, tree, capsys, monkeypatch):
         """A home the AGENT owns is a home the agent walks into.
 
         The owner of a directory traverses it with the owner bit, whatever the
@@ -949,13 +953,13 @@ class TestSharedRefusal:
 
         monkeypatch.setattr(os, 'stat', fake_stat)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert "must not be traversable" in message, message
         assert f"is owned by {AGENT}" in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_directory_link_out_of_the_shared_tree_is_refused(self, tree, quiet):
+    def test_a_directory_link_out_of_the_shared_tree_is_refused(self, tree, capsys):
         """A link to a directory OUTSIDE the granted trees reaches a tree the
         agent was never granted.
 
@@ -973,7 +977,7 @@ class TestSharedRefusal:
         link.symlink_to(outside)
         ctx, store = self._provision(tree)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'must not reach outside the granted trees' in message, message
         assert str(link) in message, message
@@ -981,7 +985,7 @@ class TestSharedRefusal:
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
     def test_a_directory_link_to_an_ancestor_of_a_shared_tree_is_refused(
-        self, tree, quiet
+        self, tree, capsys
     ):
         """A link to a directory that merely HOLDS a granted tree hands the
         agent that directory itself.
@@ -996,14 +1000,14 @@ class TestSharedRefusal:
         link.symlink_to(tree.shared / 'Android')
         ctx, store = self._provision(tree)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert 'must not reach outside the granted trees' in message, message
         assert str(link) in message, message
         assert str(tree.shared / 'Android') in message, message
         assert ctx.ansible.calls == [], 'a refused host was not provisioned'
 
-    def test_a_directory_link_inside_the_shared_tree_is_allowed(self, tree, quiet):
+    def test_a_directory_link_inside_the_shared_tree_is_allowed(self, tree, capsys):
         """A link to a directory the recursive grant already reaches is not a
         problem: the refusal is about links that LEAVE the granted trees.
 
@@ -1015,19 +1019,19 @@ class TestSharedRefusal:
         link.symlink_to(tree.shared / 'Android' / 'Sdk')
         ctx, store = self._provision(tree)
         ctx.runner.responses = ((('getfacl',), Result(0, 'user::rwx\nother::---\n')),)
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         assert ctx.ansible.calls, 'the host was provisioned'
 
 
 
 
 class TestSnapshot:
-    def test_an_acl_is_dumped_before_the_grant_is_written(self, tree, quiet):
+    def test_an_acl_is_dumped_before_the_grant_is_written(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,))
         ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
-        quiet(provisioner.apply)
+        provisioner.apply()
 
         saved = State.from_json(store.path.read_text())
         assert str(tree.home) in saved.targets, saved.targets
@@ -1040,35 +1044,40 @@ class TestSnapshot:
         first_getfacl = next(i for i, c in enumerate(commands) if c.startswith('getfacl'))
         assert first_getfacl < len(commands)
 
-    def test_a_second_apply_does_not_overwrite_the_first_snapshot(self, tree, quiet):
+    def test_a_second_apply_does_not_overwrite_the_first_snapshot(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,))
         ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
+        capsys.readouterr()
         first = State.from_json(store.path.read_text()).targets[str(tree.wt)].dump
         first_text = store.read_dump(first)
 
         ctx2 = tree.context(roots=(tree.wt,))
         ctx2.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx:changed\n', '')),)
-        quiet(build_provisioner(ctx2, store).apply)
+        capsys.readouterr()
+        build_provisioner(ctx2, store).apply()
+        capsys.readouterr()
         second = State.from_json(store.path.read_text()).targets[str(tree.wt)].dump
         # The dump NAME is a hash of the path, so comparing names proves nothing:
         # the CONTENT is what a second apply must not rewrite.
         assert first_text.splitlines()[-1] + '\n' == 'user::rwx\n'
         assert first_text == store.read_dump(second), 'the first snapshot was overwritten'
 
-    def test_a_node_record_is_upgraded_to_a_tree(self, tree, quiet):
+    def test_a_node_record_is_upgraded_to_a_tree(self, tree, capsys):
         """A tree dump COVERS a node one, so a record is upgraded, never narrowed."""
         ctx = tree.context()
         ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
         provisioner._snapshot(tree.wt, 'node')
-        _, _, err = quiet(provisioner._snapshot, tree.wt, 'tree')
+        provisioner._snapshot(tree.wt, 'tree')
+        _captured = capsys.readouterr()
+        err = _captured.err
         assert 'upgraded to tree' in err, err
         assert State.from_json(store.path.read_text()).targets[str(tree.wt)].kind == 'tree'
 
-    def test_a_failed_getfacl_stops_the_run(self, tree, quiet):
+    def test_a_failed_getfacl_stops_the_run(self, tree, capsys):
         # No shared toolchain: the tree of a shared resource is read earlier, and
         # that read is a refusal of its own — the snapshot has to be reached.
         ctx = tree.context(roots=(tree.wt,), sdk_dir_spec=None, toolchain_specs=())
@@ -1076,16 +1085,16 @@ class TestSnapshot:
                                  Result(1, '', 'not permitted')),)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert 'could not snapshot' in str(caught.value), str(caught.value)
 
-    def test_a_partial_or_unexpected_getfacl_output_stops_the_run(self, tree, quiet):
+    def test_a_partial_or_unexpected_getfacl_output_stops_the_run(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,), sdk_dir_spec=None, toolchain_specs=())
         ctx.runner.responses = ((('getfacl', '--absolute-names', '--physical'),
                                  Result(0, 'garbage\n', '')),)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert 'could not snapshot' in str(caught.value), str(caught.value)
 
     # -- several authorized roots sharing one git store ---------------------
@@ -1120,7 +1129,7 @@ class TestSnapshot:
         shared = [c for c in dumps if str(tree.common) in c]
         assert len(shared) == 1, f'the shared common dir was dumped {len(shared)} times'
 
-    def test_every_target_is_dumped_before_any_grant_is_written(self, tree, quiet):
+    def test_every_target_is_dumped_before_any_grant_is_written(self, tree, capsys):
         """THE invariant the two-pass loop exists for.
 
         A repository nested inside another authorized root lies within the outer
@@ -1148,7 +1157,7 @@ class TestSnapshot:
             return original(variables, check)
 
         provisioner.ansible.run = spy
-        quiet(provisioner.apply)
+        provisioner.apply()
 
         commands = ctx.runner.commands()
         # The SNAPSHOT dumps are `--physical` (what `_snapshot_targets` runs);
@@ -1209,7 +1218,7 @@ class TestInterruptedApply:
     ACL grant still has a record to work from.
     """
 
-    def _apply_spying_on_writes(self,quiet,  ctx, store):
+    def _apply_spying_on_writes(self,capsys,  ctx, store):
         """Run apply, returning the journal state at every write."""
         observed = []
         original = store.save
@@ -1220,7 +1229,7 @@ class TestInterruptedApply:
 
         store.save = spy
         with pytest.raises(AgentAccountError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         return observed
 
     def _failing_playbook(self, ctx, fail_on_call: int):
@@ -1236,7 +1245,7 @@ class TestInterruptedApply:
 
         ctx.ansible.run = run
 
-    def test_the_facts_precede_every_mutating_command(self, tree, quiet, monkeypatch):
+    def test_the_facts_precede_every_mutating_command(self, tree, capsys, monkeypatch):
         """The FACTS about the host are recorded BEFORE the host is changed.
 
         The snapshots and the baseline are what a rollback needs to put the
@@ -1266,7 +1275,7 @@ class TestInterruptedApply:
 
         monkeypatch.setattr(sudoers, 'link_onto_a_free_name', spy_link)
 
-        observed = self._apply_spying_on_writes(quiet, ctx, store)
+        observed = self._apply_spying_on_writes(capsys, ctx, store)
 
         assert observed, 'apply recorded nothing before failing'
         commands = ctx.runner.commands()
@@ -1292,7 +1301,7 @@ class TestInterruptedApply:
             'the intent about the account outlived the failed playbook'
         )
 
-    def test_a_failure_in_the_identity_phase_leaves_no_claim_about_the_account(self, tree, quiet):
+    def test_a_failure_in_the_identity_phase_leaves_no_claim_about_the_account(self, tree, capsys):
         """The playbook that creates the account failed: nothing is claimed.
 
         A claim on an account this script never created is a claim `rollback`
@@ -1306,46 +1315,47 @@ class TestInterruptedApply:
         ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
         store = StateStore(tree.tmp / 'state')
         self._failing_playbook(ctx, 1)
-        self._apply_spying_on_writes(quiet, ctx, store)
+        self._apply_spying_on_writes(capsys, ctx, store)
 
         saved = State.from_json(store.path.read_text())
         assert saved.owned.get('user') is None, 'a claim was written for an account the playbook never created'
         assert saved.sudoers is not None and saved.sudoers.ownership == 'created', saved.sudoers
         assert saved.targets, 'the snapshots were recorded before the write'
 
-    def test_a_failure_in_the_acl_phase_still_leaves_the_snapshots(self, tree, quiet):
+    def test_a_failure_in_the_acl_phase_still_leaves_the_snapshots(self, tree, capsys):
         """The second playbook run is where the worktree grants land. A rollback
         after that must be able to restore them, so the dumps have to exist."""
         ctx = tree.context(roots=(tree.wt,))
         ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
         store = StateStore(tree.tmp / 'state')
         self._failing_playbook(ctx, 2)
-        self._apply_spying_on_writes(quiet, ctx, store)
+        self._apply_spying_on_writes(capsys, ctx, store)
 
         saved = State.from_json(store.path.read_text())
         assert str(tree.wt) in saved.targets, saved.targets
         assert saved.targets[str(tree.wt)].dump is not None
         assert store.dump_exists(saved.targets[str(tree.wt)].dump), 'the dump file is missing, so rollback cannot restore it'
 
-    def test_rollback_after_a_failed_apply_restores_what_was_snapshotted(self, tree, quiet, the_kernel_sees_every_process):
+    def test_rollback_after_a_failed_apply_restores_what_was_snapshotted(self, tree, capsys, the_kernel_sees_every_process):
         """End to end: apply fails in the ACL phase, rollback runs and puts the
         recorded targets back rather than removing entries blind."""
         ctx = tree.context(roots=(tree.wt,))
         ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
         store = StateStore(tree.tmp / 'state')
         self._failing_playbook(ctx, 2)
-        self._apply_spying_on_writes(quiet, ctx, store)
+        self._apply_spying_on_writes(capsys, ctx, store)
 
         restore_ctx = tree.context(roots=(tree.wt,))
         restore_ctx.runner.responses = ()
         rollback = build_rollback(restore_ctx, store)
         # The account still exists (the playbook failed before removing anything).
-        _, out, _ = quiet(rollback.run)
+        rollback.run()
+        out = capsys.readouterr().out
         restored = [c for c in restore_ctx.runner.commands() if c.startswith('setfacl --restore')]
         assert restored, 'rollback did not restore any snapshot'
         assert 'restored' in out, out
 
-    def test_a_failed_apply_releases_the_lock_for_the_rollback(self, tree, quiet):
+    def test_a_failed_apply_releases_the_lock_for_the_rollback(self, tree, capsys):
         """The lock is held by the CLI loop, not by apply. A failure inside it must
         not leave the host unable to roll back."""
         ctx = tree.context(roots=(tree.wt,))
@@ -1353,11 +1363,11 @@ class TestInterruptedApply:
         store = StateStore(tree.tmp / 'state')
         self._failing_playbook(ctx, 1)
         with pytest.raises(AgentAccountError), store.lock():
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         with store.lock():
             pass  # the next verb can run
 
-    def test_a_second_apply_after_a_failed_apply_converges(self, tree, quiet):
+    def test_a_second_apply_after_a_failed_apply_converges(self, tree, capsys):
         """The host is half-provisioned; the next apply finishes the job.
 
         The failed apply left its record behind — the rule and the snapshots.
@@ -1370,12 +1380,15 @@ class TestInterruptedApply:
         store = StateStore(tree.tmp / 'state')
         self._failing_playbook(ctx, 1)
         with pytest.raises(AgentAccountError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
+            capsys.readouterr()
         written = os.stat(ctx.cfg.sudoers_path).st_ino
 
         again = tree.context(roots=(tree.wt,))
         again.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
-        quiet(build_provisioner(again, store).apply)
+        capsys.readouterr()
+        build_provisioner(again, store).apply()
+        capsys.readouterr()
 
         saved = State.from_json(store.path.read_text())
         assert saved.sudoers is not None and saved.sudoers.ownership == 'created', saved.sudoers
@@ -1409,7 +1422,7 @@ class TestTheClaimsFollowTheResources:
 
         ctx.ansible.run = run
 
-    def test_the_claim_about_an_adopted_account_is_written_after_the_playbook_ran(self, tree, quiet, monkeypatch):
+    def test_the_claim_about_an_adopted_account_is_written_after_the_playbook_ran(self, tree, capsys, monkeypatch):
         """An account that was there BEFORE this apply is not ours.
 
         Its claim says "adopted", and it follows the playbook that confirmed
@@ -1429,12 +1442,12 @@ class TestTheClaimsFollowTheResources:
             original(key, how)
 
         monkeypatch.setattr(provisioner.journal, 'owned', spy)
-        quiet(provisioner.apply)
+        provisioner.apply()
         claims = [entry for entry in seen if entry[0] == 'user']
         assert claims, 'the account was never claimed'
         assert all(calls >= 1 for _key, _how, calls in claims), claims
 
-    def test_the_intent_about_an_account_this_apply_creates_is_written_before_the_playbook(self, tree, quiet, monkeypatch):
+    def test_the_intent_about_an_account_this_apply_creates_is_written_before_the_playbook(self, tree, capsys, monkeypatch):
         """A kill cannot be survived otherwise.
 
         The account is created by the playbook, and the claim about it is
@@ -1455,14 +1468,14 @@ class TestTheClaimsFollowTheResources:
             original(key, how)
 
         monkeypatch.setattr(provisioner.journal, 'owned', spy)
-        quiet(provisioner.apply)
+        provisioner.apply()
         claims = [entry for entry in seen if entry[0] == 'user']
         assert claims, 'the account was never claimed'
         assert all(calls == 0 for _key, _how, calls in claims), claims
         saved = State.from_json(store.path.read_text())
         assert saved.owned['user'] == 'created', saved.owned
 
-    def test_the_claim_about_the_pool_is_written_before_the_playbook_that_creates_it(self, tree, quiet, monkeypatch):
+    def test_the_claim_about_the_pool_is_written_before_the_playbook_that_creates_it(self, tree, capsys, monkeypatch):
         """The pool directories are created by the playbook, and the claim about
         them is an INTENT.
 
@@ -1483,12 +1496,12 @@ class TestTheClaimsFollowTheResources:
             original(key, how)
 
         monkeypatch.setattr(provisioner.journal, 'owned', spy)
-        quiet(provisioner.apply)
+        provisioner.apply()
         claims = [entry for entry in seen if entry[0] == 'heavy-pool']
         assert claims, 'the pool was never claimed'
         assert all(calls == 0 for _key, _how, calls in claims), claims
 
-    def test_an_intent_about_a_resource_that_is_not_there_is_taken_back(self, tree, quiet):
+    def test_an_intent_about_a_resource_that_is_not_there_is_taken_back(self, tree, capsys):
         """The intent is taken back when the playbook did not make the resource.
 
         A claim of "created" for a pool that is not there is a claim `rollback`
@@ -1500,13 +1513,13 @@ class TestTheClaimsFollowTheResources:
         store = StateStore(tree.tmp / 'state')
         self._failing_playbook(ctx, 1)
         with pytest.raises(AgentAccountError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
 
         saved = State.from_json(store.path.read_text())
         assert saved.owned.get('heavy-pool') is None, saved.owned
         assert saved.owned.get('heavy-base') is None, saved.owned
 
-    def test_an_account_made_by_somebody_else_is_not_deleted_by_the_rollback(self, tree, quiet):
+    def test_an_account_made_by_somebody_else_is_not_deleted_by_the_rollback(self, tree, capsys):
         """The apply failed before it created anything, so nothing is claimed.
 
         The account that is there afterwards is somebody else's — and the
@@ -1518,7 +1531,8 @@ class TestTheClaimsFollowTheResources:
         store = StateStore(tree.tmp / 'state')
         self._failing_playbook(ctx, 1)
         with pytest.raises(AgentAccountError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
+            capsys.readouterr()
 
         saved = State.from_json(store.path.read_text())
         assert saved.owned.get('user') is None, 'the failed apply claimed the account'
@@ -1528,17 +1542,19 @@ class TestTheClaimsFollowTheResources:
         rollback = build_rollback(rollback_ctx, store)
         plan = rollback.build_plan(rollback.collect_facts())
         assert plan.account.remove_user is False, 'the rollback would delete an account it never created'
-        quiet(rollback.run)
+        capsys.readouterr()
+        rollback.run()
+        capsys.readouterr()
         assert rollback_ctx.ansible.variables['agent_remove_user'] is False
 
-    def test_the_group_made_by_somebody_else_is_not_deleted_by_the_rollback(self, tree, quiet):
+    def test_the_group_made_by_somebody_else_is_not_deleted_by_the_rollback(self, tree, capsys):
         """The same for the group: no claim, no removal."""
         ctx = tree.context(roots=(tree.wt,), seam_exists=False)
         ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
         store = StateStore(tree.tmp / 'state')
         self._failing_playbook(ctx, 1)
         with pytest.raises(AgentAccountError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
 
         saved = State.from_json(store.path.read_text())
         assert saved.owned.get('group') is None, 'the failed apply claimed the group'
@@ -1560,7 +1576,7 @@ class TestTheLingerBaseline:
     the apply failed would leave a later rollback guessing.
     """
 
-    def test_the_baseline_is_recorded_before_the_playbook_runs(self, tree, quiet, monkeypatch):
+    def test_the_baseline_is_recorded_before_the_playbook_runs(self, tree, capsys, monkeypatch):
         """A kill in the middle of the playbook must not take the baseline
         with it: the host would keep a lingering nothing remembers."""
         ctx = tree.context(roots=(tree.wt,))
@@ -1575,19 +1591,19 @@ class TestTheLingerBaseline:
             original(value)
 
         monkeypatch.setattr(provisioner.journal, 'linger', spy)
-        quiet(provisioner.apply)
+        provisioner.apply()
         assert seen, 'the baseline was never recorded'
         assert all(calls == 0 for _value, calls in seen), seen
 
-    def test_an_account_this_tool_creates_had_no_manager_of_its_own(self, tree, quiet):
+    def test_an_account_this_tool_creates_had_no_manager_of_its_own(self, tree, capsys):
         """The account did not exist, so it had no manager to keep alive."""
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         saved = State.from_json(store.path.read_text())
         assert saved.linger == 'no'
 
-    def test_an_adopted_account_keeps_the_manager_it_had(self, tree, quiet, monkeypatch):
+    def test_an_adopted_account_keeps_the_manager_it_had(self, tree, capsys, monkeypatch):
         """The marker systemd keeps is the answer for an account that was
         already there."""
         marker = tree.tmp / 'linger'
@@ -1596,11 +1612,11 @@ class TestTheLingerBaseline:
         monkeypatch.setattr(systemd, 'LINGER_DIR', marker)
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         saved = State.from_json(store.path.read_text())
         assert saved.linger == 'yes'
 
-    def test_an_unreadable_marker_leaves_the_baseline_unknown(self, tree, quiet, monkeypatch):
+    def test_an_unreadable_marker_leaves_the_baseline_unknown(self, tree, capsys, monkeypatch):
         """A marker that cannot be READ is "unknown" and never "no": a
         rollback that took it for "no" would turn off a manager it did not
         start."""
@@ -1609,7 +1625,7 @@ class TestTheLingerBaseline:
         monkeypatch.setattr(systemd, 'LINGER_DIR', blocker)
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         saved = State.from_json(store.path.read_text())
         assert saved.linger == 'unknown'
 
@@ -1617,7 +1633,7 @@ class TestTheLingerBaseline:
 class TestPasswordRollback:
     """Rollback restores the ORIGINAL state, and never unlocks what it did not lock."""
 
-    def _rollback(self,tree, quiet,  baseline: str, current: str) -> tuple[list[dict], str]:
+    def _rollback(self,tree, capsys,  baseline: str, current: str) -> tuple[list[dict], str]:
         """Returns (the playbook's account updates, stdout + stderr).
 
         Both streams: the restoration message is stdout, the `nullok` caution is
@@ -1628,15 +1644,18 @@ class TestPasswordRollback:
         store = StateStore(tree.tmp / 'state')
         store.save(State(owned={'user': 'adopted', 'group': 'adopted'}, passwd=baseline))
         rollback = build_rollback(ctx, store)
-        _, out, err = quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        _captured = capsys.readouterr()
+        out = _captured.out
+        err = _captured.err
         return ctx.ansible.variables['agent_user_updates'], out + err
 
-    def test_a_baseline_of_P_is_unlocked(self, tree, quiet):
-        updates, out = self._rollback(tree, quiet, 'P', 'L')
+    def test_a_baseline_of_P_is_unlocked(self, tree, capsys):
+        updates, out = self._rollback(tree, capsys, 'P', 'L')
         assert any(u.get('password_lock') is False for u in updates)
         assert 'unlocking' in out, out
 
-    def test_a_baseline_of_NP_is_restored_to_empty_not_unlocked(self, tree, quiet):
+    def test_a_baseline_of_NP_is_restored_to_empty_not_unlocked(self, tree, capsys):
         """Restoring NP is correct — it is what was there — but it must be loud,
         because the account returns to a state `nullok` treats as a login.
 
@@ -1644,7 +1663,7 @@ class TestPasswordRollback:
         refuses that with "unlocking the user's password would result in a
         passwordless account", because a passwordless `L` carries no hash to restore.
         """
-        updates, out = self._rollback(tree, quiet, 'NP', 'L')
+        updates, out = self._rollback(tree, capsys, 'NP', 'L')
         assert any(u.get('password_unlock_to_empty') is True for u in updates), 'NP must be restored with an empty password'
         assert not (any(u.get('password_lock') is False for u in updates)), 'password_lock: false cannot restore NP — usermod refuses it'
         assert 'NO password before apply' in out, out
@@ -1661,22 +1680,22 @@ class TestPasswordRollback:
         assert '- usermod' in playbook, playbook
         assert '--password ", "' not in playbook, 'the empty password must not be a shell string'
 
-    def test_a_baseline_of_L_is_never_unlocked(self, tree, quiet):
+    def test_a_baseline_of_L_is_never_unlocked(self, tree, capsys):
         """The regression: an account locked BEFORE this tool must stay locked."""
-        updates, out = self._rollback(tree, quiet, 'L', 'L')
+        updates, out = self._rollback(tree, capsys, 'L', 'L')
         assert not (any(u.get('password_lock') is False for u in updates)), 'rollback unlocked an account that was locked before apply'
         assert 'unlocking' not in out, out
 
-    def test_an_already_unlocked_account_is_not_unlocked_again(self, tree, quiet):
-        updates, _ = self._rollback(tree, quiet, 'P', 'P')
+    def test_an_already_unlocked_account_is_not_unlocked_again(self, tree, capsys):
+        updates, _ = self._rollback(tree, capsys, 'P', 'P')
         assert not (any(u.get('password_lock') is False for u in updates))
 
 
 class TestPlaybookVariables:
-    def test_apply_declares_the_private_directories_and_no_privileged_group(self, tree, quiet):
+    def test_apply_declares_the_private_directories_and_no_privileged_group(self, tree, capsys):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
 
         variables = ctx.ansible.variables
         assert variables['agent_account_state'] == 'present'
@@ -1685,10 +1704,10 @@ class TestPlaybookVariables:
         for group in ('wheel', 'docker', 'kvm'):
             assert group not in declared, f'{group} must not be declared anywhere in the play variables'
 
-    def test_a_dry_run_asks_the_playbook_for_check_mode(self, tree, quiet):
+    def test_a_dry_run_asks_the_playbook_for_check_mode(self, tree, capsys):
         ctx = tree.context(dry_run=True)
         store = StateStore(tree.tmp / 'state', dry_run=True)
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         assert ctx.ansible.calls[-1]['check'], '--dry-run is --check --diff'
         # Reads are how the plan is computed; only WRITES are forbidden.
         writes = [
@@ -1698,18 +1717,19 @@ class TestPlaybookVariables:
         ]
         assert writes == [], 'a dry run changed the host'
 
-    def test_a_dry_run_writes_no_state_and_no_snapshot(self, tree, quiet):
+    def test_a_dry_run_writes_no_state_and_no_snapshot(self, tree, capsys):
         ctx = tree.context(dry_run=True)
         store = StateStore(tree.tmp / 'state', dry_run=True)
-        _, out, _ = quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
+        out = capsys.readouterr().out
         assert not (store.path.exists())
         assert 'would snapshot' in out, out
         assert 'plan only' in out, out
 
-    def test_apply_runs_identity_phase_before_acl_grants(self, tree, quiet):
+    def test_apply_runs_identity_phase_before_acl_grants(self, tree, capsys):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         assert len(ctx.ansible.calls) == 2
         assert ctx.ansible.calls[0]['variables']['agent_acl_grants'] == []
         assert ctx.ansible.calls[1]['variables']['agent_acl_grants']
@@ -1739,20 +1759,20 @@ class TestTheProvisioningAdmission:
         assert 'running processes' in message, message
         assert '4321' in message, 'the message names what is running'
 
-    def test_apply_proceeds_when_the_agent_has_nothing_running(self, tree, quiet):
+    def test_apply_proceeds_when_the_agent_has_nothing_running(self, tree, capsys):
         """A quiet agent is the normal case: the first apply has no session to
         stop, and the ones after it have none running."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         assert ctx.ansible.calls, 'the playbook ran'
 
-    def test_the_first_apply_has_nothing_to_stop(self, tree, quiet):
+    def test_the_first_apply_has_nothing_to_stop(self, tree, capsys):
         """An account that does not exist yet cannot have processes: that is
         the first apply, and there is nothing to stop."""
         ctx = tree.context(agent_exists=False)
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         assert ctx.ansible.calls, 'the playbook ran'
 
     def test_a_refused_apply_leaves_the_host_untouched(self, tree):
@@ -1807,10 +1827,10 @@ class TestTheSharedPool:
     instead of getting them.
     """
 
-    def _apply(self, tree, quiet, **kwargs):
+    def _apply(self, tree, capsys, **kwargs):
         ctx = tree.context(**kwargs)
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         return ctx, store
 
     @staticmethod
@@ -1818,8 +1838,8 @@ class TestTheSharedPool:
         """The pool on the test's own disk: `<state_dir>/heavy/default`."""
         return tree.tmp / 'state' / 'heavy' / 'default'
 
-    def test_the_two_directories_are_declared_root_owned_and_not_group_writable(self, tree, quiet):
-        ctx, _ = self._apply(tree, quiet)
+    def test_the_two_directories_are_declared_root_owned_and_not_group_writable(self, tree, capsys):
+        ctx, _ = self._apply(tree, capsys)
         directories = {entry['path']: entry for entry in ctx.ansible.variables['agent_heavy_dirs']}
         assert set(directories) == {str(base_dir(ctx.cfg)), str(pool_dir(ctx.cfg))}
         for entry in directories.values():
@@ -1827,8 +1847,8 @@ class TestTheSharedPool:
             assert entry['group'] == SEAM, entry
             assert entry['mode'] == '2750', 'group-traversable, NOT group-writable: ' + str(entry)
 
-    def test_the_slot_files_are_declared_empty_root_owned_and_group_writable(self, tree, quiet):
-        ctx, _ = self._apply(tree, quiet)
+    def test_the_slot_files_are_declared_empty_root_owned_and_group_writable(self, tree, capsys):
+        ctx, _ = self._apply(tree, capsys)
         files = ctx.ansible.variables['agent_heavy_slot_files']
         names = sorted(entry['path'].rsplit('/', 1)[-1] for entry in files)
         assert names == sorted([f'slot-{n}' for n in range(4)]), names
@@ -1837,56 +1857,56 @@ class TestTheSharedPool:
             assert entry['group'] == SEAM, entry
             assert entry['mode'] == '0660', entry
 
-    def test_the_budget_is_declared_as_a_root_owned_readable_file(self, tree, quiet):
-        ctx, _ = self._apply(tree, quiet)
+    def test_the_budget_is_declared_as_a_root_owned_readable_file(self, tree, capsys):
+        ctx, _ = self._apply(tree, capsys)
         budget = ctx.ansible.variables['agent_heavy_budget']
         assert budget['path'] == str(budget_path(ctx.cfg))
         assert budget['content'] == '4', 'four slots: the number both identities count against'
         assert budget['owner'] == 'root', 'neither identity may raise the other\'s ceiling'
         assert budget['mode'] == '0644', budget
 
-    def test_apply_never_asks_the_playbook_to_remove_the_pool(self, tree, quiet):
-        ctx, _ = self._apply(tree, quiet)
+    def test_apply_never_asks_the_playbook_to_remove_the_pool(self, tree, capsys):
+        ctx, _ = self._apply(tree, capsys)
         for call in ctx.ansible.calls:
             assert call['variables']['agent_heavy_remove_pool'] is False, 'apply creates the pool; only rollback removes it'
             assert call['variables']['agent_heavy_remove_base'] is False, call['variables']
 
-    def test_a_pool_this_tool_created_is_recorded_as_created(self, tree, quiet):
-        _, store = self._apply(tree, quiet)
+    def test_a_pool_this_tool_created_is_recorded_as_created(self, tree, capsys):
+        _, store = self._apply(tree, capsys)
         saved = State.from_json(store.path.read_text())
         assert saved.owned['heavy-pool'] == 'created'
         assert saved.owned['heavy-base'] == 'created'
 
-    def test_a_pool_that_predates_apply_is_recorded_as_adopted(self, tree, quiet):
+    def test_a_pool_that_predates_apply_is_recorded_as_adopted(self, tree, capsys):
         """A pool an administrator set up belongs to the host: rollback must leave
         it exactly as it found it."""
         self._pool(tree).mkdir(parents=True)
-        _, store = self._apply(tree, quiet)
+        _, store = self._apply(tree, capsys)
         saved = State.from_json(store.path.read_text())
         assert saved.owned['heavy-pool'] == 'adopted'
         assert saved.owned['heavy-base'] == 'adopted'
 
-    def test_a_base_that_predates_apply_is_recorded_as_adopted(self, tree, quiet):
+    def test_a_base_that_predates_apply_is_recorded_as_adopted(self, tree, capsys):
         """The base and the pool have separate lifetimes, so they have separate
         ownership records: a base the host already had is not ours to delete,
         even when the pool inside it is."""
         self._pool(tree).parent.mkdir(parents=True)
-        _, store = self._apply(tree, quiet)
+        _, store = self._apply(tree, capsys)
         saved = State.from_json(store.path.read_text())
         assert saved.owned['heavy-base'] == 'adopted', 'the base predated apply'
         assert saved.owned['heavy-pool'] == 'created', 'the pool inside it did not'
 
-    def test_an_operators_own_budget_survives_a_re_apply(self, tree, quiet):
+    def test_an_operators_own_budget_survives_a_re_apply(self, tree, capsys):
         """`apply` declares what the host HAS, not what it would have chosen."""
         pool = self._pool(tree)
         pool.mkdir(parents=True)
         (pool / 'slots').write_text('2\n', encoding='utf-8')
-        ctx, _ = self._apply(tree, quiet)
+        ctx, _ = self._apply(tree, capsys)
         assert ctx.ansible.variables['agent_heavy_budget']['content'] == '2'
         names = sorted(entry['path'].rsplit('/', 1)[-1] for entry in ctx.ansible.variables['agent_heavy_slot_files'])
         assert names == ['slot-0', 'slot-1'], names
 
-    def test_a_broken_budget_is_refused_and_not_replaced(self, tree, quiet):
+    def test_a_broken_budget_is_refused_and_not_replaced(self, tree, capsys):
         """A budget nobody can read is a budget the two identities would disagree
         about — so `apply` refuses rather than replacing it with a number of its
         own. The two would then count against a budget neither of them chose."""
@@ -1894,17 +1914,17 @@ class TestTheSharedPool:
         pool.mkdir(parents=True)
         (pool / 'slots').write_text('not a number\n', encoding='utf-8')
         with pytest.raises(AgentAccountError) as caught:
-            self._apply(tree, quiet)
+            self._apply(tree, capsys)
         assert 'does not carry a usable slot budget' in str(caught.value), str(caught.value)
 
-    def test_a_budget_that_is_not_there_yet_gets_the_default(self, tree, quiet):
+    def test_a_budget_that_is_not_there_yet_gets_the_default(self, tree, capsys):
         """A pool with no budget file has simply not been given one: that is the
         default, not a broken pool."""
         self._pool(tree).mkdir(parents=True)
-        ctx, _ = self._apply(tree, quiet)
+        ctx, _ = self._apply(tree, capsys)
         assert ctx.ansible.variables['agent_heavy_budget']['content'] == '4'
 
-    def test_a_pool_path_that_is_a_symlink_is_refused(self, tree, quiet):
+    def test_a_pool_path_that_is_a_symlink_is_refused(self, tree, capsys):
         """Ansible RESOLVES the path it is given: MEASURED with ansible-core
         2.21.5, a symlink at the pool's path is followed and the owner, the
         group and the mode are then set on whatever it points at — so the pool
@@ -1920,14 +1940,14 @@ class TestTheSharedPool:
         pool.parent.mkdir(parents=True)
         pool.symlink_to(elsewhere)
         with pytest.raises(AgentAccountError) as caught:
-            self._apply(tree, quiet)
+            self._apply(tree, capsys)
         message = str(caught.value)
         assert 'symlink' in message, message
         assert str(pool) in message, message
         assert stat.S_IMODE(elsewhere.stat().st_mode) == 0o755, 'the target must be as it was'
         assert pool.is_symlink(), 'the link must be as it was'
 
-    def test_a_base_path_that_is_a_symlink_is_refused(self, tree, quiet):
+    def test_a_base_path_that_is_a_symlink_is_refused(self, tree, capsys):
         """The base holds the pool, and the playbook declares it too — so a link
         there is the same hole, one level up."""
         elsewhere = tree.tmp / 'elsewhere'
@@ -1937,13 +1957,13 @@ class TestTheSharedPool:
         base.parent.mkdir(parents=True, exist_ok=True)
         base.symlink_to(elsewhere)
         with pytest.raises(AgentAccountError) as caught:
-            self._apply(tree, quiet)
+            self._apply(tree, capsys)
         message = str(caught.value)
         assert 'symlink' in message, message
         assert str(base) in message, message
         assert stat.S_IMODE(elsewhere.stat().st_mode) == 0o755, 'the target must be as it was'
 
-    def test_a_pool_path_that_is_not_a_directory_is_refused(self, tree, quiet):
+    def test_a_pool_path_that_is_not_a_directory_is_refused(self, tree, capsys):
         """A regular file where the pool belongs is a malformed host, and the
         playbook would fail on it — so it is refused here, with a name, before
         anything is written."""
@@ -1951,12 +1971,12 @@ class TestTheSharedPool:
         pool.parent.mkdir(parents=True)
         pool.write_text('not a directory', encoding='utf-8')
         with pytest.raises(AgentAccountError) as caught:
-            self._apply(tree, quiet)
+            self._apply(tree, capsys)
         message = str(caught.value)
         assert 'not a directory' in message, message
         assert str(pool) in message, message
 
-    def test_a_refused_pool_path_leaves_the_journal_untouched(self, tree, quiet):
+    def test_a_refused_pool_path_leaves_the_journal_untouched(self, tree, capsys):
         """A refused host is untouched: nothing is recorded, and the playbook is
         never asked to change anything."""
         elsewhere = tree.tmp / 'elsewhere'
@@ -1966,7 +1986,7 @@ class TestTheSharedPool:
         pool.symlink_to(elsewhere)
         ctx, store = tree.context(), StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert not store.path.exists(), 'a refused host was recorded'
         assert ctx.ansible.calls == [], 'a refused host was provisioned'
 
@@ -1990,10 +2010,10 @@ class TestAShrinkingPool:
     def _pool(tree):
         return tree.tmp / 'state' / 'heavy' / 'default'
 
-    def _apply(self, tree, quiet, **kwargs):
+    def _apply(self, tree, capsys, **kwargs):
         ctx = tree.context(**kwargs)
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         return ctx, store
 
     def _pool_of_four_with_a_budget_of_two(self, tree):
@@ -2005,7 +2025,7 @@ class TestAShrinkingPool:
         return pool
 
     def test_a_pool_that_holds_something_that_is_not_a_slot_file_is_refused(
-        self, tree, quiet, the_kernel_sees_every_process
+        self, tree, capsys, the_kernel_sees_every_process
     ):
         """`chmod` and `open` follow a symlink, so the maintenance that shrinks
         the pool would change the mode of, and open, whatever such an entry
@@ -2019,11 +2039,11 @@ class TestAShrinkingPool:
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert 'not slot files' in str(caught.value), str(caught.value)
         assert ctx.ansible.calls == [], 'nothing was played: the host is untouched'
 
-    def test_a_retirement_refuses_a_link_and_leaves_its_target_alone(self, tree, quiet):
+    def test_a_retirement_refuses_a_link_and_leaves_its_target_alone(self, tree, capsys):
         """The refusal above is the early one; the retirement itself refuses
         such a file too, whatever the caller did."""
         pool = self._pool_of_four_with_a_budget_of_two(tree)
@@ -2037,24 +2057,24 @@ class TestAShrinkingPool:
         assert 'not a regular file' in str(caught.value), str(caught.value)
         assert stat.S_IMODE(target.stat().st_mode) == 0o644, 'the target must be as it was'
 
-    def test_the_slot_files_the_budget_no_longer_covers_are_retired(self, tree, quiet, the_kernel_sees_every_process):
+    def test_the_slot_files_the_budget_no_longer_covers_are_retired(self, tree, capsys, the_kernel_sees_every_process):
         pool = self._pool_of_four_with_a_budget_of_two(tree)
-        ctx, _ = self._apply(tree, quiet)
+        ctx, _ = self._apply(tree, capsys)
         assert ctx.ansible.variables['agent_heavy_surplus_slots'] == [
             str(pool / 'slot-2'),
             str(pool / 'slot-3'),
         ]
 
-    def test_the_retirement_happens_before_the_budget_is_written(self, tree, quiet, the_kernel_sees_every_process):
+    def test_the_retirement_happens_before_the_budget_is_written(self, tree, capsys, the_kernel_sees_every_process):
         """A pool that cannot shrink keeps the budget it had: the operator's
         number and the pool's capacity then still agree."""
         self._pool_of_four_with_a_budget_of_two(tree)
-        ctx, _ = self._apply(tree, quiet)
+        ctx, _ = self._apply(tree, capsys)
         assert ctx.ansible.variables['agent_heavy_budget']['content'] == '2'
         names = sorted(entry['path'].rsplit('/', 1)[-1] for entry in ctx.ansible.variables['agent_heavy_slot_files'])
         assert names == ['slot-0', 'slot-1'], names
 
-    def test_a_pool_that_cannot_shrink_is_refused_and_nothing_is_played(self, tree, quiet, the_kernel_sees_every_process):
+    def test_a_pool_that_cannot_shrink_is_refused_and_nothing_is_played(self, tree, capsys, the_kernel_sees_every_process):
         pool = self._pool_of_four_with_a_budget_of_two(tree)
         handle = open(pool / 'slot-2', 'r+')  # noqa: SIM115
         try:
@@ -2062,13 +2082,13 @@ class TestAShrinkingPool:
             ctx = tree.context()
             store = StateStore(tree.tmp / 'state')
             with pytest.raises(AgentAccountError) as caught:
-                quiet(build_provisioner(ctx, store).apply)
+                build_provisioner(ctx, store).apply()
             assert 'cannot shrink' in str(caught.value), str(caught.value)
             assert ctx.ansible.calls == [], 'nothing was played: the host is untouched'
         finally:
             handle.close()
 
-    def test_a_refused_retirement_leaves_no_journal_behind(self, tree, quiet, the_kernel_sees_every_process):
+    def test_a_refused_retirement_leaves_no_journal_behind(self, tree, capsys, the_kernel_sees_every_process):
         """THE RETIREMENT IS A PREFLIGHT, and it comes before the journal is written.
 
         A retirement can legitimately fail: a participant holds the slot, a
@@ -2088,14 +2108,14 @@ class TestAShrinkingPool:
             ctx = tree.context()
             store = StateStore(tree.tmp / 'state')
             with pytest.raises(AgentAccountError) as caught:
-                quiet(build_provisioner(ctx, store).apply)
+                build_provisioner(ctx, store).apply()
             assert 'cannot shrink' in str(caught.value), str(caught.value)
             assert not store.exists(), 'a refused host was left with a journal'
         finally:
             handle.close()
 
     def test_a_failure_after_the_retirement_leaves_the_host_as_it_was(
-        self, tree, quiet, the_kernel_sees_every_process, monkeypatch
+        self, tree, capsys, the_kernel_sees_every_process, monkeypatch
     ):
         """THE RETIREMENT IS THE FIRST WRITE, and the next step can fail.
 
@@ -2116,7 +2136,7 @@ class TestAShrinkingPool:
 
         monkeypatch.setattr(provisioner, '_snapshot_targets', failing_snapshot)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert 'the snapshot failed' in str(caught.value), str(caught.value)
         assert ctx.ansible.calls == [], 'nothing was played'
         assert not store.exists(), 'a failed host was left with a journal'
@@ -2125,7 +2145,7 @@ class TestAShrinkingPool:
             assert slot.exists(), 'the retirement removes nothing by itself'
             assert stat.S_IMODE(slot.stat().st_mode) == 0o644, 'the slot must be as it was'
 
-    def test_a_foreign_member_is_refused_before_the_journal_is_written(self, tree, quiet):
+    def test_a_foreign_member_is_refused_before_the_journal_is_written(self, tree, capsys):
         """The seam is the developer's and the agent's: a third member would
         silently receive the same recursive write access to every authorized
         worktree. It is asked in the preflight, so the refusal leaves nothing
@@ -2133,12 +2153,12 @@ class TestAShrinkingPool:
         ctx = tree.context(seam_members=(DEV, AGENT, 'somebody-else'))
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert 'already holds' in str(caught.value), str(caught.value)
         assert not store.exists(), 'a refused host was left with a journal'
 
     def test_the_surplus_slots_are_closed_to_new_participants_while_they_are_retired(
-        self, tree, quiet, the_kernel_sees_every_process
+        self, tree, capsys, the_kernel_sees_every_process
     ):
         """The FILE is the admission point: a slot only its owner may open is a
         slot no participant can enter.
@@ -2159,11 +2179,11 @@ class TestAShrinkingPool:
             inner(variables, check=check)
 
         ctx.ansible.run = watched
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         assert seen.get('mode') == 0o600, seen
 
     def test_a_shrinking_pool_that_cannot_be_proven_free_is_refused(
-        self, tree, quiet, the_kernel_cannot_see_every_process
+        self, tree, capsys, the_kernel_cannot_see_every_process
     ):
         """A file that cannot be proven free is not a free file, and the
         retirement that cannot prove it leaves the pool as it was."""
@@ -2171,18 +2191,19 @@ class TestAShrinkingPool:
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert 'cannot be proven' in str(caught.value), str(caught.value)
         assert ctx.ansible.calls == [], 'nothing was played: the host is untouched'
         assert stat.S_IMODE((pool / 'slot-2').stat().st_mode) == 0o644, 'the slot must be as it was'
 
-    def test_a_plan_only_says_what_it_would_retire_and_holds_nothing(self, tree, quiet, the_kernel_sees_every_process):
+    def test_a_plan_only_says_what_it_would_retire_and_holds_nothing(self, tree, capsys, the_kernel_sees_every_process):
         """A plan changes nothing, so it must not keep a participant out of the
         pool either."""
         pool = self._pool_of_four_with_a_budget_of_two(tree)
         ctx = tree.context(dry_run=True)
         store = StateStore(tree.tmp / 'state')
-        _, out, _ = quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
+        out = capsys.readouterr().out
         assert f'rm {pool / "slot-2"}' in out, out
 
 
@@ -2196,7 +2217,7 @@ class TestSharedRoot:
     state the journal does not record is state `rollback` cannot put back.
     """
 
-    def test_apply_refuses_before_it_writes_anything(self, tree, quiet):
+    def test_apply_refuses_before_it_writes_anything(self, tree, capsys):
         """A missing required toolchain is a refusal, not a warning.
 
         The playbook must not run: a half-provisioned host that looks successful
@@ -2206,11 +2227,11 @@ class TestSharedRoot:
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert 'required shared path is missing' in str(caught.value)
         assert ctx.ansible.calls == [], 'the playbook never ran'
 
-    def test_apply_refuses_an_optional_toolchain_that_is_not_a_directory(self, tree, quiet):
+    def test_apply_refuses_an_optional_toolchain_that_is_not_a_directory(self, tree, capsys):
         """OPTIONAL means "may be absent" — not "may be anything".
 
         A regular file at the declared path is a misconfiguration, and skipping
@@ -2221,11 +2242,11 @@ class TestSharedRoot:
         ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/tool',))
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert 'optional shared path is not a directory' in str(caught.value)
         assert ctx.ansible.calls == [], 'the playbook never ran'
 
-    def test_apply_refuses_a_dangling_optional_symlink(self, tree, quiet):
+    def test_apply_refuses_a_dangling_optional_symlink(self, tree, capsys):
         """A broken link is not an absent resource.
 
         `Path.exists()` follows the link, so a dangling symlink reads as
@@ -2237,7 +2258,7 @@ class TestSharedRoot:
         ctx = tree.context(toolchain_specs=('mise',), optional_toolchain_specs=('private/tool',))
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert 'optional shared path is not a directory' in str(caught.value)
         assert ctx.ansible.calls == [], 'the playbook never ran'
 
@@ -2279,13 +2300,16 @@ class TestStaleGrants:
     and the next apply takes back what is no longer declared.
     """
 
-    def test_the_second_apply_takes_the_dropped_toolchain_back(self, tree, quiet):
+    def test_the_second_apply_takes_the_dropped_toolchain_back(self, tree, capsys):
         store = StateStore(tree.tmp / 'state')
         first = tree.context(toolchain_specs=('mise', 'bin'))
-        quiet(build_provisioner(first, store).apply)
+        build_provisioner(first, store).apply()
+        capsys.readouterr()
 
         second = tree.context(toolchain_specs=('mise',))
-        quiet(build_provisioner(second, store).apply)
+        capsys.readouterr()
+        build_provisioner(second, store).apply()
+        capsys.readouterr()
         grants = second.ansible.variables['agent_acl_grants']
         removed = [
             grant
@@ -2301,7 +2325,7 @@ class TestStaleGrants:
         ]
         assert kept, grants
 
-    def test_the_traverse_grant_on_a_dropped_way_is_taken_back(self, tree, quiet):
+    def test_the_traverse_grant_on_a_dropped_way_is_taken_back(self, tree, capsys):
         """The intermediate directory that is no longer on the way to anything
         must not keep the `--x` the agent traversed it with."""
         nested = tree.shared / 'nested'
@@ -2313,10 +2337,13 @@ class TestStaleGrants:
         nested.chmod(0o700)
         store = StateStore(tree.tmp / 'state')
         first = tree.context(toolchain_specs=('nested/deep',))
-        quiet(build_provisioner(first, store).apply)
+        build_provisioner(first, store).apply()
+        capsys.readouterr()
 
         second = tree.context(toolchain_specs=('mise',))
-        quiet(build_provisioner(second, store).apply)
+        capsys.readouterr()
+        build_provisioner(second, store).apply()
+        capsys.readouterr()
         grants = second.ansible.variables['agent_acl_grants']
         removed = [
             grant
@@ -2325,21 +2352,21 @@ class TestStaleGrants:
         ]
         assert removed, 'the dropped way keeps the traverse grant'
 
-    def test_the_journal_remembers_what_was_granted(self, tree, quiet):
+    def test_the_journal_remembers_what_was_granted(self, tree, capsys):
         store = StateStore(tree.tmp / 'state')
         ctx = tree.context(toolchain_specs=('mise',))
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         saved = State.from_json(store.path.read_text())
         paths = {record.path for record in saved.grants}
         assert str(tree.shared / 'mise') in paths, saved.grants
         assert all(record.entity and record.etype for record in saved.grants)
 
-    def test_a_dry_run_records_no_grants(self, tree, quiet):
+    def test_a_dry_run_records_no_grants(self, tree, capsys):
         """A plan changes nothing, so it must not leave a record of grants that
         were never written."""
         store = StateStore(tree.tmp / 'state')
         ctx = tree.context(toolchain_specs=('mise',), dry_run=True)
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         saved = State.from_json(store.path.read_text())
         assert saved.grants == [], 'the plan recorded grants it never wrote'
 
@@ -2360,18 +2387,18 @@ class TestTheBaselineFollowsTheObservations:
             (('getfacl', '--absolute-names', str(tree.wt)), Result(1, '', 'permission denied')),
         )
 
-    def test_an_observation_failure_records_no_ownership(self, tree, quiet):
+    def test_an_observation_failure_records_no_ownership(self, tree, capsys):
         """The host could not be observed, so nothing is claimed about it."""
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         self._unreadable_worktree(ctx, tree)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         saved = State.from_json(store.path.read_text()) if store.path.exists() else State()
         assert not saved.owned, saved.owned
 
     def test_an_account_created_after_a_failed_apply_is_not_removed_by_a_rollback(
-        self, tree, quiet
+        self, tree, capsys
     ):
         """The whole chain the early record used to break.
 
@@ -2383,19 +2410,24 @@ class TestTheBaselineFollowsTheObservations:
         self._unreadable_worktree(ctx, tree)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
+            capsys.readouterr()
 
         # The administrator creates the account by hand, and the host can be
         # observed again.
         ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 2001, 2001, str(tree.agent_home), '/bin/bash')
         ctx.accounts.groups[AGENT] = GroupEntry(AGENT, 2001, ())
         ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
-        quiet(build_provisioner(ctx, store).apply)
+        capsys.readouterr()
+        build_provisioner(ctx, store).apply()
+        capsys.readouterr()
 
         saved = State.from_json(store.path.read_text())
         assert saved.owned.get('user') == 'adopted', saved.owned
         rollback = build_rollback(ctx, store)
-        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        capsys.readouterr()
+        rollback._account_and_groups(ctx.accounts.passwd(AGENT))
+        capsys.readouterr()
         assert not ctx.ansible.variables['agent_remove_user'], 'a hand-made account would be deleted'
 
 
@@ -2410,19 +2442,19 @@ class TestTheReservedUid:
     discovered afterwards.
     """
 
-    def test_the_account_is_created_with_the_reserved_uid(self, tree, quiet):
+    def test_the_account_is_created_with_the_reserved_uid(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
         expected = the_reserved_uid(ctx.cfg, ctx.accounts)
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         variables = ctx.ansible.calls[0]['variables']
         assert variables['agent_uid'] == expected, variables['agent_uid']
 
-    def test_the_reserved_uid_is_free_on_the_host(self, tree, quiet):
+    def test_the_reserved_uid_is_free_on_the_host(self, tree, capsys):
         """A uid that is taken would hand the account somebody's files."""
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         reserved = ctx.ansible.calls[0]['variables']['agent_uid']
         taken = {entry.uid for entry in ctx.accounts.all_passwd()}
         assert reserved not in taken, reserved
@@ -2450,7 +2482,7 @@ class TestTheReservedUid:
         # machine the test runs on happens to have an account by that name.
         assert provisioner.acls.user_name(0) != AGENT, 'a number that is not the reserved one is nobody'
 
-    def test_a_shared_directory_owned_by_the_reserved_uid_is_refused(self, tree, quiet, monkeypatch):
+    def test_a_shared_directory_owned_by_the_reserved_uid_is_refused(self, tree, capsys, monkeypatch):
         """The agent would own a toolchain it is supposed to only read.
 
         The owner of a directory writes it as its owner, whatever the mode says
@@ -2483,17 +2515,17 @@ class TestTheReservedUid:
 
         monkeypatch.setattr(os, 'stat', fake_stat)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         message = str(caught.value)
         assert f'is owned by {AGENT}' in message, message
         assert ctx.ansible.calls == [], 'a refused host was provisioned anyway'
 
-    def test_an_adopted_account_keeps_the_uid_it_has(self, tree, quiet):
+    def test_an_adopted_account_keeps_the_uid_it_has(self, tree, capsys):
         """An existing account is not renumbered: only a NEW account is created
         with the reserved uid."""
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         for call in ctx.ansible.calls:
             assert 'agent_uid' not in call['variables'], call['variables']
 
@@ -2508,32 +2540,32 @@ class TestThePrivateGroupIsNamed:
     account is given it explicitly.
     """
 
-    def test_the_private_group_is_declared_for_a_new_account(self, tree, quiet):
+    def test_the_private_group_is_declared_for_a_new_account(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         variables = ctx.ansible.calls[0]['variables']
         assert variables['agent_create_own_group'] is True, variables
         assert variables['agent_own_group_exists'] is False, variables
 
-    def test_the_private_group_is_not_declared_when_it_is_there(self, tree, quiet):
+    def test_the_private_group_is_not_declared_when_it_is_there(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         variables = ctx.ansible.calls[0]['variables']
         assert variables['agent_own_group_exists'] is True, variables
         assert variables['agent_create_own_group'] is False, variables
 
-    def test_the_declaration_is_calculated_for_the_private_group(self, tree, quiet):
+    def test_the_declaration_is_calculated_for_the_private_group(self, tree, capsys):
         """The primary group of a new account is the private one, and the
         declaration is calculated for the identity that has it."""
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
-        quiet(provisioner.apply)
+        provisioner.apply()
         assert AGENT in provisioner._declared_agent_groups(), provisioner._declared_agent_groups()
 
-    def test_an_adopted_account_is_moved_onto_the_private_group(self, tree, quiet):
+    def test_an_adopted_account_is_moved_onto_the_private_group(self, tree, capsys):
         """An account whose primary group is PRIVILEGED is moved onto the private
         one — and that group has to exist first, or `usermod` refuses."""
         ctx = tree.context(roots=(tree.wt,))
@@ -2542,7 +2574,7 @@ class TestThePrivateGroupIsNamed:
         ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 2001, 969, str(tree.agent_home), '/bin/bash')
         ctx.accounts.groups.pop(AGENT, None)
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         variables = ctx.ansible.calls[0]['variables']
         updates = [u for u in variables['agent_user_updates'] if 'primary_group' in u]
         assert updates, variables['agent_user_updates']
@@ -2589,7 +2621,7 @@ class TestTheReservedNumbers:
         monkeypatch.setattr(os, 'lstat', fake_lstat)
         return leftover
 
-    def test_a_uid_that_owns_a_leftover_file_is_not_reserved(self, tree, quiet, monkeypatch):
+    def test_a_uid_that_owns_a_leftover_file_is_not_reserved(self, tree, capsys, monkeypatch):
         """The number is free in the passwd database — and still owns a file."""
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         # The number that WOULD be free — on this host, not on the machine the
@@ -2599,29 +2631,29 @@ class TestTheReservedNumbers:
         self._stale(tree, monkeypatch, uid=candidate)
         expected = the_reserved_uid(ctx.cfg, ctx.accounts)
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         reserved = ctx.ansible.calls[0]['variables']['agent_uid']
         assert reserved != candidate, 'the agent would inherit the leftover file'
         assert reserved == expected, reserved
 
-    def test_a_gid_that_owns_a_leftover_file_is_not_reserved(self, tree, quiet, monkeypatch):
+    def test_a_gid_that_owns_a_leftover_file_is_not_reserved(self, tree, capsys, monkeypatch):
         """The group is created with a gid, and the gid owns a leftover file."""
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         candidate = the_reserved_gid(ctx.cfg, ctx.accounts)
         self._stale(tree, monkeypatch, gid=candidate)
         expected = the_reserved_gid(ctx.cfg, ctx.accounts)
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         reserved = ctx.ansible.calls[0]['variables']['agent_gid']
         assert reserved != candidate, 'the group would own the leftover file'
         assert reserved == expected, reserved
 
-    def test_the_private_group_is_created_with_the_reserved_gid(self, tree, quiet):
+    def test_the_private_group_is_created_with_the_reserved_gid(self, tree, capsys):
         """The gid is OURS, not whatever `groupadd` would pick."""
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
         expected = the_reserved_gid(ctx.cfg, ctx.accounts)
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         variables = ctx.ansible.calls[0]['variables']
         assert variables['agent_gid'] == expected, variables
         taken = {group.gid for group in ctx.accounts.all_groups()}
@@ -2645,11 +2677,11 @@ class TestTheReservedNumbers:
         assert provisioner.acls.group_name(reserved) == AGENT
         assert provisioner.acls.group_name(reserved + 1) != AGENT
 
-    def test_the_reserved_numbers_are_not_claimed_when_they_are_owned(self, tree, quiet):
+    def test_the_reserved_numbers_are_not_claimed_when_they_are_owned(self, tree, capsys):
         """The reservation is a property of the host, not a constant."""
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         variables = ctx.ansible.calls[0]['variables']
         taken_uids = {entry.uid for entry in ctx.accounts.all_passwd()}
         assert variables['agent_uid'] not in taken_uids, variables['agent_uid']
@@ -2663,11 +2695,11 @@ class TestThePasswordStateIsReadOnce:
     state the plan did not see.
     """
 
-    def test_the_password_state_is_read_once(self, tree, quiet):
+    def test_the_password_state_is_read_once(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,))
         ctx.runner.responses = ((('passwd', '--status'), Result(0, 'agent P 01/01/2026\n', '')),)
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         reads = [c for c in ctx.runner.commands() if c.startswith('passwd --status')]
         assert len(reads) == 1, reads
 
@@ -2680,7 +2712,7 @@ class TestTheSudoersIsCheckedBeforeTheRecord:
     must not leave a "created" for an account the apply never made.
     """
 
-    def _refused(self, tree, quiet):
+    def _refused(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,))
         target = tree.tmp / 'real-sudoers'
         target.write_text(ctx.cfg.sudoers_rule, encoding='utf-8')
@@ -2689,25 +2721,25 @@ class TestTheSudoersIsCheckedBeforeTheRecord:
         ctx.cfg = ctx.cfg.model_copy(update={'sudoers_path': link})
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         saved = State.from_json(store.path.read_text()) if store.path.exists() else State()
         return ctx, saved
 
-    def test_a_refused_sudoers_records_no_ownership(self, tree, quiet):
-        _ctx, saved = self._refused(tree, quiet)
+    def test_a_refused_sudoers_records_no_ownership(self, tree, capsys):
+        _ctx, saved = self._refused(tree, capsys)
         assert not saved.owned, saved.owned
 
-    def test_a_refused_sudoers_stops_the_playbook(self, tree, quiet):
-        ctx, _saved = self._refused(tree, quiet)
+    def test_a_refused_sudoers_stops_the_playbook(self, tree, capsys):
+        ctx, _saved = self._refused(tree, capsys)
         assert ctx.ansible.calls == [], 'a refused rule was provisioned anyway'
 
-    def test_an_unparseable_rule_records_no_ownership(self, tree, quiet):
+    def test_an_unparseable_rule_records_no_ownership(self, tree, capsys):
         """The rule does not parse: the refusal happens before the record."""
         ctx = tree.context(roots=(tree.wt,))
         ctx.runner.responses = ((('visudo',), Result(1, '', 'syntax error')),)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         saved = State.from_json(store.path.read_text()) if store.path.exists() else State()
         assert not saved.owned, saved.owned
         assert ctx.ansible.calls == [], 'a refused rule was provisioned anyway'
@@ -2724,7 +2756,7 @@ class TestObservationsBeforeMutation:
     immutable answer is what both playbook phases are given.
     """
 
-    def test_an_unreadable_worktree_acl_stops_the_apply_before_the_playbook(self, tree, quiet):
+    def test_an_unreadable_worktree_acl_stops_the_apply_before_the_playbook(self, tree, capsys):
         """A root whose ACL cannot be read has NO facts, and a declaration cannot
         be calculated on a guess. The host must be untouched: no account, no
         group, no playbook phase."""
@@ -2734,10 +2766,10 @@ class TestObservationsBeforeMutation:
         )
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert ctx.ansible.calls == [], 'the playbook ran on a host whose facts could not be read'
 
-    def test_the_declaration_is_computed_before_the_first_playbook_phase(self, tree, quiet):
+    def test_the_declaration_is_computed_before_the_first_playbook_phase(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
@@ -2749,21 +2781,21 @@ class TestObservationsBeforeMutation:
             return original(common_dirs)
 
         provisioner._grant_facts = spy
-        quiet(provisioner.apply)
+        provisioner.apply()
         assert seen == [0], 'the facts were read after the playbook had already run'
 
-    def test_the_declaration_is_computed_once_and_both_phases_share_it(self, tree, quiet):
+    def test_the_declaration_is_computed_once_and_both_phases_share_it(self, tree, capsys):
         """One declaration, computed once: the identity phase carries none of it,
         and the ACL phase carries exactly the one that was computed."""
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         assert len(ctx.ansible.calls) == 2, ctx.ansible.calls
         identity, acl_phase = ctx.ansible.calls
         assert identity['variables']['agent_acl_grants'] == []
         assert acl_phase['variables']['agent_acl_grants'], 'the ACL phase carries no grants'
 
-    def test_the_common_git_directory_is_resolved_once_per_root(self, tree, quiet):
+    def test_the_common_git_directory_is_resolved_once_per_root(self, tree, capsys):
         """Git is asked ONCE per root.
 
         The facts and the declaration must name the SAME store: a linked
@@ -2773,7 +2805,7 @@ class TestObservationsBeforeMutation:
         """
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         asked = [command for command in ctx.runner.commands() if '--git-common-dir' in command]
         assert len(asked) == 1, asked
 
@@ -2790,13 +2822,14 @@ class TestSymlinkedRoot:
     snapshots a rollback restores.
     """
 
-    def test_apply_check_and_rollback_agree_on_a_symlinked_root(self, tree, tmp_path, quiet):
+    def test_apply_check_and_rollback_agree_on_a_symlinked_root(self, tree, tmp_path, capsys):
         link = tmp_path / 'link'
         link.symlink_to(tree.wt, target_is_directory=True)
         store = StateStore(tree.tmp / 'state')
         ctx = tree.context(roots=(link,))
         assert ctx.cfg.roots == (tree.wt,), 'the root is resolved once, at the configuration'
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
+        capsys.readouterr()
 
         # The journal names the REAL path: a rollback restores that path, and a
         # later apply compares that path with what it declares.
@@ -2808,13 +2841,17 @@ class TestSymlinkedRoot:
         # `check` compares the journal with what it declares: the same worktree,
         # so nothing is stale.
         checker = build_checker(tree.context(roots=(link,)))
-        _, out, _ = quiet(checker._stale_grants)
+        capsys.readouterr()
+        checker._stale_grants()
+        out = capsys.readouterr().out
         assert 'FAIL' not in out, out
         assert 'UNVERIFIED' not in out, out
 
         # And a rollback finds the snapshot it took.
         restore_ctx = tree.context(roots=(link,))
-        _, out, _ = quiet(build_rollback(restore_ctx, store).run)
+        capsys.readouterr()
+        build_rollback(restore_ctx, store).run()
+        out = capsys.readouterr().out
         restored = [c for c in restore_ctx.runner.commands() if c.startswith('setfacl --restore')]
         assert restored, 'rollback did not restore any snapshot'
 
@@ -2839,7 +2876,7 @@ class TestTheOwnershipScanFailsClosed:
         kwargs.setdefault('agent_exists', False)
         return tree.context(**kwargs)
 
-    def test_a_directory_that_cannot_be_listed_stops_the_apply(self, tree, quiet, monkeypatch):
+    def test_a_directory_that_cannot_be_listed_stops_the_apply(self, tree, capsys, monkeypatch):
         """A directory of the scope that cannot be read: `os.walk` skips it."""
         ctx = self._host(tree)
         locked = tree.shared / 'locked'
@@ -2855,11 +2892,11 @@ class TestTheOwnershipScanFailsClosed:
         monkeypatch.setattr(os, 'scandir', fake_scandir)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert 'ownership scope' in str(caught.value), str(caught.value)
         assert ctx.ansible.calls == [], 'the playbook ran on a host whose ownership could not be read'
 
-    def test_a_file_that_cannot_be_read_stops_the_apply(self, tree, quiet, monkeypatch):
+    def test_a_file_that_cannot_be_read_stops_the_apply(self, tree, capsys, monkeypatch):
         """A file of the scope whose ownership cannot be read."""
         ctx = self._host(tree)
         leftover = tree.shared / 'leftover'
@@ -2874,11 +2911,11 @@ class TestTheOwnershipScanFailsClosed:
         monkeypatch.setattr(os, 'lstat', fake_lstat)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert 'ownership' in str(caught.value), str(caught.value)
         assert ctx.ansible.calls == [], 'the playbook ran on a host whose ownership could not be read'
 
-    def test_a_scope_that_cannot_be_resolved_stops_the_apply(self, tree, quiet, monkeypatch):
+    def test_a_scope_that_cannot_be_resolved_stops_the_apply(self, tree, capsys, monkeypatch):
         """The scope cannot even be NAMED: that is a refusal, not an empty scope."""
         ctx = self._host(tree)
         real_resolve = pathlib.Path.resolve
@@ -2892,11 +2929,11 @@ class TestTheOwnershipScanFailsClosed:
         monkeypatch.setattr(pathlib.Path, 'resolve', fake_resolve)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert 'ownership scope' in str(caught.value), str(caught.value)
         assert ctx.ansible.calls == [], 'the playbook ran on a host whose ownership could not be read'
 
-    def test_a_scope_that_is_not_a_directory_stops_the_apply(self, tree, quiet):
+    def test_a_scope_that_is_not_a_directory_stops_the_apply(self, tree, capsys):
         """The scope is there, and it is not a directory: nothing can be read."""
         ctx = self._host(
             tree,
@@ -2907,11 +2944,11 @@ class TestTheOwnershipScanFailsClosed:
         (tree.tmp / 'not-a-directory').write_text('x', encoding='utf-8')
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert 'ownership scope' in str(caught.value), str(caught.value)
         assert ctx.ansible.calls == [], 'the playbook ran on a host whose ownership could not be read'
 
-    def test_a_scope_that_is_not_there_is_not_a_refusal(self, tree, quiet):
+    def test_a_scope_that_is_not_there_is_not_a_refusal(self, tree, capsys):
         """Nothing there is nothing to read — not a failure to read."""
         ctx = self._host(
             tree,
@@ -2920,10 +2957,10 @@ class TestTheOwnershipScanFailsClosed:
             toolchain_specs=(),
         )
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         assert ctx.ansible.calls, 'the apply did not run'
 
-    def test_a_failed_scan_is_not_cached(self, tree, quiet, monkeypatch):
+    def test_a_failed_scan_is_not_cached(self, tree, capsys, monkeypatch):
         """A half-read scope is not remembered as the answer."""
         ctx = self._host(tree)
         locked = tree.shared / 'locked'
@@ -2962,39 +2999,39 @@ class TestTheReservedGid:
         kwargs.setdefault('agent_exists', False)
         return tree.context(**kwargs)
 
-    def _reserved(self, ctx, quiet):
+    def _reserved(self, ctx, capsys):
         store = StateStore(ctx.cfg.state_dir)
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         return ctx.ansible.calls[0]['variables']['agent_gid']
 
-    def test_the_primary_gid_of_an_account_is_not_reserved(self, tree, quiet):
+    def test_the_primary_gid_of_an_account_is_not_reserved(self, tree, capsys):
         """The developer's primary gid, with NO group record carrying it."""
         ctx = self._host(tree)
         ctx.accounts.users[DEV] = PasswdEntry(DEV, 1000, 1001, str(tree.home), '/bin/bash')
-        reserved = self._reserved(ctx, quiet)
+        reserved = self._reserved(ctx, capsys)
         assert reserved != 1001, "the agent would join a group that already holds the developer's files"
         assert reserved == 1002, reserved
 
-    def test_a_gid_of_the_group_database_is_not_reserved(self, tree, quiet):
+    def test_a_gid_of_the_group_database_is_not_reserved(self, tree, capsys):
         ctx = self._host(tree)
         ctx.accounts.groups['tools'] = GroupEntry('tools', 1001, ())
-        reserved = self._reserved(ctx, quiet)
+        reserved = self._reserved(ctx, capsys)
         assert reserved != 1001, reserved
         assert reserved == 1002, reserved
 
-    def test_the_root_group_is_never_reserved(self, tree, quiet):
+    def test_the_root_group_is_never_reserved(self, tree, capsys):
         """gid 0 is root's group: it is never free, and it is said so."""
         ctx = self._host(tree)
         provisioner = build_provisioner(ctx, StateStore(ctx.cfg.state_dir))
         assert 0 in provisioner._taken_gids()
-        reserved = self._reserved(ctx, quiet)
+        reserved = self._reserved(ctx, capsys)
         assert reserved != 0, reserved
 
-    def test_an_existing_private_group_keeps_its_gid(self, tree, quiet):
+    def test_an_existing_private_group_keeps_its_gid(self, tree, capsys):
         """The group is there: its gid is its own, and nothing is reserved."""
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         variables = ctx.ansible.calls[0]['variables']
         assert variables['agent_own_group_exists'] is True, variables
         assert variables['agent_create_own_group'] is False, variables
@@ -3012,15 +3049,15 @@ class TestTheGidIsReservedOnlyWhenTheGroupIsCreated:
     group this apply does not create.
     """
 
-    def test_no_gid_is_reserved_when_the_private_group_exists(self, tree, quiet):
+    def test_no_gid_is_reserved_when_the_private_group_exists(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
-        quiet(provisioner.apply)
+        provisioner.apply()
         assert provisioner._planned_gid is None
         assert 'agent_gid' not in ctx.ansible.calls[0]['variables']
 
-    def test_the_scope_is_not_scanned_when_the_private_group_exists(self, tree, quiet, monkeypatch):
+    def test_the_scope_is_not_scanned_when_the_private_group_exists(self, tree, capsys, monkeypatch):
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
@@ -3029,9 +3066,9 @@ class TestTheGidIsReservedOnlyWhenTheGroupIsCreated:
             raise AssertionError('the ownership scope was scanned for a group that is not created')
 
         monkeypatch.setattr(provisioner, '_ownership_roots', refuse)
-        quiet(provisioner.apply)
+        provisioner.apply()
 
-    def test_the_acl_reader_maps_no_speculative_gid(self, tree, quiet):
+    def test_the_acl_reader_maps_no_speculative_gid(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
         # The manager answers: `apply` refuses a host whose agent has no
@@ -3039,7 +3076,7 @@ class TestTheGidIsReservedOnlyWhenTheGroupIsCreated:
         provisioner = Provisioner(ctx.cfg, ctx.runner, ctx.accounts, ctx.git, ctx.ansible, store,
                                   wait_for_manager=lambda uid: True,
                                   linger_state=lambda user: 'yes')
-        quiet(provisioner.apply)
+        provisioner.apply()
         assert provisioner._planned_gid is None
         assert provisioner.acls.group_name(1001) != AGENT
 
@@ -3052,7 +3089,7 @@ class TestTheSudoersIsRecordedAfterItIsInstalled:
     is written after the rename, and a failure before it leaves no claim.
     """
 
-    def test_the_ownership_is_recorded_after_the_file_is_installed(self, tree, quiet, monkeypatch):
+    def test_the_ownership_is_recorded_after_the_file_is_installed(self, tree, capsys, monkeypatch):
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
@@ -3064,14 +3101,14 @@ class TestTheSudoersIsRecordedAfterItIsInstalled:
             original(ownership, identity)
 
         monkeypatch.setattr(provisioner.journal, 'record_sudoers', spy)
-        quiet(provisioner.apply)
+        provisioner.apply()
         claims = [entry for entry in seen if entry[0] in ('created', 'adopted')]
         assert claims, 'the sudoers file was never recorded'
         assert all(installed for _how, installed in claims), claims
         saved = State.from_json(store.path.read_text())
         assert saved.sudoers is not None and saved.sudoers.ownership in ('created', 'adopted'), saved.sudoers
 
-    def test_a_failed_install_records_no_ownership(self, tree, quiet, monkeypatch):
+    def test_a_failed_install_records_no_ownership(self, tree, capsys, monkeypatch):
         """The move fails: the file is not there, so nothing is owned."""
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
@@ -3081,16 +3118,16 @@ class TestTheSudoersIsRecordedAfterItIsInstalled:
 
         monkeypatch.setattr(sudoers, 'link_onto_a_free_name', failing_link)
         with pytest.raises(AgentAccountError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         saved = State.from_json(store.path.read_text()) if store.path.exists() else State()
         assert saved.sudoers is None, saved.sudoers
         assert saved.owned.get('user') is None, 'a claim was written for an account the playbook never created'
 
-    def test_the_rule_is_validated_once(self, tree, quiet):
+    def test_the_rule_is_validated_once(self, tree, capsys):
         """The bytes that are installed are the bytes that were validated."""
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         checks = [command for command in ctx.runner.commands() if command.startswith('visudo')]
         assert len(checks) == 1, checks
 
@@ -3148,37 +3185,37 @@ class TestTheScopeRootIsReadToo:
 
         monkeypatch.setattr(os, 'lstat', fake_lstat)
 
-    def _reserved(self, ctx, quiet):
+    def _reserved(self, ctx, capsys):
         store = StateStore(ctx.cfg.state_dir)
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         variables = ctx.ansible.calls[0]['variables']
         return variables['agent_uid'], variables['agent_gid']
 
-    def test_the_owner_of_the_homes_parent_is_not_reserved(self, tree, quiet, monkeypatch):
+    def test_the_owner_of_the_homes_parent_is_not_reserved(self, tree, capsys, monkeypatch):
         ctx = self._host(tree)
         self._owned_by(monkeypatch, tree.tmp, uid=1001)
-        uid, _gid = self._reserved(ctx, quiet)
+        uid, _gid = self._reserved(ctx, capsys)
         assert uid != 1001, 'the agent would own the directory the homes live in'
         assert uid == 1002, uid
 
-    def test_the_group_of_the_homes_parent_is_not_reserved(self, tree, quiet, monkeypatch):
+    def test_the_group_of_the_homes_parent_is_not_reserved(self, tree, capsys, monkeypatch):
         ctx = self._host(tree)
         self._owned_by(monkeypatch, tree.tmp, gid=1001)
-        _uid, gid = self._reserved(ctx, quiet)
+        _uid, gid = self._reserved(ctx, capsys)
         assert gid != 1001, 'the agent group would own the directory the homes live in'
         assert gid == 1002, gid
 
-    def test_the_owner_of_the_shared_root_is_not_reserved(self, tree, quiet, monkeypatch):
+    def test_the_owner_of_the_shared_root_is_not_reserved(self, tree, capsys, monkeypatch):
         ctx = self._host_with_its_own_homes(tree)
         self._owned_by(monkeypatch, tree.shared, uid=1001)
-        uid, _gid = self._reserved(ctx, quiet)
+        uid, _gid = self._reserved(ctx, capsys)
         assert uid != 1001, uid
         assert uid == 1002, uid
 
-    def test_the_group_of_the_shared_root_is_not_reserved(self, tree, quiet, monkeypatch):
+    def test_the_group_of_the_shared_root_is_not_reserved(self, tree, capsys, monkeypatch):
         ctx = self._host_with_its_own_homes(tree)
         self._owned_by(monkeypatch, tree.shared, gid=1001)
-        _uid, gid = self._reserved(ctx, quiet)
+        _uid, gid = self._reserved(ctx, capsys)
         assert gid != 1001, gid
         assert gid == 1002, gid
 
@@ -3191,7 +3228,7 @@ class TestTheSudoersIsJournaledBeforeTheDirectorySync:
     journal has to say so, or a rollback does not know the file is ours.
     """
 
-    def test_a_failed_directory_sync_leaves_no_unjournaled_file(self, tree, quiet, monkeypatch):
+    def test_a_failed_directory_sync_leaves_no_unjournaled_file(self, tree, capsys, monkeypatch):
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
         real_fsync = os.fsync
@@ -3209,7 +3246,7 @@ class TestTheSudoersIsJournaledBeforeTheDirectorySync:
 
         monkeypatch.setattr(os, 'fsync', failing_fsync)
         with pytest.raises(OSError):
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert ctx.cfg.sudoers_path.exists(), 'the file was installed and nobody owns it'
         saved = State.from_json(store.path.read_text())
         assert saved.sudoers is not None and saved.sudoers.ownership == 'created', saved.sudoers
@@ -3240,7 +3277,7 @@ class TestTheVanishedScopeIsSkipped:
         kwargs.setdefault('agent_exists', False)
         return tree.context(dev_home=home, **kwargs)
 
-    def test_the_scope_that_vanished_is_skipped_and_not_refused(self, tree, quiet, monkeypatch):
+    def test_the_scope_that_vanished_is_skipped_and_not_refused(self, tree, capsys, monkeypatch):
         """The shared root cannot be listed any more: it is GONE, not broken."""
         ctx = self._host_with_its_own_homes(tree)
         real_scandir = os.scandir
@@ -3256,10 +3293,10 @@ class TestTheVanishedScopeIsSkipped:
 
         monkeypatch.setattr(os, 'scandir', vanished_scandir)
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         assert ctx.ansible.calls, 'the apply did not run'
 
-    def test_the_root_that_vanishes_between_the_stat_and_the_walk_is_skipped(self, tree, quiet, monkeypatch):
+    def test_the_root_that_vanishes_between_the_stat_and_the_walk_is_skipped(self, tree, capsys, monkeypatch):
         """The root is deleted after it was read: the walk finds nothing there."""
         ctx = self._host_with_its_own_homes(tree)
         shared = str(tree.shared.resolve())
@@ -3283,7 +3320,7 @@ class TestTheVanishedScopeIsSkipped:
         assert vanished['done'], 'the shared root was never read'
         assert isinstance(uids, frozenset) and isinstance(gids, frozenset)
 
-    def test_the_scope_that_cannot_be_read_is_still_refused(self, tree, quiet, monkeypatch):
+    def test_the_scope_that_cannot_be_read_is_still_refused(self, tree, capsys, monkeypatch):
         """A scope that is THERE and cannot be read is a refusal."""
         ctx = self._host_with_its_own_homes(tree)
         real_scandir = os.scandir
@@ -3298,11 +3335,11 @@ class TestTheVanishedScopeIsSkipped:
         monkeypatch.setattr(os, 'scandir', unreadable_scandir)
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert 'ownership scope' in str(caught.value), str(caught.value)
         assert ctx.ansible.calls == [], 'the playbook ran on a host whose ownership could not be read'
 
-    def test_the_scope_that_was_already_gone_is_skipped(self, tree, quiet):
+    def test_the_scope_that_was_already_gone_is_skipped(self, tree, capsys):
         """The root was not there when the scope was resolved: nothing to read."""
         ctx = self._host_with_its_own_homes(
             tree, shared_root=tree.tmp / 'nowhere', sdk_dir_spec=None, toolchain_specs=()
@@ -3312,10 +3349,10 @@ class TestTheVanishedScopeIsSkipped:
         uids, gids = provisioner._stale_owner_ids()
         assert isinstance(uids, frozenset) and isinstance(gids, frozenset)
         # And the whole apply runs: a scope that is not there is not a refusal.
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         assert ctx.ansible.calls, 'the playbook did not run on a host without a shared root'
 
-    def test_the_scope_that_is_already_gone_when_it_is_read_is_skipped(self, tree, quiet, monkeypatch):
+    def test_the_scope_that_is_already_gone_when_it_is_read_is_skipped(self, tree, capsys, monkeypatch):
         """The scope was resolved, and the root is gone before it is read."""
         ctx = self._host_with_its_own_homes(tree)
         shared = str(tree.shared.resolve())
@@ -3411,9 +3448,10 @@ class TestTheManagerIsPartOfTheApply:
         assert store.path.exists(), 'the journal was taken back'
         assert ctx.ansible.calls, 'the play did not run'
 
-    def test_an_apply_whose_manager_answers_succeeds(self, tree, quiet):
+    def test_an_apply_whose_manager_answers_succeeds(self, tree, capsys):
         """The normal case: the manager answers, and the apply says done."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        _, out, _ = quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
+        out = capsys.readouterr().out
         assert '=== done' in out, out

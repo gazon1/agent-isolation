@@ -52,6 +52,11 @@ import pytest
 from agent_isolation import systemd
 from agent_isolation.policy import HostLimits
 from agent_isolation.systemd import CONTROL_FILES, expected_value, probe_command, scope_argv
+from support.proc import run_command
+
+#: This suite needs a real host and a real user manager, and it is opt-in by
+#: an environment variable.
+pytestmark = [pytest.mark.integration]
 
 OPT_IN = 'AGENT_ISOLATION_SYSTEMD_TEST'
 
@@ -113,7 +118,7 @@ pytestmark = [
 
 def _run(argv):
     """Run ARGV and return the completed process."""
-    return subprocess.run(argv, capture_output=True, text=True, check=False)
+    return run_command(argv, check=False)
 
 
 def _kernel_hierarchy() -> str:

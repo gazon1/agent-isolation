@@ -38,6 +38,7 @@ import sys
 import unittest
 
 import agent_isolation.acl as acl_module
+from support.proc import run_command
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
@@ -101,7 +102,7 @@ def _mount_tmpfs() -> None:
     what it created, so the tree is placed on a tmpfs mounted over `/tmp` — the
     whole chain is then ours.
     """
-    result = subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/tmp"], capture_output=True, text=True)
+    result = run_command(["mount", "-t", "tmpfs", "tmpfs", "/tmp"], check=False)
     if result.returncode != 0:
         raise Unsupported(f"a tmpfs cannot be mounted inside the namespace: {result.stderr.strip()}")
 
@@ -169,14 +170,14 @@ def _build_tree() -> None:
     sdk_runtime.chmod(0o644)
     # The broad grant this issue removes: the agent could traverse the home, and
     # every world-readable file under it was then reachable.
-    subprocess.run(["setfacl", "-m", f"u:{AGENT_UID}:--x", str(HOME)], check=True)
+    run_command(["setfacl", "-m", f"u:{AGENT_UID}:--x", str(HOME)], check=True)
     # Somebody else's entry, with the mask capping it. Apply must not widen it,
     # and the rollback must give it back with the same effective permissions.
-    subprocess.run(["setfacl", "-m", f"u:{OTHER_UID}:r--", str(TOOLCHAIN)], check=True)
+    run_command(["setfacl", "-m", f"u:{OTHER_UID}:r--", str(TOOLCHAIN)], check=True)
     # That identity has to REACH the toolchain for the kernel to answer about it:
     # the shared root is closed, so a private `--x` entry opens the way for this
     # one identity alone — nobody else, and not the world, gains anything.
-    subprocess.run(["setfacl", "-m", f"u:{OTHER_UID}:--x", str(SHARED)], check=True)
+    run_command(["setfacl", "-m", f"u:{OTHER_UID}:--x", str(SHARED)], check=True)
 
 
 def _install_accounts() -> None:
@@ -206,7 +207,7 @@ def _install_accounts() -> None:
         kept = [line for line in content.splitlines() if line.split(":")[0] != name]
         copy = TREE / source.name
         copy.write_text("\n".join([ours, *kept]) + "\n", encoding="utf-8")
-        result = subprocess.run(["mount", "--bind", str(copy), target], capture_output=True, text=True)
+        result = run_command(["mount", "--bind", str(copy), target], check=False)
         if result.returncode != 0:
             raise Unsupported(f"the namespace cannot provide an account: {result.stderr.strip()}")
 
@@ -319,7 +320,7 @@ def _apply(grants: list[acl_module.AclGrant]) -> list[str]:
     applied = []
     for grant in grants:
         argv = _setfacl(grant)
-        result = subprocess.run(argv, capture_output=True, text=True)
+        result = run_command(argv, check=False)
         if result.returncode != 0:
             detail = result.stderr.strip()
             if "not supported" in detail or "not implemented" in detail:
@@ -331,34 +332,32 @@ def _apply(grants: list[acl_module.AclGrant]) -> list[str]:
 
 def _as_agent(*argv: str) -> subprocess.CompletedProcess:
     """A command run as the agent, by the kernel, as somebody else."""
-    return subprocess.run(
-        [
+    return run_command(
+               [
             "setpriv",
             f"--reuid={AGENT_UID}",
             f"--regid={AGENT_GID}",
             "--clear-groups",
             *argv,
         ],
-        capture_output=True,
-        text=True,
-        cwd="/",
-    )
+               cwd="/",
+               check=False,
+           )
 
 
 def _as_other(*argv: str) -> subprocess.CompletedProcess:
     """A command run as the identity that holds an ACL entry of its own."""
-    return subprocess.run(
-        [
+    return run_command(
+               [
             "setpriv",
             f"--reuid={OTHER_UID}",
             f"--regid={OTHER_UID}",
             "--clear-groups",
             *argv,
         ],
-        capture_output=True,
-        text=True,
-        cwd="/",
-    )
+               cwd="/",
+               check=False,
+           )
 
 
 def _can(bit: str, path: pathlib.Path) -> bool:
@@ -404,7 +403,7 @@ def _snapshot_targets(cfg) -> list[tuple[pathlib.Path, str]]:
 def _dump(path: pathlib.Path, kind: str) -> str:
     """`getfacl`'s own output — the snapshot `apply` takes before it writes."""
     flags = ["--absolute-names", "--physical"] + (["--recursive"] if kind == "tree" else [])
-    result = subprocess.run(["getfacl", *flags, str(path)], capture_output=True, text=True)
+    result = run_command(["getfacl", *flags, str(path)], check=False)
     if result.returncode != 0:
         raise AssertionError(f"getfacl failed on {path}: {result.stderr.strip()}")
     return result.stdout
@@ -650,18 +649,17 @@ class KernelAclTest(unittest.TestCase):
             f"--map-groups=0:{os.getgid()}:1",
             f"--map-groups=1:{subgid[0]}:{subgid[1]}",
         ]
-        probe = subprocess.run([*namespace, "true"], capture_output=True, text=True)
+        probe = run_command([*namespace, "true"], check=False)
         if probe.returncode != 0:
             self.skipTest(
                 "unprivileged user namespaces with a subordinate id range are unavailable: "
                 + (probe.stderr.strip() or f"exit {probe.returncode}")
             )
-        result = subprocess.run(
-            [*namespace, sys.executable, str(pathlib.Path(__file__).resolve()), DRIVER_FLAG],
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
+        result = run_command(
+                     [*namespace, sys.executable, str(pathlib.Path(__file__).resolve()), DRIVER_FLAG],
+                     timeout=300,
+                     check=False,
+                 )
         self.assertEqual(0, result.returncode, result.stderr)
         report = json.loads(result.stdout.strip().splitlines()[-1])
         if "unsupported" in report:

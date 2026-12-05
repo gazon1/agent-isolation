@@ -23,6 +23,8 @@ import time
 
 import pytest
 
+from support.proc import run_command
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 INSTALL_SH = REPO_ROOT / 'install.sh'
 
@@ -124,8 +126,7 @@ def _user_namespace_args():
         arguments = ['--user', '--map-root-user']
     else:
         arguments = ['--user', f'--map-users=0:{UNPRIVILEGED_HOST_UID}:1']
-    probe = subprocess.run(['unshare', *arguments, 'sh', '-c', 'exit 0'],
-                           capture_output=True, check=False)
+    probe = run_command(['unshare', *arguments, 'sh', '-c', 'exit 0'], check=False)
     if probe.returncode != 0:
         return None
     return arguments
@@ -204,8 +205,7 @@ class TestAssertTrusted:
         (shim / 'stat').chmod(0o755)
         env = dict(os.environ, PATH=f'{shim}:{os.environ["PATH"]}')
         script = ASSERT_TRUSTED_FN + f'\nassert_trusted "{target}"\n'
-        return subprocess.run(['sh', '-c', script], capture_output=True, text=True,
-                              check=False, env=env)
+        return run_command(['sh', '-c', script], check=False, env=env)
 
     def test_a_directory_owned_by_somebody_else_is_refused(self, tmp_path, work):
         """The attack: pre-create the install root as an unprivileged user.
@@ -319,7 +319,7 @@ class TestSymlinkGuard:
 
     def _run(self, target: pathlib.Path) -> subprocess.CompletedProcess:
         script = ASSERT_TRUSTED_FN + f'\nassert_trusted "{target}"\n'
-        return subprocess.run(['sh', '-c', script], capture_output=True, text=True, check=False)
+        return run_command(['sh', '-c', script], check=False)
 
     def _writable(self, path: pathlib.Path) -> pathlib.Path:
         path.mkdir(parents=True, exist_ok=True)
@@ -438,8 +438,7 @@ class TestArtifactTrustBoundary:
             {VERIFY_HELPERS_FN}
             verify_as_builder "$LIB/agent-isolation/bin/python" -I -c 'import agent_isolation'
             """)
-        result = subprocess.run(['sh', '-c', script], capture_output=True, text=True,
-                                check=False, env=env)
+        result = run_command(['sh', '-c', script], check=False, env=env)
         assert result.returncode == 0, result.stderr
         assert not (marker.exists()), 'artifact code executed as root during verification'
 
@@ -814,11 +813,12 @@ class TestSecureTmpRoot:
         namespace = _user_namespace_args()
         if namespace is None:
             pytest.skip('unprivileged user namespaces unavailable')
-        return subprocess.run(
-            ['unshare', *namespace, '--mount', '--propagation', 'private',
+        return run_command(
+                   ['unshare', *namespace, '--mount', '--propagation', 'private',
              'sh', '-c', script],
-            capture_output=True, text=True, check=False, env=env,
-        )
+                   check=False,
+                   env=env,
+               )
 
     def _field(self, stdout: str, name: str) -> str:
         for line in stdout.splitlines():
@@ -967,8 +967,7 @@ class TestRunAsBuilder:
     def _run(self, shim, log, arguments):
         script = f"set -eu\nBUILD_USER=builder\n{_extract_run_as_builder()}\nrun_as_builder {arguments}\n"
         env = dict(os.environ, PATH=str(shim), LOG=str(log))
-        return subprocess.run(['/bin/sh', '-c', script], capture_output=True, text=True,
-                              check=False, env=env)
+        return run_command(['/bin/sh', '-c', script], check=False, env=env)
 
     def _shims(self, tmp_path):
         """A PATH with the shims and `sed` alone: the helper must find `sed`
@@ -1075,8 +1074,7 @@ class TestRestoreBehavior:
             trap 'cleanup' EXIT
             exit 1
             """)
-        return subprocess.run(['sh', '-c', script], capture_output=True, text=True,
-                              check=False, env=env)
+        return run_command(['sh', '-c', script], check=False, env=env)
 
     def test_failed_restore_preserves_backup_and_stage(self, tmp_path):
         result = self._run(tmp_path, fail_mv=True, backup_exists=True)
@@ -1139,8 +1137,7 @@ class TestRestoreBehavior:
             trap 'cleanup' EXIT
             exit 1
             """)
-        result = subprocess.run(['sh', '-c', script], capture_output=True, text=True,
-                                check=False, env=env)
+        result = run_command(['sh', '-c', script], check=False, env=env)
         assert result.returncode != 0
         assert (lib / 'installed').read_text(encoding='utf-8') == 'old'
         assert not (stage.exists())
@@ -1157,8 +1154,7 @@ class TestRestoreBehavior:
             f"trap 'CLEANUP_STATUS=143; exit 143' TERM\n"
             f"kill -s {sig} $$\nsleep 1"
         )
-        proc = subprocess.run(['sh', '-c', script], capture_output=True, text=True, check=False,
-                              preexec_fn=_default_signal_dispositions)
+        proc = run_command(['sh', '-c', script], check=False, preexec_fn=_default_signal_dispositions)
         assert code == proc.returncode
 
 
@@ -1469,8 +1465,13 @@ class InstallLifecycleHarness:
                     no_runuser: bool = False, protocol: str | None = None):
         cmd, env = self._install_command(*args, fail_at=fail_at, swap=swap, cwd=cwd,
                                          no_runuser=no_runuser, protocol=protocol)
-        return subprocess.run(cmd, capture_output=True, text=True, check=False, env=env,
-                              cwd=str(cwd) if cwd is not None else str(REPO_ROOT), timeout=timeout)
+        return run_command(
+                   cmd,
+                   check=False,
+                   env=env,
+                   cwd=str(cwd) if cwd is not None else str(REPO_ROOT),
+                   timeout=timeout,
+               )
 
     def start_install(self, *args, fail_at: str | None = None, cwd: pathlib.Path | None = None):
         """Start the installer in its own session, so a test can interrupt it.
@@ -1678,8 +1679,7 @@ class TestInstallScriptIntegration:
         env['SHIM'] = str(shim)
         env['INSTALL_SH'] = str(INSTALL_SH)
         env['FAIL_AT'] = 'mktemp-work'
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env,
-                                cwd=str(REPO_ROOT), timeout=120)
+        result = run_command(cmd, check=False, env=env, cwd=str(REPO_ROOT), timeout=120)
         assert result.returncode != 0
         assert not (harness.lib.exists()), 'fresh install left partial $LIB behind'
 
@@ -1710,8 +1710,7 @@ class TestInstallScriptIntegration:
         env['SHIM'] = str(shim)
         env['INSTALL_SH'] = str(INSTALL_SH)
         env['FAIL_AT'] = 'mktemp-work'
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env,
-                                cwd=str(REPO_ROOT), timeout=120)
+        result = run_command(cmd, check=False, env=env, cwd=str(REPO_ROOT), timeout=120)
         assert result.returncode != 0
         assert ((harness.lib / 'agent-isolation' / 'marker.txt').read_text(encoding='utf-8') == 'keep-me')
 
@@ -2063,8 +2062,7 @@ class TestHostileInheritedPath:
 
         cmd, env = harness._install_command()
         env['PATH'] = f'{hostile}:{env["PATH"]}'
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env,
-                                cwd=str(REPO_ROOT), timeout=600)
+        result = run_command(cmd, check=False, env=env, cwd=str(REPO_ROOT), timeout=600)
 
         executed = trace / 'executed.log'
         assert not executed.exists(), (
@@ -2107,8 +2105,7 @@ class TestHostileInheritedPath:
         cmd = [str(sabotaged) if item == str(INSTALL_SH) else item for item in cmd]
         env['INSTALL_SH'] = str(sabotaged)
 
-        subprocess.run(cmd, capture_output=True, text=True, check=False, env=env,
-                       cwd=str(REPO_ROOT), timeout=600)
+        run_command(cmd, check=False, env=env, cwd=str(REPO_ROOT), timeout=600)
 
         executed = trace / 'executed.log'
         assert executed.exists(), (

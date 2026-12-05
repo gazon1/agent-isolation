@@ -33,6 +33,8 @@ import sys
 import tempfile
 import unittest
 
+from support.proc import run_command
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
@@ -44,12 +46,7 @@ def _collection_installed() -> bool:
     """Is the `ansible.posix` collection where ansible will look for it?"""
     if shutil.which("ansible-galaxy") is None:
         return False
-    result = subprocess.run(
-        ["ansible-galaxy", "collection", "list"],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    result = run_command(["ansible-galaxy", "collection", "list"], timeout=120, check=False)
     return "ansible.posix" in (result.stdout + result.stderr)
 
 
@@ -169,8 +166,8 @@ def _run_module(grant: acl_module.AclGrant) -> tuple[subprocess.CompletedProcess
         env["ANSIBLE_REMOTE_TEMP"] = atmp
         env["ANSIBLE_NOCOLOR"] = "1"
         env["ANSIBLE_DEPRECATION_WARNINGS"] = "False"
-        result = subprocess.run(
-            [
+        result = run_command(
+                     [
                 "ansible",
                 "localhost",
                 "-c",
@@ -182,11 +179,10 @@ def _run_module(grant: acl_module.AclGrant) -> tuple[subprocess.CompletedProcess
                 "-a",
                 _module_args(grant),
             ],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=300,
-        )
+                     env=env,
+                     timeout=300,
+                     check=False,
+                 )
     return result, _last_json(result.stdout)
 
 
@@ -203,12 +199,7 @@ def _last_json(text: str) -> dict | None:
 
 
 def _getfacl(path: pathlib.Path) -> str:
-    return subprocess.run(
-        ["getfacl", "--absolute-names", str(path)],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
+    return run_command(["getfacl", "--absolute-names", str(path)], check=True).stdout
 
 
 #: The playbook the tool really runs.
@@ -260,13 +251,12 @@ def _run_production_task(task: dict, grants: list) -> subprocess.CompletedProces
         env["ANSIBLE_REMOTE_TEMP"] = td
         env["ANSIBLE_NOCOLOR"] = "1"
         env["ANSIBLE_DEPRECATION_WARNINGS"] = "False"
-        return subprocess.run(
-            ["ansible-playbook", "-i", "localhost,", "-c", "local", str(path)],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=300,
-        )
+        return run_command(
+                   ["ansible-playbook", "-i", "localhost,", "-c", "local", str(path)],
+                   env=env,
+                   timeout=300,
+                   check=False,
+               )
 
 
 
@@ -290,10 +280,7 @@ class AnsibleAclTest(unittest.TestCase):
             # The stale grant: what an earlier version of this tool wrote on the
             # developer's home, access and default.
             for flag in ([], ["-d"]):
-                subprocess.run(
-                    ["setfacl", *flag, "-m", f"u:{entity}:--x", str(home)],
-                    check=True,
-                )
+                run_command(["setfacl", *flag, "-m", f"u:{entity}:--x", str(home)], check=True)
             before = _getfacl(home)
             self.assertIn(f"user:{entity}:--x", before, "the scenario starts from a stale grant")
 
@@ -427,10 +414,7 @@ class AnsibleAclTest(unittest.TestCase):
             tool.chmod(0o755)
             # The unrelated entry the mask caps: `user:<other>:rwx` under
             # `mask::r-x` is effectively `r-x`, and it has to STAY that way.
-            subprocess.run(
-                ["setfacl", "-m", f"u:{other}:rwx", "-m", "m::r-x", "-m", "o::---", str(middle)],
-                check=True,
-            )
+            run_command(["setfacl", "-m", f"u:{other}:rwx", "-m", "m::r-x", "-m", "o::---", str(middle)], check=True)
             before = _getfacl(middle)
             self.assertIn(f"user:{other}:rwx", before, "the scenario starts with the unrelated entry")
             self.assertIn("mask::r-x", before, "the scenario starts with a mask that covers `--x`")
@@ -505,15 +489,9 @@ class AnsibleAclTest(unittest.TestCase):
             tool.chmod(0o755)
             # The stale grant an earlier version of this tool left on the home.
             for flag in ([], ["-d"]):
-                subprocess.run(
-                    ["setfacl", *flag, "-m", f"u:{entity}:--x", str(home)],
-                    check=True,
-                )
+                run_command(["setfacl", *flag, "-m", f"u:{entity}:--x", str(home)], check=True)
             # The unrelated entry the mask caps.
-            subprocess.run(
-                ["setfacl", "-m", f"u:{other}:rwx", "-m", "m::r-x", "-m", "o::---", str(middle)],
-                check=True,
-            )
+            run_command(["setfacl", "-m", f"u:{other}:rwx", "-m", "m::r-x", "-m", "o::---", str(middle)], check=True)
 
             cfg = config_module.Config(
                 dev_name="devel",

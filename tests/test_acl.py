@@ -3,7 +3,6 @@
 import errno
 import os
 import shutil
-import subprocess
 from dataclasses import replace
 from pathlib import Path
 
@@ -37,6 +36,7 @@ from agent_isolation.runner import Result
 from agent_isolation.state import State, StateStore
 from support.builders import SEAM, build_checker, build_provisioner, declared_grants
 from support.fakes import AGENT, FakeDeviceReader, device_facts
+from support.proc import run_command
 
 
 class TestAclGrant:
@@ -317,7 +317,7 @@ class TestAclParsing:
         xattr."""
         path = tmp_path / 'file'
         path.write_text('data\n', encoding='utf-8')
-        subprocess.run(['setfacl', '-m', 'u:2001:rwx', '-m', 'm::r-x', str(path)], check=True)
+        run_command(['setfacl', '-m', 'u:2001:rwx', '-m', 'm::r-x', str(path)], check=True)
         entries = AclReader(user_name=lambda uid: 'agent').entries(str(path))
         named = [e for e in entries if e.named]
         assert len(named) == 1
@@ -333,7 +333,7 @@ class TestAclParsing:
         so it is a different question from the access ACL."""
         path = tmp_path / 'dir'
         path.mkdir()
-        subprocess.run(['setfacl', '-d', '-m', 'u:2001:r-x', str(path)], check=True)
+        run_command(['setfacl', '-d', '-m', 'u:2001:r-x', str(path)], check=True)
         entries = AclReader(user_name=lambda uid: 'agent').entries(str(path))
         defaults = [e for e in entries if e.default and e.named]
         assert len(defaults) == 1
@@ -351,7 +351,7 @@ class TestAclParsing:
         root = tmp_path / 'shared'
         sdk = root / 'sdk'
         sdk.mkdir(parents=True)
-        subprocess.run(['setfacl', '-d', '-m', 'u:2001:rwx', str(sdk)], check=True)
+        run_command(['setfacl', '-d', '-m', 'u:2001:rwx', str(sdk)], check=True)
         reader = AclReader(user_name=lambda uid: 'agent')
         facts = acl.path_facts(root, lambda gid: 'root', reader)
         problems = acl.writable_paths(facts, 'agent', 2001, ())
@@ -363,9 +363,7 @@ class TestAclParsing:
         root = tmp_path / 'shared'
         sdk = root / 'sdk'
         sdk.mkdir(parents=True)
-        subprocess.run(
-            ['setfacl', '-d', '-m', 'u:2001:rwx', '-d', '-m', 'm::r-x', str(sdk)], check=True
-        )
+        run_command(['setfacl', '-d', '-m', 'u:2001:rwx', '-d', '-m', 'm::r-x', str(sdk)], check=True)
         reader = AclReader(user_name=lambda uid: 'agent')
         facts = acl.path_facts(root, lambda gid: 'root', reader)
         assert acl.writable_paths(facts, 'agent', 2001, ()) == []
@@ -383,7 +381,7 @@ class TestAclParsing:
         sdk = root / 'sdk'
         sdk.mkdir(parents=True)
         sdk.chmod(0o1777)
-        subprocess.run(['setfacl', '-d', '-m', 'u:2001:rwx', str(sdk)], check=True)
+        run_command(['setfacl', '-d', '-m', 'u:2001:rwx', str(sdk)], check=True)
         reader = AclReader(user_name=lambda uid: 'agent')
         facts = acl.path_facts(root, lambda gid: 'root', reader)
         problems = acl.writable_paths(facts, 'agent', 2001, ())
@@ -396,7 +394,7 @@ class TestAclParsing:
         entry that hands the agent write is the TARGET's."""
         target = tmp_path / 'target'
         target.write_text('data\n', encoding='utf-8')
-        subprocess.run(['setfacl', '-m', 'u:2001:rwx', str(target)], check=True)
+        run_command(['setfacl', '-m', 'u:2001:rwx', str(target)], check=True)
         link = tmp_path / 'link'
         link.symlink_to(target)
         reader = AclReader(user_name=lambda uid: 'agent')
@@ -422,7 +420,7 @@ class TestAclParsing:
         tool = root / 'bin' / 'tool'
         tool.write_text('#!/bin/sh\n', encoding='utf-8')
         tool.chmod(0o755)
-        subprocess.run(['setfacl', '-m', 'u:2001:rwx', str(tool)], check=True)
+        run_command(['setfacl', '-m', 'u:2001:rwx', str(tool)], check=True)
         facts = acl.path_facts(root, lambda gid: 'root', AclReader(user_name=lambda uid: 'agent'))
         problems = acl.writable_paths(facts, 'agent', 2001, ())
         assert [path for path, _reason in problems] == [str(tool)]
@@ -966,21 +964,22 @@ class TestToolchainTraverse:
         assert leaf[0].permissions == 'rX', 'the toolchain itself is granted'
         assert link not in ctx.cfg.toolchain_parents, 'a symlink is not a traversable directory'
 
-    def test_an_intermediate_is_snapshotted_before_it_is_written(self, tree, quiet):
+    def test_an_intermediate_is_snapshotted_before_it_is_written(self, tree, capsys):
         ctx = tree.context()
         ctx.runner.responses = ((('getfacl',), Result(0, 'user::rwx\nother::---\n')),)
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         saved = State.from_json(store.path.read_text())
         assert str(tree.shared / 'Android') in saved.targets, saved.targets
         assert saved.targets[str(tree.shared / 'Android')].kind == 'node'
 
-    def test_check_asks_for_the_intermediate_traverse(self, tree, quiet):
+    def test_check_asks_for_the_intermediate_traverse(self, tree, capsys):
         ctx = tree.context()
         ctx.runner.responses = ((('getfacl',), Result(0, 'user::rwx\nother::---\n')),)
         checker = build_checker(ctx)
         checker.report = Report()
-        _, out, _ = quiet(checker._acls)
+        checker._acls()
+        out = capsys.readouterr().out
         assert f"{tree.shared}/Android: no 'user:agent:--x'" in out, out
 
 
@@ -1003,18 +1002,16 @@ class TestTheGrantedPath:
             pytest.skip('setfacl is not installed')
         plain = tmp_path / 'plain'
         plain.mkdir()
-        if subprocess.run(['setfacl', '-m', f'u:{os.getuid()}:r-x', str(plain)], capture_output=True).returncode:
+        if run_command(['setfacl', '-m', f'u:{os.getuid()}:r-x', str(plain)], check=False).returncode:
             pytest.skip('this filesystem does not carry ACLs')
         target = tmp_path / 'target'
         target.mkdir()
         link = tmp_path / 'link'
         link.symlink_to(target)
-        done = subprocess.run(
-            ['setfacl', '--physical', '-m', f'u:{os.getuid()}:r-x', str(link)], capture_output=True, text=True
-        )
+        done = run_command(['setfacl', '--physical', '-m', f'u:{os.getuid()}:r-x', str(link)], check=False)
         if done.returncode == 0:
             pytest.skip('this setfacl follows a symlink even with --physical, so the refusal is not observable here')
-        granted = subprocess.run(['getfacl', '-n', '-p', str(target)], capture_output=True, text=True).stdout
+        granted = run_command(['getfacl', '-n', '-p', str(target)], check=False).stdout
         assert f'user:{os.getuid()}' not in granted, granted
 
     def test_an_intermediate_symlink_is_followed_and_the_grant_lands_on_its_target(self, tmp_path):
@@ -1027,7 +1024,7 @@ class TestTheGrantedPath:
             pytest.skip('setfacl is not installed')
         probe = tmp_path / 'probe'
         probe.mkdir()
-        if subprocess.run(['setfacl', '-m', f'u:{os.getuid()}:r-x', str(probe)], capture_output=True).returncode:
+        if run_command(['setfacl', '-m', f'u:{os.getuid()}:r-x', str(probe)], check=False).returncode:
             pytest.skip('this filesystem does not carry ACLs')
         holder = tmp_path / 'holder'
         (holder / 'sdk').mkdir(parents=True)
@@ -1039,17 +1036,14 @@ class TestTheGrantedPath:
         # was resolved, and before the grant is written.
         (holder / 'sdk').rename(holder / 'sdk.real')
         (holder / 'sdk').symlink_to(elsewhere)
-        done = subprocess.run(
-            ['setfacl', '--physical', '-R', '-m', f'u:{os.getuid()}:r-x', str(holder / 'sdk' / 'leaf')],
-            capture_output=True,
-            text=True,
-        )
+        done = run_command(
+                   ['setfacl', '--physical', '-R', '-m', f'u:{os.getuid()}:r-x', str(holder / 'sdk' / 'leaf')],
+                   check=False,
+               )
         assert done.returncode == 0, done.stdout
-        landed = subprocess.run(['getfacl', '-n', '-p', str(elsewhere / 'leaf')], capture_output=True, text=True).stdout
+        landed = run_command(['getfacl', '-n', '-p', str(elsewhere / 'leaf')], check=False).stdout
         assert f'user:{os.getuid()}' in landed, landed
-        missed = subprocess.run(
-            ['getfacl', '-n', '-p', str(holder / 'sdk.real' / 'leaf')], capture_output=True, text=True
-        ).stdout
+        missed = run_command(['getfacl', '-n', '-p', str(holder / 'sdk.real' / 'leaf')], check=False).stdout
         assert f'user:{os.getuid()}:r-x' not in missed, missed
 
 
@@ -1176,7 +1170,7 @@ class TestTheKernelRule:
         path.chmod(0o600)
         other = os.getuid() + 1
         assert not may_use(path, other, frozenset(), READ), 'the mode alone gives the other bits nothing'
-        subprocess.run(['setfacl', '-m', f'u:{other}:rw', str(path)], check=True)
+        run_command(['setfacl', '-m', f'u:{other}:rw', str(path)], check=True)
         assert may_use(path, other, frozenset(), READ)
         assert may_use(path, other, frozenset(), WRITE)
 
@@ -1188,7 +1182,7 @@ class TestTheKernelRule:
         path.write_text('x')
         path.chmod(0o600)
         other = os.getuid() + 1
-        subprocess.run(['setfacl', '-m', f'u:{other}:rwx', '-m', 'm::r-x', str(path)], check=True)
+        run_command(['setfacl', '-m', f'u:{other}:rwx', '-m', 'm::r-x', str(path)], check=True)
         assert may_use(path, other, frozenset(), READ)
         assert may_use(path, other, frozenset(), EXEC)
         assert not may_use(path, other, frozenset(), WRITE), 'the mask takes the write away'
@@ -1199,7 +1193,7 @@ class TestTheKernelRule:
         path = tmp_path / 'node'
         path.write_text('x')
         path.chmod(0o600)
-        subprocess.run(['setfacl', '-m', 'm::r-x', str(path)], check=True)
+        run_command(['setfacl', '-m', 'm::r-x', str(path)], check=True)
         assert may_use(path, os.getuid(), frozenset(), READ)
         assert may_use(path, os.getuid(), frozenset(), WRITE), 'the mask does not cap the owner'
         assert not may_use(path, os.getuid(), frozenset(), EXEC), "the owner's own entry says rw-"
@@ -1209,11 +1203,27 @@ class TestTheKernelRule:
         path.write_text('x')
         path.chmod(0o600)
         gid = os.getgid()
-        subprocess.run(['setfacl', '-m', f'g:{gid}:rw', str(path)], check=True)
+        run_command(['setfacl', '-m', f'g:{gid}:rw', str(path)], check=True)
         other = os.getuid() + 1
         assert may_use(path, other, frozenset({gid}), READ)
         assert may_use(path, other, frozenset({gid}), WRITE)
         assert not may_use(path, other, frozenset(), READ), 'without the group the other bits are 0'
+
+
+#: THE OPERATOR'S WAY OUT: an ACL entry for the agent user on that one node.
+#: The rule has to see it, or the launch refuses a device the kernel would let
+#: the agent open.
+_AN_ACL_ENTRY_FOR_THE_AGENT = (
+    AclEntry("user", "", "rw-"),
+    AclEntry("user", system_user_name(2001), "rw-"),
+    AclEntry("group", "", "---"),
+    AclEntry("mask", "", "rw-"),
+    AclEntry("other", "", "---"),
+)
+
+#: A path under /dev that is an ordinary file. `--dev-bind` binds what the
+#: path RESOLVES to, so such a path would put that file in the namespace.
+_A_PLAIN_FILE = ObjectFacts(os.stat_result((0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0)), ())
 
 
 class TestTheDeviceRule:
@@ -1234,59 +1244,51 @@ class TestTheDeviceRule:
     def _reader(self, monkeypatch, facts):
         monkeypatch.setattr(acl, 'AclReader', lambda *args, **kwargs: FakeDeviceReader(facts))
 
-    def test_a_device_the_agent_may_open_is_no_problem(self, monkeypatch):
-        self._reader(monkeypatch, device_facts(0o666))
-        assert device_problem(Path('/dev/null'), 2001, frozenset({2001})) == ''
+    @pytest.mark.parametrize(
+        ("facts", "groups", "expected"),
+        (
+            pytest.param(device_facts(0o666), frozenset({2001}), (), id="the_agent_may_open_it"),
+            pytest.param(
+                device_facts(0o444), frozenset({2001}), ("may not open", "read/write"),
+                id="it_may_only_be_read",
+            ),
+            pytest.param(
+                device_facts(0o660), frozenset({2001}), ("may not open", "0660"),
+                id="it_may_not_be_opened",
+            ),
+            pytest.param(
+                device_facts(0o660, gid=36), frozenset({2001, 36}), (),
+                id="the_group_may_open_it",
+            ),
+            pytest.param(
+                device_facts(0o660, entries=_AN_ACL_ENTRY_FOR_THE_AGENT), frozenset({2001}), (),
+                id="an_acl_entry_hands_the_agent_the_device",
+            ),
+            pytest.param(
+                FileNotFoundError(), frozenset({2001}), ("no such device",),
+                id="this_host_does_not_have_it",
+            ),
+            pytest.param(
+                _A_PLAIN_FILE, frozenset({2001}), ("not a device node",),
+                id="the_path_is_not_a_device",
+            ),
+            pytest.param(
+                PermissionError(errno.EACCES, "Permission denied"), frozenset({2001}),
+                ("cannot be looked at",), id="it_cannot_be_looked_at",
+            ),
+        ),
+    )
+    def test_the_device_rule(self, monkeypatch, facts, groups, expected):
+        """One contract: the device the plan names is a capability the agent HAS.
 
-    def test_a_device_the_agent_may_only_read_is_a_problem(self, monkeypatch):
-        """A device capability means the node can be OPENED read/write."""
-        self._reader(monkeypatch, device_facts(0o444))
-        problem = device_problem(Path('/dev/kvm'), 2001, frozenset({2001}))
-        assert 'may not open' in problem, problem
-        assert 'read/write' in problem, problem
-
-    def test_a_device_the_agent_may_not_open_is_a_problem(self, monkeypatch):
-        self._reader(monkeypatch, device_facts(0o660))
-        problem = device_problem(Path('/dev/kvm'), 2001, frozenset({2001}))
-        assert 'may not open' in problem, problem
-        assert '0660' in problem, problem
-
-    def test_the_group_may_open_it_when_the_identity_is_in_the_group(self, monkeypatch):
-        """The group bits are the group's — and the agent is deliberately kept
-        out of the privileged device groups, so this is the case that does not
-        happen for the agent, and the reason the check asks the kernel."""
-        self._reader(monkeypatch, device_facts(0o660, gid=36))
-        assert device_problem(Path('/dev/kvm'), 2001, frozenset({2001, 36})) == ''
-
-    def test_an_acl_entry_hands_the_agent_the_device(self, monkeypatch):
-        """THE OPERATOR'S WAY OUT: an ACL entry for the agent user on that one
-        node. The rule has to see it, or the launch refuses a device the
-        kernel would let the agent open."""
-        entries = (
-            AclEntry('user', '', 'rw-'),
-            AclEntry('user', system_user_name(2001), 'rw-'),
-            AclEntry('group', '', '---'),
-            AclEntry('mask', '', 'rw-'),
-            AclEntry('other', '', '---'),
-        )
-        self._reader(monkeypatch, device_facts(0o660, entries=entries))
-        assert device_problem(Path('/dev/kvm'), 2001, frozenset({2001})) == ''
-
-    def test_a_device_this_host_does_not_have_is_a_problem(self, monkeypatch):
-        self._reader(monkeypatch, FileNotFoundError())
-        problem = device_problem(Path('/dev/nope'), 2001, frozenset({2001}))
-        assert 'no such device' in problem, problem
-
-    def test_a_path_that_is_not_a_device_is_a_problem(self, monkeypatch):
-        """`--dev-bind` binds what the path RESOLVES to, so a path under /dev
-        that points at an ordinary file would put that file in the namespace."""
-        status = os.stat_result((0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0))
-        self._reader(monkeypatch, ObjectFacts(status, ()))
-        problem = device_problem(Path('/dev/evil'), 2001, frozenset({2001}))
-        assert 'not a device node' in problem, problem
-
-    def test_a_device_that_cannot_be_looked_at_is_a_problem(self, monkeypatch):
-        """\"I could not look\" is not \"there is none\"."""
-        self._reader(monkeypatch, PermissionError(errno.EACCES, 'Permission denied'))
-        problem = device_problem(Path('/dev/kvm'), 2001, frozenset({2001}))
-        assert 'cannot be looked at' in problem, problem
+        The group bits are the group's — and the agent is deliberately kept out
+        of the privileged device groups, so the group case is the one that does
+        not happen for the agent, and the reason the check asks the kernel.
+        """
+        self._reader(monkeypatch, facts)
+        problem = device_problem(Path("/dev/kvm"), 2001, groups)
+        if not expected:
+            assert problem == "", problem
+        else:
+            for fragment in expected:
+                assert fragment in problem, problem

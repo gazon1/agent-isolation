@@ -252,7 +252,7 @@ class TestAdoptedHome:
         assert not (missing.exists())
         assert ctx.home_problem(str(missing)) == ''
 
-    def test_a_fresh_account_with_a_missing_home_provisions(self, tree, quiet):
+    def test_a_fresh_account_with_a_missing_home_provisions(self, tree, capsys):
         """End of the chain: `apply` must not refuse the host it is meant to set up."""
         agent_home = tree.tmp / 'fresh-agent-home'
         assert not (agent_home.exists())
@@ -262,15 +262,15 @@ class TestAdoptedHome:
             (('sudo', '--non-interactive', '--user=agent'), Result(1, '', '')),
         )
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
         assert ctx.ansible.calls, 'the playbook ran for a fresh account'
 
-    def test_an_adopted_home_in_a_system_path_refuses_before_any_write(self, tree, quiet):
+    def test_an_adopted_home_in_a_system_path_refuses_before_any_write(self, tree, capsys):
         """Not only a predicate: `apply` itself stops, with the host untouched."""
         ctx = tree.context(agent_home='/var/lib/agent-account')
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            quiet(build_provisioner(ctx, store).apply)
+            build_provisioner(ctx, store).apply()
         assert 'system path' in str(caught.value), str(caught.value)
         assert ctx.ansible.calls == []
         assert not ((tree.tmp / 'sudoers').exists())
