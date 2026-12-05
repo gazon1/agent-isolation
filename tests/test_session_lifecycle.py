@@ -1,0 +1,451 @@
+"""The lifecycle of a launched session: is it still running, and may it stop.
+
+The scope is the authority on the session's process tree, so the two questions
+asked about a session are asked of the scope. Four things make the answer
+honest, and each of them is a rule rather than a feature:
+
+* the handle is a SESSION ID, never a pid — a pid is a name the kernel hands
+  out again, and a handle that can come to mean another session is a handle
+  that can stop another session;
+* `unknown` is never `stopped` — a manager that could not be asked has not
+  confirmed anything;
+* the STOP's own exit code is not the answer, and the state BEFORE it is not
+  the answer either — only the state AFTER the stop is evidence, because what
+  matters is whether the tree is gone;
+* a scope that does not exist is answered by whether it EVER existed — the
+  journal is the only thing that remembers.
+"""
+
+import pytest
+from click.testing import CliRunner
+
+from agent_isolation import systemd
+from agent_isolation.bootstrap import Deps
+from agent_isolation.cli import cli
+from agent_isolation.errors import AgentAccountError
+from agent_isolation.runner import Result
+from support.builders import build_launcher
+from support.fakes import FakeRunner
+
+#: Two session ids. They are names, not processes: nothing about them is a pid.
+ID = '0123456789abcdef0123456789abcdef'
+OTHER = 'fedcba9876543210fedcba9876543210'
+
+#: The uid the fake host gives the agent.
+AGENT_UID = 2001
+
+
+def _unit(session_id: str) -> str:
+    return systemd.unit_name(systemd.SessionId(session_id))
+
+
+def show(session_id: str) -> list[str]:
+    """The argv that asks the agent's manager about one session's scope."""
+    return systemd.manager_argv(AGENT_UID, 'agent', systemd.scope_show_argv(_unit(session_id)))
+
+
+def stop(session_id: str) -> list[str]:
+    """The argv that stops one session's scope."""
+    return systemd.manager_argv(AGENT_UID, 'agent', systemd.scope_stop_argv(_unit(session_id)))
+
+
+def journal(session_id: str) -> list[str]:
+    """The argv that asks the agent's journal whether a scope ever existed."""
+    return systemd.manager_argv(AGENT_UID, 'agent', systemd.scope_journal_argv(_unit(session_id)))
+
+
+def loaded(tasks: int = 2, active: str = 'active') -> str:
+    """A scope that is there, in the shape `systemctl` prints it."""
+    return (
+        'LoadState=loaded\n'
+        f'ActiveState={active}\n'
+        f'ControlGroup=/user.slice/user-2001.slice/agent-session-{ID}.scope\n'
+        f'TasksCurrent={tasks}\n'
+    )
+
+
+GONE = 'LoadState=not-found\nActiveState=inactive\nControlGroup=\n'
+REMEMBERED = 'Started agent-session-0123456789abcdef0123456789abcdef.scope - [systemd-run] /usr/bin/sleep 1.\n'
+
+
+class Answers(FakeRunner):
+    """A runner that answers the SAME argv differently on different calls.
+
+    The lifecycle asks the same question twice — before the stop and after it
+    — and the two answers are different. A list of (prefix, result) pairs
+    cannot say that, because the first match wins. So this one keeps a QUEUE
+    per argv, and answers from the front of it.
+    """
+
+    def __init__(self, answers=None):
+        super().__init__()
+        self.answers = {tuple(argv): list(results) for argv, results in (answers or {}).items()}
+
+    def _exec(self, argv, input_text, capture):
+        self.executed.append(list(argv))
+        queue = self.answers.get(tuple(argv))
+        if queue:
+            return queue.pop(0)
+        return Result(0, '', '')
+
+
+class TestTheName:
+    """The name of a session: practically unique, and never a process id."""
+
+    def test_a_minted_id_is_a_session_id(self):
+        assert systemd.is_session_id(systemd.SessionId.mint().value)
+
+    def test_two_sessions_do_not_share_a_name(self):
+        """A pid is a name the kernel hands out again; an id is not — it is
+        PRACTICALLY unique, which is what a sample can show: a collision is
+        extremely unlikely, and this test says no more than that."""
+        minted = {systemd.SessionId.mint() for _ in range(100)}
+        assert len(minted) == 100
+
+    def test_the_scope_is_named_after_the_id(self):
+        """The id IS the name of the scope, so a client that names a session
+        names a scope — and a scope that exists is the scope that was asked
+        for."""
+        session = systemd.SessionId(ID)
+        assert systemd.unit_name(session) == f'agent-session-{ID}'
+        assert systemd.scope_name(systemd.unit_name(session)) == f'agent-session-{ID}.scope'
+
+    @pytest.mark.parametrize(
+        'value',
+        (
+            '4242',
+            '0123456789abcdef0123456789abcde',   # one character short
+            '0123456789abcdef0123456789abcdefa',  # one character long
+            '0123456789ABCDEF0123456789ABCDEF',  # not lowercase
+            '0123456789abcdefg123456789abcdef',  # not hexadecimal
+            '',
+            'agent-session-0123456789abcdef0123456789abcdef',
+        ),
+    )
+    def test_a_name_that_is_not_an_id_names_no_session(self, value):
+        """The name reaches systemd, so it is checked BEFORE anything is asked
+        of the manager: a name that is not an id never becomes a unit."""
+        with pytest.raises(AgentAccountError, match='is not a session id'):
+            systemd.SessionId(value)
+
+    def test_a_pid_is_not_a_session_id(self):
+        """The pid of the launch was the handle before — and it is not one
+        now: the kernel reuses process ids."""
+        assert not systemd.is_session_id('4242')
+
+
+class TestTheClientCannotNameTheSession:
+    """The name is the LAUNCHER's, not the client's.
+
+    A client that could name the session could hand the same name to two
+    launches, and a name that names two sessions stops the wrong one. So the
+    id is minted by the launcher, and the client only reads it back.
+    """
+
+    def test_the_run_verb_offers_no_session_option(self):
+        """The interface says so: there is nothing for the client to name."""
+        result = CliRunner().invoke(cli, ['run', '--help'])
+        assert '--session' not in result.output, result.output
+
+    def test_the_launcher_mints_the_name(self, tree):
+        """The name the launcher mints is a name a client can use — and two
+        launches never get the same one."""
+        first = build_launcher(tree.context())
+        second = build_launcher(tree.context())
+        assert systemd.is_session_id(first.session.value)
+        assert first.session != second.session
+
+
+class TestTheState:
+    """What the manager's answer means — the whole matrix, one case each."""
+
+    @pytest.mark.parametrize(
+        'answer,expected',
+        (
+            # A scope that holds processes is RUNNING, whatever systemd calls it.
+            (loaded(tasks=2, active='active'), systemd.STATE_RUNNING),
+            (loaded(tasks=1, active='deactivating'), systemd.STATE_RUNNING),
+            (loaded(tasks=3, active='activating'), systemd.STATE_RUNNING),
+            # A scope that holds none and is done is STOPPED.
+            (loaded(tasks=0, active='inactive'), systemd.STATE_STOPPED),
+            (loaded(tasks=0, active='failed'), systemd.STATE_STOPPED),
+            # A scope that holds none and claims to be active is a CONTRADICTION.
+            (loaded(tasks=0, active='active'), systemd.STATE_UNKNOWN),
+            # A scope that is GONE is stopped only when the journal remembers it.
+            (GONE, systemd.STATE_UNKNOWN),
+            # An answer that could not be read establishes nothing.
+            ('', systemd.STATE_UNKNOWN),
+            ('Failed to connect to bus\n', systemd.STATE_UNKNOWN),
+        ),
+    )
+    def test_the_answer_is_read_as_it_is_printed(self, answer, expected):
+        assert systemd.parse_state(0, answer) == expected
+
+    @pytest.mark.parametrize(
+        'answer',
+        (
+            # A scope that FAILED to load is broken, not finished: the
+            # journal remembers that it was started, and that is not a
+            # proof that it is gone.
+            'LoadState=error\nActiveState=inactive\nControlGroup=\n',
+            'LoadState=bad-setting\nActiveState=inactive\nControlGroup=\n',
+            'LoadState=masked\nActiveState=inactive\nControlGroup=\n',
+            # An answer with no LoadState at all is an answer that could
+            # not be read.
+            'ActiveState=inactive\nControlGroup=\n',
+            '',
+        ),
+    )
+    def test_a_scope_that_did_not_load_is_unknown(self, answer):
+        """ONLY `not-found` is the journal's business. Every other load
+        state says the unit is BROKEN, and a broken unit that the journal
+        remembers is not a session that was cleanly stopped — so it is
+        `unknown`, never `stopped`."""
+        assert systemd.parse_state(0, answer, existed=True) == systemd.STATE_UNKNOWN
+
+    @pytest.mark.parametrize('active', ('inactive', 'failed'))
+    def test_an_answer_without_the_tasks_is_unknown(self, active):
+        """NO TASKS, NO PROOF. `TasksCurrent` is the property that decides, so
+        an answer without it is an answer that COULD NOT BE READ — and a
+        missing required property is UNKNOWN, never `stopped`."""
+        answer = f'LoadState=loaded\nActiveState={active}\nControlGroup=\n'
+        assert systemd.parse_state(0, answer) == systemd.STATE_UNKNOWN
+        assert systemd.parse_state(0, answer, existed=True) == systemd.STATE_UNKNOWN
+
+    def test_a_scope_the_journal_remembers_is_stopped(self):
+        """The scope is created DURING the launch, so a scope that is not
+        there may be one that has not been created YET. The journal is what
+        tells the two apart."""
+        assert systemd.parse_state(0, GONE, existed=True) == systemd.STATE_STOPPED
+
+    def test_a_scope_the_journal_forgets_is_unknown(self):
+        """No memory of the scope and no scope: it was never created, so
+        nothing about it is confirmed."""
+        assert systemd.parse_state(0, GONE, existed=False) == systemd.STATE_UNKNOWN
+
+    def test_a_manager_that_could_not_be_asked_is_unknown(self):
+        """"Could not be told" is not "stopped": a failed query has confirmed
+        nothing, and a caller that read it as a stop would report a cleanup
+        that never happened."""
+        assert systemd.parse_state(1, loaded()) == systemd.STATE_UNKNOWN
+
+
+class TestTheSessionLifecycle:
+    """The two questions, asked of the AGENT's own manager."""
+
+    def _scopes(self, tree, answers=None, agent_exists=True):
+        ctx = tree.context(agent_exists=agent_exists)
+        runner = Answers(answers)
+        return systemd.Scopes('agent', ctx.accounts, runner), runner
+
+    def test_the_state_is_asked_of_the_agents_own_manager(self, tree):
+        """A manager answers ONE user, so the question has to be asked inside
+        the transition into that user — with a clean environment, because the
+        caller's environment is not the agent's."""
+        scopes, runner = self._scopes(tree, {tuple(show(ID)): [Result(0, loaded(), '')]})
+        assert scopes.state(systemd.SessionId(ID)) == systemd.STATE_RUNNING
+        assert runner.executed == [show(ID)], runner.executed
+
+    def test_a_host_without_the_agent_account_is_refused(self, tree):
+        """There is no manager to ask, so there is no answer — and a refusal
+        rather than a silent "stopped"."""
+        scopes, _ = self._scopes(tree, agent_exists=False)
+        with pytest.raises(AgentAccountError) as caught:
+            scopes.state(systemd.SessionId(ID))
+        assert 'apply' in str(caught.value), str(caught.value)
+
+    def test_a_session_that_has_not_reached_its_scope_yet_is_unknown(self, tree):
+        """The launch is running and its scope is not there yet: the answer is
+        unknown, so a client that reads it as "stopped" does not report a
+        cleanup that never happened."""
+        scopes, _ = self._scopes(tree, {tuple(show(ID)): [Result(0, GONE, '')]})
+        assert scopes.state(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
+
+    def test_a_session_the_journal_remembers_is_stopped(self, tree):
+        """The scope was there and is gone: the journal proves it, and the
+        proof is what turns "not there" into "stopped"."""
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, GONE, '')],
+            tuple(journal(ID)): [Result(0, REMEMBERED, '')],
+        })
+        assert scopes.state(systemd.SessionId(ID)) == systemd.STATE_STOPPED
+        assert runner.executed == [show(ID), journal(ID)], runner.executed
+
+    def test_a_stop_is_followed_by_the_state_that_matters(self, tree):
+        """The stop's OWN exit code is not the answer, and the state BEFORE it
+        is not the answer either: what matters is the tree AFTER it, so the
+        scope is asked once — after the stop."""
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, GONE, '')],
+            tuple(stop(ID)): [Result(0, '', '')],
+            tuple(journal(ID)): [Result(0, REMEMBERED, '')],
+        })
+        assert scopes.stop(systemd.SessionId(ID)) == systemd.STATE_STOPPED
+        assert runner.executed == [stop(ID), show(ID), journal(ID)], runner.executed
+
+    def test_a_stop_that_did_not_stop_reports_the_tree_still_there(self, tree):
+        """A stop that failed leaves the scope running, and the report says so
+        rather than claiming a cleanup."""
+        scopes, _ = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, loaded(), '')],
+            tuple(stop(ID)): [Result(1, '', 'Failed to stop')],
+        })
+        assert scopes.stop(systemd.SessionId(ID)) == systemd.STATE_RUNNING
+
+    def test_a_stop_that_failed_and_a_manager_that_cannot_be_asked_is_unknown(self, tree):
+        """NEITHER the state before the stop nor the stop's own failure is a
+        proof: only the state after the stop is, and that could not be
+        asked."""
+        scopes, _ = self._scopes(tree, {
+            tuple(show(ID)): [Result(1, '', 'Failed to connect to bus')],
+            tuple(stop(ID)): [Result(1, '', 'Failed to stop')],
+        })
+        assert scopes.stop(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
+
+    def test_a_stop_that_worked_and_a_manager_that_cannot_be_asked_is_unknown(self, tree):
+        """A stop that worked is not a confirmation: the state after it is,
+        and a manager that could not be asked has confirmed nothing."""
+        scopes, _ = self._scopes(tree, {
+            tuple(show(ID)): [Result(1, '', 'Failed to connect to bus')],
+            tuple(stop(ID)): [Result(0, '', '')],
+        })
+        assert scopes.stop(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
+
+    def test_a_scope_that_holds_no_process_after_the_stop_is_stopped(self, tree):
+        """The proof is the tree that is GONE: a scope that is there and holds
+        nothing is a confirmed cleanup."""
+        scopes, _ = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, loaded(tasks=0, active='inactive'), '')],
+            tuple(stop(ID)): [Result(0, '', '')],
+        })
+        assert scopes.stop(systemd.SessionId(ID)) == systemd.STATE_STOPPED
+
+    def test_a_scope_that_still_holds_processes_after_the_stop_is_running(self, tree):
+        """A stop that did not take is not a cleanup, and the report says so."""
+        scopes, _ = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
+            tuple(stop(ID)): [Result(0, '', '')],
+        })
+        assert scopes.stop(systemd.SessionId(ID)) == systemd.STATE_RUNNING
+
+    @pytest.mark.parametrize(
+        'stop_rc,after,expected',
+        (
+            (0, 'stopped', systemd.STATE_STOPPED),
+            (0, 'running', systemd.STATE_RUNNING),
+            (0, 'unknown', systemd.STATE_UNKNOWN),
+            (1, 'unknown', systemd.STATE_UNKNOWN),
+        ),
+    )
+    def test_only_the_state_after_the_stop_decides_the_answer(self, tree, stop_rc, after, expected):
+        """THE MATRIX of the stop, in one test.
+
+        Whatever the scope said BEFORE the stop, only the state AFTER it
+        decides the answer: a row that said `running` before and a row that
+        said `stopped` before behave the same, because a memory is not a
+        proof. So the six rows of the table collapse into four here, and a
+        stop that could not be confirmed is `unknown` -- never `stopped`.
+        """
+        after_answer = {
+            'stopped': Result(0, loaded(tasks=0, active='inactive'), ''),
+            'running': Result(0, loaded(tasks=2), ''),
+            'unknown': Result(1, '', 'Failed to connect to bus'),
+        }[after]
+        scopes, _ = self._scopes(tree, {
+            tuple(show(ID)): [after_answer],
+            tuple(stop(ID)): [Result(stop_rc, '', '')],
+        })
+        assert scopes.stop(systemd.SessionId(ID)) == expected
+
+    def test_stopping_one_session_leaves_another_alone(self, tree):
+        """A handle names ONE session: the stop names the scope of that
+        session and no other, so a second session keeps running."""
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, GONE, '')],
+            tuple(stop(ID)): [Result(0, '', '')],
+            tuple(show(OTHER)): [Result(0, loaded(), '')],
+        })
+        scopes.stop(systemd.SessionId(ID))
+        touched = [argv for argv in runner.executed if 'stop' in argv]
+        assert touched == [stop(ID)], runner.executed
+        assert all(OTHER not in ' '.join(argv) for argv in touched), runner.executed
+
+
+class TestTheSessionVerb:
+    """The command a consumer runs: one word, and an exit code that means it."""
+
+    def _invoke(self, tree, answers=None, *argv):
+        ctx = tree.context()
+        runner = Answers(answers)
+        deps = Deps(accounts=ctx.accounts, runner_factory=lambda dry_run: runner)
+        return CliRunner().invoke(cli, ['session', *argv], obj=deps)
+
+    def test_a_running_session_is_reported_and_exits_zero(self, tree):
+        result = self._invoke(tree, {tuple(show(ID)): [Result(0, loaded(), '')]}, ID)
+        assert result.exit_code == 0, result.output
+        assert result.output.strip() == 'running', result.output
+
+    def test_a_session_that_is_gone_is_reported(self, tree):
+        result = self._invoke(tree, {
+            tuple(show(ID)): [Result(0, GONE, '')],
+            tuple(journal(ID)): [Result(0, REMEMBERED, '')],
+        }, ID)
+        assert result.exit_code == 0, result.output
+        assert result.output.strip() == 'stopped', result.output
+
+    def test_a_manager_that_could_not_be_asked_exits_three(self, tree):
+        """The exit code for an unestablished fact, and never a success."""
+        result = self._invoke(tree, {tuple(show(ID)): [Result(1, '', '')]}, ID)
+        assert result.exit_code == 3, result.output
+        assert result.output.strip() == 'unknown', result.output
+
+    def test_a_session_that_has_not_reached_its_scope_yet_exits_three(self, tree):
+        """The scope is created DURING the launch, so until it exists the
+        answer is unknown — never "stopped", which would report a cleanup that
+        never happened."""
+        result = self._invoke(tree, {tuple(show(ID)): [Result(0, GONE, '')]}, ID)
+        assert result.exit_code == 3, result.output
+        assert result.output.strip() == 'unknown', result.output
+
+    def test_a_stop_that_did_not_stop_exits_three(self, tree):
+        """Cleanup is confirmed only when the tree is gone afterwards."""
+        result = self._invoke(tree, {
+            tuple(show(ID)): [Result(0, loaded(), '')],
+            tuple(stop(ID)): [Result(0, '', '')],
+        }, ID, '--stop')
+        assert result.exit_code == 3, result.output
+        assert result.output.strip() == 'running', result.output
+
+    def test_a_stop_that_cannot_be_confirmed_exits_three(self, tree):
+        """A cleanup that could not be confirmed is not a cleanup: the word is
+        `unknown` and the exit code says so."""
+        result = self._invoke(tree, {
+            tuple(show(ID)): [Result(1, '', '')],
+            tuple(stop(ID)): [Result(0, '', '')],
+        }, ID, '--stop')
+        assert result.exit_code == 3, result.output
+        assert result.output.strip() == 'unknown', result.output
+
+    def test_a_confirmed_stop_exits_zero(self, tree):
+        result = self._invoke(tree, {
+            tuple(show(ID)): [Result(0, GONE, '')],
+            tuple(stop(ID)): [Result(0, '', '')],
+            tuple(journal(ID)): [Result(0, REMEMBERED, '')],
+        }, ID, '--stop')
+        assert result.exit_code == 0, result.output
+        assert result.output.strip() == 'stopped', result.output
+
+    def test_a_name_that_is_not_a_session_id_is_a_refusal(self, tree):
+        """The name is checked BEFORE the manager is asked: nothing is asked
+        of systemd about a name that could never be a scope."""
+        result = self._invoke(tree, {}, '4242')
+        assert result.exit_code == 2, result.output
+        assert 'is not a session id' in result.output, result.output
+
+    def test_a_name_that_is_not_a_session_id_never_reaches_the_manager(self, tree):
+        ctx = tree.context()
+        runner = Answers()
+        deps = Deps(accounts=ctx.accounts, runner_factory=lambda dry_run: runner)
+        result = CliRunner().invoke(cli, ['session', 'not-a-session'], obj=deps)
+        assert result.exit_code == 2, result.output
+        assert runner.executed == [], runner.executed

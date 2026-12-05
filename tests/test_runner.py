@@ -874,6 +874,26 @@ class TestRunBoundary:
         ctx.require_boundary()  # must not raise
 
 
+class TestADeadlineIsAQuestionWithAnAnswer:
+    """A command that does not answer in time is a FAILED command.
+
+    The caller that asked a question with a deadline must get an answer it
+    can act on: a timeout is a result, not a traceback. 124 is the exit code
+    a timeout is reported as.
+    """
+
+    def test_a_command_that_does_not_answer_is_a_failed_command(self):
+        runner = Runner()
+        result = runner.capture(sys.executable, '-c', 'import time; time.sleep(30)', timeout=0.5)
+        assert result.rc == 124, result
+        assert 'timed out' in result.err, result.err
+
+    def test_a_command_that_answers_in_time_is_unaffected(self):
+        runner = Runner()
+        result = runner.capture(sys.executable, '-c', 'print("here")', timeout=30)
+        assert result.rc == 0, result
+        assert result.out.strip() == 'here', result.out
+
 class TestTheIdentityOfDescendants:
     """The acceptance criterion for the launcher work is the identity of the
     DESCENDANTS, not only of the launcher.

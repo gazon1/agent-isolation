@@ -11,10 +11,11 @@ from __future__ import annotations
 import os
 import shlex
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
+from . import systemd
 from .accounts import (
     LOCKABLE_PASSWORD_STATES,
     PRIVILEGED_GROUPS,
@@ -25,7 +26,6 @@ from .accounts import (
     in_group,
     parse_password_status,
     parse_sudo_rules,
-    require_no_running_agent,
     require_own_home,
 )
 from .acl import (
@@ -124,6 +124,11 @@ class Preflight(NamedTuple):
     plan: AccountPlan
     updates: list[dict[str, object]]
     members: tuple[tuple[str, str, bool], ...]
+    #: The LINGERING the account had before this apply: "yes", "no", or
+    #: "unknown" — a state that could not be read. It is read in the preflight,
+    #: because it is a fact about the host as it was, and the journal records
+    #: it before the first mutation.
+    linger: str
     #: How the SUDOERS rule is to be recorded: "created", "adopted",
     #: "unverifiable", or None when there is nothing to record (a dry run).
     sudoers_ownership: str | None
@@ -235,6 +240,8 @@ class Provisioner:
         git: Git,
         ansible: Ansible,
         store: StateStore,
+        wait_for_manager: Callable[[int], bool] | None = None,
+        linger_state: Callable[[str], str] | None = None,
     ):
         self.cfg = cfg
         self.runner = runner
@@ -242,6 +249,16 @@ class Provisioner:
         self.git = git
         self.ansible = ansible
         self.store = store
+        #: Whether the agent's own user manager really accepts a scope. It is
+        #: a seam, like the runner and the accounts: the answer comes from
+        #: systemd on a host, and from the host a test builds in a test.
+        self.wait_for_manager = wait_for_manager or (
+            lambda uid: systemd.wait_for_manager(self.cfg.agent_user, uid, self.runner)
+        )
+        #: Whether the account lingers — the SEPARATE question, and the one
+        #: the manager's answer does not answer: a manager that is running
+        #: because a session of the agent's happens to be open stops with it.
+        self.linger_state = linger_state or systemd.linger_state
         self.journal = Journal(store, store.load())
         #: The sudoers rule and the protocol that promotes it. The coordinator
         #: keeps the ORDER — check before the record, install after it — and the
@@ -302,9 +319,10 @@ class Provisioner:
         """The ORDER of the run, and nothing else.
 
         The preflight decides and refuses → the snapshots and the baseline are
-        written → the sudoers rule is installed → the playbook runs its two
-        phases → the ownership is recorded → the grants are recorded → the
-        host is verified.
+        written → the sudoers rule is installed → the claims about what this
+        apply is about to create are written → the playbook runs its two
+        phases → the claims about what it found are recorded → the grants are
+        recorded → the host is verified.
         """
         cfg = self.cfg
         preflight = self._preflight()
@@ -338,7 +356,7 @@ class Provisioner:
         # the memberships observed — and no claim about ownership: a claim
         # about a resource that does not exist yet is a claim `rollback`
         # believes, and it would delete an account this script never made.
-        self._persist_plan(preflight.plan, preflight.members)
+        self._persist_plan(preflight.plan, preflight.members, preflight.linger)
         self.sudoers.install(preflight.sudoers_ownership)
         if cfg.dry_run and not preflight.group_exists:
             # Ansible cannot declare this in check mode (it validates the group on
@@ -384,17 +402,27 @@ class Provisioner:
         # before the journal was written, and this is the last moment before
         # the host is changed. A session that started in between is stopped
         # here, not after the pool appeared under it.
-        require_no_running_agent(cfg, self.accounts)
-        self.ansible.run(
-            self._variables(agent_home_dir, account, updates, include_acl_grants=False),
-            check=False,
-        )
-        # The OWNERSHIP claims are written HERE — after the playbook that
-        # creates the resources has run. A claim written before the resource
-        # exists is a claim `rollback` believes, and it would delete an
-        # account this script never created. A playbook that FAILED leaves no
-        # claim at all: the file is kept by every rollback, which is the safe
-        # side of a leak.
+        systemd.require_no_running_agent(cfg, self.accounts)
+        # The claims about the resources this apply is about to CREATE are
+        # written BEFORE the playbook — they are INTENTS, and they are what
+        # a kill cannot take with it: the account would be on the host and
+        # the journal would know nothing about it, and the rollback that
+        # follows would have nothing to undo.
+        intents = self._record_intents(preflight.plan, preflight.heavy_absent)
+        try:
+            self.ansible.run(
+                self._variables(agent_home_dir, account, updates, include_acl_grants=False),
+                check=False,
+            )
+        except BaseException:
+            # The playbook failed: an intent it did not carry out is not a
+            # claim, and a claim about an account this script never created
+            # is a claim `rollback` believes.
+            self._take_back_the_intents(intents)
+            raise
+        # The claims about the resources this apply FOUND are written HERE —
+        # after the playbook. A resource that was there BEFORE this apply
+        # cannot be ours, and a claim about it cannot be wrong.
         self._record_ownership(preflight.plan)
         self._record_heavy_pool(preflight.heavy_absent)
         if account is None:
@@ -413,6 +441,12 @@ class Provisioner:
         self._record_grants()
         # Defense in depth: final audit after all provisioning.
         self.audit_sudo()
+        # The host is READY only when the agent's own manager answers: the
+        # launcher refuses to run without one, so an apply that ended without
+        # it would report a host that cannot work. The wait is HERE, at the
+        # END: the manager starts asynchronously, and a check that runs right
+        # after the apply would meet a host that is not ready yet.
+        self._require_the_agent_manager()
         roots = " ".join(shlex.quote(str(r)) for r in cfg.roots)
         print(f"=== done; verify with: {SELF_NAME} check {roots} ===")
 
@@ -531,7 +565,7 @@ class Provisioner:
         # host was NOT untouched. The second check, the one before the
         # playbook, is kept, because the preflight and the playbook are
         # minutes apart.
-        require_no_running_agent(cfg, self.accounts)
+        systemd.require_no_running_agent(cfg, self.accounts)
         # The seam is the collaboration group, and it is documented as the
         # developer and the agent ONLY: a third member would receive the same
         # recursive write access to every authorized worktree. That is asked
@@ -567,8 +601,22 @@ class Provisioner:
             plan=plan,
             updates=updates,
             members=members,
+            linger=self._linger_baseline(account),
             sudoers_ownership=sudoers_ownership,
         )
+
+    def _linger_baseline(self, account: PasswdEntry | None) -> str:
+        """The lingering the account had BEFORE this apply.
+
+        An account this tool CREATES had no manager of its own, so it had no
+        lingering to begin with: the baseline is "no". For an ADOPTED account
+        the marker systemd keeps is the answer — and a marker that could not
+        be READ is "unknown", never "no": a rollback that believed an
+        unreadable state would turn off a manager it did not start.
+        """
+        if account is None or self.journal.state.owns("user"):
+            return "no"
+        return systemd.linger_state(self.cfg.agent_user)
 
     def _agent_groups(self) -> list[str]:
         """Every group the agent is in AFTER this apply.
@@ -1573,16 +1621,137 @@ class Provisioner:
         self._retirement.release()
         self._retirement = None
 
+    def _record_intents(self, plan: AccountPlan, absent_before: tuple[bool, bool]) -> list[tuple[str, str | None]]:
+        """The claims about the resources this apply is about to CREATE.
+
+        They are written BEFORE the playbook, because a claim written after
+        it is a claim a KILL can take with it: the account would be on the
+        host and the journal would know nothing about it, and the rollback
+        that follows would have nothing to undo.
+
+        They are INTENTS, and an intent is not a claim until the playbook
+        has run: an intent the playbook did not carry out is taken back (see
+        `_take_back_the_intents`), so a failed apply still leaves no claim
+        about a resource that is not there.
+
+        Each intent remembers what the claim was BEFORE this apply, so the
+        take-back puts the journal back the way it found it.
+        """
+        intents: list[tuple[str, str | None]] = []
+        for key, how in plan.ownership:
+            if how != "created":
+                continue
+            intents.append((key, self.journal.previous_ownership(key)))
+            self.journal.owned(key, how)
+        for key, was_absent in (("heavy-base", absent_before[0]), ("heavy-pool", absent_before[1])):
+            if not was_absent:
+                continue
+            intents.append((key, self.journal.previous_ownership(key)))
+            self.journal.owned(key, "created")
+        return intents
+
+    def _take_back_the_intents(self, intents: Sequence[tuple[str, str | None]]) -> None:
+        """The intents the playbook did not carry out.
+
+        An intent that was not carried out is not a claim: `rollback` believes
+        the journal, and a claim of "created" for an account this script never
+        made makes a later rollback delete somebody else's account. So the
+        claim goes back to what it was before this apply said it was going to
+        do — and a resource that IS there keeps its claim, because the
+        playbook did make it.
+        """
+        for key, previous in intents:
+            if self._claimed_resource_exists(key):
+                continue
+            self.journal.unowned(key, previous)
+
+    def _claimed_resource_exists(self, key: str) -> bool:
+        """Whether the resource a claim is about is on the host.
+
+        The question is asked about the RESOURCE, not about the run: a claim
+        that is taken back while the account is there would tell a rollback
+        to keep an account this tool made.
+        """
+        cfg = self.cfg
+        if key == "user":
+            return self.accounts.passwd(cfg.agent_user) is not None
+        if key == "group":
+            return self.accounts.group(cfg.agent_group) is not None
+        if key == "own-group":
+            return self.accounts.group(cfg.agent_user) is not None
+        if key == "heavy-base":
+            return base_dir(cfg).exists()
+        if key == "heavy-pool":
+            return pool_dir(cfg).exists()
+        return True
+
+    def _require_the_agent_manager(self) -> None:
+        """Insist on a manager that works, and on the lingering that keeps it.
+
+        TWO QUESTIONS, AND BOTH MUST BE ANSWERED.
+
+        The LINGERING is the mark systemd keeps, and it is what says the
+        manager stays alive after the last session of the account ends. A
+        manager that is running because a session happens to be open is a
+        manager that stops with it — and the agent's account is a system
+        account without a login session, so such a manager is never there.
+
+        The MANAGER is asked whether it really accepts a scope — the very
+        thing the launcher does, in the very manager the launcher will
+        reach. A socket is not an answer: a manager that died leaves its
+        socket behind, and a socket nobody listens on is not a manager.
+
+        The lingering that starts the manager is ASYNCHRONOUS: the socket
+        appears a moment after the playbook returned, and a check that asks
+        before then meets a host that cannot hold a scope yet. So the
+        manager is WAITED for, up to the timeout.
+
+        A manager that does not answer is a REFUSAL of this apply. The
+        launcher refuses to run without that manager, so an apply that ended
+        without it would report a host that cannot work -- and a successful
+        apply MEANS the account lingers AND its manager creates scopes.
+
+        NOTHING is taken back here. The account, the grants and the journal
+        stay as they are, so the state can be continued: the manager may be
+        starting slowly, and a later apply waits for it again. An automatic
+        rollback would delete the account of a host that is one slow boot
+        away from working.
+        """
+        account = self.accounts.passwd(self.cfg.agent_user)
+        if account is None:
+            return
+        state = self.linger_state(self.cfg.agent_user)
+        waited = f"{systemd.MANAGER_WAIT_SECONDS:.0f}s"
+        if state != "yes":
+            raise AgentAccountError(
+                f"the account {self.cfg.agent_user} does not linger (the lingering state is "
+                f"{state}), so its user manager stops with the last session of the account "
+                f"and the agent cannot run. The launcher refuses to run without that "
+                f"manager, so this apply is not finished. Nothing was taken back: run "
+                f"{SELF_NAME} apply again once the host can keep the manager alive, or "
+                f"{SELF_NAME} rollback, to continue from here"
+            )
+        if self.wait_for_manager(account.uid):
+            return
+        raise AgentAccountError(
+            f"the user manager of {self.cfg.agent_user} did not accept a scope within "
+            f"{waited}, although the account lingers. The launcher refuses to run without "
+            f"that manager, so this apply is not finished. Nothing was taken back: run "
+            f"{SELF_NAME} apply again, or {SELF_NAME} rollback, to continue from here"
+        )
+
     def _record_ownership(self, plan: AccountPlan) -> None:
-        """The claims about the account and its groups — written AFTER they exist.
+        """The claims about the account and its groups that this apply FOUND.
 
         The claim says whether this script CREATED the resource or only found
-        it there, and `rollback` believes it: a "created" for an account this
-        script never made makes a later rollback delete somebody else's
-        account. So the claim is written when the playbook that creates the
-        resource has run, and not one moment earlier.
+        it there, and `rollback` believes it. A resource that was there
+        BEFORE this apply cannot be ours, so its claim follows the playbook
+        that confirmed it; the claims about the resources this apply CREATES
+        are intents, written before (see `_record_intents`).
         """
         for key, how in plan.ownership:
+            if how == "created":
+                continue
             self.journal.owned(key, how)
 
     def _record_heavy_pool(self, absent_before: tuple[bool, bool]) -> None:
@@ -1597,10 +1766,13 @@ class Provisioner:
 
         "Created" and "adopted" are asked about the moment BEFORE the
         playbook ran: a path that was not there AT ALL is the only thing this
-        tool may claim it made; everything else is adopted.
+        tool may claim it made; everything else is adopted. The "created" ones
+        are intents, written before the playbook; the "adopted" ones follow it.
         """
         for key, was_absent in (("heavy-base", absent_before[0]), ("heavy-pool", absent_before[1])):
-            self.journal.owned(key, "created" if was_absent else "adopted")
+            if was_absent:
+                continue
+            self.journal.owned(key, "adopted")
 
     def _refuse_foreign_members(self) -> None:
         """The seam group is the developer's and the agent's — nobody else.
@@ -1683,15 +1855,20 @@ class Provisioner:
         return updates, members
 
     def _persist_plan(
-        self, plan: AccountPlan, members: tuple[tuple[str, str, bool], ...]
+        self, plan: AccountPlan, members: tuple[tuple[str, str, bool], ...], linger: str
     ) -> None:
         """The baseline, recorded NOW — after every reading, before the first write.
 
         These are FACTS about the host as it was: the password state before the
-        first lock, the privileged groups this apply takes back, and who was a
-        member before the first apply. The claim about WHO owns the account
-        and its groups is not here: it is written after the playbook has
-        created them.
+        first lock, the privileged groups this apply takes back, who was a
+        member before the first apply, and the lingering the account had. The
+        claim about WHO owns the account and its groups is not here: it is
+        written after the playbook has created them.
+
+        The lingering is a FACT and not a claim about ownership, so it is not
+        taken back when the playbook fails: a baseline that was dropped would
+        leave a later rollback guessing whether the manager it finds was
+        there before this tool ran.
         """
         if plan.passwd_code is not None:
             self.journal.passwd(plan.passwd_code)
@@ -1699,6 +1876,7 @@ class Provisioner:
             self.journal.removed_group(removed.group, removed.gid, removed.primary)
         for subject, group, is_member in members:
             self.journal.observe_member(subject, group, is_member)
+        self.journal.linger(linger)
 
     def _snapshot_targets(self, agent_home_dir: str) -> None:
         """`getfacl`'s own output BEFORE the playbook writes, so rollback can put it back.

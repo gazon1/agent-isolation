@@ -142,7 +142,10 @@ class HostCapability(BaseModel):
     `HEAVY_HELD`) are NOT the host's to set here: they say which pool the
     agent counts against, and the policy's settings are appended to the
     agent's environment last — so a setting here would win and move the
-    agent off the shared budget. The launcher refuses such a policy (see
+    agent off the shared budget. `PATH` is not the host's either: the
+    executable check is made against the PATH the launcher builds, and a
+    policy that set a PATH of its own would make that check answer about a
+    file the command never reaches. The launcher refuses such a policy (see
     `launcher.RESERVED_SETTINGS`); the refusal happens at the launch, not
     at the parse, because the plan is also read by the developer-side verbs.
     """

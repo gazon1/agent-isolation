@@ -69,6 +69,10 @@ BUILDER = 'devel'
 GUEST_SOURCE = f'/home/{BUILDER}/agent-isolation'
 
 
+#: The suite runs inside a container, so it is marked as such and opted into.
+pytestmark = pytest.mark.container
+
+
 def _skip_reason() -> str:
     """Why this suite should skip, or "" when it was asked for and can run.
 

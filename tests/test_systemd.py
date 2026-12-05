@@ -13,20 +13,27 @@ reads 1073741824, `MemoryHigh=512M` reads 536870912 and `TasksMax=64` reads
 "64".
 """
 
+import errno
 import json
 import os
 import socket
 import stat
+import sys
+import time
+from pathlib import Path
 
 import pytest
 
 from agent_isolation import check as check_module
 from agent_isolation import systemd
+from agent_isolation.accounts import PasswdEntry
 from agent_isolation.check import Report
+from agent_isolation.config import Config
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.policy import HostLimits
-from agent_isolation.runner import Result
-from support.builders import build_checker, build_launcher
+from agent_isolation.runner import Result, Runner
+from support.builders import AGENT, DEV, build_checker, build_launcher
+from support.fakes import FakeAccounts, FakeRunner
 
 LIMITS = HostLimits(cpu_quota='50%', memory_high='512M', memory_max='1G', tasks_max=64)
 
@@ -255,9 +262,11 @@ class TestTheScope:
         assert '--wait' not in argv, argv
         assert '--remain-after-exit' not in argv, argv
 
-    def test_the_unit_name_carries_the_pid(self):
-        """Two agent sessions may run at once, and a unit name is unique."""
-        assert systemd.unit_name(4242) == 'agent-session-4242'
+    def test_the_unit_name_carries_the_session_id(self):
+        """Two agent sessions may run at once, and a unit name is unique — so
+        the name carries the session's own id."""
+        session = systemd.SessionId('0123456789abcdef0123456789abcdef')
+        assert systemd.unit_name(session) == 'agent-session-0123456789abcdef0123456789abcdef'
 
 
 class TestTheHierarchy:
@@ -353,24 +362,34 @@ class TestTheLaunch:
         with pytest.raises(AgentAccountError, match='no systemd user manager'):
             launcher.command(('true',))
 
-    def test_the_stopping_instruction_names_the_scope(self, tree, capsys):
-        """MEASURED on this host: `systemctl --user stop agent-session-999999`
-        answers "Failed to stop agent-session-999999.service" — a bare name is
-        resolved as a SERVICE, and the unit is a scope."""
-        launcher = build_launcher(tree.context(), scope=lambda: True, execvp=lambda name, argv: None)
-        launcher.run(('true',))
-        err = capsys.readouterr().err
-        assert f'{launcher.unit}.scope' in err, err
-        assert 'systemctl --user stop ' in err, err
+    def test_the_step_is_handed_the_session_it_publishes(self, tree, capsys):
+        """THE STEP PUBLISHES THE SESSION, not the launcher.
 
-    def test_the_scope_is_reported_before_the_handover(self, tree, capsys, unified):
-        launcher = build_launcher(
-            tree.context(), scope=lambda: True, limits=LIMITS, execvp=lambda name, argv: None
-        )
+        The launcher speaks BEFORE the transition, where the scope may still
+        be refused — and a client that was handed the id of a session that
+        does not exist has to guess whether to keep polling. The step runs
+        INSIDE the scope, so there the session exists: it is the one that
+        publishes the name the client can stop.
+
+        So the launcher hands the step the session's own name, and says
+        nothing about a session itself.
+        """
+        launcher = build_launcher(tree.context(), scope=lambda: True, execvp=lambda name, argv: None)
+        command = launcher.command(('true',))
+        assert '--session' in command, command
+        assert command[command.index('--session') + 1] == launcher.session.value, command
         launcher.run(('true',))
         err = capsys.readouterr().err
-        assert launcher.unit in err, err
-        assert 'MemoryMax=1G' in err, err
+        assert 'session:' not in err, err
+
+    def test_the_limits_reach_the_step_that_reports_them(self, tree, unified):
+        """The limits the scope carries are the limits the step publishes:
+        the client is told what its session is capped at, and the step is the
+        one that speaks — from inside the scope."""
+        launcher = build_launcher(tree.context(), scope=lambda: True, limits=LIMITS)
+        command = launcher.command(('true',))
+        assert '--limit' in command, command
+        assert 'MemoryMax=1G' in command, command
 
     @pytest.mark.parametrize(
         'hierarchy,which',
@@ -695,6 +714,117 @@ class TestTheManager:
         assert systemd._carries_a_manager_socket(runtime, os.getuid())
         assert not systemd._carries_a_manager_socket(runtime, os.getuid() + 1)
 
+    def test_a_plain_file_at_the_socket_path_is_not_a_manager(self, tmp_path, monkeypatch):
+        """The PATH is not the proof: a file with the manager's name in it is
+        not a manager, and a check that believed it would report a manager
+        that answers nothing."""
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        (runtime / 'systemd' / 'private').write_text('', encoding='utf-8')
+        monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
+        assert not systemd.manager_socket_present(os.getuid())
+        assert not systemd.manager_ready(AGENT, os.getuid(), FakeRunner())
+
+    def test_a_socket_of_another_user_is_not_this_users_manager(self, tmp_path, monkeypatch):
+        """The manager's socket belongs to the user it answers for, so a
+        socket owned by somebody else is not this user's manager."""
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(runtime / 'systemd' / 'private'))
+            assert not systemd.manager_ready(AGENT, os.getuid() + 1, FakeRunner())
+
+    def test_a_socket_nobody_listens_on_is_not_a_manager(self, tmp_path, monkeypatch):
+        """THE MARK IS NOT THE PROOF. A manager that died leaves its socket
+        behind, and a socket nobody listens on cannot create a scope — so
+        the manager is not ready, however present its socket is."""
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        stale = socket.socket(socket.AF_UNIX)
+        stale.bind(str(runtime / 'systemd' / 'private'))
+        stale.close()
+        monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
+        assert systemd.manager_socket_present(os.getuid())
+        runner = FakeRunner()
+        runner.responses = ((('/usr/bin/env',), Result(1, '', 'no manager here')),)
+        assert not systemd.manager_ready(AGENT, os.getuid(), runner)
+
+    def test_a_manager_that_creates_a_scope_is_ready(self, tmp_path, monkeypatch):
+        """THE PROOF IS A SCOPE. The manager that answers is the one that can
+        hold the agent's tree, and it is asked by creating one — the very
+        thing the launcher does."""
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(runtime / 'systemd' / 'private'))
+            assert systemd.manager_ready(AGENT, os.getuid(), FakeRunner())
+
+    def test_the_wait_is_spent_on_a_manager_that_does_not_answer(self, tmp_path, monkeypatch):
+        """The wait is for a manager that REALLY works: a socket that is there
+        while the scope cannot be created is not a manager yet, and the wait
+        is spent on it."""
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(runtime / 'systemd' / 'private'))
+            runner = FakeRunner()
+            runner.responses = ((('/usr/bin/env',), Result(1, '', 'not yet')),)
+            assert not systemd.wait_for_manager(AGENT, os.getuid(), runner, timeout=0.05)
+
+    def test_the_wait_does_not_outlive_its_own_deadline(self, tmp_path, monkeypatch):
+        """A PROBE THAT HANGS MUST NOT KEEP THE CALLER PAST THE DEADLINE.
+
+        The wait is 15 seconds by contract, so a sudo or a systemd-run that
+        never answers must not turn it into an unbounded wait: the probe is
+        given the time that is LEFT, and the wait ends when the time is up.
+        """
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
+        monkeypatch.setattr(
+            systemd, 'scope_probe_argv',
+            lambda *a, **k: [sys.executable, '-c', 'import time; time.sleep(30)'],
+        )
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(runtime / 'systemd' / 'private'))
+            started = time.monotonic()
+            ready = systemd.wait_for_manager(
+                AGENT, os.getuid(), Runner(), timeout=1.0)
+            elapsed = time.monotonic() - started
+        assert not ready
+        assert elapsed < 10, f'the wait outlived its deadline: {elapsed:.1f}s'
+
+    def test_the_probe_is_given_the_time_that_is_left(self, tmp_path, monkeypatch):
+        """EVERY ATTEMPT GETS THE REMAINDER, NOT THE WHOLE BUDGET.
+
+        A probe that is given the whole budget every time would answer the
+        question "can this host run the probe" and not the question "is the
+        manager ready within the time the caller agreed to wait".
+        """
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(runtime / 'systemd' / 'private'))
+            runner = FakeRunner()
+            runner.responses = ((('/usr/bin/env',), Result(1, '', 'not yet')),)
+            assert not systemd.wait_for_manager(
+                AGENT, os.getuid(), runner, timeout=1.0)
+        assert runner.timeouts, runner.executed
+        assert all(t is not None for t in runner.timeouts), runner.timeouts
+        assert all(0 < t <= 1.0 for t in runner.timeouts), runner.timeouts
+        assert runner.timeouts == sorted(runner.timeouts, reverse=True), runner.timeouts
+
+    def test_everybody_asks_the_manager_the_same_question(self):
+        """ONE argv for check, apply and the launcher: the scope that proves
+        the manager works is created the same way each time."""
+        argv = systemd.scope_probe_argv(AGENT, 2001, 'agent-ready-x', (), systemd.READY_COMMAND)
+        assert '--user' in argv and '--scope' in argv, argv
+        assert argv[-1] == '/bin/true', argv
+
     def test_the_tool_is_the_hosts_own(self):
         """Absolute on purpose: it is the HOST's systemd, never whatever the
         agent's PATH would resolve to."""
@@ -742,3 +872,99 @@ class TestTheManager:
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(str(runtime / 'systemd' / 'private'))
             assert systemd.scope_reachable(os.getuid())
+
+
+class TestTheBusyIdentity:
+    """Whether the agent's OWN user manager counts as a session of the agent.
+
+    A manager that lingers runs for as long as the account does, and it is
+    idle: it holds no pool and runs no build. So it must not make the
+    account look busy — otherwise every later `apply` and `rollback`
+    refuses a host the agent is doing nothing on.
+    """
+
+    UID = 2001
+    #: MEASURED in the guest: the manager — and the `(sd-pam)` helper it
+    #: spawns — run in the manager's own `init.scope`.
+    MANAGER = '/user.slice/user-2001.slice/user@2001.service/init.scope'
+    #: A session of the agent runs in a scope of its own, under the manager.
+    SESSION = '/user.slice/user-2001.slice/user@2001.service/app.slice/agent-session-x.scope'
+
+    def _accounts(self, pids):
+        accounts = FakeAccounts(
+            users={AGENT: PasswdEntry(AGENT, self.UID, self.UID, '/home/agent', '/bin/bash')}
+        )
+        accounts.running[self.UID] = list(pids)
+        return accounts
+
+    def _cfg(self):
+        return Config(agent_user=AGENT, dev_name=DEV, dev_home='/home/devel')
+
+    def test_the_manager_of_the_identity_is_not_a_session(self, monkeypatch):
+        """The manager and its helper are the account's infrastructure, not
+        a session of the agent."""
+        monkeypatch.setattr(systemd, 'process_cgroup', lambda pid: self.MANAGER)
+        systemd.require_no_running_agent(self._cfg(), self._accounts([10, 11]))
+
+    def test_a_session_of_the_identity_is_busy(self, monkeypatch):
+        """A session runs in a scope of its own, and it is the session that
+        holds the pool."""
+        monkeypatch.setattr(systemd, 'process_cgroup', lambda pid: self.SESSION)
+        with pytest.raises(AgentAccountError) as caught:
+            systemd.require_no_running_agent(self._cfg(), self._accounts([12]))
+        message = str(caught.value)
+        assert 'has running processes (pid 12)' in message, message
+
+    def test_a_process_that_is_gone_is_busy(self, monkeypatch):
+        """A process that cannot be looked at NOW cannot be declared idle.
+
+        The list was taken a moment ago, and the process was there then. It
+        may be gone — but "I could not look" is not "it is idle", and the
+        pool must not be changed under a session that may still be running.
+        """
+        monkeypatch.setattr(systemd, 'process_cgroup', lambda pid: None)
+        with pytest.raises(AgentAccountError) as caught:
+            systemd.require_no_running_agent(self._cfg(), self._accounts([13]))
+        assert 'has running processes (pid 13)' in str(caught.value), str(caught.value)
+        assert systemd.sessions_of([13], self.UID) == [13]
+
+    def test_a_process_that_cannot_be_placed_is_busy(self, monkeypatch):
+        """A file without a unified line cannot place the process — a legacy
+        hierarchy — and a process that cannot be placed is not an idle one."""
+        monkeypatch.setattr(systemd, 'process_cgroup', lambda pid: '')
+        with pytest.raises(AgentAccountError) as caught:
+            systemd.require_no_running_agent(self._cfg(), self._accounts([14]))
+        assert 'has running processes (pid 14)' in str(caught.value), str(caught.value)
+
+    def test_a_cgroup_that_cannot_be_read_is_a_refusal(self, monkeypatch):
+        """"I could not look" is not "it is gone"."""
+
+        def denied(self, **kwargs):
+            raise PermissionError(errno.EACCES, 'Permission denied')
+
+        monkeypatch.setattr(Path, 'read_text', denied)
+        with pytest.raises(AgentAccountError) as caught:
+            systemd.process_cgroup(15)
+        message = str(caught.value)
+        assert 'cannot read the cgroup of the process 15' in message, message
+
+    def test_the_manager_is_told_apart_by_its_cgroup(self, monkeypatch):
+        monkeypatch.setattr(systemd, 'process_cgroup', lambda pid: self.MANAGER)
+        assert systemd.sessions_of([10, 11], self.UID) == []
+        monkeypatch.setattr(systemd, 'process_cgroup', lambda pid: self.SESSION)
+        assert systemd.sessions_of([10, 11], self.UID) == [10, 11]
+
+    def test_the_manager_of_another_account_is_not_this_ones(self, monkeypatch):
+        """The unit is named after the uid, so another account's manager is
+        another account's infrastructure."""
+        monkeypatch.setattr(systemd, 'process_cgroup', lambda pid: self.MANAGER)
+        assert systemd.sessions_of([10], 4242) == [10]
+
+    def test_the_unified_line_is_the_cgroup_path(self, monkeypatch):
+        manager = self.MANAGER
+        monkeypatch.setattr(Path, 'read_text', lambda path, **kwargs: '0::' + manager + '\n')
+        assert systemd.process_cgroup(16) == manager
+
+    def test_a_process_that_does_not_exist_has_no_cgroup(self):
+        """A pid that is not there has no `/proc` entry to read."""
+        assert systemd.process_cgroup(99999999) is None

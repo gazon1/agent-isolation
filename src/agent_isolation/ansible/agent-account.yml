@@ -73,6 +73,22 @@
     #: grants are calculated, so the calculation and the account are the same
     #: identity. Unset for an adopted account, which keeps the uid it has.
     agent_uid:
+    #: The uid of the account that is being REMOVED. The manager's unit
+    #: is named after it (`user@<uid>.service`), and the manager must be
+    #: stopped before the account can go. Empty when there is no account to
+    #: remove — the account is then not this tool's to remove.
+    agent_account_uid:
+    #: The LINGERING the account had BEFORE the apply: "yes", "no", or
+    #: "unknown". It decides what the rollback does with the manager: "no"
+    #: means the lingering is turned off and the manager stopped, "yes"
+    #: means both are left alone — a manager that pre-existed is not this
+    #: tool's to stop — and "unknown" means nobody recorded what the state
+    #: was, so nothing is pretended and nothing is touched.
+    agent_linger_baseline: unknown
+    #: Where systemd keeps the marker that says a user's manager must stay
+    #: alive. The marker is there iff the account lingers, and the rollback
+    #: reads it back to confirm that the lingering really is off.
+    agent_linger_marker_path: /var/lib/systemd/linger/{{ agent_user }}
     #: The gid the private group is created with. The caller reserves it for the
     #: same reason: a gid that is in no group database may still own a directory.
     #: Unset when the group already exists.
@@ -120,14 +136,6 @@
         - agent_create_group | bool
         - agent_account_state == 'present'
 
-    - name: Remove the collaboration group this tool created
-      ansible.builtin.group:
-        name: "{{ agent_group }}"
-        state: absent
-      when:
-        - agent_account_state == 'absent'
-        - agent_remove_group | bool
-
     # The agent's OWN group — the private one, named after the user.
     #
     # It is declared BY NAME, because `useradd`'s own choice is the HOST's
@@ -146,6 +154,119 @@
       when:
         - agent_create_own_group | bool
         - agent_account_state == 'present'
+
+    # The agent's OWN user manager — the one that holds its scope.
+    #
+    # It is stopped before the account goes: the manager belongs to the
+    # account, and `loginctl` cannot answer for a user that is not there
+    # any more. The file is left behind otherwise, and a file for an
+    # account that no longer exists is a manager systemd tries to start at
+    # every boot.
+    #
+    # It is undone ONLY when the baseline says the lingering was OFF
+    # before this tool ran. A manager that pre-existed is not this tool's to
+    # stop: it may be serving other processes of that account, and turning
+    # the lingering off destroys state this tool never created. And a
+    # baseline that was never recorded is not one to guess at — there the
+    # lingering is left alone as well.
+    - name: Stop keeping the agent's user manager alive
+      ansible.builtin.command:
+        argv:
+          - loginctl
+          - disable-linger
+          - "{{ agent_user }}"
+      when:
+        - agent_account_state == 'absent'
+        - agent_linger_baseline == 'no'
+        - not ansible_check_mode
+      changed_when: false
+      failed_when: false
+
+    # The manager must be GONE before the account goes: `userdel` refuses
+    # an account that still has a running process ("user agent is currently
+    # used by process 1070"), and the manager is such a process. Disabling
+    # the lingering is not enough to bet on — the manager stops
+    # asynchronously — so the unit is stopped here, and this waits for it.
+    #
+    # It is stopped on the same condition as the lingering: a manager that
+    # pre-existed is not this tool's to stop.
+    - name: Stop the agent's user manager
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - stop
+          - "user@{{ agent_account_uid }}.service"
+      when:
+        - agent_account_state == 'absent'
+        - agent_linger_baseline == 'no'
+        - agent_account_uid | int > 0
+        - not ansible_check_mode
+      changed_when: false
+      failed_when: false
+
+    # The state that was changed is READ BACK, not assumed: a
+    # `disable-linger` that failed and a `systemctl stop` that stopped
+    # nothing leave the host exactly as it was — and the account that
+    # follows would go with its manager still running, which `userdel`
+    # refuses.
+    #
+    # The verification FAILS the play when it cannot confirm the state: the
+    # removals below it are the destructive part of the rollback, and they
+    # must not run on a host whose manager this tool could not put back.
+    - name: Look for the marker that keeps the manager alive
+      ansible.builtin.stat:
+        path: "{{ agent_linger_marker_path }}"
+      register: agent_linger_marker
+      when:
+        - agent_account_state == 'absent'
+        - agent_linger_baseline == 'no'
+        - not ansible_check_mode
+
+    - name: Ask whether the manager's unit is still active
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - is-active
+          - "user@{{ agent_account_uid }}.service"
+      register: agent_manager_unit
+      changed_when: false
+      failed_when: false
+      when:
+        - agent_account_state == 'absent'
+        - agent_linger_baseline == 'no'
+        - agent_account_uid | int > 0
+        - not ansible_check_mode
+
+    # A marker that is still there means the lingering is still on, and a
+    # unit that is still active means the manager is still running.
+    # `systemctl is-active` answers 0 for an active unit, 3 for one that
+    # is not active and 4 for a unit that does not exist — a unit that is
+    # not there is not an active one — and anything else is an answer that
+    # cannot be read, which is not an answer that lets the removal run.
+    - name: Say that the lingering was not turned off
+      ansible.builtin.fail:
+        msg: >-
+          the lingering of {{ agent_user }} is still enabled: the marker
+          {{ agent_linger_marker_path }} is there. The state before apply
+          could not be restored, so the account is left alone.
+      when:
+        - agent_account_state == 'absent'
+        - agent_linger_baseline == 'no'
+        - not ansible_check_mode
+        - agent_linger_marker.stat.exists | default(false)
+
+    - name: Say that the manager was not stopped
+      ansible.builtin.fail:
+        msg: >-
+          the manager of {{ agent_user }} is still active
+          (user@{{ agent_account_uid }}.service). The state before apply
+          could not be restored, so the account is left alone.
+      when:
+        - agent_account_state == 'absent'
+        - agent_linger_baseline == 'no'
+        - agent_account_uid | int > 0
+        - not ansible_check_mode
+        - (agent_manager_unit.rc | default(0)) not in [3, 4]
 
     # `userdel --remove`, and ONLY for an account this tool created: the journal
     # answers that, so it arrives as `agent_remove_user`. `remove` also deletes the
@@ -171,6 +292,17 @@
       when:
         - agent_account_state == 'absent'
         - agent_remove_own_group | bool
+
+    # The collaboration group goes LAST. It is a separate ownership unit with
+    # its own lifetime, and the removals above it are the ones that cannot be
+    # undone — so it is removed only once the host is back the way it was.
+    - name: Remove the collaboration group this tool created
+      ansible.builtin.group:
+        name: "{{ agent_group }}"
+        state: absent
+      when:
+        - agent_account_state == 'absent'
+        - agent_remove_group | bool
 
     # -- the account -------------------------------------------------------
     #
@@ -206,6 +338,33 @@
       when:
         - agent_create_user | bool
         - agent_account_state == 'present'
+
+    # The agent's OWN user manager — the one that holds its scope.
+    #
+    # The scope of a session lives in the agent's own manager, because a
+    # manager answers ONE user and nobody else: a scope created in the
+    # developer's manager does not hold the agent's tree. A system account
+    # has no manager of its own until it LINGERS, and without one every
+    # launch is refused — the launcher cannot track a tree that nothing
+    # owns. So `apply` enables it here, which is exactly what the refusal
+    # tells the operator to do by hand.
+    #
+    # It is NOT a play failure when the host cannot do it: no logind, no
+    # `loginctl`, an account this host will not let linger. The provisioning
+    # goes on, and the VERDICT is the caller's: apply waits for the manager
+    # and refuses when it does not answer, because a host whose agent has no
+    # manager cannot run the agent.
+    - name: Keep the agent's user manager alive for the agent
+      ansible.builtin.command:
+        argv:
+          - loginctl
+          - enable-linger
+          - "{{ agent_user }}"
+      when:
+        - agent_account_state == 'present'
+        - not ansible_check_mode
+      changed_when: false
+      failed_when: false
 
     # Created here so the first build does not fail on a directory the agent has
     # no right to create. `.gradle` is the agent's OWN Gradle home: `run` points

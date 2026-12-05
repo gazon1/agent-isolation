@@ -150,7 +150,7 @@ from pathlib import Path
 
 import click
 
-from . import bootstrap
+from . import bootstrap, systemd
 from .accounts import require_boundary, require_unprivileged_uid
 from .config import DEFAULT_SHARED_ROOT
 from .errors import SELF_NAME, AgentAccountError
@@ -312,7 +312,12 @@ def plan(deps: bootstrap.Deps, project: Path) -> None:
 @project_option()
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
 @click.pass_obj
-def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, **identity: object) -> None:
+def run(
+    deps: bootstrap.Deps,
+    command: tuple[str, ...],
+    project: Path | None,
+    **identity: object,
+) -> None:
     """Run COMMAND as the agent (needs no root, gains none): run -- CMD [ARGS...]
 
     Refuses to start when the agent's sudo rights cannot be INSPECTED — a
@@ -326,6 +331,12 @@ def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, **
     A worktree inside the developer's home is never launched: the ACL layer
     refuses that root, and the namespace refuses to bind it writable — the
     launch says so. There is no opt-in: the home is closed to the agent.
+
+    The session's name is NOT the client's to give: the launcher mints it,
+    and the admission step publishes it FROM INSIDE the scope —
+    `agent-account: session: <id>` — so the id names a session that exists,
+    and a client that names the session itself cannot hand the same name to
+    two launches.
     """
     plan = bootstrap.project_plan(deps, project, None)
     built = bootstrap.build_config(
@@ -338,6 +349,35 @@ def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, **
     require_unprivileged_uid(cfg, deps.accounts)
     require_boundary(cfg, deps.accounts, runner)
     bootstrap.launcher(deps, cfg, os.environ, plan, runner).run(command)
+
+
+@cli.command()
+@click.option("--agent-user", envvar="AGENT_USER", default="agent", show_default=True, show_envvar=True)
+@click.argument("session_id")
+@click.option("--stop", "stop_it", is_flag=True, help="Stop the session's scope before reporting.")
+@click.pass_obj
+def session(deps: bootstrap.Deps, session_id: str, stop_it: bool, agent_user: str) -> None:
+    """The lifecycle of a launched session: session ID [--stop]
+
+    `run` puts the whole session in ONE systemd scope in the AGENT's own user
+    manager, and that scope is the authority on whether the session's process
+    tree is still there. The ID names that session: the launcher mints it,
+    and the admission step publishes it from inside the scope. The ID is
+    PRACTICALLY UNIQUE — `uuid4` is random, not a proof — and it is never a
+    process id, because the kernel hands pids out again.
+
+    Prints ONE word — `running`, `stopped` or `unknown` — and `unknown` is
+    never `stopped`, so it exits 3. With `--stop` the scope is stopped
+    FIRST, and the state AFTER the stop is what is reported: the exit code is
+    0 only when the cleanup is CONFIRMED. The contract this verb keeps is
+    written down in README.md.
+    """
+    identifier = systemd.SessionId(session_id)
+    scopes = bootstrap.scopes(deps, agent_user, deps.runner_factory(False))
+    state = scopes.stop(identifier) if stop_it else scopes.state(identifier)
+    click.echo(state)
+    if state == systemd.STATE_UNKNOWN or (stop_it and state != systemd.STATE_STOPPED):
+        click.get_current_context().exit(3)
 
 
 @cli.command(context_settings={"ignore_unknown_options": True, "allow_interspersed_args": False})

@@ -12,7 +12,7 @@ it — is ONE systemd scope, and the scope belongs to the AGENT's own user
 manager:
 
     sudo --user=<agent> -- env -i ... systemd-run --user --scope \
-        --unit=agent-session-<pid> -p CPUQuota=50% -p MemoryMax=1G -- \
+        --unit=agent-session-<id> -p CPUQuota=50% -p MemoryMax=1G -- \
         bwrap ... -- <cmd>
 
 The scope is the UNIT: the agent's process tree is tracked by it, and stopping
@@ -69,19 +69,26 @@ import os
 import shutil
 import stat
 import sys
+import time
+import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 
-from .config import QUOTA_PERIOD_US, systemd_size_bytes
+from .accounts import SystemAccounts
+from .config import QUOTA_PERIOD_US, SUDO_COMMAND, Config, systemd_size_bytes
+from .errors import AgentAccountError
+from .runner import Result, Runner
 
 #: The host's own tool. Absolute on purpose: it is the HOST's systemd, never
 #: whatever the agent's PATH would resolve to.
 SYSTEMD_RUN = "/usr/bin/systemd-run"
 
-#: The prefix of the scope's name. The pid is in it because two agent sessions
-#: may run at the same time and a unit name is unique — a fixed name would make
-#: the second launch collide with the first.
+#: The prefix of the scope's name. The session id is in it because two agent
+#: sessions may run at the same time and a unit name is unique — a fixed name
+#: would make the second launch collide with the first.
 UNIT_PREFIX = "agent-session"
 
 #: The suffix systemd gives a scope. MEASURED on this host:
@@ -89,6 +96,17 @@ UNIT_PREFIX = "agent-session"
 #: agent-session-999999.service" — a bare name is resolved as a SERVICE, and
 #: the scope is called `agent-session-999999.scope`.
 SCOPE_SUFFIX = ".scope"
+
+#: The length of a session id, in hexadecimal characters: what `uuid4().hex`
+#: is. The id is the WHOLE of the name, and nothing else is allowed in it, so
+#: a name that reaches systemd cannot carry anything but an id.
+SESSION_ID_LENGTH = 32
+
+#: The journal that remembers the scopes the agent's manager created. The
+#: scope is CREATED DURING the launch, so a scope that is not there yet and a
+#: scope that is gone look the same from the manager — and the journal is what
+#: tells the two apart.
+JOURNALCTL = "/usr/bin/journalctl"
 
 #: The cgroup control files the kernel writes, and the systemd properties that
 #: set them. The names are the kernel's, and the mapping is systemd's.
@@ -261,16 +279,66 @@ def expected_value(property_name: str, value: str) -> str:
     return value
 
 
-def unit_name(pid: int) -> str:
-    """The name of the scope this process's session runs in."""
-    return f"{UNIT_PREFIX}-{pid}"
+def is_session_id(value: str) -> bool:
+    """Whether this string is a session id: 32 lowercase hexadecimal characters.
+
+    Nothing else is an id. The name reaches systemd, and systemd takes a unit
+    name for what it is, so the id is checked BEFORE anything is asked of the
+    manager — a name that is not an id never becomes a unit.
+    """
+    return len(value) == SESSION_ID_LENGTH and all(character in "0123456789abcdef" for character in value)
+
+
+@dataclass(frozen=True)
+class SessionId:
+    """The name of ONE session: an id, never a process id.
+
+    A PID IS A NAME, NOT A TOKEN. The kernel reuses process ids, so a handle
+    that outlives its session can come to mean a DIFFERENT session — and a
+    stop that lands on somebody else's workload is not a small mistake. The id
+    is minted once for a launch and is PRACTICALLY UNIQUE — `uuid4` is random,
+    not a proof — so the only thing that answers to it is the session that
+    asked for it.
+
+    The pid is not lost by this: it stays in the launch's report, as
+    DIAGNOSTIC information about where the session came from. It is simply
+    not what the client names.
+    """
+
+    value: str
+
+    def __post_init__(self) -> None:
+        if not is_session_id(self.value):
+            raise AgentAccountError(
+                f"{self.value!r} is not a session id: it must be {SESSION_ID_LENGTH} lowercase "
+                "hexadecimal characters"
+            )
+
+    @classmethod
+    def mint(cls) -> SessionId:
+        """A fresh id, from the standard library's `uuid4`.
+
+        No generator of its own and no database of sessions: an id is a name
+        that is practically unique, and `uuid4` is that.
+        """
+        return cls(uuid.uuid4().hex)
+
+
+def unit_name(session: SessionId) -> str:
+    """The name of the scope this session runs in.
+
+    The id IS the name: the scope is `agent-session-<id>.scope`, and nothing
+    else is in it — so a client that names a session names a scope, and a
+    scope that exists is the scope that was asked for.
+    """
+    return f"{UNIT_PREFIX}-{session.value}"
 
 
 def scope_name(unit: str) -> str:
     """The FULL name of a scope, with the suffix systemd gave it.
 
-    `systemd-run --scope --unit=agent-session-<pid>` creates a unit called
-    `agent-session-<pid>.scope`, and `systemctl` resolves a bare name as a
+    `systemd-run --scope --unit=agent-session-<id>` creates a unit called
+    `agent-session-<id>.scope`, and `systemctl` resolves a bare name as a
     SERVICE — so the name an operator is told to stop has to carry the suffix.
     """
     return f"{unit}{SCOPE_SUFFIX}"
@@ -384,6 +452,297 @@ def agent_runtime_dir(uid: int) -> Path:
     return Path(f"/run/user/{uid}")
 
 
+#: The command a readiness probe runs inside the scope it creates: it
+#: does nothing, and it succeeds. The SCOPE is the thing that has to work —
+#: a manager that answers is a manager that can hold the agent's tree.
+READY_COMMAND = ("/bin/true",)
+
+
+def scope_probe_argv(
+    agent_user: str,
+    uid: int,
+    unit: str,
+    properties: Sequence[tuple[str, str]],
+    command: Sequence[str],
+) -> list[str]:
+    """The argv that creates a scope AS THE AGENT and runs COMMAND inside it.
+
+    ONE WAY TO ASK, FOR EVERYBODY WHO ASKS. `check` asks it to read the
+    kernel's limits back, and `apply` asks it to find out whether the
+    manager answers at all — and the answer has to be about the SAME manager
+    the launcher will reach, so the probe goes through the same transition the
+    launch itself performs.
+
+    The scope is created INSIDE the `sudo` transition, by the identity that
+    owns it, with the agent's own runtime directory in the environment. There
+    is NO fallback to the caller's own manager: a scope created in another
+    manager does not hold the agent's tree at all, so a verdict about it would
+    be about a different host.
+    """
+    scope = scope_argv(unit, properties, command)
+    directory = agent_runtime_dir(uid)
+    if os.geteuid() == uid:
+        # The agent's own session: the manager is right there, and it is the
+        # one the launch will reach — so it is the only one the probe may ask.
+        return ["/usr/bin/env", f"XDG_RUNTIME_DIR={directory}", *scope]
+    # As anybody else — the developer or root: the agent's manager, reached
+    # AS the agent, because systemd's user manager only answers the user it
+    # belongs to.
+    return [
+        "sudo", "--non-interactive", f"--user={agent_user}", "--",
+        "/usr/bin/env", "-i", f"XDG_RUNTIME_DIR={directory}", *scope,
+    ]
+
+
+def scope_can_be_created(
+    agent_user: str,
+    uid: int,
+    runner: Runner,
+    unit: str | None = None,
+    timeout: float | None = None,
+) -> bool:
+    """Whether the agent's own manager can hold a scope — the REAL proof.
+
+    This is the question the launcher asks by launching: can the agent's
+    manager create the scope that holds the agent's tree? It is asked the
+    same way the launch will ask it, and the answer is the manager's own.
+
+    A socket, a runtime directory or a unit that exists is NOT an answer: a
+    manager that died leaves its socket behind, and a socket nobody listens
+    on is not a manager. So the scope is created, and the answer is whether
+    that worked.
+
+    The TIMEOUT is the caller's deadline: the probe runs a command on the
+    host, and a `sudo` or a `systemd-run` that never answers must not hold
+    the caller longer than it agreed to wait.
+    """
+    name = unit or f"agent-ready-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    argv = scope_probe_argv(agent_user, uid, name, (), READY_COMMAND)
+    return runner.capture(*argv, timeout=timeout).rc == 0
+
+
+def manager_socket_present(uid: int) -> bool:
+    """Whether the runtime directory of UID carries the MARK of its manager.
+
+    A MARK IS NOT A PROOF: the socket may be stale — a manager that died may
+    leave its socket behind — and a socket nobody listens on is not a manager
+    at all. So this is the PRELIMINARY sign, and it is what the wait looks
+    for before it asks the real question.
+    """
+    return _carries_a_manager_socket(agent_runtime_dir(uid), uid)
+
+
+def manager_ready(
+    agent_user: str, uid: int, runner: Runner, timeout: float | None = None
+) -> bool:
+    """Whether the agent's own manager really accepts a scope.
+
+    THE PROOF IS A SCOPE, NOT A SOCKET. The manager that holds the agent's
+    scopes is asked by creating one — the very thing the launcher does, in the
+    very manager the launcher will reach. A manager that is not answering
+    cannot create one, whatever its socket says.
+
+    It is asked about the socket AND about the manager: the socket is where
+    the manager listens, so a manager that is not there has no socket to
+    answer on — and a socket that is there but dead is caught by the scope
+    that cannot be created.
+    """
+    if not manager_socket_present(uid):
+        return False
+    return scope_can_be_created(agent_user, uid, runner, timeout=timeout)
+
+
+#: Where systemd keeps the marker that says a user's manager must stay alive.
+#: The marker is the file named after the user: it is there iff the account
+#: lingers, and systemd reads it at every boot.
+LINGER_DIR = Path("/var/lib/systemd/linger")
+
+
+def linger_state(user: str) -> Literal["yes", "no", "unknown"]:
+    """Whether the manager of USER is kept alive, as systemd records it.
+
+    systemd's own marker is the answer: the file
+    `/var/lib/systemd/linger/<user>` is there iff the account lingers. The
+    directory is 0755 and the markers are 0644, so the developer reads it
+    without root.
+
+    A state that could not be READ is "unknown" and never "no": a rollback
+    that took an unreadable state for "no" would turn off a manager it did
+    not start — on an account somebody else owns.
+    """
+    try:
+        (LINGER_DIR / user).stat()
+    except FileNotFoundError:
+        return "no"
+    except OSError:
+        return "unknown"
+    return "yes"
+
+
+#: How long a caller waits for the manager to answer. The lingering
+#: that starts it is ASYNCHRONOUS: the manager's socket appears a moment
+#: after the command that enabled it returned, and a caller that asks
+#: right away would meet a host that is not ready yet.
+MANAGER_WAIT_SECONDS = 15.0
+
+
+def wait_for_manager(
+    agent_user: str,
+    uid: int,
+    runner: Runner,
+    timeout: float = MANAGER_WAIT_SECONDS,
+) -> bool:
+    """Whether the manager for UID really accepted a scope within the timeout.
+
+    The wait is the caller's, and the answer is the manager's: the scope is
+    created, over and over, until the manager accepts one or the timeout is
+    spent.
+
+    THE TIMEOUT IS A CEILING THE CALLER CAN HOLD US TO. The probe runs a
+    command on the host, and a sudo or a systemd-run that never answers
+    must not keep the caller waiting past the deadline it was promised. So
+    every attempt is given the time that is LEFT, and the wait stops at the
+    deadline whether or not the last attempt answered.
+
+    THE MARK IS THE GATE, NOT THE ANSWER. The probe is asked only once the
+    manager's own socket is there: `systemd-run --user` starts a manager on
+    demand, and a probe that started one would answer a question nobody
+    asked — "can a manager be started", not "is the manager that should keep
+    the agent's scopes running".
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if manager_ready(agent_user, uid, runner, timeout=remaining):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.2, remaining))
+
+
+#: The cgroup a user's OWN manager runs in.
+#:
+#: systemd starts the manager of an account in `user@<uid>.service`, and the
+#: manager — with the helper it spawns — runs in that unit's own `init.scope`.
+#: MEASURED in the guest: `/user.slice/user-1001.slice/user@1001.service/init.scope`
+#: holds BOTH `systemd --user` and `(sd-pam)`.
+#:
+#: A process there is the agent's MANAGER and not a session of the agent: the
+#: manager is idle infrastructure that lives as long as the account does, and
+#: an account whose manager lingers is busy FOREVER — so counting it would
+#: make every later `apply` and `rollback` refuse a host the agent is idle on.
+MANAGER_SCOPE = "init.scope"
+
+
+def process_cgroup(pid: int) -> str | None:
+    """The cgroup the kernel puts a process in, or None when it is gone.
+
+    The kernel's own answer, read from `/proc/<pid>/cgroup`: the line that
+    starts with `0::` names the process's place in the UNIFIED hierarchy.
+    An EMPTY string is a file without such a line — a legacy hierarchy — and
+    the caller cannot tell a manager from a session there.
+
+    A process that DISAPPEARS while the file is read is gone, and a file
+    that cannot be read is a REFUSAL: "I could not look" is not "it is not
+    there", and a process this reader cannot place cannot be called idle.
+    """
+    try:
+        text = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise AgentAccountError(
+            f"cannot read the cgroup of the process {pid}: {error.strerror or error}. "
+            '"I could not look" is not "it is gone": a process this reader cannot place cannot '
+            "be declared idle, and the shared pool must not be changed under a session that may "
+            "still be running."
+        ) from None
+    for line in text.splitlines():
+        if line.startswith("0::"):
+            return line[3:]
+    return ""
+
+
+def sessions_of(pids: Sequence[int], uid: int) -> list[int]:
+    """The pids of the identity that are SESSIONS of the agent.
+
+    ONE of them is not: the identity's OWN user manager. The manager runs in
+    the unit systemd starts it in — `user@<uid>.service` — and it lives as
+    long as the account does. It is idle infrastructure: it holds no pool and
+    runs no build. Counting it would make every later `apply` and `rollback`
+    refuse a host the agent is doing nothing on.
+
+    The manager is told apart by PROOF — the cgroup the kernel puts it in —
+    and the exception is the exception: a process the kernel does not name as
+    the manager is a session of the identity, INCLUDING one this reader could
+    not place at all. "I could not look" is not "it is idle", and the shared
+    pool must not be changed under a session that may still be running.
+
+    A process that is GONE is counted too: the list this predicate reads was
+    taken a moment earlier, and a process that cannot be looked at now cannot
+    be declared idle either.
+    """
+    unit = f"user@{uid}.service"
+    sessions: list[int] = []
+    for pid in pids:
+        path = process_cgroup(pid)
+        if path is not None:
+            parts = [part for part in path.split("/") if part]
+            if len(parts) >= 2 and parts[-2] == unit and parts[-1] == MANAGER_SCOPE:
+                continue  # the manager itself
+        sessions.append(pid)
+    return sessions
+
+
+def require_no_running_agent(cfg: Config, accounts: SystemAccounts) -> None:
+    """The agent's account must have NO running session.
+
+    A session that is running now keeps running against the pool that existed
+    when it started. So the shared pool must not be created or removed under
+    one: the developer's builds then count against a budget the agent's build
+    does not count against, and the two oversubscribe the machine — which is
+    exactly what the pool exists to prevent. It was invisible: both sides
+    reported success.
+
+    The precondition lives HERE, in the module that owns the question ("is
+    this identity busy right now?"), so the provisioning side and the
+    rollback side cannot drift apart on it: one predicate, one message, and
+    both of them refuse.
+
+    An account that does not exist yet cannot have processes — that is the
+    first apply, and there is nothing to stop.
+
+    THE AGENT'S OWN MANAGER IS NOT A SESSION. A manager that lingers lives
+    as long as the account does, and it is idle infrastructure: it holds no
+    pool and runs no build. Counting it would make every later `apply` and
+    `rollback` refuse a host the agent is doing nothing on. It is told apart
+    by the cgroup the kernel puts it in — see `sessions_of`.
+
+    The answer comes from the KERNEL, and a scan that could not be made is a
+    REFUSAL: `processes_of` raises when `/proc` cannot be enumerated or a
+    process cannot be inspected, because "I could not look" is not "this
+    identity is idle" — and an idle identity is the answer that lets the pool
+    be changed.
+    """
+    entry = accounts.passwd(cfg.agent_user)
+    if entry is None:
+        return
+    busy = sessions_of(accounts.processes_of(entry.uid), entry.uid)
+    if not busy:
+        return
+    listed = ", ".join(str(pid) for pid in sorted(busy)[:8])
+    raise AgentAccountError(
+        f"the agent's account ({cfg.agent_user}) has running processes (pid {listed}) — the shared "
+        "heavy pool must not be changed under a session that would not count against it: that "
+        "session would keep running against the pool it started with while the developer counts "
+        "against the shared one, and the two would oversubscribe the machine. Stop the agent's "
+        "sessions and run again."
+    )
+
+
 def scope_reachable(uid: int) -> bool:
     """Whether the user manager that would hold UID's scope can be reached.
 
@@ -460,3 +819,243 @@ PROBE = (
 def probe_command() -> list[str]:
     """The command that reports the cgroup limits of the scope it runs in."""
     return [sys.executable, "-c", PROBE]
+
+
+#: The host's own `systemctl`. Absolute, for the same reason `SYSTEMD_RUN` is.
+SYSTEMCTL = "/usr/bin/systemctl"
+
+#: The three answers the lifecycle of a session can have.
+#:
+#: `running` is the session's tree still held by its scope; `stopped` is the
+#: scope GONE or inactive, so nothing of that session is left running; and
+#: `unknown` is "could not be told" — which is NOT `stopped`, and never a
+#: success.
+STATE_RUNNING = "running"
+STATE_STOPPED = "stopped"
+STATE_UNKNOWN = "unknown"
+
+
+def scope_show_argv(unit: str) -> list[str]:
+    """The `systemctl` arguments that report the scope's state.
+
+    Four properties, and each one is asked for by name: `LoadState` says
+    whether the unit is there at all, `ActiveState` says what the manager
+    thinks of it, `ControlGroup` is the cgroup the kernel gave it, and
+    `TasksCurrent` is how many processes are IN that cgroup right now.
+
+    `TasksCurrent` is the one that decides. `ActiveState` is systemd's
+    WORDING about the unit, and a unit can be `active` while its cgroup is
+    empty — the scope exists before the workload enters it, and the workload
+    can leave it before the unit is unloaded. MEASURED on this host: a scope
+    that holds the agent's tree answers `LoadState=loaded`,
+    `ActiveState=active`, `ControlGroup=/user.slice/…/agent-session-….scope`
+    and `TasksCurrent=2`; a scope that is gone answers `LoadState=not-found`
+    and `ControlGroup=` empty.
+    """
+    return [
+        SYSTEMCTL, "--user", "show", scope_name(unit),
+        "--property=LoadState", "--property=ActiveState", "--property=ControlGroup",
+        "--property=TasksCurrent",
+    ]
+
+
+def scope_journal_argv(unit: str) -> list[str]:
+    """The argv that asks the AGENT's journal whether this scope ever existed.
+
+    The scope is created DURING the launch — MEASURED on this host: 0.77 s
+    between the start of the launch and the scope's existence — so a scope
+    that is not there may be one that has not been created YET, and the
+    manager cannot tell the two apart: it answers `LoadState=not-found` for
+    both. The journal can, because it remembers the scope that was started.
+
+    `--quiet` is what makes the answer usable: without it journalctl prints
+    `-- No entries --` on stdout when there is nothing, and that line is not
+    a memory of a scope. With it, the output is empty exactly when the
+    journal has nothing to say. MEASURED on this host: the agent's journal
+    answers `Started agent-session-<id>.scope - [systemd-run] …` for a scope
+    that was created, and nothing at all for a name that never was.
+    """
+    return [
+        JOURNALCTL, "--user", "--unit", scope_name(unit),
+        "--no-pager", "--quiet", "--lines", "1",
+    ]
+
+
+def scope_stop_argv(unit: str) -> list[str]:
+    """The `systemctl` arguments that stop the scope — and with it the tree.
+
+    A scope is stopped as a UNIT: systemd signals every process in the
+    scope's cgroup, so a descendant that made a new POSIX session of its own
+    is still in that cgroup and still dies. The cgroup is the tree; the
+    POSIX session is not.
+    """
+    return [SYSTEMCTL, "--user", "stop", scope_name(unit)]
+
+
+def manager_argv(uid: int, agent_user: str, argv: Sequence[str]) -> list[str]:
+    """The argv that asks the AGENT's own user manager, from the developer's side.
+
+    A manager answers ONE user, so the question has to be asked INSIDE the
+    transition into that user: `sudo --user=<agent> -- env -i
+    XDG_RUNTIME_DIR=/run/user/<uid> systemctl --user ...`. The runtime
+    directory is where that manager's bus is, and `env -i` keeps the caller's
+    environment out of the question.
+    """
+    return [
+        "sudo", "--non-interactive", f"--user={agent_user}", "--",
+        SUDO_COMMAND, "-i",
+        f"XDG_RUNTIME_DIR={agent_runtime_dir(uid)}",
+        *argv,
+    ]
+
+
+def _properties(out: str) -> dict[str, str]:
+    """The properties systemd answered with, by name."""
+    properties: dict[str, str] = {}
+    for line in out.splitlines():
+        name, _, value = line.partition("=")
+        properties[name.strip()] = value.strip()
+    return properties
+
+
+def parse_state(rc: int, out: str, existed: bool = False) -> str:
+    """What the manager's answer means: running, stopped, or unknown.
+
+    ONE RULE, AND THE KERNEL IS THE WITNESS. A scope that exists and holds
+    processes is RUNNING; a scope that exists and holds none is STOPPED; and
+    a scope that does not exist is answered by whether it EVER existed —
+    `existed` is the journal's answer, and only the journal can give it.
+
+    The scope is CREATED DURING the launch — MEASURED on this host: 0.77 s
+    between the start of the launch and the scope's existence — so a scope
+    that is not there may be one that has not been created yet. The manager
+    cannot tell those apart: it answers `LoadState=not-found` for both, and
+    a session that has not started yet is not a session that is GONE. So a
+    missing scope is STOPPED only when the journal remembers it, and
+    UNKNOWN when the journal does not — unknown is never `stopped`.
+
+    A CONTRADICTION IS UNKNOWN, TOO. A unit that claims to be `active` while
+    its cgroup holds nothing is a unit whose answer cannot be believed, and
+    a belief that cannot be believed is not a proof of anything.
+
+    `TasksCurrent` IS REQUIRED, NOT OPTIONAL. It is the property that
+    decides, so an answer without it is an answer that could not be read —
+    and a missing required property means UNKNOWN, never `stopped`.
+
+    ONLY `not-found` IS THE JOURNAL'S BUSINESS. The journal remembers whether
+    a scope EVER existed, and that is the only question a missing scope
+    raises. Any OTHER load state — `error`, `bad-setting`, `masked` — says
+    the unit is BROKEN, not that it is finished: a scope that failed to load
+    was never a running session, and calling it stopped would report a
+    cleanup that nobody asked for. And an answer with no `LoadState` at all
+    is an answer that could not be read, so it is `unknown` like any other.
+    """
+    if rc != 0:
+        return STATE_UNKNOWN
+    properties = _properties(out)
+    load_state = properties.get("LoadState")
+    if load_state == "not-found":
+        return STATE_STOPPED if existed else STATE_UNKNOWN
+    if load_state != "loaded":
+        return STATE_UNKNOWN
+    active = properties.get("ActiveState")
+    tasks = properties.get("TasksCurrent")
+    if tasks is not None and tasks.isdigit():
+        if int(tasks) > 0:
+            return STATE_RUNNING
+        if active in ("inactive", "failed"):
+            return STATE_STOPPED
+        return STATE_UNKNOWN
+    # NO TASKS, NO PROOF. `TasksCurrent` is the property that decides, and an
+    # answer without it is an answer that could not be read: "the cgroup is
+    # empty" is not the same claim as "the unit is inactive AND its cgroup
+    # holds nothing", and a half-answer is not evidence of a stopped scope.
+    # So the answer is UNKNOWN, and unknown is never `stopped`.
+    return STATE_UNKNOWN
+
+
+class Scopes:
+    """The lifecycle of a launched session, asked through the AGENT's manager.
+
+    The scope is the unit that holds the session's whole process tree, so it
+    is also the authority on whether that tree is still there. Two questions
+    are asked of it: is the session still running, and may it be stopped.
+
+    THE HANDLE IS A SESSION ID. `run` puts the session in the scope
+    `agent-session-<id>.scope`, and the id is minted by the launcher and is
+    practically unique — a pid is a name the kernel hands out again, and a
+    handle that can come to mean another session is a handle that can stop
+    another session.
+
+    THE SCOPE IS ASKED THROUGH THE AGENT'S MANAGER, AND ONLY THERE. A manager
+    belongs to ONE user and answers that user and nobody else, so the question
+    is asked from inside the transition into the agent — the same transition
+    the launch itself performs.
+
+    NO PROPERTY IS PASSED IN. The caller names a session, never a unit
+    property, a manager or a limit: a stop that could set a limit, or widen a
+    scope, would be a way to change the policy the launch promised.
+    """
+
+    def __init__(self, agent_user: str, accounts: SystemAccounts, runner: Runner):
+        self.agent_user = agent_user
+        self.accounts = accounts
+        self.runner = runner
+
+    def unit(self, session: SessionId) -> str:
+        """The scope this session runs in."""
+        return unit_name(session)
+
+    def _uid(self) -> int:
+        entry = self.accounts.passwd(self.agent_user)
+        if entry is None:
+            raise AgentAccountError(
+                f"the {self.agent_user} account is not on this host, so its sessions have no "
+                "scope to ask about — run `apply` first"
+            )
+        return entry.uid
+
+    def _ask(self, argv: Sequence[str]) -> Result:
+        """Ask the agent's own user manager, from the developer's side."""
+        return self.runner.capture(*manager_argv(self._uid(), self.agent_user, argv))
+
+    def _existed(self, unit: str) -> bool:
+        """Whether the AGENT's journal remembers this scope.
+
+        The scope is created during the launch, so a scope that is not there
+        may be one that has not been created yet — and the manager cannot tell
+        the two apart. The journal can: it remembers the scope that was
+        started, and it remembers nothing about a name that never was.
+        """
+        result = self._ask(scope_journal_argv(unit))
+        return result.rc == 0 and bool(result.out.strip())
+
+    def state(self, session: SessionId) -> str:
+        """Whether the session is still running: running, stopped, or unknown."""
+        unit = self.unit(session)
+        result = self._ask(scope_show_argv(unit))
+        if result.rc != 0:
+            return STATE_UNKNOWN
+        # The journal is asked about a scope that is NOT THERE, and only
+        # about a scope that is not there because it was never loaded:
+        # `not-found` is the one load state that says "there is no unit".
+        gone = _properties(result.out).get("LoadState") == "not-found"
+        return parse_state(result.rc, result.out, existed=self._existed(unit) if gone else False)
+
+    def stop(self, session: SessionId) -> str:
+        """Stop the session's scope, and report the state AFTER the stop.
+
+        ONLY THE STATE AFTER THE STOP IS EVIDENCE. The stop's own answer is
+        not the answer, and neither is the state BEFORE it: a scope that held
+        the workload a moment ago says nothing about the tree that is there
+        now, and a "before" that was never checked again is a memory, not a
+        proof. So the scope is asked ONCE — after the stop — and that answer
+        is what is reported, `unknown` included.
+
+        `unknown` IS NEVER `stopped`. A manager that could not be asked has
+        confirmed nothing, and a cleanup that could not be confirmed is not a
+        cleanup: the caller gets `unknown` and the exit code that says so.
+        """
+        unit = self.unit(session)
+        self._ask(scope_stop_argv(unit))
+        return self.state(session)

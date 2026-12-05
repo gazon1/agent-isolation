@@ -105,10 +105,13 @@ class FakeRunner(Runner):
     def __init__(self, dry_run=False):
         super().__init__(dry_run=dry_run, environ={'PATH': '/usr/bin:/bin'})
         self.executed = []
+        #: the deadline each call was given, in the order they came
+        self.timeouts = []
 
-    def _exec(self, argv, input_text, capture):
+    def _exec(self, argv, input_text, capture, timeout=None):
         argv = list(argv)
         self.executed.append(argv)
+        self.timeouts.append(timeout)
         for prefix, result in self.responses:
             if argv[: len(prefix)] == list(prefix):
                 return result

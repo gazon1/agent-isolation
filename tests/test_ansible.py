@@ -309,6 +309,79 @@ class TestPlaybookShape:
         assert "agent_account_state == 'present'" in PLAYBOOK, PLAYBOOK
         assert "agent_account_state == 'absent'" in PLAYBOOK, PLAYBOOK
 
+    def test_the_manager_is_stopped_before_the_account_goes(self):
+        """`userdel` refuses an account that still has a running process ("user
+        agent is currently used by process 1070"), and the account's own
+        manager is such a process — so the manager is stopped first, and the
+        unit that holds it is named after the account's uid."""
+        stop = PLAYBOOK.split("- name: Stop the agent's user manager\n", 1)[1].split('- name:', 1)[0]
+        assert 'systemctl' in stop, stop
+        assert 'user@{{ agent_account_uid }}.service' in stop, stop
+        assert PLAYBOOK.index("- name: Stop the agent's user manager") < PLAYBOOK.index(
+            '- name: Remove the agent account this tool created'
+        ), 'the account goes before its manager does'
+
+    def test_the_lingering_is_only_undone_when_the_baseline_says_so(self):
+        """A manager that pre-existed is not this tool's to stop.
+
+        The lingering is what `apply` enabled — but only for an account that
+        had no manager of its own before. A manager that was already there
+        may be serving other processes of that account, and turning its
+        lingering off destroys state this tool never created.
+        """
+        task = PLAYBOOK.split("- name: Stop keeping the agent's user manager alive", 1)[1].split('- name:', 1)[0]
+        assert 'agent_remove_user' not in task, task
+        assert 'disable-linger' in task, task
+        assert "agent_linger_baseline == 'no'" in task, task
+
+    def test_the_manager_is_stopped_on_the_same_baseline(self):
+        """The manager and its lingering are one thing: the manager that
+        pre-existed is not this tool's to stop either."""
+        task = PLAYBOOK.split("- name: Stop the agent's user manager\n", 1)[1].split('- name:', 1)[0]
+        assert "agent_linger_baseline == 'no'" in task, task
+
+    def test_the_restored_state_is_verified_and_not_assumed(self):
+        """The disable and the stop are commands that can fail, and a rollback
+        that assumes they worked removes an account whose manager is still
+        running."""
+        marker = PLAYBOOK.split('- name: Look for the marker that keeps the manager alive', 1)[1].split('- name:', 1)[0]
+        assert 'ansible.builtin.stat' in marker, marker
+        assert 'agent_linger_marker_path' in marker, marker
+        active = PLAYBOOK.split("- name: Ask whether the manager's unit is still active", 1)[1].split('- name:', 1)[0]
+        assert 'is-active' in active, active
+        for name in ("- name: Say that the lingering was not turned off", "- name: Say that the manager was not stopped"):
+            task = PLAYBOOK.split(name, 1)[1].split('- name:', 1)[0]
+            assert 'ansible.builtin.fail' in task, task
+            assert 'failed_when: false' not in task, f'{name} must fail the play'
+
+    def test_the_removals_come_after_the_verification(self):
+        """A host whose manager could not be put back keeps its account: the
+        removals are the destructive part, and they run last."""
+        verification = PLAYBOOK.index('- name: Say that the manager was not stopped')
+        for name in (
+            '- name: Remove the agent account this tool created',
+            "- name: Remove the agent's own group this tool created",
+            '- name: Remove the collaboration group this tool created',
+        ):
+            assert PLAYBOOK.index(name) > verification, name
+
+    def test_the_manager_is_kept_alive_for_the_agent(self):
+        """A system account has no manager of its own until it lingers, and
+        without one every launch is refused.
+
+        The verdict on a manager that is not there belongs to `check`, which
+        asks the manager itself — so this task keeps its `failed_when:
+        false`, and it is not gated on the recorded baseline: the baseline
+        says what the rollback restores, not what apply may ask for.
+        """
+        task = PLAYBOOK.split("- name: Keep the agent's user manager alive for the agent", 1)[1].split(
+            '- name:', 1
+        )[0]
+        assert 'enable-linger' in task, task
+        assert "agent_account_state == 'present'" in task, task
+        assert 'failed_when: false' in task, task
+        assert 'agent_linger_baseline' not in task, task
+
     def test_every_removal_flag_the_caller_passes_is_used_by_a_task(self):
         """Measured: `agent_remove_user` was declared and passed and NO task read it,
         so a created account survived `rollback` — the playbook was served `absent`

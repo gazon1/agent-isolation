@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -10,13 +11,21 @@ from pathlib import Path
 
 from packaging.version import InvalidVersion, Version
 
-from . import heavy, session, systemd
+from . import executable, heavy, openat2, session, systemd
 from .accounts import SystemAccounts, agent_home
 from .acl import EXEC, device_problem, may_use
 from .config import SUDO_COMMAND, Config
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
-from .namespace import BWRAP, MECHANISM, namespace_argv, unauthorized_trees, unavailable_reason, writable_paths
+from .namespace import (
+    BWRAP,
+    MECHANISM,
+    namespace_argv,
+    start_directory,
+    unauthorized_trees,
+    unavailable_reason,
+    writable_paths,
+)
 from .policy import ExecutionPlan, HostLimits
 from .state import lock_path
 
@@ -30,10 +39,19 @@ from .state import lock_path
 #: them would move the agent off the shared budget: to a pool of its own, to
 #: a pool that does not exist, or (with `HEAVY_HELD`) to no budget at all.
 #:
+#: `PATH` belongs to the launcher for the same reason, and for one more:
+#: the executable check is made against the PATH the launcher builds, so a
+#: policy that set a PATH of its own would make the check answer about a file
+#: the command never reaches.
+#:
 #: The policy declares what the agent may DO, not which pool it counts
 #: against, so a policy that sets one of these is refused (see
 #: `_reserved_setting_refusal`).
-RESERVED_SETTINGS = frozenset({"HEAVY_DIR", "HEAVY_POOL", "HEAVY_SLOTS", "HEAVY_HELD"})
+RESERVED_SETTINGS = frozenset({"HEAVY_DIR", "HEAVY_POOL", "HEAVY_SLOTS", "HEAVY_HELD", "PATH"})
+
+#: The executable a command will run: the verdicts, the names that name a
+#: descriptor, and the PATH candidates a bare name resolves to. The policy
+#: lives in `executable`, and the syscall it asks lives in `openat2`.
 
 
 def _version_order(path: Path, installs: Path) -> tuple:
@@ -199,6 +217,12 @@ class Launcher:
         self.reservation: str = heavy.RESERVATION_ABSENT
         #: The unit the session runs in, or "" when it runs in none.
         self.unit: str = ""
+        #: THE NAME OF THIS SESSION. The LAUNCHER mints it and the client
+        #: does not name it: a client that could name the session could hand
+        #: the same name to two launches, and a name that names two sessions
+        #: stops the wrong one. The minted id is practically unique — `uuid4`
+        #: is random, not a proof — and it is printed for the client to keep.
+        self.session: systemd.SessionId = systemd.SessionId.mint()
 
     def _writable(self) -> list[Path]:
         """The trees this launch may write: the plan's, or — without a plan —
@@ -260,6 +284,65 @@ class Launcher:
             "one the agent cannot have. Drop the device from the host policy, or make the node "
             "openable read/write by the agent on this host — with the mode bits, or with a POSIX "
             "ACL entry for the agent (`setfacl -m u:agent:rw <node>`)."
+        )
+
+    def _executable_refusal(self, argv: Sequence[str]) -> str:
+        """Why the command's executable is refused, or "".
+
+        A caller may open the executable it means to run and exec THAT
+        descriptor, so the inode is pinned even when the path is swapped —
+        and the guarantee does not survive this launcher (sudo, `env -i`,
+        the admission step, bubblewrap). So the contract refuses a
+        descriptor instead of pretending to keep it, and the alternative is
+        named: the tool is run by its absolute path under the root-owned
+        shared toolchain.
+
+        THE CHECK IS PRELIMINARY, and this is the whole of it: it is made
+        about the NAME, at the moment it is made, and it is not a security
+        boundary. The file that runs is resolved again by `execvp`, after
+        sudo and the admission step and inside the namespace — so a name in
+        a directory the agent may write can be swapped in between, and the
+        check does not see it (see `executable`). What it does promise is
+        that the name was not a DESCRIPTOR when it was asked about: the
+        input is refused, not the file that will run.
+
+        The SECOND refusal is the check that could not be MADE, and it says
+        something else: the kernel did not answer, so the launcher does not
+        know what the command runs — and "not known" is not "known not to
+        be". It does NOT claim a descriptor: a refusal about the wrong thing
+        sends the caller looking for a descriptor that is not there.
+
+        THE PATH IS THE AGENT'S OWN PATH and the base is the directory the
+        command starts in, so the name is resolved the way `execvp` will
+        resolve it (see `executable.check`).
+        """
+        program = argv[0]
+        base = start_directory(self._writable(), self._cwd())
+        try:
+            result = executable.check(program, self._path(), base)
+        except openat2.UnsupportedArchitecture as unsupported:
+            return (
+                f"{program} cannot be checked on this host: {unsupported}. The number of the "
+                "openat2 syscall is per ABI, and a number this tool does not know is not a failed "
+                "syscall — it is another syscall. So the launch is refused rather than made with a "
+                "number that may be something else entirely."
+            )
+        if result.verdict == executable.SAFE:
+            return ""
+        named = program if result.name == program else f"{program} (PATH candidate {result.name})"
+        if result.verdict == executable.DESCRIPTOR:
+            return (
+                f"{named} is a descriptor, and this launcher does not carry descriptors: sudo "
+                "closes what it does not need, and the namespace is built behind it — so the "
+                "descriptor would name something else by the time the command ran. Run the tool by "
+                "its absolute path under the root-owned shared toolchain instead."
+            )
+        name = errno.errorcode.get(result.errno, str(result.errno))
+        return (
+            f"{named} cannot safely verify the executable path: the kernel answered {name}, "
+            "and a name it could not resolve is not a name known NOT to be a descriptor — "
+            '"not known" is not "known not to be". Run the tool by its absolute path under '
+            "the root-owned shared toolchain instead."
         )
 
     def _agent_identity(self) -> tuple[int, frozenset[int]] | None:
@@ -623,8 +706,19 @@ class Launcher:
         if self.plan is None:
             return ""
         for setting in self.plan.settings:
-            if setting.name not in RESERVED_SETTINGS:
+            if setting.name.upper() not in RESERVED_SETTINGS:
                 continue
+            if setting.name.upper() == "PATH":
+                return (
+                    f"the host policy sets PATH={setting.value!r} for the agent, but the PATH is the "
+                    "launcher's: the executable check was made against the PATH the launcher builds, "
+                    "and the command runs with THAT one — a policy that set a PATH of its own would "
+                    "make the check answer about a file the command never reaches. The policy's "
+                    "settings are appended last, so such a setting would win (measured on this host: "
+                    "`/usr/bin/env -i A=first A=second` keeps A=second). Remove it from the policy: a "
+                    "capability declares the executables it grants, and the launcher builds the PATH "
+                    "from them."
+                )
             return (
                 f"the host policy sets {setting.name}={setting.value!r} for the agent, but that "
                 "variable is the launcher's: HEAVY_DIR, HEAVY_POOL and HEAVY_SLOTS say which pool the "
@@ -889,6 +983,9 @@ class Launcher:
             lock=lock_path(self.cfg.state_dir),
             pool=heavy.pool_dir(self.cfg),
             decision="shared" if self.pool is not None else "private",
+            session_id=self.session.value,
+            agent=self.cfg.agent_user,
+            limits=self.limits.systemd_properties() if self.limits else (),
         )
 
     def _no_host_is_being_changed_underneath(self) -> None:
@@ -930,6 +1027,12 @@ class Launcher:
     def command(self, argv: Sequence[str]) -> list[str]:
         if not argv:
             raise AgentAccountError(f"run needs a command: {SELF_NAME} run -- <cmd> [args...]")
+        # A DESCRIPTOR — and a name the kernel could not check — is refused
+        # before anything is built: there is no scope yet and no process, so
+        # the refusal leaves nothing behind.
+        executable_reason = self._executable_refusal(argv)
+        if executable_reason:
+            raise AgentAccountError(executable_reason)
         cfg = self.cfg
         home = agent_home(self.cfg, self.accounts)
         common_dirs = self._common_dirs()
@@ -1010,14 +1113,9 @@ class Launcher:
         if reason:
             raise AgentAccountError(reason)
         # The scope is created INSIDE the transition, by the agent's own user
-        # manager: a manager belongs to ONE user and answers that user and
+        # manager — a manager belongs to ONE user and answers that user and
         # nobody else, so a scope created in the developer's manager does not
-        # hold the agent's tree — MEASURED on this host: the unit was gone
-        # (`LoadState=not-found`) and the agent's process sat in the session
-        # scope systemd gives a process that changed its uid, with
-        # `memory.max` = `max`. The scope the agent's own manager creates holds
-        # the tree and the limits (`memory.max` = `536870912`, `pids.max` =
-        # `64`).
+        # hold the agent's tree (see `_in_scope`).
         inner = [
             # The admission step, as the agent: it re-checks the launcher's own
             # decision against the host, from inside the transition, and it is
@@ -1128,9 +1226,7 @@ class Launcher:
         and stopping that unit terminates it as a unit. The limits the
         root-owned host policy declares ride along as the scope's cgroup
         properties, and the kernel enforces them — `heavy` coordinates,
-        cgroups cap — ON THE UNIFIED HIERARCHY. A user manager may not
-        enforce resource control on the legacy one, and a limit that cannot be
-        applied is a promise this launch cannot keep: so a host that declares
+        cgroups cap — ON THE UNIFIED HIERARCHY, so a host that declares
         limits and cannot enforce them is REFUSED (see
         `_limits_without_a_hierarchy`).
 
@@ -1145,12 +1241,8 @@ class Launcher:
         `64`).
 
         An account with NO user manager cannot hold a scope, and then the
-        launch is a REFUSAL — with or without limits. The acceptance criterion
-        of the issue is that the agent's process tree is tracked and terminated
-        as a unit: a tree that nothing owns is a tree whose processes outlive
-        the session, and that is the lifecycle management the launch promises.
-        A cap that cannot be applied is not a cap, and a unit that cannot be
-        created is not a unit.
+        launch is a REFUSAL — with or without limits: a tree that nothing owns
+        is a tree whose processes outlive the session.
         """
         properties = self.limits.systemd_properties() if self.limits else ()
         if properties:
@@ -1167,7 +1259,7 @@ class Launcher:
                 "keeps it across sessions; a desktop login is NOT the answer, because the agent is "
                 "a system account and must not have an interactive session"
             )
-        self.unit = systemd.unit_name(os.getpid())
+        self.unit = systemd.unit_name(self.session)
         return systemd.scope_argv(self.unit, properties, command)
 
     def _agent_uid(self) -> int:
@@ -1200,26 +1292,9 @@ class Launcher:
     def _scope_reachable(self) -> bool:
         """Whether the agent's own user manager can hold this session's scope.
 
-        The AGENT's manager, and not the developer's: a manager belongs to ONE
-        user and answers that user and nobody else, so a scope created in the
-        developer's manager does not hold the agent's tree.
+        The AGENT's manager, and not the developer's (see `_in_scope`).
         """
         return systemd.scope_reachable(self._agent_uid())
-
-    def _stop_hint(self) -> str:
-        """The command that stops this session's unit.
-
-        The scope lives in the AGENT's own user manager, so the developer's
-        `systemctl --user` cannot stop it — a manager answers one user. The
-        command is the transition the launch itself uses, so it needs no rule
-        of its own: `sudo --user=<agent> -- /usr/bin/env …` is what the
-        sudoers rule already allows.
-        """
-        return (
-            f"sudo --user={self.cfg.agent_user} -- /usr/bin/env -i "
-            f"XDG_RUNTIME_DIR={self._agent_runtime_dir()} systemctl --user stop "
-            f"{systemd.scope_name(self.unit)}"
-        )
 
     def _cwd(self) -> Path | None:
         """Where the developer was, when that is still knowable.
@@ -1246,14 +1321,11 @@ class Launcher:
             f"{SELF_NAME}: filesystem isolation: {MECHANISM} "
             "(mount namespace: the developer's home is hidden, the approved trees are bound)"
         )
-        if self.unit:
-            limits = ", ".join(f"{name}={value}" for name, value in self.limits.systemd_properties()) if self.limits else ""
-            eprint(
-                f"{SELF_NAME}: systemd scope: {systemd.scope_name(self.unit)} "
-                f"(the agent's process tree is one unit, in {self.cfg.agent_user}'s own user manager; "
-                f"stop it with `{self._stop_hint()}`)"
-                + (f" — limits: {limits}" if limits else "")
-            )
+        # THE SESSION'S NAME IS NOT PUBLISHED HERE. The step publishes it,
+        # from inside the scope: the launcher speaks before the transition,
+        # where the scope may still be refused, and a client that was handed
+        # the id of a session that does not exist has to guess whether to
+        # keep polling (see `session._publish`).
         if self.pool is None:
             eprint(
                 f"{SELF_NAME}: heavy: this host has no shared pool, so the agent counts "

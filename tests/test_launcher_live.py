@@ -228,6 +228,10 @@ def _skipped_or_failed(reasons):
     pytest.skip(message)
 
 
+#: The suite runs against the LIVE host — the real sudo, the real account,
+#: the real user manager — so it is marked as such and opted into.
+pytestmark = pytest.mark.integration
+
 if os.environ.get(OPT_IN) not in ('1', 'true', 'yes'):
     pytest.skip(
         f'set {OPT_IN}=1 to run the live launcher suite '
@@ -519,7 +523,7 @@ class TestTheArgvIsTheOneThatRuns:
         # command it hands over must be the sandbox.
         from agent_isolation import session
 
-        _, _, _, handed = session._parse(step)
+        handed = session._parse(step).command
         assert handed[0] == BWRAP, handed
 
     def test_the_agents_own_argv_is_not_rewritten_on_the_way(self, launched):

@@ -31,7 +31,7 @@ from agent_isolation.bootstrap import BuiltConfig, Deps
 from agent_isolation.cli import cli
 from agent_isolation.rollback import Rollback
 from agent_isolation.runner import Result
-from agent_isolation.state import State, StateStore, SudoersRecord, record_target
+from agent_isolation.state import State, StateStore, SudoersRecord, record_linger, record_target
 from agent_isolation.sudoers_fs import read_the_file_at
 from support.builders import Host, Tree
 
@@ -60,6 +60,17 @@ class Scenario:
     second_exit_code: int
     check: Callable[[Setup, str], None] = field(default=lambda setup, output: None)
 
+
+def _a_journal_that_may_be_undone(state: State) -> State:
+    """A journal an `apply` really wrote.
+
+    An apply records the LINGERING the account had before it, and a rollback
+    that does not know it cannot undo the account: the account and the
+    manager it kept are one thing, and half of it is not a restore. So the
+    scenarios here carry the baseline a real apply writes — the account had
+    no manager of its own — and the rollback may take it away.
+    """
+    return record_linger(state, "no")
 
 def _foreign_file(tree: Tree) -> pathlib.Path:
     """A file that belongs to somebody else."""
@@ -117,7 +128,7 @@ def _after_the_account(tree: Tree) -> Setup:
     """`apply` died after the account was created."""
     ctx = tree.context()
     store = StateStore(tree.tmp / "state")
-    store.save(State(owned={"user": "created", "group": "created"}, passwd="P"))
+    store.save(_a_journal_that_may_be_undone(State(owned={"user": "created", "group": "created"}, passwd="P")))
     return Setup(ctx, store, _foreign_file(tree))
 
 
@@ -131,7 +142,7 @@ def _after_the_acl(tree: Tree) -> Setup:
     """`apply` died after the ACL was granted: the entry is ours to take back."""
     ctx = tree.context()
     store = StateStore(tree.tmp / "state")
-    state = State(owned={"user": "created", "group": "created"}, passwd="P")
+    state = _a_journal_that_may_be_undone(State(owned={"user": "created", "group": "created"}, passwd="P"))
     state = record_target(state, str(tree.wt), "tree", None)
     store.save(state)
     return Setup(ctx, store, _foreign_file(tree))
@@ -150,17 +161,19 @@ def _with_the_rule_installed(tree: Tree) -> Setup:
     _content, identity = read_the_file_at(path)
     store = StateStore(tree.tmp / "state")
     store.save(
-        State(
-            owned={"user": "created", "group": "created"},
-            passwd="P",
-            sudoers=SudoersRecord(
-                ownership="created",
-                device=identity.device,
-                inode=identity.inode,
-                ctime_ns=identity.ctime_ns,
-                size=identity.size,
-                sha256=identity.sha256,
-            ),
+        _a_journal_that_may_be_undone(
+            State(
+                owned={"user": "created", "group": "created"},
+                passwd="P",
+                sudoers=SudoersRecord(
+                    ownership="created",
+                    device=identity.device,
+                    inode=identity.inode,
+                    ctime_ns=identity.ctime_ns,
+                    size=identity.size,
+                    sha256=identity.sha256,
+                ),
+            )
         )
     )
     return Setup(ctx, store, _foreign_file(tree))
@@ -194,7 +207,7 @@ def _a_partial_restore(tree: Tree) -> Setup:
     broken.mkdir()
     good = store.write_dump(str(restored), f"# file: {restored}\n")
     bad = store.write_dump(str(broken), f"# file: {broken}\n")
-    state = State(owned={"user": "created", "group": "created"}, passwd="P")
+    state = _a_journal_that_may_be_undone(State(owned={"user": "created", "group": "created"}, passwd="P"))
     state = record_target(state, str(restored), "tree", good)
     state = record_target(state, str(broken), "tree", bad)
     store.save(state)

@@ -8,7 +8,7 @@ import stat
 
 import pytest
 
-from agent_isolation import heavy, sudoers
+from agent_isolation import heavy, sudoers, systemd
 from agent_isolation.accounts import GroupEntry, PasswdEntry, parse_sudo_rules
 from agent_isolation.check import Report
 from agent_isolation.errors import AgentAccountError
@@ -1258,7 +1258,7 @@ class TestInterruptedApply:
         lands, the playbook and the commands that change the host; the
         validation is not one of them.
         """
-        ctx = tree.context(roots=(tree.wt,))
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
         store = StateStore(tree.tmp / 'state')
         self._failing_playbook(ctx, 1)
@@ -1286,21 +1286,30 @@ class TestInterruptedApply:
         first_write = min(writes)
         for index, _state in observed:
             assert index <= first_write, 'a mutation happened before the journal recorded it'
-        # And the record holds FACTS about the host as it was — not a claim
-        # about a resource that does not exist yet.
+        # And the record holds FACTS about the host as it was.
         facts = [state for _index, state in observed if state.targets or state.passwd is not None]
         assert facts, [state.model_dump() for _index, state in observed]
-        claims = [state for _index, state in observed if state.owned.get('user')]
-        assert not claims, 'a claim was written before the playbook created the account'
+        # The claim about an account this apply CREATES is an INTENT: it is
+        # written BEFORE the playbook, because a kill cannot be survived
+        # otherwise — the account would be on the host and the journal would
+        # know nothing about it. It is taken back when the playbook fails,
+        # which is the next test.
+        intents = [state for _index, state in observed if state.owned.get('user') == 'created']
+        assert intents, 'no intent about the account was written before the playbook'
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned.get('user') is None, (
+            'the intent about the account outlived the failed playbook'
+        )
 
     def test_a_failure_in_the_identity_phase_leaves_no_claim_about_the_account(self, tree, capsys):
         """The playbook that creates the account failed: nothing is claimed.
 
         A claim on an account this script never created is a claim `rollback`
         believes — and it would delete somebody else's account. So the claim
-        follows the playbook that creates the resource, and a failed one
-        leaves none: the account is kept by every rollback, which is the safe
-        side of a leak.
+        about a resource this apply CREATES is an INTENT, written before the
+        playbook (a kill cannot be survived otherwise), and an intent the
+        playbook did not carry out is taken back: the account is kept by every
+        rollback, which is the safe side of a leak.
         """
         ctx = tree.context(roots=(tree.wt,))
         ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
@@ -1388,13 +1397,17 @@ class TestInterruptedApply:
 
 
 class TestTheClaimsFollowTheResources:
-    """A claim is written when the resource it is about EXISTS.
+    """A claim about a resource this apply CREATES is an INTENT; a claim about
+    one it FOUND follows the playbook.
 
     `rollback` believes the journal: a claim of "created" for an account this
     script never made makes a later rollback delete somebody else's account.
-    So the claims follow the playbook that creates the resources, and a
-    playbook that failed leaves none — the file is kept by every rollback,
-    which is the safe side of a leak.
+    So the claims about the resources this apply creates are written BEFORE
+    the playbook — a kill in the middle of it cannot be survived otherwise —
+    and an intent the playbook did not carry out is taken back. The claims
+    about the resources it found are written after it: a resource that was
+    there BEFORE this apply cannot be ours, and a claim about it cannot be
+    wrong.
     """
 
     def _failing_playbook(self, ctx, fail_on_call: int):
@@ -1409,7 +1422,14 @@ class TestTheClaimsFollowTheResources:
 
         ctx.ansible.run = run
 
-    def test_the_claim_about_the_account_is_written_after_the_playbook_ran(self, tree, capsys, monkeypatch):
+    def test_the_claim_about_an_adopted_account_is_written_after_the_playbook_ran(self, tree, capsys, monkeypatch):
+        """An account that was there BEFORE this apply is not ours.
+
+        Its claim says "adopted", and it follows the playbook that confirmed
+        it: a resource that predates this apply cannot be ours, so a claim
+        about it cannot be wrong — and it is written after the playbook
+        because until then nothing says the account is there at all.
+        """
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
@@ -1427,11 +1447,43 @@ class TestTheClaimsFollowTheResources:
         assert claims, 'the account was never claimed'
         assert all(calls >= 1 for _key, _how, calls in claims), claims
 
-    def test_the_claim_about_the_pool_is_written_after_the_playbook_ran(self, tree, capsys, monkeypatch):
-        """The pool directories are created by the playbook: the claim is later.
+    def test_the_intent_about_an_account_this_apply_creates_is_written_before_the_playbook(self, tree, capsys, monkeypatch):
+        """A kill cannot be survived otherwise.
+
+        The account is created by the playbook, and the claim about it is
+        written BEFORE it — an intent, taken back when the playbook does not
+        carry it out. A journal that only learns about the account after the
+        playbook returned says nothing about an apply that was killed in the
+        middle of it, and the rollback that follows would have nothing to
+        undo.
+        """
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        seen = []
+        original = provisioner.journal.owned
+
+        def spy(key, how):
+            seen.append((key, how, len(ctx.ansible.calls)))
+            original(key, how)
+
+        monkeypatch.setattr(provisioner.journal, 'owned', spy)
+        provisioner.apply()
+        claims = [entry for entry in seen if entry[0] == 'user']
+        assert claims, 'the account was never claimed'
+        assert all(calls == 0 for _key, _how, calls in claims), claims
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned['user'] == 'created', saved.owned
+
+    def test_the_claim_about_the_pool_is_written_before_the_playbook_that_creates_it(self, tree, capsys, monkeypatch):
+        """The pool directories are created by the playbook, and the claim about
+        them is an INTENT.
 
         The pool that is there after the playbook ran would look like a pool
         somebody else made — so the claim is asked about the moment BEFORE.
+        And it is written BEFORE the playbook, because a kill in the middle of
+        it would leave the pool on the host with nothing in the journal to
+        undo it.
         """
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
@@ -1447,7 +1499,25 @@ class TestTheClaimsFollowTheResources:
         provisioner.apply()
         claims = [entry for entry in seen if entry[0] == 'heavy-pool']
         assert claims, 'the pool was never claimed'
-        assert all(calls >= 1 for _key, _how, calls in claims), claims
+        assert all(calls == 0 for _key, _how, calls in claims), claims
+
+    def test_an_intent_about_a_resource_that_is_not_there_is_taken_back(self, tree, capsys):
+        """The intent is taken back when the playbook did not make the resource.
+
+        A claim of "created" for a pool that is not there is a claim `rollback`
+        believes — and a rollback that goes looking for a pool of ours that
+        does not exist is a rollback that cannot be trusted.
+        """
+        ctx = tree.context(roots=(tree.wt,))
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+        self._failing_playbook(ctx, 1)
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned.get('heavy-pool') is None, saved.owned
+        assert saved.owned.get('heavy-base') is None, saved.owned
 
     def test_an_account_made_by_somebody_else_is_not_deleted_by_the_rollback(self, tree, capsys):
         """The apply failed before it created anything, so nothing is claimed.
@@ -1494,6 +1564,70 @@ class TestTheClaimsFollowTheResources:
         rollback = build_rollback(rollback_ctx, store)
         plan = rollback.build_plan(rollback.collect_facts())
         assert plan.account.remove_group is False, 'the rollback would delete a group it never created'
+
+
+class TestTheLingerBaseline:
+    """The lingering the account had before the apply, recorded BEFORE the
+    playbook runs.
+
+    It is a fact about the HOST and not a claim about ownership: a rollback
+    turns the lingering off and stops the manager only when the account had
+    no manager of its own to begin with. A baseline that was dropped when
+    the apply failed would leave a later rollback guessing.
+    """
+
+    def test_the_baseline_is_recorded_before_the_playbook_runs(self, tree, capsys, monkeypatch):
+        """A kill in the middle of the playbook must not take the baseline
+        with it: the host would keep a lingering nothing remembers."""
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        seen = []
+        original = provisioner.journal.linger
+
+        def spy(value):
+            # How many playbook runs had happened when the baseline was written.
+            seen.append((value, len(ctx.ansible.calls)))
+            original(value)
+
+        monkeypatch.setattr(provisioner.journal, 'linger', spy)
+        provisioner.apply()
+        assert seen, 'the baseline was never recorded'
+        assert all(calls == 0 for _value, calls in seen), seen
+
+    def test_an_account_this_tool_creates_had_no_manager_of_its_own(self, tree, capsys):
+        """The account did not exist, so it had no manager to keep alive."""
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        build_provisioner(ctx, store).apply()
+        saved = State.from_json(store.path.read_text())
+        assert saved.linger == 'no'
+
+    def test_an_adopted_account_keeps_the_manager_it_had(self, tree, capsys, monkeypatch):
+        """The marker systemd keeps is the answer for an account that was
+        already there."""
+        marker = tree.tmp / 'linger'
+        marker.mkdir()
+        (marker / AGENT).write_text('', encoding='utf-8')
+        monkeypatch.setattr(systemd, 'LINGER_DIR', marker)
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        build_provisioner(ctx, store).apply()
+        saved = State.from_json(store.path.read_text())
+        assert saved.linger == 'yes'
+
+    def test_an_unreadable_marker_leaves_the_baseline_unknown(self, tree, capsys, monkeypatch):
+        """A marker that cannot be READ is "unknown" and never "no": a
+        rollback that took it for "no" would turn off a manager it did not
+        start."""
+        blocker = tree.tmp / 'linger'
+        blocker.write_text('', encoding='utf-8')
+        monkeypatch.setattr(systemd, 'LINGER_DIR', blocker)
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        build_provisioner(ctx, store).apply()
+        saved = State.from_json(store.path.read_text())
+        assert saved.linger == 'unknown'
 
 
 class TestPasswordRollback:
@@ -2937,7 +3071,11 @@ class TestTheGidIsReservedOnlyWhenTheGroupIsCreated:
     def test_the_acl_reader_maps_no_speculative_gid(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
-        provisioner = Provisioner(ctx.cfg, ctx.runner, ctx.accounts, ctx.git, ctx.ansible, store)
+        # The manager answers: `apply` refuses a host whose agent has no
+        # manager, and this host has no systemd to ask.
+        provisioner = Provisioner(ctx.cfg, ctx.runner, ctx.accounts, ctx.git, ctx.ansible, store,
+                                  wait_for_manager=lambda uid: True,
+                                  linger_state=lambda user: 'yes')
         provisioner.apply()
         assert provisioner._planned_gid is None
         assert provisioner.acls.group_name(1001) != AGENT
@@ -3236,3 +3374,84 @@ class TestTheVanishedScopeIsSkipped:
         assert vanished['done'], 'the shared root was never read'
         assert isinstance(uids, frozenset) and isinstance(gids, frozenset)
 
+
+
+class TestTheManagerIsPartOfTheApply:
+    """A successful apply MEANS the account lingers AND the manager answers.
+
+    TWO QUESTIONS, AND BOTH ARE ASKED. The launcher refuses to run without a
+    manager that can hold the agent's scope, and a manager that stops with the
+    last session of the account is no manager at all — so an apply that ended
+    without either would report a host that cannot work. The refusal takes
+    nothing back: the account, the grants and the journal stay, so the state
+    can be continued -- the manager may be starting slowly, and a later apply
+    waits for it again.
+    """
+
+    def test_an_apply_whose_manager_does_not_answer_is_refused(self, tree):
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store, wait_for_manager=lambda uid: False).apply()
+        message = str(caught.value)
+        assert 'manager' in message, message
+        assert 'did not accept a scope' in message, message
+
+    def test_the_refusal_says_what_to_run_next(self, tree):
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store, wait_for_manager=lambda uid: False).apply()
+        message = str(caught.value)
+        assert 'apply again' in message, message
+        assert 'rollback' in message, message
+
+    def test_an_account_that_does_not_linger_is_refused(self, tree):
+        """A host whose account does not linger has no manager to wait for,
+        and the refusal names the reason instead of guessing at it."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store, linger_state=lambda user: 'no').apply()
+        message = str(caught.value)
+        assert 'linger' in message, message
+        assert 'does not linger' in message, message
+
+    def test_a_manager_that_answers_does_not_excuse_a_missing_lingering(self, tree):
+        """THE TWO QUESTIONS ARE SEPARATE. A manager that is running right now
+        is not a manager that STAYS, and the launcher needs the one that
+        stays: the agent has no login session, so a manager that lives only
+        while a session is open is never there for the agent."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store, wait_for_manager=lambda uid: True,
+                              linger_state=lambda user: 'no').apply()
+        assert 'does not linger' in str(caught.value), str(caught.value)
+
+    def test_a_refused_apply_keeps_the_journal_it_can_continue_from(self, tree):
+        """The lingering that was not enabled leaves nothing to roll back
+        against, so the journal stays and the next apply can try again."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store, linger_state=lambda user: 'no').apply()
+        assert store.path.exists(), 'the journal was taken back'
+
+    def test_a_refused_apply_keeps_the_state_it_can_continue_from(self, tree):
+        """Nothing is taken back: the journal stays, so the next apply or the
+        rollback can continue from here."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store, wait_for_manager=lambda uid: False).apply()
+        assert store.path.exists(), 'the journal was taken back'
+        assert ctx.ansible.calls, 'the play did not run'
+
+    def test_an_apply_whose_manager_answers_succeeds(self, tree, capsys):
+        """The normal case: the manager answers, and the apply says done."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        build_provisioner(ctx, store).apply()
+        out = capsys.readouterr().out
+        assert '=== done' in out, out

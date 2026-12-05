@@ -26,6 +26,7 @@ $ sudo agent-account rollback                  # undo what apply wrote
 | ACLs | **nothing** on the developer home — no traverse bit, no read bit; `rX` + default `rX` on the shared SDK and the shared toolchains; `--x` on the explicitly approved directories on the way to them; `rwX` + default `rwX` on authorized worktree roots and the shared Git directory |
 | sudoers | one rule, and it is the **developer's**: re-execute `/usr/bin/env` AS `agent`. The agent holds no sudo right at all |
 | the shared `heavy` pool | one directory the developer and the agent both lock in, and a slot budget both of them count against — see [The shared `heavy` pool](#the-shared-heavy-pool) |
+| the `agent` user manager | the account **lingers** (`loginctl enable-linger agent`): a system account has no manager of its own, and the scope that owns a session lives in it — a session nothing owns cannot be terminated as a unit. `apply` enables it and waits for it to answer, and **refuses** when it does not: a successful `apply` means the account **lingers** — the marker systemd keeps is read back — and its manager **really creates a scope**, the very thing the launcher does, asked the very way it asks it. A socket is not an answer: a manager that died leaves its socket behind. The wait is a CEILING, not a hope: it lasts 15 seconds, and every probe is given the time that is LEFT of it, so a `sudo` or a `systemd-run` that never answers cannot keep `apply` waiting past the deadline it promised — a probe that does not answer in time is a failed attempt, not a crash. The refusal takes nothing back: the account, the grants and the journal stay, so another `apply` or a `rollback` continues from there (the manager may be starting slowly); `check` is the verdict on a manager that is not there; `rollback` stops it and takes the lingering back **when the apply is what enabled it** — the lingering an account had before the apply is recorded, and a rollback restores exactly that: an account that already lingered keeps its lingering and its manager, because a rollback undoes what the apply did and not what it found. A baseline that was **never recorded** is a refusal to remove the account: nothing can confirm that the account would be back the way it was, so the account stays, the journal stays, the command exits non-zero, and the lingering is restored by hand |
 
 The sudoers file and the **claim** the journal makes about it are one operation. The file
 is installed first, and the claim — whether this tool **created** the file or only
@@ -507,7 +508,7 @@ resources:
 |---|---|
 | `capabilities.<name>.executables` | absolute paths of the commands the agent may **find on its `PATH`** — not an execution allowlist, see below |
 | `capabilities.<name>.devices` | absolute **device nodes** under `/dev` the agent may open — and the agent has to be able to open it, see [the devices](#the-devices-a-capability-the-agent-has-to-have) |
-| `capabilities.<name>.settings` | environment variables the host fixes for the agent (a name and a literal, never an expansion). The pool's own variables — `HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`, `HEAVY_HELD` — may not be set here: they are the launcher's, and a policy that set one would move the agent off the shared budget |
+| `capabilities.<name>.settings` | environment variables the host fixes for the agent (a name and a literal, never an expansion). The pool's own variables — `HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`, `HEAVY_HELD` — may not be set here: they are the launcher's, and a policy that set one would move the agent off the shared budget. `PATH` may not be set here either: the executable check is made against the PATH the launcher builds, and the command runs with THAT one — a capability declares the executables it grants, and the launcher builds the PATH from them |
 | `resources.<name>.paths[].path` | an absolute path, or one relative to the project (`..` is refused, and the resolved path must still be inside the project). The path must exist and be a directory: the plan may not promise a grant that `apply` will not write. Every directory of the path must be one only the host can change: owned by root, by the owner of the host policy, or by the owner of the project tree (inside the project tree only), and not writable by group or other — a group-writable directory is refused everywhere, inside the project tree as well, because the agent is in the group of the developer. The one exception to the write rule is a **sticky** directory: there only the owner of an entry may replace that entry, so the entry below it must be one the host owns |
 | `resources.<name>.paths[].mode` | `read-only` or `read-write` |
 | `resources.<name>.git_common_dir` | `read-write` — a **declaration** that this profile covers the project tree and the shared Git directory that serves it. The ACL layer grants that directory for every authorized root anyway, so the field records the boundary; it does not control the grant |
@@ -731,10 +732,244 @@ A descendant cannot climb out of that either: the agent holds no sudo rule at al
 | failure before the hand-over | `exec` failed (`sudo` missing, not executable, denied) — a refusal with exit code `2`, and **nothing** is left running |
 | the admission step | between the environment and the namespace, the launch is re-checked **as the agent** — a refusal here (exit code `2`) happens before the sandbox exists, so nothing of the session is left behind: see [The commitment is made INSIDE the transition](#the-commitment-is-made-inside-the-transition) |
 | failure after the hand-over | `sudo` is running, so its own message and exit code are the honest answer; the tool does not translate them |
-| termination | `SIGINT`/`SIGTERM` reach the foreground process group, so the agent's own processes die with it; `sudo` exits when the command exits |
-| the process tree as a unit | the whole session is one systemd scope (`agent-session-<pid>.scope`) in the **agent's own** user manager, so `sudo --user=<agent> -- /usr/bin/env -i XDG_RUNTIME_DIR=/run/user/<uid> systemctl --user stop agent-session-<pid>.scope` terminates the tree as a unit. A host that cannot hold a scope is refused, limits or not — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
+| termination | `SIGINT`/`SIGTERM` reach the **foreground process group**, so the processes in that group die with the launcher; a descendant that made a POSIX session of its own (`setsid`) is outside that group and does not — the FULL cancellation is `agent-account session <id> --stop`, which ends the scope, and the cgroup with it |
+| the process tree as a unit | the whole session is one systemd scope (`agent-session-<id>.scope`) in the **agent's own** user manager, and `agent-account session <id> --stop` terminates the tree as a unit — and reports whether the tree is really gone afterwards. A host that cannot hold a scope is refused, limits or not — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
 | cleanup | nothing to clean up: no state file, no lock, no daemon. `run` holds no lock and writes nothing |
 | restart | the **caller** owns the restart. The tool never respawns anything: a supervisor that wants a restart policy runs `agent-account run` again |
+
+## The external process-runner contract
+
+`run` is a non-interactive **process runner**, and an external client — a supervisor, the
+desktop application, `pi-afk-runner` — may use it as one. This section is the contract:
+what the client passes, what it gets back, how it cancels, and what it may not assume.
+Nothing in it opens a second way in: `run` stays the only supported transition.
+
+### What the client passes
+
+| What | The contract |
+|---|---|
+| the command | an **argv vector**: `agent-account run --project DIR -- CMD [ARGS...]`. No shell is involved, so nothing is word-split, globbed or interpreted; a client that wants a shell asks for one by name (`-- /bin/sh -c '…'`) |
+| the session | the client does **not** name it: the launcher mints the id — 32 lowercase hexadecimal characters — and it is published on a line of its own (`agent-account: session: <id>`) **by the admission step, from inside the scope** — so the id the client is given names a session that exists. A client that could name the session could hand the same name to two launches, and a name that names two sessions stops the wrong one. The client keeps the id it is given, and that id is the ONLY handle it needs afterwards |
+| the project | `--project DIR` names the ONE authorized worktree the launch is for. It is the tree the manifest is resolved against, and the launch refuses a project the host policy does not authorize (exit `2`) |
+| the working directory | the effective cwd is the **caller's own directory when it is inside a tree this launch may write**, the first such tree otherwise, and `/` when there is none. A client that selects a project therefore starts the launch **with its working directory inside that project**: the cwd is then the project's own path, and it is visible inside the namespace **at that same path**, because the project tree is bound there. MEASURED on this host: `run --project /tmp/probe-wt -- pwd` from `/tmp` printed `/tmp/probe-wt`, and from `/tmp/probe-wt/sub` printed `/tmp/probe-wt/sub` — with the project's own files listed inside the namespace |
+| the environment | the launcher **builds** the environment — `env -i` plus the names the host policy fixes — and the command inherits that. The **PATH** in it is the launcher's own: the executable check is made against the PATH the launcher builds, and the command runs with THAT one — so the host policy may not set a PATH of its own (see [Descriptors are refused](#descriptors-are-refused)). There is deliberately **no** environment passthrough: a client cannot add a variable, and a token in the caller's shell cannot reach a descendant |
+| the descriptors | **refused** — see [Descriptors are refused](#descriptors-are-refused) |
+
+### What the client gets back
+
+- **stdio is transparent.** The command's stdin is the client's stdin, and its stdout and
+  stderr are the client's own. The launcher's own lines — the isolation mechanism, the
+  scope, the trees it could not write — go to **stderr**, so a client that reads stdout
+  reads the command's stdout and nothing else.
+- **the exit status is the command's own.** The launcher does not translate it. MEASURED on
+  this host: `run -- /usr/bin/id -u` printed `1001` and exited `0`;
+  `run -- /bin/sh -c 'exit 7'` exited `7`; a piped stdin reached the command and came
+  back on stdout.
+- **a failure BEFORE the hand-over is the launcher's own refusal**: exit code `2`, a
+  named cause, and **nothing** left running — no scope, no process.
+- **a failure AFTER the hand-over is the command's**: `sudo`'s message and exit code are
+  the honest answer, and the tool does not translate them.
+
+### Cancellation: the scope is the authority
+
+The session's whole process tree is one systemd **scope** — `agent-session-<id>.scope` —
+in the **agent's own** user manager, where `<id>` is the session id the launcher minted and
+printed. The scope holds the **cgroup**, so the cancellation reaches every
+descendant: a descendant that made a new POSIX session of its own (`setsid`) is still in
+the cgroup and dies with it. A POSIX process group is not enough — the launcher hands over
+to a child that may have left the group, and a group would leave that child running.
+
+The client asks through the supported verb:
+
+```console
+$ agent-account session <id>          # -> running | stopped | unknown
+$ agent-account session <id> --stop   # stops the scope, then reports the state AFTER
+```
+
+`--stop` exits `0` **only** when the cleanup is confirmed: the scope is gone, so nothing
+of that session is left running. The verb's own exit code is never the answer, and
+neither is the state **before** the stop — a scope that held the workload a moment ago
+says nothing about the tree that is there now. **Only the state after the stop is
+evidence**, so that is the one the verb asks for and the one it reports. `unknown`
+(exit `3`) means the manager could not be asked, or answered something the tool cannot
+read: unknown is **never** `stopped` and never a success.
+
+**THE SCOPE IS CREATED DURING THE LAUNCH**, so the first moments of a session answer
+`unknown`: the launch is running and its scope does not exist yet — MEASURED on this
+host: 0.77 s between the start of the launch and the scope's existence. A scope that is
+not there yet is not a session that is **gone**, so the answer is `unknown` and the
+client asks again. That is the whole of the timing rule, and it is a rule because the
+other answer would be a lie: `stopped` is the word that means "the tree is gone", and a
+client that read `unknown` as `stopped` would report a cleanup that never happened.
+
+The scope that is not there is told from the scope that is gone by the **agent's own
+journal**: it remembers the scope that was started (`Started agent-session-<id>.scope`)
+and says nothing about a name that never was. A scope the journal remembers and the
+manager no longer holds is `stopped`; a scope the journal does not remember is
+`unknown`, because it may simply not exist yet.
+
+**Only `not-found` is the journal's business.** `LoadState=loaded` is read for the
+state of the scope itself; any other load state (`error`, `bad-setting`, `masked`), a
+missing property or an answer that cannot be read is `unknown`, even when the scope
+existed before. `TasksCurrent` is the property that **decides**, so an answer without it
+is an answer that could not be read: no tasks means no proof, and no proof is never
+`stopped`. A journal line proves that a scope *once ran* — it does not prove that
+today's answer means the tree ended normally, so a manager that says `error` is never
+read as `stopped`.
+
+The **session id** is the client's handle, and it is published on a line of its own —
+`agent-account: session: <id>` — so a client that wraps the launcher in a process of its
+own (a shell, `uv run`, a supervisor) has the name without parsing the report around it.
+
+**It is published by the ADMISSION STEP, from inside the scope.** The launcher speaks
+before the transition, where the scope may still be refused — `sudo` may not run, the
+agent's user manager may not answer — and a client that was handed the id of a session
+that does not exist has to guess whether to keep polling. Inside the scope the session
+exists, and the agent's command has not started yet: so the id is published before the
+work begins, and a refusal that comes after that (the admission check itself) still
+leaves the client a session it can ask about.
+
+The pid is not the handle: it is the launcher's own pid, and a client that took the pid
+of a wrapper instead would name nothing at all.
+
+**The launcher's exit is not the session's end**, and the scope is what says so. MEASURED on
+this host: a launcher killed outright (`SIGKILL`) left a descendant that had made a
+POSIX session of its own alive, the scope was still `active`, and `session <id>` said
+`running` — a client that reads the launcher's exit as "the run is over" would be wrong
+about a process that is still there. The stop is what ends it, and it ends the descendant
+too.
+
+### Descriptors are refused
+
+A caller may open the executable it means to run and exec THAT descriptor, so the inode
+is pinned even when the path is swapped. **That guarantee does not survive this
+launcher**: `sudo` closes the descriptors it does not need, `env -i` rebuilds the
+environment, and the admission step and bubblewrap are two more boundaries between the
+caller and the command. Preserving a documented allowlist end to end would mean four
+boundaries to keep and to test, so the contract **refuses** the descriptor instead of
+pretending to keep it:
+
+```console
+$ agent-account run -- /proc/self/fd/3
+agent-account: /proc/self/fd/3 is a descriptor, and this launcher does not carry descriptors: sudo closes what it does not need, and the namespace is built behind it — so the descriptor would name something else by the time the command ran. Run the tool by its absolute path under the root-owned shared toolchain instead.
+```
+
+The name is also asked of the **kernel**: the launcher resolves it with `openat2()` and
+`RESOLVE_NO_MAGICLINKS`, so the path is walked the way the kernel walks it. A
+name that reaches `/proc/self/fd` through a symlink is refused, and so is a name that
+reaches it the long way round — a link to `/proc/self/fd` followed by `../fd/66` is a
+descriptor, and no textual normalization may call it an ordinary path. The plain
+spellings (`/proc//self/fd/3`, `/proc/self/./fd/3`) are caught by the TEXT of the
+name as well, because the kernel's own answer to a magic link is the FILE behind the
+descriptor, not the name that spelled it.
+
+**The syscall number is per ABI, and an ABI without one is refused.** `openat2` is 437 on
+x86 and on the architectures that take their numbers from the asm-generic table, but not
+everywhere: the MIPS tables count from 4000 (o32), 5000 (n64) and 6000 (n32), and Alpha has
+a table of its own. The launcher looks the number up for the architecture it runs on, and
+refuses an architecture whose number it does not know — because a wrong number is not a
+failed syscall, it is another syscall.
+
+**A bare name is a PATH lookup, and the PATH is checked too.** `run -- make` does not
+name a file: `execvp` walks the `PATH` the agent is given, and the first element that
+carries the name is the file that runs. So the launcher asks the kernel about every
+candidate that agent's own `PATH` holds, in that order, and a candidate that is a
+descriptor — or that the kernel could not answer about — refuses the launch. A candidate
+that is not there is skipped, exactly as `execvp` skips it; a candidate that is not
+KNOWN is not, because "not known" is not "known not to be", and a `PATH` the command may
+reach is a `PATH` the launch has to be able to vouch for. The refusal names the
+candidate, so the caller sees the file that was refused and not only the name it typed.
+
+**The check FAILS CLOSED, on purpose.** `execvp` would stop at the FIRST element of the
+`PATH` that carries the name, so a descriptor in a LATER element is a file this command
+never reaches — refusing it anyway is a POLICY, not a hole: the agent may put a file of
+its own into a directory it may write, and the launch cannot know what it will put there
+later. So a `PATH` that holds a descriptor anywhere refuses the launch, even where the
+command would have run something else today. It is the conservative side of the promise:
+the launch vouches for the whole `PATH` it hands over, not only for the element the
+command happens to pick.
+
+**The check is made against the HOST's view, and that is the whole of the promise.** The
+command runs inside a mount namespace, and the namespace is not the host: it has a
+private `/tmp`, a fresh `/proc`, an empty home where the developer's home was, and the
+approved trees bound at their own paths. A name that resolves on the host may therefore
+resolve to a DIFFERENT file inside — and the check cannot see that, because the
+namespace does not exist yet when it runs. What it does promise is narrower and true:
+the HOST's resolution of the name crosses no magic link.
+
+**The check is PRELIMINARY, and it is not a security boundary.** It says what the NAME
+resolves to AT THE MOMENT it is asked: the kernel opens the name with `O_PATH`, the
+launcher reads the answer and closes the descriptor again. Nothing keeps it, so the file
+that RUNS is resolved a second time — by `execvp`, after `sudo`, the admission step and
+bubblewrap — and a name in a directory the agent may write can be swapped in between. The
+promise is therefore about the name and about the moment: `the name was not a descriptor
+when it was checked`. It is NOT `the file that runs is the file that was checked`, and
+keeping THAT promise would mean carrying the descriptor through four boundaries, which
+this contract deliberately does not do. What the check is for is narrower, and is the
+thing this tool exists to prevent: a descriptor is refused as the INPUT executable. A tool the
+caller has to TRUST is run by absolute path under the root-owned shared toolchain, where the
+agent cannot swap the name — that is the way out of this window, and it is a way out of the
+others too.
+
+**The name is walked where the command will run.** The agent does not start in the
+developer's own directory: it starts in the tree the project names, and a RELATIVE name
+is resolved against THAT directory. So the check resolves the name against the same
+directory the namespace hands to `--chdir`, and the two cannot drift: a developer who
+launches from `/tmp` while the worktree holds `alias -> /proc/self` would have
+`./alias/fd/1` resolved against `/tmp` — a name that is not there — while the command,
+starting in the worktree, walks the magic link. The base is the same path inside and
+outside the namespace, because bubblewrap binds every writable tree at its own path.
+
+**Three answers, because "not a descriptor" is not one answer.** The kernel resolved the
+name (a path); the name is not there (`ENOENT`, `ENOTDIR` — also a path); or the
+kernel could not TELL. The third **refuses** the launch: `EPERM` may be a seccomp
+filter refusing `openat2` itself, `EACCES` is the DEVELOPER's permission while the
+command runs as the agent, whose credentials differ — and "I could not ask" is not "no",
+so the check fails CLOSED. That refusal says what the kernel answered and does NOT call
+the name a descriptor: a refusal about the wrong thing sends the caller looking for a
+descriptor that is not there.
+
+**`ELOOP` is not always a magic link.** It is also what a symlink loop answers, so the
+kernel is asked again without the refusal of magic links: a name that resolves then
+crossed a magic link (and names the descriptor it crossed), while a name that loops
+again is a path the kernel could not resolve SAFELY. Both are refused; only the first is
+called a descriptor.
+
+The alternative is named, and it is the honest one: a client that needs an executable it
+can trust runs it **by absolute path under the root-owned shared toolchain**
+(`--sdk-dir`, `--toolchain`), which is root-owned and read-only to the agent and needs
+no descriptor. The refusal is about the *descriptor*, not about the path: an ordinary
+command such as `run -- ./gradlew build` is unchanged.
+
+### What the contract deliberately does not include
+
+- no daemon, no job manager, no long-running supervisor API, no ACP client and no second
+  sandbox: `run` is an exec-style launcher, and the **caller** owns the restart.
+- no arbitrary environment passthrough, and no manifest that can pass raw paths, bubblewrap
+  arguments or systemd properties: a manifest names host-approved capabilities, and the
+  root-owned host policy is what decides.
+- no unit names and no systemd properties: the client names a **session id** and nothing
+  else, so it cannot widen a scope or set a limit it was never granted.
+
+### The handle is an id, not a pid
+
+A pid is a name the kernel hands out again, so a session named after a pid could be
+stopped through a handle that has come to mean a **different** session. The scope is
+named after the session id instead — 32 lowercase hexadecimal characters, minted by the
+launcher and **practically unique** (`uuid4` is random, not a proof) — so the only thing
+that answers to an id is the session that was given it. The pid is not lost by this: it
+stays in the launch's report as **diagnostic** information about where the session came
+from, and it is simply not what the client names.
+
+The client does not get to name the session: the launcher mints the id, and the admission
+step publishes it from inside the scope. A client that could choose the name could hand
+the same name to two launches, and the stop would land on the wrong one — so the name is
+minted where it is minted once.
+
+The limit that is left is the obvious one: there is **no lookup**. An id a client did
+not write down cannot be asked about later — the tool keeps no registry of sessions, and
+that is deliberate: a registry is state that outlives the session, and `run` writes
+nothing.
 
 ## Filesystem visibility
 
@@ -970,9 +1205,98 @@ agent-account: filesystem isolation: bubblewrap (mount namespace: the developer'
 |---|---|
 | **the agent uid is shared** | the namespace is per *launch*, so two agents are two namespaces — but the ACL layer does **not** isolate two processes of the agent uid **from each other**. A second process of that uid can read what the first wrote wherever the ACLs allow it. The dedicated uid is the isolation from the *developer*; it was never isolation between agents |
 | **Unix sockets and inherited descriptors** | a mount namespace touches neither. A socket inside an approved tree is still reachable, and a descriptor the developer held open is still open — `sudo` closes what it does not need (everything above stderr), but a socket passed *in* by the caller is not closed by the namespace |
-| **the network is not isolated** | this is a filesystem view. Nothing here filters traffic, and an application that expects to be filtered by a proxy is not filtered by it |
-| **`/proc` is a fresh mount, not a private process list** | `--proc /proc` mounts a procfs of the sandbox's own, but the PID namespace is **not** unshared (deliberately: the `heavy` slot holder record names a pid, and a pid that only means something inside the sandbox is a pid the operator cannot use). The developer's process list is visible, exactly as it was before. The namespace hides *files*, not processes |
+| **the network is not isolated** | this is a filesystem view. Nothing here filters traffic, and an application that expects to be filtered by a proxy is not filtered by it — see [The network and the process list are the host's](#the-network-and-the-process-list-are-the-hosts) |
+| **`/proc` is a fresh mount, not a private process list** | `--proc /proc` mounts a procfs of the sandbox's own, but the PID namespace is **not** unshared (deliberately: the `heavy` slot holder record names a pid, and a pid that only means something inside the sandbox is a pid the operator cannot use). The developer's process list is visible, exactly as it was before. The namespace hides *files*, not processes — see [The network and the process list are the host's](#the-network-and-the-process-list-are-the-hosts) |
 | **it is a visibility mechanism, not a privilege boundary** | inside the namespace the agent is exactly as powerful as its uid allows. The ACL layer remains the authority on what it may *access*; the namespace only removes what it may *see* |
+
+## The network and the process list are the host's
+
+The namespace this tool builds is a **filesystem** view, and it is worth being exact about
+what it is not: it is **not** network isolation and it is **not** process isolation. Both
+were measured, on this host, from inside the namespace a real launch builds.
+
+| What | Measured from inside the namespace | What it means |
+|---|---|---|
+| the network namespace | `readlink /proc/self/ns/net` → `net:[4026531833]` — **the same** as outside | the agent shares the host's network stack: no `--unshare-net`, no filter, no proxy |
+| the PID namespace | `readlink /proc/self/ns/pid` → `pid:[4026531836]` — **the same** as outside | the agent shares the host's process list |
+| `/proc` | the host's pids (639 inside, 635 outside — the four extra are the launch's own chain) | `--proc /proc` is a fresh **mount** of the host's procfs, not a private list |
+| `/proc/1/comm` | `systemd` — the host's init | the host's process metadata is visible |
+| `/proc/1/environ` | `Permission denied` | the kernel's own rules still apply: the agent reads what its uid may read |
+| a loopback listener | a socket on `127.0.0.1:18099` was reached and answered from inside the namespace | the agent can talk to anything on the host's loopback |
+
+So the launcher must never be described as a network-isolated container: **the agent can
+attempt connections to loopback, to private LAN addresses and to host-local services**, and
+whether they answer is decided by *their* authentication and firewall rules, not by this
+tool.
+
+### Why the PID namespace is shared on purpose
+
+The shared PID namespace is not an oversight. The `heavy` pool's slot-holder record names
+a **host** pid, so the operator can see who holds a slot and can end it; a pid that only
+means something inside the sandbox is a pid the operator cannot use. The cost of that
+decision is the visibility above: the agent can see the host's process list, and with it
+the command lines of processes it has no other business reading. `/proc/1/environ` stays
+unreadable — that is the kernel's DAC, not this tool's — but a process that puts a secret
+on its **command line** is exposed to the agent. The trade is deliberate, and it is
+written down here so that nobody mistakes it for a gap.
+
+### The threat-model checklist: services that must not trust the agent uid
+
+"Unprivileged" is not "untrusted" once the agent shares the host's network. Every service
+below is reachable from inside the namespace, and each one has to decide for itself whether
+a request from the agent's uid is a request from *the developer*. The rule of thumb:
+**nothing may treat "it came from localhost" as "it came from the developer"**.
+
+- **developer databases** — Postgres, MySQL, Redis, Mongo and anything else listening on
+  loopback with an auth rule a local socket satisfies (`trust`, `peer`). The agent is a
+  local client, so a permissive rule is an open door; check `pg_hba.conf`'s `local`
+  lines, and the equivalent in the others.
+- **local APIs** — a dev server, an internal admin API, a tool whose token lives in the
+  developer's environment. The agent cannot read the developer's environment, but it can
+  *ask* the API, and an API that trusts the source address answers.
+- **browser debugging endpoints** — a browser started with `--remote-debugging-port` (the
+  DevTools/CDP endpoint, which reads and drives the logged-in browser), the Android
+  emulator's adb port, and any other debugging listener on loopback. These are the
+  sharpest edge: they are unauthenticated by design, and they reach the developer's
+  sessions.
+- **container and VM control sockets** — `docker.sock`, `podman.sock`, `libvirtd`'s
+  socket. The agent is in no privileged group here, so the socket's own mode refuses it —
+  but a host that grants the agent's group access to one of those sockets hands it
+  root-equivalent power over the host.
+- **cloud metadata and link-local endpoints** — `169.254.169.254` and the other metadata
+  addresses. Most providers refuse them from a source they do not recognize, but that check
+  belongs to the provider, not to this tool.
+
+What this tool does about it: **nothing, deliberately**. The agent's uid is a *filesystem
+and privilege* boundary, not a network one, and pretending otherwise in the documentation
+would be worse than the limitation itself.
+
+### The decision: an accepted limitation, not a policy to build now
+
+**Shared host networking is the supported profile, and it is an accepted limitation.** The
+ledger on both sides:
+
+- the tools an agent runs need **outbound** access — a provider's API, a package index, a
+  knowledge tool — and a deny-by-default egress policy that keeps that working is a policy
+  somebody has to maintain;
+- the alternative — a host-managed firewall or proxy in front of the agent — is **host**
+  configuration, not something a launcher can build in the agent's own namespace:
+  `--unshare-net` would need a veth pair and a routing table the developer does not have;
+- the issue that asked for this documentation asked for the visibility to be stated, the
+  threat model to be written down and a decision to be recorded. The decision is:
+  **out of scope for now**, accepted with the checklist above.
+
+What a future change would have to look like, so that "we did not build it" is a decision
+and not an omission:
+
+- the restriction is enforced by **maintained host facilities** — `nftables`/`iptables` in
+  the host's own namespace, or a proxy the host runs — not by a packet filter, an HTTP proxy
+  or a network-namespace manager written here;
+- it is proved by **real VM tests**: the required provider access works from inside the real
+  namespace, and the disallowed loopback and LAN destinations fail;
+- the existing behaviour stays unchanged until that policy and its migration are agreed: the
+  tools that need the network must keep working, and a silently broken AI tool is worse than
+  a documented limit.
 
 ## The shared `heavy` pool
 
@@ -1198,8 +1522,10 @@ does not count is worse than a command that never started:
 | an ancestor really holds a slot of the shared pool, and the unit is `build` | the marker exempts **every** heavy build the agent runs, so one ancestor's slot would cover an unlimited number of concurrent agent builds. The session may not be launched under a held slot in this unit: launch the agent **outside** the `heavy` run that holds the slot, or declare the unit `command`, where the session is the workload the ancestor's slot covers |
 | the shared pool's path is a file, a link or a device | it is a **broken** pool, not an absent one. `Path.is_dir()` follows links and answers False for every error it meets, so a broken pool used to look exactly like a host with no shared pool — and the agent then counted against a private pool while the developer counted against the shared one, which is the budget neither of them was counting |
 | the shared pool cannot be inspected | "I could not look" is not "it is not there". The question is asked about the pool's **entry** with `lstat`, and an entry this reader may not inspect is a refusal — the developer's own verb asks the same question the same way |
+| the host policy sets **PATH** | the policy's settings are appended to the agent's environment **last**, so they win — and the `PATH` is the launcher's: the executable check is made against the PATH the launcher builds, and the command runs with THAT one. A policy that set a `PATH` of its own would make the check answer about a file the command never reaches. A capability declares the executables it grants, and the launcher builds the `PATH` from them |
 | the host policy sets one of the **pool's own variables** — `HEAVY_DIR`, `HEAVY_POOL`, `HEAVY_SLOTS`, `HEAVY_HELD` | the policy's settings are appended to the agent's environment **last**, so they win — measured on this host: `/usr/bin/env -i A=first A=second` keeps `A=second`. A policy that set one of these would move the agent off the shared budget: to a pool of its own, to a pool that does not exist, to a bigger budget than the pool has, or — with `HEAVY_HELD` — to **no budget at all**, because a command that sees its own pool named in `HEAVY_HELD` takes no slot. The pool is the tool's to configure; the policy declares what the agent may do, not which pool it counts against |
-| the agent cannot run the **admission step** | the step is what commits the launch, and it runs as the agent — so a tool the agent cannot reach cannot admit anything. The launcher refuses with the reason, instead of handing the agent a step that would die inside `sudo` with a permission error |
+| the agent cannot run the **admission step** | the step is what commits the launch, and it runs as the agent — so a tool the agent cannot reach cannot admit anything. The preflight asks about the interpreter, the package AND the module the step IS (`session.py`: the step runs `python -I -m agent_isolation.session`), so a package the agent can enter but not import is refused here and not by a permission error deep inside the transition. The launcher refuses with the reason, instead of handing the agent a step that would die inside `sudo` with a permission error |
+| the host's architecture has no `openat2` number this tool knows | the syscall number is per ABI — 437 on x86 and on the asm-generic architectures, 4437 (o32), 6437 (n32) and 5437 (n64) on the MIPS tables, 547 on Alpha — and a wrong number is not a failed syscall, it is another syscall. The launch is refused rather than made with a number that may be something else entirely |
 | the **admission step** finds the host changed | the launch was admitted against "shared" and the pool is gone, or it was admitted against "private" and the pool has appeared — or `apply` holds the lock right now. The step refuses (exit code `2`) and the launch does not happen: see [The commitment is made INSIDE the transition](#the-commitment-is-made-inside-the-transition) |
 
 A host with **no shared pool** is not a refusal: there is no budget to keep, the agent counts
@@ -1266,6 +1592,13 @@ its own pool named in `HEAVY_HELD` takes no slot. So a policy that sets one of t
 **refused**, and the refusal names the way out: remove it — the pool is the tool's to
 configure, and the policy declares what the agent may do, not which pool it counts against.
 
+The **PATH** is the launcher's for the same reason, and for one more: the executable check
+is made against the PATH the launcher builds, and the command runs with THAT one — so a
+policy that set a PATH of its own would make the check answer about a file the command
+never reaches. So a policy that sets `PATH` is refused too, with the same way out:
+remove it — a capability declares the executables it grants, and the launcher builds the
+PATH from them.
+
 **The unit decides whether the SESSION takes a slot; the KERNEL decides whether the
 marker is passed on — and in the unit `build` it never is.** Measured on `heavy` v0.1.2: a
 command that sees its own pool named in `HEAVY_HELD` runs at once, **without** taking a slot —
@@ -1318,13 +1651,44 @@ that between them:
 
 **What "the agent's account has live processes" means, exactly.** The answer comes from
 the kernel: `/proc` is enumerated, and every process whose owner is the agent's uid is
-counted. There are two ways to fail that scan, and they are **not** the same thing. A
-process that **disappears** while the list is read (`ENOENT`, `ESRCH`) is skipped — it is
-gone, and a process that is gone cannot be holding anything. A process that **cannot be
-inspected** (any other error, or a `/proc` that cannot be enumerated at all) is a
-**refusal**: it may still be holding the pool, and the shared pool must not be changed
-under a session that may still be running. Reading "I could not look" as "there are
-none" is the one failure this rule exists to prevent.
+counted — except the ones that are not sessions. There are two ways to fail that scan,
+and they are **not** the same thing. A process that **disappears** while the list is read
+(`ENOENT`, `ESRCH`) is skipped — it is gone, and a process that is gone cannot be holding
+anything. A process that **cannot be inspected** (any other error, or a `/proc` that
+cannot be enumerated at all) is a **refusal**: it may still be holding the pool, and the
+shared pool must not be changed under a session that may still be running. Reading "I
+could not look" as "there are none" is the one failure this rule exists to prevent.
+
+**And the agent's own manager is not a session.** A manager that lingers lives as long as
+the account does, and it is idle infrastructure: it holds no pool and runs no build.
+Counting it would make every later `apply` and `rollback` refuse a host the agent is
+doing nothing on. It is told apart by the **cgroup the kernel puts it in** — systemd
+starts the manager of an account in `user@<uid>.service`, and the manager, with the
+`(sd-pam)` helper it spawns, runs in that unit's own `init.scope`.
+
+**The rollback undoes what the apply did, and not what it found.** `apply` records the
+lingering the account had BEFORE it ran — `yes`, `no`, or `unknown` for a state
+nobody could read — and `rollback` restores exactly that. An account that already
+lingered keeps its lingering, and the manager that was already running is not stopped:
+it may be serving other processes of that account. An account that did not, and that
+the apply enabled, has it turned off again — and the rollback CONFIRMS the marker is
+gone before it removes anything, because an account cannot be removed while its manager
+still runs. A state that was never recorded is never assumed: a journal written before
+this baseline existed says `unknown`, never `no`, and the rollback says so instead of
+pretending it restored something it never read.
+
+And `unknown` is a **refusal**, not a guess. The rollback cannot undo a lingering it
+never saw — turning it off would take away a manager it did not start, and leaving it
+on may leave a manager running that it did — so it does not remove the account, it
+keeps the journal, it exits non-zero, and it says what has to be restored by hand. The
+decision is the **plan's** (`AccountAction.remove_user`), not a condition inside the
+playbook: the playbook is told not to remove the account, and the account's own group
+stays with it.
+
+The exception is the exception, and it has to be **proven**: only a process the kernel
+places in that scope is left out. A process that cannot be placed — a legacy hierarchy,
+whose file names no unified line, or one that was gone before it could be read — is
+**counted**, and the pool stays where it is.
 
 **Where the commitment is made.** The launcher *decides*; the launch *commits*. Those are
 not the same moment, and the gap between them is exactly where the two sides could each be
@@ -1417,8 +1781,14 @@ systemd scope** in the **agent's own** user manager:
 ```console
 $ agent-account run --project ~/work/wt1 -- ./gradlew build
 agent-account: filesystem isolation: bubblewrap (mount namespace: the developer's home is hidden, the approved trees are bound)
-agent-account: systemd scope: agent-session-12345.scope (the agent's process tree is one unit, in agent's own user manager; stop it with `sudo --user=agent -- /usr/bin/env -i XDG_RUNTIME_DIR=/run/user/1001 systemctl --user stop agent-session-12345.scope`) — limits: CPUQuota=50%, MemoryHigh=512M, MemoryMax=1G, MemorySwapMax=0, TasksMax=64
+agent-account: session: 9f2c1d4b7a6e5f3081b2c3d4e5f60718
+agent-account: systemd scope: agent-session-9f2c1d4b7a6e5f3081b2c3d4e5f60718.scope (the agent's process tree is one unit, in agent's own user manager; stop it with `agent-account session 9f2c1d4b7a6e5f3081b2c3d4e5f60718 --stop`) — limits: CPUQuota=50%, MemoryHigh=512M, MemoryMax=1G, MemorySwapMax=0, TasksMax=64
 ```
+
+The two lines about the session are printed by the **admission step**, from inside the
+scope: the launcher speaks before the transition, where the scope may still be refused,
+and a client that was handed the id of a session that does not exist has to guess
+whether to keep polling.
 
 **Why the AGENT's manager and not the developer's.** A manager belongs to ONE user and answers
 that user and nobody else, so a scope created in the developer's manager does not hold the
@@ -1430,7 +1800,7 @@ scope systemd gives a process that changed its uid
 
 So the scope is created **by the agent**, inside the very `sudo` transition the launch already
 performs, with the agent's runtime directory (`/run/user/<uid>`) in the environment. Then the
-scope's cgroup is `…/user@1001.service/app.slice/agent-session-<pid>.scope`, and the kernel
+scope's cgroup is `…/user@1001.service/app.slice/agent-session-<id>.scope`, and the kernel
 holds `memory.max=536870912` and `pids.max=64` for the agent's tree — the limits are on the
 tree the agent really runs in.
 
@@ -1464,9 +1834,11 @@ there.
 | Is the number in the cgroup file the number that was declared? | **Not exactly, and both differences are measured on this host.** systemd parses a size in **exact decimal** — `192.192T` is 211317338765524, where a binary float says ...525 — and the kernel then holds the limit **floored to whole pages**, so `1.234G` (1324997410) is held as 1324994560. The floor is always DOWN, so the kernel never enforces more than was declared. `check` compares the declaration with what the kernel can hold: a float, or an unfloored number, would report a mismatch that does not exist — and would miss a real one |
 | Whose manager does the check ask? | The **agent's**, and **exactly one** of them. A user manager only answers the user it belongs to, so the check creates the scope *as the agent* — the same transition the launch performs — and the answer is about the manager the launch will really reach. The agent's manager listens at the conventional `/run/user/<uid>`: the agent is a system account without a login session, so that is where systemd starts its manager, and the developer may not read the agent's process environments, so the directory cannot be asked for — it is where that manager listens |
 | What if the agent's manager is not there? | **A refusal in `run`, and UNVERIFIED in `check`.** The launch asks the agent's manager directly — the socket it listens on, or the `user@.service` template systemd would start it from — and if there is none, the launch refuses: a tree that nothing owns is a tree whose processes outlive the session. `check` cannot ask a manager that is not there, so it answers **UNVERIFIED** and exits `3`: the boundary was not examined, and that is not a pass and not a failure |
-| A mark is not a proof — what if the socket is **stale**? | The manager is **asked**, and its answer is what counts. A socket left behind by a manager that is gone looks exactly like a live one, so the mark proves nothing and is not consulted: `check` creates a scope in the manager it addressed, reads the cgroup back, and the scope is gone. Asking is free of side effects — the scope is created, the cgroup is read, the scope is gone — and it is the same question the launcher asks |
+| What if the account does **not** linger? | **`apply` refuses, and it asks the question separately.** The manager of an account that does not linger stops with the last session of that account, and the agent is a system account without a login session — so there is no manager for the launcher to reach. `apply` reads the marker systemd keeps (`/var/lib/systemd/linger/<user>`) back and asks it as its own question: a manager that is running *right now* is not a manager that *stays*, and the launcher needs the one that stays. The refusal takes nothing back — the account, the grants and the journal stay — and it names the two ways forward: `apply` again, or `rollback` |
+| A mark is not a proof — what if the socket is **stale**? | The manager is **asked**, and its answer is what counts. A socket left behind by a manager that is gone looks exactly like a live one, so the mark proves nothing: `check` creates a scope in the manager it addressed, reads the cgroup back, and the scope is gone; `apply` asks the same question and **refuses** when the scope cannot be created. The socket is only the **gate** the probe waits behind — `systemd-run --user` starts a manager on demand, so a probe that started one would answer a question nobody asked. Asking is free of side effects — the scope is created, the cgroup is read, the scope is gone — and it is the same question the launcher asks |
+| What if the probe itself hangs? | **The wait is bounded, and the probe is told so.** The readiness probe runs a command on the host (`sudo`, `systemd-run`), and a command that never answers must not turn a 15-second wait into an unbounded one. Every attempt is given the time that is LEFT of the deadline, and the command itself is run with that same deadline — so a hanging `sudo` is killed when the time is up and the attempt counts as **failed** (exit `124`), not as a crash. The wait then ends at the deadline and `apply` refuses |
 | Is there a fallback to another manager? | **No.** A check that answered about a manager the launch will never reach certifies a launch that cannot start: the launch reaches the **agent's** manager, and if that one is gone the launch refuses. There is exactly one manager the launch will reach, and it is the only one the check may ask |
-| How is the scope stopped? | **As the agent.** The developer's own `systemctl --user` cannot stop it — a manager answers one user. The command is the transition the launch itself uses, so it needs no rule of its own: `sudo --user=<agent> -- /usr/bin/env -i XDG_RUNTIME_DIR=/run/user/<uid> systemctl --user stop agent-session-<pid>.scope`. MEASURED on this host: stopping it takes the whole tree with it, descendants included |
+| How is the scope stopped? | **As the agent.** The developer's own `systemctl --user` cannot stop it — a manager answers one user. The supported verb is `agent-account session <id> --stop`: it performs the transition the launch itself uses (as the agent, with `XDG_RUNTIME_DIR=/run/user/<uid>`), so it needs no rule of its own, and it confirms the state **after** the stop rather than trusting the stop's own exit code — it prints `stopped` and exits `0` only once the unit is really gone, and `unknown` and exits `3` otherwise. MEASURED on this host: stopping it takes the whole tree with it, descendants included |
 | Is the check's question the launcher's question? | **Yes, and it is the same predicate.** Both ask for the tool that creates the scope — at the absolute path `/usr/bin/systemd-run`, never whatever a `PATH` would resolve to — **and** the manager that would hold it. A socket on its own is not enough: a host that has the manager but no `systemd-run` cannot hold a scope, and `check` must not certify a host whose `run` refuses. The scope the check creates is created **the way the launch creates it** — as the agent, in the agent's manager, with the agent's runtime directory — and only the command inside it differs: a reader instead of the agent's work |
 
 ### The limits are not a boundary between agents
@@ -1687,6 +2059,16 @@ write, so a hand-edited entry comes back byte for byte. The shared `heavy` pool 
 same rule: it is removed only when the journal says this tool created it — a pool that
 predated `apply` is somebody else's and is left exactly as it is.
 
+The journal holds two kinds of claim, and the ORDER is the difference between a
+rollback that can undo an interrupted `apply` and one that cannot. A resource this apply
+**found** is claimed **after** the playbook that confirmed it: a resource that predated
+`apply` cannot be ours, so the claim about it cannot be wrong. A resource this apply
+**creates** is claimed **before** the playbook, as an **intent** — because a claim written
+after it is a claim a `kill -9` can take with it, and the account would then be on the
+host with nothing in the journal to undo it. An intent the playbook did not carry out is
+**taken back**: the journal goes back to what it was before this apply, so a failed `apply`
+still leaves no claim about a resource that is not there.
+
 ## Supported interface
 
 The CLI is the contract. Everything on this list is stable; anything else is internal.
@@ -1697,6 +2079,7 @@ agent-account [OPTIONS] check    [ROOTS...]
 agent-account [OPTIONS] plan --project DIR
 agent-account [OPTIONS] run -- COMMAND [ARGS...]
 agent-account [OPTIONS] heavy -- COMMAND [ARGS...]
+agent-account [OPTIONS] session ID [--stop]
 agent-account [OPTIONS] rollback [ROOTS...]
 ```
 
@@ -1715,6 +2098,17 @@ agent-account [OPTIONS] rollback [ROOTS...]
 Exit codes: `0` every invariant holds **and** every security boundary was verified,
 `1` at least one invariant does not hold, `2` usage or error, `3` nothing failed but at
 least one security boundary could not be examined — so the host is **not** certified.
+
+`session ID` is the lifecycle of a launched session: the id is the one the launcher
+minted and published (`agent-account: session: <id>`) — the admission step publishes it,
+from inside the scope, so the id names a session that really exists — and the client does
+not name it. It
+prints ONE word — `running`, `stopped` or `unknown` — and
+`unknown` is never `stopped`, so the verb exits `3` when it could not tell — which includes
+the first moments of a launch, whose scope is created during it. With `--stop` it
+stops the scope FIRST and reports the state **after** the stop, so the exit code is `0` only
+when the cleanup is confirmed. The contract it keeps is written down in
+[The external process-runner contract](#the-external-process-runner-contract).
 
 `check` needs no root, but reading another user's sudo rules does. Run unprivileged, it
 reports that as `UNVERIFIED` and exits `3` rather than certifying a boundary it could not
