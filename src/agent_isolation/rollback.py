@@ -35,8 +35,12 @@ from .config import Config
 from .errors import AgentAccountError, eprint
 from .heavy import (
     RETIRED_MODE,
+    CouldNotBeLookedAt,
+    NotAPlainFile,
     Retirement,
     base_dir,
+    identity_of,
+    open_a_plain_file,
     pool_dir,
     prove_the_pool_is_free,
     slot_files,
@@ -181,6 +185,10 @@ class RollbackPlan:
     has_record: bool
     agent_exists: bool
     has_targets: bool
+    #: Whether the journal names slot files that are closed to new
+    #: participants. A closed slot IS something to roll back: the host
+    #: lost a slot, and the journal is what says which one.
+    has_retired: bool
     owns_group: bool
     owns_heavy_pool: bool
     owns_heavy_base: bool
@@ -249,6 +257,7 @@ def plan_rollback(
         has_record=facts.has_record,
         agent_exists=facts.agent_exists,
         has_targets=bool(state.targets),
+        has_retired=bool(state.retired),
         owns_group=state.owns("group"),
         owns_heavy_pool=state.owns("heavy-pool"),
         owns_heavy_base=state.owns("heavy-base"),
@@ -736,6 +745,11 @@ class Rollback:
             not plan.agent_exists
             and not plan.has_targets
             and not plan.owns_group
+            # A slot that is closed to new participants is a slot the pool
+            # lost: the mode goes back, and the record goes back with it.
+            # A rollback that answered "nothing to roll back" here would
+            # keep the journal AND leave the slot closed.
+            and not plan.has_retired
             and not plan.owns_heavy_pool
             and not plan.owns_heavy_base
             # A pending claim the host CONFIRMED is a resource of ours that is
@@ -873,9 +887,9 @@ class Rollback:
         The journal names the slots this tool closed, the mode each had
         before it closed them, and the IDENTITY of the file it closed. A
         slot that is still there and still carries the retired mode gets its
-        own mode back — through a descriptor opened with `O_NOFOLLOW`,
-        because `chmod` follows a symlink and a slot file that became a link
-        is not a slot file to touch.
+        own mode back — through a descriptor opened the way this tool opens
+        every file it touches, because `chmod` follows a symlink and a slot
+        file that became a link is not a slot file to touch.
 
         A slot that is gone is not closed any more: the record of it is taken
         back, because a record that says a slot is closed is a record about
@@ -921,9 +935,27 @@ class Rollback:
                 eprint(f"note: {failures[-1]}")
                 continue
             try:
-                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                # The file is opened the way this tool opens every file it
+                # touches: no symlink is followed, a pipe is not waited for,
+                # and the file that answers the open is the file that is
+                # looked at.
+                descriptor, info = open_a_plain_file(path)
             except FileNotFoundError:
+                # The file is gone: it is not closed to anybody any more, so
+                # the record of it is taken back.
                 self._forget_the_retired_slot(slot.path)
+                continue
+            except NotAPlainFile:
+                failures.append(
+                    f"the slot {path} is not a regular file any more, and its mode was not changed"
+                )
+                eprint(f"note: {failures[-1]}")
+                continue
+            except CouldNotBeLookedAt as error:
+                failures.append(
+                    f"the slot {path} could not be looked at ({error}); its mode was not put back"
+                )
+                eprint(f"note: {failures[-1]}")
                 continue
             except OSError as error:
                 failures.append(f"the slot {path} could not be reopened ({error.strerror or error})")
@@ -931,28 +963,16 @@ class Rollback:
                 continue
             restored = False
             try:
-                try:
-                    info = os.fstat(descriptor)
-                except OSError as error:
-                    failures.append(
-                        f"the slot {path} could not be looked at ({error.strerror or error}); "
-                        "its mode was not put back"
-                    )
-                    eprint(f"note: {failures[-1]}")
-                    continue
-                if (info.st_dev, info.st_ino) != (slot.device, slot.inode):
+                if identity_of(info) != (slot.device, slot.inode):
                     failures.append(
                         f"the slot {path} is not the file this apply closed — it was replaced; "
                         "its mode was not changed"
                     )
                     eprint(f"note: {failures[-1]}")
                     continue
-                if not stat.S_ISREG(info.st_mode):
-                    failures.append(
-                        f"the slot {path} is not a regular file any more, and its mode was not changed"
-                    )
-                    eprint(f"note: {failures[-1]}")
-                    continue
+                # The file that answered the open is a plain file — the
+                # open refuses anything else — so only the mode is left to
+                # judge.
                 current = stat.S_IMODE(info.st_mode)
                 if current == slot.mode:
                     # It already carries the mode it had: there is nothing to

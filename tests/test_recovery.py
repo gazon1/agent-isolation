@@ -17,6 +17,8 @@ leaves behind — on the host, in the journal, and on the next attempt:
 import errno
 import os
 import stat
+import time
+from pathlib import Path
 
 import pytest
 
@@ -26,6 +28,7 @@ from agent_isolation.errors import AgentAccountError
 from agent_isolation.heavy import (
     PUBLISH_PREFIX,
     RETIRED_MODE,
+    Retirement,
     base_dir,
     pool_dir,
     publish_directory,
@@ -1358,3 +1361,251 @@ class TestTheCleanupThatDidNotFinish:
             str(pool / 'slot-2'),
             str(pool / 'slot-3'),
         }, saved.retired
+
+
+# ---------------------------------------------------------------------------
+# the refusals of this round: a FIFO, a descriptor that will not close, a
+# directory that cannot be looked at, and an intent that could not be written
+# ---------------------------------------------------------------------------
+
+
+class TestTheFifo:
+    """A FIFO is refused FAST.
+
+    An open of a FIFO blocks for as long as nobody writes to it: a tool
+    that hangs where it has to refuse never says anything at all. So the
+    open is non-blocking, and the file that answers it has to be a plain
+    file — and the FIFO is not touched.
+    """
+
+    def test_a_fifo_that_answers_the_open_is_refused_fast(
+        self, tree, capsys, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A FIFO took the slot's place between the check and the open.
+
+        The retirement refuses it, and it refuses it AT ONCE: the open
+        does not wait for a writer that may never come.
+        """
+        pool = _the_pool_of_four_with_a_budget_of_two(tree)
+        ctx = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        slot = pool / 'slot-2'
+        real_open = os.open
+
+        def substituting_open(path, flags, *args, **kwargs):
+            if str(path) == str(slot):
+                # The slot file is replaced by a FIFO between the check
+                # and the open.
+                slot.unlink()
+                os.mkfifo(slot)
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'open', substituting_open)
+        started = time.monotonic()
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store).apply()
+        assert time.monotonic() - started < 10, 'the refusal took too long: it hung'
+        message = str(caught.value)
+        assert 'not a regular file' in message, message
+        assert stat.S_IMODE(slot.stat().st_mode) != RETIRED_MODE, 'the FIFO was closed to new participants'
+
+    def test_a_fifo_in_the_place_of_a_closed_slot_keeps_the_journal(self, tree, capsys):
+        """The slot file is a FIFO now: its mode is not changed, and the
+        record of the closed slot stays — a journal that forgets it cannot
+        explain a closed slot."""
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+        slot.unlink()
+        os.mkfifo(slot)
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert complete is False, 'the rollback said it was finished while a slot was not restored'
+        assert 'not a regular file' in err, err
+        assert store.exists(), 'the journal must survive a slot that could not be restored'
+
+
+class TestThePublishThatIsPublished:
+    """A publish that succeeded is a published directory, whatever the
+    cleanup that follows it does."""
+
+    def test_a_descriptor_that_cannot_be_closed_keeps_the_claim(self, tree, capsys, monkeypatch):
+        """The rename succeeded, and the descriptor will not close.
+
+        The directory IS published, and the claim about it STAYS: a local
+        cleanup that fails must not turn a published directory into one
+        that no record names.
+        """
+        ctx = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        opened = {}
+        real_open = os.open
+        real_close = os.close
+
+        def watching_open(path, flags, *args, **kwargs):
+            descriptor = real_open(path, flags, *args, **kwargs)
+            if Path(path).name.startswith(PUBLISH_PREFIX):
+                opened['descriptor'] = descriptor
+            return descriptor
+
+        def failing_close(descriptor):
+            if descriptor == opened.get('descriptor'):
+                raise OSError(errno.EIO, 'Input/output error')
+            return real_close(descriptor)
+
+        monkeypatch.setattr(os, 'open', watching_open)
+        monkeypatch.setattr(os, 'close', failing_close)
+        provisioner._publish_the_directory('heavy-base', base_dir(ctx.cfg), 0o2750)
+
+        assert base_dir(ctx.cfg).is_dir(), 'the published directory was taken away'
+        err = capsys.readouterr().err
+        assert 'could not be closed' in err, err
+        saved = State.from_json(store.path.read_text())
+        assert 'heavy-base' in saved.pending, saved.pending
+
+
+class TestTheDirectoryThatCannotBeLookedAt:
+    """"I could not look" is not "there is nothing there"."""
+
+    def test_a_state_directory_that_cannot_be_listed_is_not_an_empty_one(self, tree, monkeypatch):
+        """The tool's state directory cannot be listed.
+
+        The debris of a killed publish cannot be ruled out, so the run
+        refuses — a run that goes on as if the directory were empty is a
+        run that publishes on top of somebody else's leftovers.
+        """
+        ctx = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        directory = Path(ctx.cfg.state_dir)
+        real_iterdir = Path.iterdir
+
+        def failing(self):
+            if Path(self) == directory:
+                raise PermissionError(errno.EACCES, 'Permission denied')
+            return real_iterdir(self)
+
+        monkeypatch.setattr(Path, 'iterdir', failing)
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store).apply()
+        message = str(caught.value)
+        assert 'cannot inspect' in message, message
+        assert 'cannot be ruled out' in message, message
+
+
+class TestTheIntentThatIsRecordedFirst:
+    """The intent is recorded BEFORE the file is closed.
+
+    A slot that is closed and not recorded is a slot nobody can explain —
+    so the mode is changed only after the record is written, and the
+    record is taken back only when the change provably did not happen.
+    """
+
+    def test_an_intent_that_cannot_be_recorded_leaves_the_slot_open(
+        self, tree, monkeypatch, the_kernel_sees_every_process
+    ):
+        """The journal could not record the intent: nothing was closed.
+
+        The mode of every slot file is the mode it had, because nothing
+        was changed — and there is no record of a closed slot, because
+        no slot was closed.
+        """
+        pool = _the_pool_of_four_with_a_budget_of_two(tree)
+        ctx = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+
+        def failing(self, path, mode, device=None, inode=None):
+            raise OSError(errno.EIO, 'Input/output error')
+
+        monkeypatch.setattr('agent_isolation.state.Journal.retired', failing)
+        with pytest.raises(OSError):
+            build_provisioner(ctx, store).apply()
+        for number in (2, 3):
+            slot = pool / f'slot-{number}'
+            assert stat.S_IMODE(slot.stat().st_mode) != RETIRED_MODE, 'a slot was closed without a record'
+
+    def test_a_mode_change_that_failed_takes_the_record_back(self, tree, monkeypatch):
+        """The mode could not be changed, and the file still carries the
+        mode it had: the record of the intent goes back."""
+        slot = tree.tmp / 'slot-0'
+        slot.touch()
+        slot.chmod(0o660)
+        intents = []
+        cancelled = []
+
+        def failing(descriptor, mode):
+            raise OSError(errno.EIO, 'Input/output error')
+
+        monkeypatch.setattr(os, 'fchmod', failing)
+        retirement = Retirement(
+            [slot],
+            on_intent=lambda path, mode, identity: intents.append(path),
+            on_cancelled=cancelled.append,
+        )
+        with pytest.raises(AgentAccountError):
+            retirement.close()
+        assert intents == [slot], intents
+        assert cancelled == [slot], 'the record of a change that did not happen was kept'
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the slot was changed anyway'
+
+    def test_a_mode_change_that_cannot_be_verified_keeps_the_record(self, tree, monkeypatch):
+        """The mode could not be changed, and the file could not be looked
+        at: nobody can say the change did not happen, so the record
+        stays."""
+        slot = tree.tmp / 'slot-0'
+        slot.touch()
+        slot.chmod(0o660)
+        cancelled = []
+        real_fstat = os.fstat
+        real_open = os.open
+        opened = {}
+        calls = {'n': 0}
+
+        def failing_fchmod(descriptor, mode):
+            raise OSError(errno.EIO, 'Input/output error')
+
+        def watching_open(path, flags, *args, **kwargs):
+            descriptor = real_open(path, flags, *args, **kwargs)
+            if str(path) == str(slot):
+                opened['descriptor'] = descriptor
+            return descriptor
+
+        def failing_fstat(descriptor):
+            if descriptor == opened.get('descriptor'):
+                # The file is looked at TWICE: once when it is opened, and
+                # once when the change is verified. Only the second one
+                # fails here.
+                calls['n'] += 1
+                if calls['n'] > 1:
+                    raise OSError(errno.EIO, 'Input/output error')
+            return real_fstat(descriptor)
+
+        monkeypatch.setattr(os, 'open', watching_open)
+        monkeypatch.setattr(os, 'fchmod', failing_fchmod)
+        monkeypatch.setattr(os, 'fstat', failing_fstat)
+        retirement = Retirement([slot], on_cancelled=cancelled.append)
+        with pytest.raises(AgentAccountError):
+            retirement.close()
+        assert cancelled == [], 'the record was taken back although nobody could say the change did not happen'
+        assert retirement.failures, retirement.failures
+
+
+def test_the_stages_in_the_documentation_are_the_stages_of_the_battery():
+    """The contract is written down ONCE, and the battery pins it.
+
+    The table in the recovery documentation names the stages the apply
+    has, and the battery injects a failure at each of them. If the two
+    lists drift apart, the contract is written down for a run that does
+    not happen.
+    """
+    documentation = Path(__file__).resolve().parent.parent / 'docs' / 'recovery.md'
+    section = documentation.read_text(encoding='utf-8').split('## The ten stages')[1].split('\n## ')[0]
+    stages = []
+    for line in section.splitlines():
+        if not line.startswith('|'):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip('|').split('|')]
+        if not cells[0] or cells[0] == 'Stage' or set(cells[0]) <= set('-: '):
+            continue
+        stages.append(cells[0])
+    assert stages == list(STAGES), stages

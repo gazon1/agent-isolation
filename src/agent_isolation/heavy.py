@@ -73,7 +73,7 @@ from typing import IO
 
 from . import renameat2
 from .config import Config
-from .errors import AgentAccountError
+from .errors import AgentAccountError, eprint
 
 #: The pool's name. `heavy` keeps one directory per pool under `HEAVY_DIR`, so
 #: the pool directory is `<base>/default`.
@@ -411,6 +411,73 @@ def _is_a_plain_file(path: Path) -> bool:
     except OSError:
         return False
     return stat.S_ISREG(info.st_mode)
+
+
+class NotAPlainFile(AgentAccountError):
+    """The file that answered the open is not a plain file.
+
+    A separate kind of failure, because the callers say different things
+    about it: a retirement refuses to close a slot it cannot change, and a
+    rollback keeps the record of a slot it may not touch.
+    """
+
+
+class CouldNotBeLookedAt(AgentAccountError):
+    """The file that answered the open could not be looked at.
+
+    "I could not look" is not "there is nothing there" — the two callers
+    say so differently, and neither of them may treat it as a file that is
+    not there.
+    """
+
+
+def open_a_plain_file(path: Path) -> tuple[int, os.stat_result]:
+    """Open a plain file the way this tool opens every file it touches.
+
+    NO SYMLINK IS FOLLOWED (`O_NOFOLLOW`) and NO PIPE IS WAITED FOR
+    (`O_NONBLOCK`). A slot file that became a link has to be refused, and
+    `chmod` and `open` follow links — as root. A slot file that became a
+    FIFO has to be refused too, and an open of a FIFO BLOCKS for as long
+    as nobody writes to it: a tool that hangs where it has to refuse never
+    says anything at all.
+
+    The file that answers the open is looked at THROUGH the descriptor, so
+    the check and the change are the same file: there is no path left to
+    re-resolve, and no window between the check and the change.
+
+    It raises `FileNotFoundError` when there is nothing there,
+    `NotAPlainFile` when the file that answered is not a regular file,
+    `CouldNotBeLookedAt` when the file could not be looked at, and
+    `OSError` when it could not be opened at all.
+
+    It returns the descriptor AND what the file looks like: the check and
+    the change are the same file, and the caller does not have to look it
+    up a second time.
+    """
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        info = os.fstat(descriptor)
+    except OSError as error:
+        os.close(descriptor)
+        raise CouldNotBeLookedAt(str(error)) from error
+    if not stat.S_ISREG(info.st_mode):
+        os.close(descriptor)
+        raise NotAPlainFile(f"{path} is not a plain file")
+    return descriptor, info
+
+
+def identity_of(info: os.stat_result) -> tuple[int, int]:
+    """The identity of the file this stat describes: its device and its inode.
+
+    A path says WHERE, not WHICH. Two files can have the same name, and
+    only the device and the inode tell them apart.
+    """
+    return (info.st_dev, info.st_ino)
+
+
+def mode_of(info: os.stat_result) -> int:
+    """The mode of the file this stat describes, without the file-type bits."""
+    return stat.S_IMODE(info.st_mode)
 
 
 def existing_slots(cfg: Config) -> list[int]:
@@ -1142,6 +1209,7 @@ def publish_directory(
             f"cannot prepare the shared pool's directory {target} ({error.strerror or error})"
         ) from error
     descriptor: int | None = None
+    published = False
     try:
         descriptor = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         os.fchmod(descriptor, mode)
@@ -1152,6 +1220,7 @@ def publish_directory(
         code = renameat2.answer(staging, target)
         if code != 0:
             raise AgentAccountError(_why_the_publish_failed(target, code))
+        published = True
         return identity
     except BaseException:
         # The prepared directory goes away again; the PUBLISHED one does
@@ -1161,7 +1230,19 @@ def publish_directory(
         raise
     finally:
         if descriptor is not None:
-            os.close(descriptor)
+            try:
+                os.close(descriptor)
+            except OSError as error:
+                # The descriptor is LOCAL, and a local cleanup that fails
+                # does not undo the publish: the directory IS published, and
+                # the claim about it stays. Undoing it here would leave a
+                # directory on the host that no record names.
+                if published:
+                    eprint(
+                        f"note: the descriptor of the published directory {target} could not be closed "
+                        f"({error.strerror or error}); the directory is published and the journal keeps "
+                        "its claim"
+                    )
 
 
 def _why_the_publish_failed(target: Path, code: int) -> str:
@@ -1204,8 +1285,18 @@ def sweep_unpublished(directory: Path) -> list[str]:
     removed: list[str] = []
     try:
         entries = list(directory.iterdir())
-    except OSError:
+    except FileNotFoundError:
+        # There is no state directory: there is nothing in it, and nothing
+        # was left in it.
         return removed
+    except OSError as error:
+        # "I could not look" is NOT "there is none": a run that cannot rule
+        # the debris out may not continue as if there were none.
+        raise AgentAccountError(
+            f"cannot inspect the tool's state directory {directory} ({error.strerror or error}): the "
+            "debris of a killed publish cannot be ruled out, and a run that cannot look is not a run "
+            "that may go on as if there were none"
+        ) from error
     for entry in entries:
         if not entry.name.startswith(PUBLISH_PREFIX):
             continue
@@ -1213,7 +1304,10 @@ def sweep_unpublished(directory: Path) -> list[str]:
             continue
         try:
             shutil.rmtree(entry)
-        except OSError:
+        except OSError as error:
+            # The debris is still there. It is named, and the next sweep
+            # tries again — but it is not gone, and nobody is told it is.
+            eprint(f"note: {entry} could not be removed ({error.strerror or error}) — remove it by hand")
             continue
         removed.append(str(entry))
     return removed
@@ -1248,22 +1342,34 @@ class Retirement:
 
     And the file is a PLAIN FILE, or nothing happens at all: `chmod` and
     `open` follow a symlink, so a slot file that is a link would have its
-    TARGET changed and opened — as root. The file is therefore opened with
-    `O_NOFOLLOW` and everything is done through that descriptor.
+    TARGET changed and opened — as root. The file is therefore opened
+    through the protocol that opens a file for this tool — no symlink, no
+    pipe, and the file that answers the open is the file that is changed.
+
+    AND THE INTENT IS RECORDED BEFORE THE FILE IS CLOSED. The journal has
+    to name a slot that is closed — a file nobody may open is a pool that
+    lost a slot, and a journal that does not name it cannot explain that. So
+    the mode is changed only after the record is written, and the record is
+    taken back only when the change provably did not happen.
     """
 
     def __init__(
         self,
         paths: Sequence[Path],
         action: str = "shrink",
-        on_closed: Callable[[Path, int, tuple[int, int]], None] | None = None,
+        on_intent: Callable[[Path, int, tuple[int, int]], None] | None = None,
+        on_cancelled: Callable[[Path], None] | None = None,
     ):
         self.paths = list(paths)
-        #: What is told about a file RIGHT AFTER it was closed: the path, the
-        #: mode it had before, and the identity it carried. It is called while
-        #: the file is still open and locked, so the journal names the file
-        #: that was closed and not whatever the path may point at later.
-        self._on_closed = on_closed
+        #: What is told about a file BEFORE it is closed: the path, the mode
+        #: it has, and the identity it carries. It is called while the file
+        #: is still open, so the journal names the file that is about to be
+        #: closed and not whatever the path may point at later.
+        self._on_intent = on_intent
+        #: What is told when the change DID NOT happen, so the record of the
+        #: intent goes back — and only then: a record of a change that
+        #: happened is the record of a closed slot.
+        self._on_cancelled = on_cancelled
         #: What the maintenance is doing, in the words of the refusal: the pool
         #: cannot "shrink", and it cannot "be removed". The same three facts,
         #: said about the two operations that need them.
@@ -1348,16 +1454,30 @@ class Retirement:
     def _close_the_files(self) -> None:
         """Make the files owner-only, so no participant can open them.
 
-        Every file is opened ONCE, with `O_NOFOLLOW`, and everything after
-        that happens through that descriptor:
+        Every file is opened ONCE, through the protocol that opens a file for
+        this tool — no symlink is followed, no pipe is waited for, and the
+        file that answers the open is the file that is changed:
 
         * `chmod` and `open` both FOLLOW a symlink, so a slot file that is a
           link would have its TARGET changed and opened — as root. The link
-          is refused instead, and `O_NOFOLLOW` makes the KERNEL refuse it
-          even when it appears between the check and the open;
+          is refused instead, and the kernel refuses it too, even when it
+          appears between the check and the open;
+        * a FIFO would BLOCK the open for as long as nobody writes to it, so
+          the retirement would hang where it has to refuse. The file that
+          answers the open has to be a plain file, and it is looked at
+          through the descriptor: the check and the change are the same
+          file;
         * the mode is read from the descriptor and written back to it, so
           there is no path left to re-resolve and no window between the
-          check and the change: the check and the change are the same file.
+          check and the change.
+
+        THE INTENT IS RECORDED BEFORE THE MODE IS CHANGED. The journal has
+        to name a slot that is closed — a file nobody may open is a slot the
+        pool lost, and a journal that does not name it cannot explain that.
+        So the record is written first, and it is taken back only when the
+        change provably did not happen: the file is still the one the record
+        named, and it still carries the mode it had. In any doubt the record
+        stays, and the run ends with an error.
 
         The descriptor is opened for READING, which is all the retirement
         needs: `flock` is an advisory lock and does not care how the file was
@@ -1383,7 +1503,20 @@ class Retirement:
                     "change the mode of, and open, whatever it points at"
                 )
             try:
-                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                descriptor, info = open_a_plain_file(path)
+            except NotAPlainFile as error:
+                self.release()
+                raise AgentAccountError(
+                    f"{path} is not a regular file — a slot file has to be a plain file, and this "
+                    "one cannot be retired: the retirement changes the mode of, and opens, whatever "
+                    "it answers with"
+                ) from error
+            except CouldNotBeLookedAt as error:
+                self.release()
+                raise AgentAccountError(
+                    f"cannot look at {path} ({error}): the file has to be read before it can be "
+                    "closed to new participants"
+                ) from error
             except OSError as error:
                 self.release()
                 raise AgentAccountError(
@@ -1391,45 +1524,29 @@ class Retirement:
                     "has to be closed before it can be taken away, or a participant may open it in the "
                     "gap and wait for a lock nobody will ever give it"
                 ) from error
-            try:
-                info = os.fstat(descriptor)
-            except OSError as error:
-                os.close(descriptor)
-                self.release()
-                raise AgentAccountError(
-                    f"cannot look at {path} ({error.strerror or error}): the file has to be read "
-                    "before it can be closed to new participants"
-                ) from error
-            if not stat.S_ISREG(info.st_mode):
-                os.close(descriptor)
-                self.release()
-                raise AgentAccountError(
-                    f"{path} is not a regular file — a slot file has to be a plain file, or the "
-                    "pool cannot be retired safely"
-                )
-            original = info.st_mode & 0o7777
-            try:
-                os.fchmod(descriptor, RETIRED_MODE)
-            except OSError as error:
-                os.close(descriptor)
-                self.release()
-                raise AgentAccountError(
-                    f"cannot close {path} to new participants ({error.strerror or error}): the file "
-                    "has to be closed before it can be taken away, or a participant may open it in the "
-                    "gap and wait for a lock nobody will ever give it"
-                ) from error
-            if self._on_closed is not None:
-                # The journal names the file that was closed — and it names it
-                # by its IDENTITY, because the mode goes back onto that file
-                # and not onto whatever the path may point at by then.
+            original = mode_of(info)
+            identity = identity_of(info)
+            if self._on_intent is not None:
+                # The intent is recorded BEFORE the change: a slot that is
+                # closed and not recorded is a slot nobody can explain.
                 try:
-                    self._on_closed(path, original, (info.st_dev, info.st_ino))
+                    self._on_intent(path, original, identity)
                 except BaseException:
-                    with contextlib.suppress(OSError):
-                        os.fchmod(descriptor, original)
+                    # Nothing was changed, so there is nothing to put back.
                     os.close(descriptor)
                     self.release()
                     raise
+            try:
+                os.fchmod(descriptor, RETIRED_MODE)
+            except OSError as error:
+                self._the_change_did_not_happen(path, descriptor, original, identity)
+                os.close(descriptor)
+                self.release()
+                raise AgentAccountError(
+                    f"cannot close {path} to new participants ({error.strerror or error}): the file "
+                    "has to be closed before it can be taken away, or a participant may open it in the "
+                    "gap and wait for a lock nobody will ever give it"
+                ) from error
             try:
                 # Not a context manager: the file has to stay open (and
                 # locked) until the playbook has removed it.
@@ -1439,8 +1556,7 @@ class Retirement:
                 # through the descriptor, before the descriptor goes away — or
                 # the file stays closed to new participants for good, and the
                 # pool has lost a slot it never took.
-                with contextlib.suppress(OSError):
-                    os.fchmod(descriptor, original)
+                self._the_mode_goes_back(path, descriptor, original)
                 os.close(descriptor)
                 self.release()
                 raise AgentAccountError(
@@ -1449,12 +1565,51 @@ class Retirement:
                     "and wait for a lock nobody will ever give it"
                 ) from error
             except BaseException:
-                with contextlib.suppress(OSError):
-                    os.fchmod(descriptor, original)
+                self._the_mode_goes_back(path, descriptor, original)
                 os.close(descriptor)
                 self.release()
                 raise
             self._files.append((handle, original, path))
+
+    def _the_change_did_not_happen(
+        self, path: Path, descriptor: int, original: int, identity: tuple[int, int]
+    ) -> None:
+        """The mode could not be changed — so the record of the intent goes back.
+
+        IT GOES BACK ONLY WHEN THE CHANGE PROVABLY DID NOT HAPPEN: the file
+        is still the one the record named, and it still carries the mode it
+        had. In any doubt the record STAYS: a file that might be closed is a
+        file a rollback has to be able to open again, and a record that was
+        taken back on a guess cannot explain it.
+        """
+        try:
+            info = os.fstat(descriptor)
+        except OSError as error:
+            self.failures.append(
+                (path, f"could not be closed, and could not be looked at ({error}) — the record is kept")
+            )
+            return
+        if (info.st_dev, info.st_ino) != identity or (info.st_mode & 0o7777) != original:
+            self.failures.append(
+                (path, "could not be closed, and the file is not the one the record named — the record is kept")
+            )
+            return
+        if self._on_cancelled is not None:
+            self._on_cancelled(path)
+
+    def _the_mode_goes_back(self, path: Path, descriptor: int, original: int) -> None:
+        """The file was closed, and it is opened again — so the record goes back.
+
+        A mode that could NOT be put back is a slot that is still closed to
+        new participants: the record stays, and the operator is told.
+        """
+        try:
+            os.fchmod(descriptor, original)
+        except OSError as error:
+            self.failures.append((path, f"could not be put back ({error})"))
+            return
+        if self._on_cancelled is not None:
+            self._on_cancelled(path)
 
     def _lock_the_files(self) -> None:
         """Take the exclusive lock on every file: a held file is a refusal."""

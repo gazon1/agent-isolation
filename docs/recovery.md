@@ -5,26 +5,48 @@ them leaves the earlier ones applied. This file is the written contract: what
 each stage changes, what the journal says after it, what a failure leaves
 behind, and what a retry does.
 
-The same contract is in the module docstring of
-[`src/agent_isolation/provision.py`](../src/agent_isolation/provision.py) and
-it is pinned down by the failure-injection battery in
-[`tests/test_recovery.py`](../tests/test_recovery.py) — one test per stage,
-one test per rule below.
+This file is the ONE place the contract is written down: the module
+docstring of [`src/agent_isolation/provision.py`](../src/agent_isolation/provision.py)
+points here, and the failure-injection battery in
+[`tests/test_recovery.py`](../tests/test_recovery.py) pins it down — one test
+per stage, one test per rule below, and a test that says the stage list here
+and the stage list there are the same list.
 
 ## The ten stages
 
 | Stage | What it changes | What the journal says after it | What a failure leaves | What a retry does |
 |---|---|---|---|---|
-| the retirement of the surplus slots | the mode of the slot files the budget no longer covers | the closed slots, with the mode each had and the identity of the file it closed | the slots closed, and the journal names them | the retirement is repeated, and the FIRST mode and identity are kept |
-| the snapshots | nothing on the host — the ACLs are READ | one snapshot per target | the snapshots taken so far | the first snapshot of a target wins, and the retry finishes the rest |
+| the retirement | the mode of the slot files the budget no longer covers | the INTENT to close each slot, with the mode it has and the identity of the file — written BEFORE the file is closed | the slots closed, and the journal names them; a slot that was not named was not closed | the retirement is repeated, and the FIRST mode and identity are kept |
+| the snapshot | nothing on the host — the ACLs are READ | one snapshot per target | the snapshots taken so far | the first snapshot of a target wins, and the retry finishes the rest |
 | the sudoers rule | the file the rule is installed into | the claim, with the identity of the file | no rule and no claim: the install is taken back | the install is repeated |
-| the pool directories | the base and the pool are PUBLISHED | the pending claim about each, with the (device, inode) it was created with | the base that was published, named by the journal | the publish is repeated, and a directory that is already there is adopted |
+| the heavy directories | the base and the pool are PUBLISHED | the pending claim about each, with the (device, inode) it was created with | the base that was published, named by the journal | the publish is repeated, and a directory that is already there is adopted |
 | phase 1 | the account, the groups, the home, the memberships | PENDING claims, each with the proof that tells our resource from somebody else's | the resources it managed to create, named by the pending claims | the playbook is repeated, and the pending claims become facts |
 | the ownership record | nothing on the host | the claims, now as facts, with their proofs | the pending claims stay pending | the claims are written |
 | the audit | nothing on the host | nothing | the host is provisioned, and the audit says it is not clean | the audit is repeated |
 | phase 2 | the ACLs of the targets | the OBLIGATION to put the ACLs back — recorded BEFORE the phase starts | the ACLs that were written; the snapshots restore them | phase 2 is repeated |
 | the grants record | nothing on the host | the grants this apply wrote | the PREVIOUS grants stay in the journal | the record is written |
 | the final audit | nothing on the host | nothing | the grants are recorded, and the audit says the host is not clean | the audit is repeated |
+
+## A closed slot is named BEFORE it is closed
+
+The retirement closes the slot files the budget no longer covers: a file
+nobody may open is a slot no participant can take. A slot that is closed
+and NOT named is a slot the pool lost and nobody can explain — so the
+intent is written to the journal FIRST, and the mode is changed only
+after the record is there.
+
+The record is taken back in exactly one case: the change provably did
+not happen — the file is still the one the record named, and it still
+carries the mode it had. In any doubt the record STAYS and the run ends
+with an error: a file that MIGHT be closed is a file the rollback has to
+be able to open again.
+
+The file that is closed has to be a plain file. `chmod` and `open` both
+follow a symlink, and an open of a FIFO blocks for as long as nobody
+writes to it — so the file is opened without following a link and without
+waiting, and the file that answers the open has to be a regular file. A
+slot file that became a link or a FIFO is refused, and the refusal says
+so instead of hanging.
 
 The pool directories are created by `apply` itself, before the playbook runs,
 and not by the playbook: the IDENTITY of what this tool created is the proof
@@ -67,6 +89,17 @@ directory nobody can prove is not published, and the prepared directory goes
 away with it. A publish that was KILLED leaves the prepared directory
 behind; it is swept by the next apply and by the rollback, because it is
 this tool's own debris.
+
+A publish that SUCCEEDED is a published directory, whatever the cleanup
+that follows it does. The descriptor of the published directory is closed
+locally, and a close that fails is REPORTED — the directory stays
+published, and the claim about it stays in the journal: a claim taken back
+for a directory that IS published would leave a directory on the host that
+no record names.
+
+And a state directory that cannot be listed is NOT an empty one: the debris
+of a killed publish cannot be ruled out, so the run refuses instead of
+publishing on top of somebody else's leftovers.
 
 ## A claim carries a proof
 
@@ -258,6 +291,14 @@ the journal writes the INTENT before the write, and the reason the pool
 directories are published through a prepared directory. What the battery
 proves about a retry is the convergence after a failure that RAISED.
 
+The kills have their own battery: `tests/test_crash.py` kills a real
+process at every durable boundary — after the staging directory is created,
+after the pending claim is written, after the rename, between the two
+publishes, after the retirement intent, after the mode change, and after the
+mode is put back but before the record is deleted — and then runs the
+recovery and looks at the host. What a `SIGKILL` leaves behind is looked
+at, not assumed.
+
 ## The residual contracts of #60, #61 and #62
 
 * **#60 — the apply is not atomic.** Accepted, and written down here: the
@@ -266,11 +307,11 @@ proves about a retry is the convergence after a failure that RAISED.
   executed apply explicable.
 * **#61 — the retirement is the first write.** Accepted as a contract, and
   written down in its new shape: the retirement is still the first write, and
-  the journal names the closed slots — but it names them AFTER they were
-  closed, from inside the retirement, with the identity of the file it
-  closed. A record is written for the file that was closed and not for
-  whatever the path may point at by then, and the record belongs to the apply
-  that wrote it: a later apply that fails does not take it back.
+  the journal names the closed slots — but it names them BEFORE they are
+  closed, from inside the retirement, with the identity of the file it is
+  about to close. A record is written for the file that is about to be closed
+  and not for whatever the path may point at by then, and the record belongs
+  to the apply that wrote it: a later apply that fails does not take it back.
 * **#62 — the resources of a failed phase 1 are unrecorded.** Accepted as a
   contract, and closed by the pending claim: the intent is recorded before
   the playbook, the fact only after it, and the rollback confirms the intent

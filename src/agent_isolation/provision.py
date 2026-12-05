@@ -7,20 +7,11 @@ which resources may be removed, what the ACLs were, and who wrote the sudoers fi
 
 THE RECOVERY CONTRACT. An apply is NOT atomic: it is ten mutating stages, and
 a failure after any of them leaves the earlier ones applied. What every stage
-leaves behind is written down here, and in `docs/recovery.md`:
-
-| Stage | What it changes | What the journal says after it | What a failure leaves | What a retry does |
-|---|---|---|---|---|
-| the retirement of the surplus slots | the mode of the slot files the budget no longer covers | the closed slots, with the mode each had and the identity of the file it closed | the slots closed, and the journal names them | the retirement is repeated, and the FIRST mode and identity are kept |
-| the snapshots | nothing on the host — the ACLs are READ | one snapshot per target | the snapshots taken so far | the first snapshot of a target wins, and the retry finishes the rest |
-| the sudoers rule | the file the rule is installed into | the claim, with the identity of the file | no rule and no claim: the install is taken back | the install is repeated |
-| the pool directories | the base and the pool are PUBLISHED | the pending claim about each, with the (device, inode) it was created with | the base that was published, named by the journal | the publish is repeated, and a directory that is already there is adopted |
-| phase 1 | the account, the groups, the home, the memberships | PENDING claims, not facts | the resources it managed to create, named by the pending claims | the playbook is repeated, and the pending claims become facts |
-| the ownership record | nothing on the host | the claims, now as facts | the pending claims stay pending | the claims are written |
-| the audit | nothing on the host | nothing | the host is provisioned, and the audit says it is not clean | the audit is repeated |
-| phase 2 | the ACLs of the targets | nothing yet | the ACLs that were written; the snapshots restore them | phase 2 is repeated |
-| the grants record | nothing on the host | the grants this apply wrote | the PREVIOUS grants stay in the journal | the record is written |
-| the final audit | nothing on the host | nothing | the grants are recorded, and the audit says the host is not clean | the audit is repeated |
+changes, what the journal says after it, what a failure leaves behind, and
+what a retry does are written down ONCE — in `docs/recovery.md`. That file is
+the contract this module implements, and the battery in
+`tests/test_recovery.py` pins it down: one test per stage, and a test that
+says the two lists are the same list.
 
 A PENDING claim is not a claim: `rollback` confirms it against the host before
 it acts on it, so a resource this apply made is undone and a resource somebody
@@ -1745,12 +1736,15 @@ class Provisioner:
             for path in paths:
                 print(f"rm {path} (the budget no longer covers it)")
             return
-        # The retirement names the files it closed WHILE they are closed: the
-        # journal is written from inside the retirement, through a descriptor
-        # that is open and locked, so it names the file that was closed — and
-        # the identity that file carried — and not whatever the path may
-        # point at by then.
-        self._retirement = Retirement(paths, on_closed=self._record_the_retirement)
+        # The retirement names the files it is ABOUT to close BEFORE it
+        # closes them: the journal is written from inside the retirement,
+        # through a descriptor that is open, so it names the file that is
+        # about to be closed — and the identity that file carries — and not
+        # whatever the path may point at by then. A slot that is closed and
+        # not recorded is a slot nobody can explain.
+        self._retirement = Retirement(
+            paths, on_intent=self._record_the_intent, on_cancelled=self._forget_the_intent
+        )
         try:
             self._retirement.close()
         except BaseException:
@@ -1763,15 +1757,18 @@ class Provisioner:
             self._forget_the_restored_slots(self._retirement.failures)
             raise
 
-    def _record_the_retirement(self, path: Path, mode: int, identity: tuple[int, int]) -> None:
-        """The slot file this run closed, and the mode it had before.
+    def _record_the_intent(self, path: Path, mode: int, identity: tuple[int, int]) -> None:
+        """The slot file this run is ABOUT to close, and the mode it has now.
 
-        It is called while the file is still open and locked, so the journal
-        names the file that was closed — and it names it by its IDENTITY: the
-        mode goes back onto that file, and not onto whatever the path may
-        point at by then.
+        It is called BEFORE the file is closed — a slot that is closed and
+        not recorded is a slot nobody can explain — and while the file is
+        still open, so the journal names the file that is about to be closed
+        and not whatever the path may point at by then.
 
-        The mode is the one the slot had BEFORE this tool closed it, and the
+        It names it by its IDENTITY: the mode goes back onto that file, and
+        not onto whatever the path may point at by then.
+
+        The mode is the one the slot has BEFORE this tool closes it, and the
         FIRST one wins: a later apply that finds the file already closed must
         not record the closed mode as the original one. So the answer says
         whether the record was NEW, and only a NEW record is one this run
@@ -1779,6 +1776,19 @@ class Provisioner:
         """
         if self.journal.retired(str(path), mode, identity[0], identity[1]):
             self._retired.append(str(path))
+
+    def _forget_the_intent(self, path: Path) -> None:
+        """The file was not closed after all, so the record goes back.
+
+        Only a record THIS run wrote goes back: the record of an earlier
+        apply is that apply's recovery record, and a run whose change did
+        not happen must not take it away.
+        """
+        key = str(path)
+        if key not in self._retired:
+            return
+        self._retired.remove(key)
+        self.journal.unretired(key)
 
     def _forget_the_removed_slots(self) -> None:
         """The retired slots the playbook removed: there is nothing to put back."""
