@@ -203,6 +203,15 @@ class TestTheState:
         `unknown`, never `stopped`."""
         assert systemd.parse_state(0, answer, existed=True) == systemd.STATE_UNKNOWN
 
+    @pytest.mark.parametrize('active', ('inactive', 'failed'))
+    def test_an_answer_without_the_tasks_is_unknown(self, active):
+        """NO TASKS, NO PROOF. `TasksCurrent` is the property that decides, so
+        an answer without it is an answer that COULD NOT BE READ — and a
+        missing required property is UNKNOWN, never `stopped`."""
+        answer = f'LoadState=loaded\nActiveState={active}\nControlGroup=\n'
+        assert systemd.parse_state(0, answer) == systemd.STATE_UNKNOWN
+        assert systemd.parse_state(0, answer, existed=True) == systemd.STATE_UNKNOWN
+
     def test_a_scope_the_journal_remembers_is_stopped(self):
         """The scope is created DURING the launch, so a scope that is not
         there may be one that has not been created YET. The journal is what

@@ -918,6 +918,10 @@ def parse_state(rc: int, out: str, existed: bool = False) -> str:
     its cgroup holds nothing is a unit whose answer cannot be believed, and
     a belief that cannot be believed is not a proof of anything.
 
+    `TasksCurrent` IS REQUIRED, NOT OPTIONAL. It is the property that
+    decides, so an answer without it is an answer that could not be read —
+    and a missing required property means UNKNOWN, never `stopped`.
+
     ONLY `not-found` IS THE JOURNAL'S BUSINESS. The journal remembers whether
     a scope EVER existed, and that is the only question a missing scope
     raises. Any OTHER load state — `error`, `bad-setting`, `masked` — says
@@ -942,8 +946,11 @@ def parse_state(rc: int, out: str, existed: bool = False) -> str:
         if active in ("inactive", "failed"):
             return STATE_STOPPED
         return STATE_UNKNOWN
-    if properties.get("ControlGroup") == "" and active in ("inactive", "failed"):
-        return STATE_STOPPED
+    # NO TASKS, NO PROOF. `TasksCurrent` is the property that decides, and an
+    # answer without it is an answer that could not be read: "the cgroup is
+    # empty" is not the same claim as "the unit is inactive AND its cgroup
+    # holds nothing", and a half-answer is not evidence of a stopped scope.
+    # So the answer is UNKNOWN, and unknown is never `stopped`.
     return STATE_UNKNOWN
 
 
