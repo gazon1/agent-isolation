@@ -118,7 +118,20 @@ class Runner:
         self.env = _safe_subprocess_env(environ)
 
     # the single seam a test replaces
-    def _exec(self, argv: Sequence[str], input_text: str | None, capture: bool) -> Result:
+    def _exec(
+        self,
+        argv: Sequence[str],
+        input_text: str | None,
+        capture: bool,
+        timeout: float | None = None,
+    ) -> Result:
+        """Run the command and answer with its result.
+
+        `timeout` is the caller's DEADLINE, in seconds: a command that does
+        not answer in time is a FAILED command and not a traceback, so a
+        caller that asked a question with a deadline gets an answer it can
+        act on. 124 is the exit code a timeout is reported as.
+        """
         data = None if input_text is None else input_text.encode("utf-8", "surrogateescape")
         try:
             proc = subprocess.run(
@@ -128,9 +141,15 @@ class Runner:
                 stdout=subprocess.PIPE if (capture or data is not None) else None,
                 stderr=subprocess.PIPE if (capture or data is not None) else None,
                 check=False,
+                timeout=timeout,
             )
         except FileNotFoundError:
             return Result(127, "", f"{argv[0]}: command not found")
+        except subprocess.TimeoutExpired:
+            # The command did not answer in time. It is a failed command, and
+            # the caller is told so — the deadline was the question, and the
+            # answer is "it did not answer".
+            return Result(124, "", f"{shlex.join(argv)}: timed out after {timeout}s")
         # Decode with surrogateescape: a path byte that is not valid UTF-8 must not
         # be dropped from `getfacl`'s output on the way to a snapshot.
         return Result(
@@ -154,8 +173,20 @@ class Runner:
         if result.rc != 0 and not tolerate:
             raise AgentAccountError(f"step failed ({result.rc}): {shlex.join(argv)}")
 
-    def capture(self, *argv: str, input_text: str | None = None) -> Result:
-        return self._exec(argv, input_text, capture=True)
+    def capture(
+        self,
+        *argv: str,
+        input_text: str | None = None,
+        timeout: float | None = None,
+    ) -> Result:
+        """Read the answer of a command, with a deadline if the caller has one.
+
+        The deadline is handed to the seam only when there IS one, so a test
+        that replaces the seam does not have to know about it.
+        """
+        if timeout is None:
+            return self._exec(argv, input_text, capture=True)
+        return self._exec(argv, input_text, capture=True, timeout=timeout)
 
     def do(self, label: str, fn: Callable[[], None]) -> None:
         if self.dry_run:

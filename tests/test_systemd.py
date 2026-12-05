@@ -18,6 +18,8 @@ import json
 import os
 import socket
 import stat
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -29,7 +31,7 @@ from agent_isolation.check import Report
 from agent_isolation.config import Config
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.policy import HostLimits
-from agent_isolation.runner import Result
+from agent_isolation.runner import Result, Runner
 from support.builders import AGENT, DEV, build_checker, build_launcher
 from support.fakes import FakeAccounts, FakeRunner
 
@@ -771,6 +773,50 @@ class TestTheManager:
             runner = FakeRunner()
             runner.responses = ((('/usr/bin/env',), Result(1, '', 'not yet')),)
             assert not systemd.wait_for_manager(AGENT, os.getuid(), runner, timeout=0.05)
+
+    def test_the_wait_does_not_outlive_its_own_deadline(self, tmp_path, monkeypatch):
+        """A PROBE THAT HANGS MUST NOT KEEP THE CALLER PAST THE DEADLINE.
+
+        The wait is 15 seconds by contract, so a sudo or a systemd-run that
+        never answers must not turn it into an unbounded wait: the probe is
+        given the time that is LEFT, and the wait ends when the time is up.
+        """
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
+        monkeypatch.setattr(
+            systemd, 'scope_probe_argv',
+            lambda *a, **k: [sys.executable, '-c', 'import time; time.sleep(30)'],
+        )
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(runtime / 'systemd' / 'private'))
+            started = time.monotonic()
+            ready = systemd.wait_for_manager(
+                AGENT, os.getuid(), Runner(), timeout=1.0)
+            elapsed = time.monotonic() - started
+        assert not ready
+        assert elapsed < 10, f'the wait outlived its deadline: {elapsed:.1f}s'
+
+    def test_the_probe_is_given_the_time_that_is_left(self, tmp_path, monkeypatch):
+        """EVERY ATTEMPT GETS THE REMAINDER, NOT THE WHOLE BUDGET.
+
+        A probe that is given the whole budget every time would answer the
+        question "can this host run the probe" and not the question "is the
+        manager ready within the time the caller agreed to wait".
+        """
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(runtime / 'systemd' / 'private'))
+            runner = FakeRunner()
+            runner.responses = ((('/usr/bin/env',), Result(1, '', 'not yet')),)
+            assert not systemd.wait_for_manager(
+                AGENT, os.getuid(), runner, timeout=1.0)
+        assert runner.timeouts, runner.executed
+        assert all(t is not None for t in runner.timeouts), runner.timeouts
+        assert all(0 < t <= 1.0 for t in runner.timeouts), runner.timeouts
+        assert runner.timeouts == sorted(runner.timeouts, reverse=True), runner.timeouts
 
     def test_everybody_asks_the_manager_the_same_question(self):
         """ONE argv for check, apply and the launcher: the scope that proves

@@ -495,7 +495,11 @@ def scope_probe_argv(
 
 
 def scope_can_be_created(
-    agent_user: str, uid: int, runner: Runner, unit: str | None = None
+    agent_user: str,
+    uid: int,
+    runner: Runner,
+    unit: str | None = None,
+    timeout: float | None = None,
 ) -> bool:
     """Whether the agent's own manager can hold a scope — the REAL proof.
 
@@ -507,10 +511,14 @@ def scope_can_be_created(
     manager that died leaves its socket behind, and a socket nobody listens
     on is not a manager. So the scope is created, and the answer is whether
     that worked.
+
+    The TIMEOUT is the caller's deadline: the probe runs a command on the
+    host, and a `sudo` or a `systemd-run` that never answers must not hold
+    the caller longer than it agreed to wait.
     """
     name = unit or f"agent-ready-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     argv = scope_probe_argv(agent_user, uid, name, (), READY_COMMAND)
-    return runner.capture(*argv).rc == 0
+    return runner.capture(*argv, timeout=timeout).rc == 0
 
 
 def manager_socket_present(uid: int) -> bool:
@@ -524,7 +532,9 @@ def manager_socket_present(uid: int) -> bool:
     return _carries_a_manager_socket(agent_runtime_dir(uid), uid)
 
 
-def manager_ready(agent_user: str, uid: int, runner: Runner) -> bool:
+def manager_ready(
+    agent_user: str, uid: int, runner: Runner, timeout: float | None = None
+) -> bool:
     """Whether the agent's own manager really accepts a scope.
 
     THE PROOF IS A SCOPE, NOT A SOCKET. The manager that holds the agent's
@@ -539,7 +549,7 @@ def manager_ready(agent_user: str, uid: int, runner: Runner) -> bool:
     """
     if not manager_socket_present(uid):
         return False
-    return scope_can_be_created(agent_user, uid, runner)
+    return scope_can_be_created(agent_user, uid, runner, timeout=timeout)
 
 
 #: Where systemd keeps the marker that says a user's manager must stay alive.
@@ -588,6 +598,12 @@ def wait_for_manager(
     created, over and over, until the manager accepts one or the timeout is
     spent.
 
+    THE TIMEOUT IS A CEILING THE CALLER CAN HOLD US TO. The probe runs a
+    command on the host, and a sudo or a systemd-run that never answers
+    must not keep the caller waiting past the deadline it was promised. So
+    every attempt is given the time that is LEFT, and the wait stops at the
+    deadline whether or not the last attempt answered.
+
     THE MARK IS THE GATE, NOT THE ANSWER. The probe is asked only once the
     manager's own socket is there: `systemd-run --user` starts a manager on
     demand, and a probe that started one would answer a question nobody
@@ -596,11 +612,15 @@ def wait_for_manager(
     """
     deadline = time.monotonic() + timeout
     while True:
-        if manager_ready(agent_user, uid, runner):
-            return True
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return False
-        time.sleep(0.2)
+        if manager_ready(agent_user, uid, runner, timeout=remaining):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.2, remaining))
 
 
 #: The cgroup a user's OWN manager runs in.
