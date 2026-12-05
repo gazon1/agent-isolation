@@ -26,8 +26,9 @@ from .ansible import Ansible
 from .config import Config
 from .errors import AgentAccountError, eprint
 from .heavy import Retirement, base_dir, pool_dir, prove_the_pool_is_free, slot_files
+from .recovery import restore_an_unfinished_retirement, settle_the_pending_phase
 from .runner import Runner
-from .state import State, StateStore, TargetRecord
+from .state import Journal, RetirementRecord, SlotRecord, State, StateStore, TargetRecord
 from .sudoers_fs import FileIdentity, read_the_file_at, remove_the_file_at
 
 
@@ -155,6 +156,11 @@ class RollbackPlan:
     sudoers: SudoersAction | None
     account: AccountAction
     destroy_journal: bool
+    #: The resources an unfinished phase wanted to create and that could NOT
+    #: be attributed to this apply. They are left as they are, and the
+    #: journal is kept: a rollback that removed them would remove somebody
+    #: else's account.
+    unresolved: tuple[str, ...] = ()
 
 
 def plan_rollback(
@@ -175,6 +181,10 @@ def plan_rollback(
     Pure: it reads only its arguments and returns a plan value. Host facts are
     collected at the infrastructure boundary before calling this.
     """
+    # ONLY the targets the write-ahead marked. A snapshot says that the
+    # state was READ; the mark says that this apply MAY have changed it, and
+    # only a changed target is one a rollback has to put back. A target this
+    # apply never wrote keeps whatever the operator made of it.
     targets = tuple(
         TargetAction(
             path=key,
@@ -184,6 +194,7 @@ def plan_rollback(
             path_exists=facts.target_exists.get(key, False),
         )
         for key, record in state.targets.items()
+        if state.restore_required is None or key in state.restore_required
     )
     sudoers = _plan_sudoers(state, facts, sudoers_path=sudoers_path, sudoers_rule=sudoers_rule)
     account = _plan_account(
@@ -196,12 +207,13 @@ def plan_rollback(
         heavy_pool=heavy_pool,
         dry_run=dry_run,
     )
+    unresolved = tuple(resource.key for resource in state.pending)
     return RollbackPlan(
         agent=agent,
         group=group,
         has_record=facts.has_record,
         agent_exists=facts.agent_exists,
-        has_targets=bool(state.targets),
+        has_targets=bool(targets),
         owns_group=state.owns("group"),
         owns_heavy_pool=state.owns("heavy-pool"),
         owns_heavy_base=state.owns("heavy-base"),
@@ -210,7 +222,8 @@ def plan_rollback(
         targets=targets,
         sudoers=sudoers,
         account=account,
-        destroy_journal=account.restorable,
+        destroy_journal=account.restorable and not unresolved,
+        unresolved=unresolved,
     )
 
 
@@ -405,7 +418,10 @@ class Rollback:
         self.accounts = accounts
         self.ansible = ansible
         self.store = store
-        self.state = store.load()
+        #: The journal, so an unfinished phase and an unfinished retirement
+        #: can be settled before this rollback undoes anything.
+        self.journal = Journal(store, store.load())
+        self.state = self.journal.state
         #: The admission lock the rollback takes while the playbook removes the
         #: pool. It is taken BEFORE anything else is changed, so it is also the
         #: preflight: a refusal here happens before the first mutation.
@@ -500,6 +516,7 @@ class Rollback:
         survives for a later attempt instead of being destroyed by a partial rollback.
         """
         cfg = self.cfg
+        self._recover_the_unfinished_work()
         facts = self.collect_facts()
         plan = self.build_plan(facts)
         # Without a record there is nothing that says what is this script's.
@@ -567,15 +584,58 @@ class Rollback:
             # next rollback falls back to REMOVING entries instead of restoring them.
             # An unresolvable step is the same shape: nothing is destroyed until every
             # step that could run has run, and the journal is kept when one could not.
-            if complete:
+            if complete and not plan.unresolved:
                 self.store.destroy()
                 print("=== rolled back; the worktrees, their branches and their git data were not touched ===")
             else:
-                reason = plan.account.incomplete or "its password state could not be restored"
+                reason = plan.account.incomplete or (
+                    "these resources could not be attributed to this apply, so they were left as they "
+                    "are: " + ", ".join(plan.unresolved)
+                )
                 eprint(f"the journal for {cfg.agent_user} was kept: {reason}, so the rollback is incomplete")
-            return complete
+            return complete and not plan.unresolved
         finally:
             self._release_pool()
+
+    def _recover_the_unfinished_work(self) -> None:
+        """Settle what an earlier run left unfinished, before this one undoes anything.
+
+        THE RETIREMENT COMES FIRST: the modes it changed are put back, and a
+        mode that cannot be put back is a refusal that says why — a rollback
+        that starts on a host it cannot make whole is not a rollback that may
+        make it worse.
+
+        THE PHASE COMES SECOND: the resources an unfinished phase was going
+        to create are settled against the host. The ones that carry the
+        number this apply reserved for them are this tool's, and the ones
+        that do not are left alone — with a note for the operator, because a
+        rollback that removed them would remove somebody else's account.
+        """
+        cfg = self.cfg
+        if cfg.dry_run:
+            # A PLAN changes nothing: not the host, and not the journal.
+            record = self.journal.state.retirement
+            if record is not None:
+                print(
+                    f"would put back the mode of {len(record.slots)} slot file(s) an earlier run closed"
+                )
+            pending = self.journal.state.pending
+            if pending:
+                print(f"would settle the phase that did not finish ({len(pending)} resources)")
+        else:
+            problems = restore_an_unfinished_retirement(self.journal)
+            if problems:
+                raise AgentAccountError(
+                    "an earlier run left the shared pool half retired, and the modes could not be put "
+                    "back: " + "; ".join(problems) + ". The pool is left as it is: look at the slot "
+                    "files by hand before running anything else"
+                )
+        state, notes = settle_the_pending_phase(
+            self.journal, self.accounts, self.cfg, dry_run=cfg.dry_run
+        )
+        self.state = state
+        for note in notes:
+            eprint(f"note: {note}")
 
     def _take_the_pool(self) -> None:
         """Close the shared pool to new participants and prove it is empty.
@@ -606,6 +666,21 @@ class Rollback:
             prove_the_pool_is_free(paths, "be removed")
             return
         self._retirement = Retirement(paths, action="be removed")
+        slots = self._retirement.prepare()
+        # THE WRITE-AHEAD, and it comes BEFORE the change: the modes the
+        # retirement is about to change are the only thing that says what has
+        # to be put back, and they live nowhere but in this process. A
+        # process that dies between the change and the end would leave a pool
+        # with closed slots and no record of what they were.
+        self.journal.retirement(
+            RetirementRecord(
+                action="be removed",
+                slots=[
+                    SlotRecord(path=str(slot.path), mode=slot.mode, device=slot.device, inode=slot.inode)
+                    for slot in slots
+                ],
+            )
+        )
         self._retirement.close()
 
     def _release_pool(self) -> None:
@@ -617,8 +692,15 @@ class Rollback:
         """
         if self._retirement is None:
             return
-        self._retirement.release()
+        problems = self._retirement.release()
+        for problem in problems:
+            eprint(f"note: {problem}")
         self._retirement = None
+        if not problems and self.store.exists():
+            # The retirement is over: nothing of it is left to put back. The
+            # journal is only written while it is there: a rollback that
+            # destroyed it must not bring it back.
+            self.journal.clear_retirement()
 
     def _restore(self, key: str, record: TargetRecord) -> bool:
         """Put a snapshot back. A path named in the dump may be gone by now — a file

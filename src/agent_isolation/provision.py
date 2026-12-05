@@ -1,11 +1,66 @@
 """`apply`: the account, its ACLs, and the journal that records what it made.
 
-Every refusal and every journal write happens BEFORE the playbook runs, so a
-refused host is untouched and a rollback has a record to work from. The playbook
-owns the declared system state; this owns the decisions Ansible cannot make —
-which resources may be removed, what the ACLs were, and who wrote the sudoers file.
-"""
+The refusals that can be known are asked BEFORE the first change, so a
+preflight refusal leaves the host untouched. A refusal LATER in the run — the
+preflight audit runs after the identity phase, the final audit after the ACL
+phase — leaves the changes of the earlier stages and their journal records in
+place. Every journal write happens BEFORE the change it describes, so a
+rollback has a record to work from. The playbook owns the declared system
+state; this owns the decisions Ansible cannot make — which resources may be
+removed, what the ACLs were, and who wrote the sudoers file.
 
+`apply` is a sequence of stages, and every stage has a contract: what it
+changes on the host, what the journal says afterwards, what a failure after it
+leaves, and what a retry does. The contract of every stage, in full, is
+[`docs/recovery.md`](../../docs/recovery.md); this is the shape of it.
+
+| Stage | What it changes on the host | What the journal says afterwards |
+|---|---|---|
+| the retirement | the surplus slot files are closed to new participants | the record of the retirement: the files, their modes and their identity — written before the change |
+| the snapshots and the baseline | nothing | the targets with their dumps, and the baseline facts |
+| the sudoers rule | the file is created, or left exactly as it is | the claim about the file: created or adopted |
+| phase 1 | the account, its groups, its home, the pool | the intents — the resources it was going to create, written before the playbook |
+| the ownership claims | nothing | the claims about what the apply found: adopted |
+| the preflight audit | nothing | nothing; the record is unchanged |
+| phase 2 | the ACL grants | nothing yet — the grants are recorded after the playbook |
+| the grant claims | nothing | the grant records — the current state of the grants |
+| the final audit | nothing | nothing; the record is complete |
+
+FOUR INVARIANTS THE STAGES OBEY
+
+A retry CONVERGES, or it REFUSES with a concrete reason: what is on the host,
+and what the operator has to do about it. It never claims something it did not
+do, and it never removes a resource it did not make. The claim is about the
+failure boundaries that were PROVED -- the ones the recovery matrix breaks on
+purpose -- and not about every failure there is; the states it does not cover
+are named in docs/recovery.md.
+
+An apply is NOT atomic, and the journal IS the record: each stage writes what
+it changed as it goes, so a failure in the middle leaves the earlier stages
+done and recorded and the later ones not done and not recorded. The retry of a
+partly executed apply is a re-apply, not a repair.
+
+`rollback` undoes what the journal records, and ONLY that: a resource the
+journal records as "created" is this tool's and a rollback removes it, a
+resource it records as "adopted" is somebody else's and a rollback keeps it,
+and a resource a failed phase created and never recorded SURVIVES a rollback.
+
+The ACL phase is preceded by a WRITE-AHEAD: every snapshot target it may touch
+is marked in the journal in ONE write, immediately before the playbook runs, so
+a rollback restores the targets that may have changed and leaves the ones this
+apply never touched alone. The mark says "may have changed", never "changed
+exactly this": the phase writes a whole tree in one run.
+
+AND THE LIMIT IS STATED: a marked target goes back to the state before the
+first apply, so a change the operator made INSIDE it does not survive a
+rollback. A change OUTSIDE the marked targets does survive.
+
+THE UNFINISHED WORK OF AN EARLIER RUN COMES FIRST: a retirement that did not
+finish is put back, and a phase that did not finish is settled against what
+the host holds. Both are settled before this run changes anything, so the
+journal this run writes says what is true of the host. A resource that cannot
+be attributed to this apply is left alone, and the operator is told.
+"""
 from __future__ import annotations
 
 import os
@@ -54,6 +109,7 @@ from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
 from .heavy import (
     Retirement,
+    SlotFile,
     base_dir,
     declared_budget,
     declared_dirs,
@@ -63,8 +119,19 @@ from .heavy import (
     pool_dir,
     surplus_slots,
 )
+from .recovery import restore_an_unfinished_retirement, settle_the_pending_phase
 from .runner import Runner
-from .state import GrantRecord, Journal, RemovedGroup, State, StateStore
+from .state import (
+    GrantRecord,
+    Journal,
+    PendingResource,
+    RemovedGroup,
+    RetirementRecord,
+    SlotRecord,
+    State,
+    StateStore,
+    holds_nothing,
+)
 from .sudoers import SudoersCheck, SudoersPromoter
 
 #: The first uid a NEW agent account may take. The uid is RESERVED here — the
@@ -286,6 +353,10 @@ class Provisioner:
         #: because a session of the agent's happens to be open stops with it.
         self.linger_state = linger_state or systemd.linger_state
         self.journal = Journal(store, store.load())
+        #: Whether a journal was there before this run. A run that changed
+        #: nothing leaves no journal behind, and a run that finds one is not
+        #: allowed to take it away.
+        self._the_journal_existed = store.exists()
         #: The sudoers rule and the protocol that promotes it. The coordinator
         #: keeps the ORDER — check before the record, install after it — and the
         #: protocol keeps the guarantees: see `agent_isolation.sudoers`.
@@ -338,8 +409,19 @@ class Provisioner:
         """
         try:
             self._apply()
-        finally:
-            self._release_surplus_slots()
+        except BaseException:
+            # The cleanup must not REPLACE the error that got us here: that
+            # error is the one the operator has to see. The cleanup problems
+            # are printed next to it.
+            for problem in self._release_surplus_slots():
+                eprint(f"note: {problem}")
+            self._forget_an_empty_journal()
+            raise
+        problems = self._release_surplus_slots()
+        if problems:
+            raise AgentAccountError(
+                "the shared pool could not be put back the way it was: " + "; ".join(problems)
+            )
 
     def _apply(self) -> None:
         """The ORDER of the run, and nothing else.
@@ -349,8 +431,18 @@ class Provisioner:
         apply is about to create are written → the playbook runs its two
         phases → the claims about what it found are recorded → the grants are
         recorded → the host is verified.
+
+        What every one of those stages changes, what the journal says after
+        it, what a failure after it leaves, and what a retry does is written
+        down in the module docstring: THE CONTRACT OF EVERY STAGE.
         """
         cfg = self.cfg
+        # The unfinished work of an EARLIER run comes first: a retirement that
+        # did not finish is put back, and a phase that did not finish is
+        # settled against what the host holds. Both are settled BEFORE this
+        # run changes anything, so the journal this run writes says what is
+        # true of the host.
+        self._recover_the_unfinished_work()
         preflight = self._preflight()
         account = preflight.account
         updates = preflight.updates
@@ -434,18 +526,21 @@ class Provisioner:
         # a kill cannot take with it: the account would be on the host and
         # the journal would know nothing about it, and the rollback that
         # follows would have nothing to undo.
-        intents = self._record_intents(preflight.plan, preflight.heavy_status)
+        self._record_the_intents(preflight.plan, preflight.heavy_status)
         try:
             self.ansible.run(
                 self._variables(agent_home_dir, account, updates, include_acl_grants=False),
                 check=False,
             )
         except BaseException:
-            # The playbook failed: an intent it did not carry out is not a
-            # claim, and a claim about an account this script never created
-            # is a claim `rollback` believes.
-            self._take_back_the_intents(intents)
+            # The phase did not finish: it is settled against the host NOW,
+            # so the journal says what the playbook really made — and what it
+            # did not.
+            self._settle_the_pending_phase()
             raise
+        # The phase is finished: everything it was going to create, it
+        # created. The claims that follow are about what is really there.
+        self._settle_the_pending_phase(finished=True)
         # The claims about the resources this apply FOUND are written HERE —
         # after the playbook. A resource that was there BEFORE this apply
         # cannot be ours, and a claim about it cannot be wrong.
@@ -455,6 +550,18 @@ class Provisioner:
             # Newly created account: verify effective sudo permissions after
             # identity/group setup and before granting worktree access.
             self.audit_sudo(preflight=True, account_expected=True)
+        # THE WRITE-AHEAD. The ACL phase is what overwrites the snapshots, so
+        # the targets it may write are marked BEFORE it runs: a failure in the
+        # middle of it leaves the record that says which snapshots have to go
+        # back. A target this apply never writes is not marked, and a rollback
+        # leaves its ACL alone -- an operator's own change to a path this tool
+        # never touched is not this tool's to undo.
+        #
+        # It is marked HERE and not at the start of the apply: a failure
+        # BEFORE this point changed no ACL, so there is nothing to restore,
+        # and a rollback that restored a snapshot anyway would put the host's
+        # ACLs back to a state the operator may have changed since.
+        self._require_the_restore_of_the_acl_targets()
         # Phase 2: grant worktree/SDK/toolchain ACLs after sudo preflight.
         self.ansible.run(
             self._variables(agent_home_dir, self.accounts.passwd(cfg.agent_user), updates, include_acl_grants=True),
@@ -1642,78 +1749,151 @@ class Provisioner:
                 print(f"rm {path} (the budget no longer covers it)")
             return
         self._retirement = Retirement(paths)
+        slots = self._retirement.prepare()
+        # THE WRITE-AHEAD, and it comes BEFORE the change: the modes the
+        # retirement is about to change are the only thing that says what has
+        # to be put back, and they live nowhere but in this process. A
+        # process that dies between the change and the end would leave a pool
+        # with closed slots and no record of what they were.
+        try:
+            self.journal.retirement(self._the_retirement_record(slots))
+        except BaseException:
+            # The record could not be written: the retirement does not
+            # happen. Nothing was changed, so the host is as it was.
+            self._retirement.release()
+            self._retirement = None
+            raise
         self._retirement.close()
 
-    def _release_surplus_slots(self) -> None:
-        """Let go of the slot files this run retired."""
-        if self._retirement is None:
-            return
-        self._retirement.release()
-        self._retirement = None
+    def _the_retirement_record(self, slots: Sequence[SlotFile]) -> RetirementRecord:
+        """The record of the retirement that is about to close the slot files.
 
-    def _record_intents(self, plan: AccountPlan, status_before: tuple[Status, Status]) -> list[tuple[str, str | None]]:
-        """The claims about the resources this apply is about to CREATE.
-
-        They are written BEFORE the playbook, because a claim written after
-        it is a claim a KILL can take with it: the account would be on the
-        host and the journal would know nothing about it, and the rollback
-        that follows would have nothing to undo.
-
-        They are INTENTS, and an intent is not a claim until the playbook
-        has run: an intent the playbook did not carry out is taken back (see
-        `_take_back_the_intents`), so a failed apply still leaves no claim
-        about a resource that is not there.
-
-        Each intent remembers what the claim was BEFORE this apply, so the
-        take-back puts the journal back the way it found it.
+        Which files, the mode each of them had, and the identity of the file
+        it was: a mode is put back on the file it was taken from, and not on
+        whatever took the name afterwards.
         """
-        intents: list[tuple[str, str | None]] = []
+        return RetirementRecord(
+            action="shrink",
+            slots=[
+                SlotRecord(path=str(slot.path), mode=slot.mode, device=slot.device, inode=slot.inode)
+                for slot in slots
+            ],
+        )
+
+    def _release_surplus_slots(self) -> tuple[str, ...]:
+        """Let go of the slot files this run retired.
+
+        What could not be let go of is returned: a slot that stayed closed
+        to new participants is a slot the pool has lost, and nobody would
+        look for it if the release said nothing.
+        """
+        if self._retirement is None:
+            return ()
+        problems = self._retirement.release()
+        self._retirement = None
+        if not problems and not self.cfg.dry_run:
+            # The retirement is over: the modes are back, and there is
+            # nothing left of it to put back. A retirement whose modes
+            # could NOT be put back keeps its record: the next run has to
+            # try again, and it has to know what to put back.
+            self.journal.clear_retirement()
+        return problems
+
+    def _forget_an_empty_journal(self) -> None:
+        """A run that changed nothing leaves no journal behind.
+
+        The write-ahead of the retirement creates the journal file, and a
+        run that fails after it may leave a journal that says nothing at
+        all: nothing was claimed, nothing was snapshotted, and the
+        retirement was put back. Such a journal is removed — a failed run
+        leaves the host AND the record the way it found them.
+        """
+        if self._the_journal_existed or not self.store.exists():
+            return
+        if not holds_nothing(self.journal.state):
+            return
+        self.store.destroy()
+
+    def _record_the_intents(self, plan: AccountPlan, status_before: tuple[Status, Status]) -> None:
+        """The intents of the identity phase — ONE write, and NOT a claim.
+
+        The journal says what this apply was GOING to create, and the number
+        it RESERVED for the resources that have one. It does not say that
+        anything was created: the phase that was to create them may never
+        run, and a claim of "created" for a resource that is not there makes
+        a later rollback delete somebody else's account.
+
+        It is ONE write for the whole set: a write per resource would leave
+        the record naming HALF the intents when the save of the third one
+        failed — a record that says "this phase was going to create these"
+        when the phase never started.
+        """
+        intents: list[PendingResource] = []
         for key, how in plan.ownership:
             if how != "created":
                 continue
-            intents.append((key, self.journal.previous_ownership(key)))
-            self.journal.owned(key, how)
+            if key == "user":
+                intents.append(PendingResource(key="user", uid=self._planned_uid))
+            elif key == "own-group":
+                intents.append(PendingResource(key="own-group", gid=self._planned_gid))
+            else:
+                intents.append(PendingResource(key=key))
         for key, status in (("heavy-base", status_before[0]), ("heavy-pool", status_before[1])):
             if status != "absent":
                 continue
-            intents.append((key, self.journal.previous_ownership(key)))
-            self.journal.owned(key, "created")
-        return intents
+            intents.append(PendingResource(key=key))
+        if not intents:
+            return
+        self.journal.pending(intents)
 
-    def _take_back_the_intents(self, intents: Sequence[tuple[str, str | None]]) -> None:
-        """The intents the playbook did not carry out.
+    def _settle_the_pending_phase(self, finished: bool = False) -> None:
+        """Settle the phase that ran.
 
-        An intent that was not carried out is not a claim: `rollback` believes
-        the journal, and a claim of "created" for an account this script never
-        made makes a later rollback delete somebody else's account. So the
-        claim goes back to what it was before this apply said it was going to
-        do — and a resource that IS there keeps its claim, because the
-        playbook did make it.
+        THE PHASE THAT RAN TO THE END is settled by what it did: what it
+        was going to create, it created.
+
+        THE PHASE THAT WAS INTERRUPTED is settled against what the host
+        holds: the resources that carry the number this apply reserved for
+        them are this tool's, and the ones that do not are left alone — with
+        a note for the operator, because a rollback that removed them would
+        remove somebody else's account.
         """
-        for key, previous in intents:
-            if self._claimed_resource_exists(key):
-                continue
-            self.journal.unowned(key, previous)
+        _, notes = settle_the_pending_phase(self.journal, self.accounts, self.cfg, finished=finished)
+        for note in notes:
+            eprint(f"note: {note}")
 
-    def _claimed_resource_exists(self, key: str) -> bool:
-        """Whether the resource a claim is about is on the host.
+    def _recover_the_unfinished_work(self) -> None:
+        """Settle what an earlier run left unfinished, before this run changes anything.
 
-        The question is asked about the RESOURCE, not about the run: a claim
-        that is taken back while the account is there would tell a rollback
-        to keep an account this tool made.
+        THE RETIREMENT COMES FIRST: it is a change to the HOST, and a host
+        that carries a closed slot is a pool that lost a slot. Its modes are
+        put back, or the run refuses and says which file could not be put
+        back — a run that starts on a host it cannot make whole is not a run
+        that may make it worse.
+
+        THE PHASE COMES SECOND: the resources it was going to create are
+        settled against what the host holds.
         """
         cfg = self.cfg
-        if key == "user":
-            return self.accounts.passwd(cfg.agent_user) is not None
-        if key == "group":
-            return self.accounts.group(cfg.agent_group) is not None
-        if key == "own-group":
-            return self.accounts.group(cfg.agent_user) is not None
-        if key == "heavy-base":
-            return base_dir(cfg).exists()
-        if key == "heavy-pool":
-            return pool_dir(cfg).exists()
-        return True
+        if cfg.dry_run:
+            # A PLAN changes nothing: not the host, and not the journal.
+            record = self.journal.state.retirement
+            if record is not None:
+                print(
+                    f"would put back the mode of {len(record.slots)} slot file(s) an earlier run closed"
+                )
+            pending = self.journal.state.pending
+            if pending:
+                print(f"would settle the phase that did not finish ({len(pending)} resources)")
+            return
+        problems = restore_an_unfinished_retirement(self.journal)
+        if problems:
+            raise AgentAccountError(
+                "an earlier run left the shared pool half retired, and the modes could not be put back: "
+                + "; ".join(problems)
+                + ". The pool is left as it is: look at the slot files by hand before running anything else"
+            )
+        self._settle_the_pending_phase()
 
     def _require_the_agent_manager(self) -> None:
         """Insist on a manager that works, and on the lingering that keeps it.
@@ -1948,6 +2128,31 @@ class Provisioner:
                     targets.append(SnapshotTarget(target, "tree"))
         for snapshot in targets:
             self._snapshot(snapshot.path, snapshot.kind)
+
+    def _require_the_restore_of_the_acl_targets(self) -> None:
+        """Mark the snapshots a rollback has to restore, BEFORE the ACL phase.
+
+        The mark is PER TARGET: a target the ACL phase may write is marked,
+        and a target it does not touch is not. The phase writes a whole tree
+        in one run, so every snapshot inside that tree is marked -- the record
+        says "this apply MAY have changed these", never "this apply changed
+        exactly these".
+
+        The whole list is written ONCE. A journal that names half the
+        targets is a journal that says the ACL phase may have changed them
+        when it never ran, and a rollback would put back snapshots of a
+        phase that did not happen.
+        """
+        written = [Path(grant.path) for grant in self._grants()]
+        marked = [
+            key
+            for key in sorted(self.state.targets)
+            if any(Path(key) == path or Path(key) in path.parents for path in written)
+        ]
+        # ONE write for the whole list: a journal that names half the targets
+        # is a journal that says the ACL phase may have changed them when it
+        # never ran.
+        self.journal.restore_required(marked)
 
     def _snapshot(self, target: Path, kind: str) -> None:
         flags = ["--absolute-names", "--physical"] + (["--recursive"] if kind == "tree" else [])
