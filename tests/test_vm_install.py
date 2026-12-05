@@ -218,6 +218,17 @@ def installed_vm(vm):
 
 
 @pytest.fixture
+def ready(installed_vm):
+    """The guest with an installed tree - the name the host lifecycle cases
+    ask for.
+
+    The same guest as `installed_vm`: the installed tree is what those cases
+    start from, so they say it the way the host lifecycle says it.
+    """
+    return installed_vm
+
+
+@pytest.fixture
 def provisioned_vm(installed_vm):
     """The guest with an agent account: the worktree is there and `apply` worked."""
     worktree(installed_vm)
