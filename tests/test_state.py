@@ -466,7 +466,7 @@ class TestTheSudoersRecord:
 
     def test_a_record_written_before_version_two_is_migrated(self):
         state = State.from_json('{"version": 1, "owned": {"sudoers": "created", "user": "adopted"}}')
-        assert state.version == 3
+        assert state.version == 5
         assert state.sudoers is not None
         assert state.sudoers.ownership == 'created'
         assert state.owned.get('sudoers') is None, 'the old key is only read to migrate it'
@@ -539,14 +539,14 @@ class TestTheLingerBaseline:
         """A record from before this field existed is brought forward with no
         baseline — and "no" would be a claim nobody made."""
         state = State.from_json('{"version": 2, "owned": {"user": "created"}}')
-        assert state.version == 3
+        assert state.version == 5
         assert state.linger == 'unknown'
         assert state.linger_baseline == 'unknown'
         assert state.owns('user'), 'the claims of the old record are kept'
 
     def test_a_record_written_before_the_sudoers_field_is_migrated_too(self):
         state = State.from_json('{"version": 1, "owned": {"sudoers": "created", "user": "adopted"}}')
-        assert state.version == 3
+        assert state.version == 5
         assert state.linger == 'unknown'
         assert state.sudoers is not None
         assert state.sudoers.ownership == 'created'

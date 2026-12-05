@@ -19,7 +19,8 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -137,8 +138,80 @@ class GrantRecord(_Model):
         return path
 
 
+class PendingResource(_Model):
+    """One resource an unfinished phase was going to create.
+
+    An INTENT, and not a claim: the phase that was to create it did not
+    finish, so the journal says only what the apply intended to do. A
+    rollback believes the journal, and a claim of "created" for a resource
+    the playbook never made would make it delete somebody else's account.
+
+    The uid and the gid are the identity the apply RESERVED for the
+    resource: the uid of the account and the gid of its private group are
+    decided BEFORE the playbook runs, and the account is created WITH that
+    uid. A resource that carries the reserved number is the one this apply
+    made; one that carries another number is somebody else's, and a
+    rollback keeps it and says so.
+    """
+
+    key: Literal["user", "group", "own-group", "heavy-base", "heavy-pool"]
+    uid: int | None = None
+    gid: int | None = None
+
+    @property
+    def reserved(self) -> int | None:
+        """The number this apply reserved for the resource, if it reserved one."""
+        return self.uid if self.uid is not None else self.gid
+
+
+@dataclass(frozen=True)
+class PendingFact:
+    """What the host holds NOW, for one resource of an unfinished phase.
+
+    The identity is the number the resource carries now: the uid of an
+    account, the gid of a group. It is None for a resource this apply
+    reserved no number for -- a directory, whose identity is not a number
+    anybody could claim.
+    """
+
+    exists: bool
+    identity: int | None = None
+
+
+class SlotRecord(_Model):
+    """One slot file a retirement closed, and what has to be put back on it.
+
+    The path, the mode it had BEFORE the retirement, and the identity of
+    the file it was: a file that took the name afterwards is somebody
+    else's, and a mode is put back only on the file it was taken from.
+    """
+
+    path: str
+    mode: int
+    device: int
+    inode: int
+
+    @field_validator("path")
+    @classmethod
+    def _path_is_absolute(cls, path: str) -> str:
+        _absolute_utf8(Path(path))
+        return path
+
+
+class RetirementRecord(_Model):
+    """The retirement that was in progress when the journal was written.
+
+    Written BEFORE the modes change, so a process that dies between the two
+    leaves a record that says which files were closed and what their modes
+    were. The next apply or rollback puts them back.
+    """
+
+    action: str
+    slots: list[SlotRecord]
+
+
 class State(_Model):
-    version: Literal[1, 2, 3] = 3
+    version: Literal[1, 2, 3, 4, 5] = 5
     # user | group | own-group | heavy-pool | heavy-base -> created | adopted
     # "sudoers" was here before version 2: it is MIGRATED into its own field,
     # and the key is only read to do that.
@@ -151,6 +224,19 @@ class State(_Model):
     passwd: str | None = None  # `passwd -S` state before the first lock: P | L | NP
     removed_groups: list[RemovedGroup] = []
     targets: dict[str, TargetRecord] = {}
+    # The targets this apply MAY have changed, so a rollback must restore
+    # their snapshot. A snapshot on its own says only that the state was
+    # READ: a rollback that restored every snapshot would put back a state
+    # over an ACL the operator changed after this apply -- and that change
+    # is not this tool's to undo. The write-ahead is PER TARGET and happens
+    # BEFORE the mutation that can change it, so a failure after the
+    # mutation still leaves the record that says the snapshot has to go back.
+    #
+    # None means THE RECORD DOES NOT SAY: a record written before the
+    # write-ahead existed names no target, and a rollback restores every
+    # snapshot it has -- the way it always did. A list says exactly which
+    # targets, and an empty list says that this apply changed none of them.
+    restore_required: list[str] | None = None
     # The ACL entries the last apply WROTE. The next apply compares them with
     # what it writes now and removes the ones that are no longer declared: a
     # resource the operator dropped must not keep its grant.
@@ -169,6 +255,15 @@ class State(_Model):
     # host as it was, and a rollback that turns off a manager it did not start
     # destroys state this tool never created.
     linger: Literal["yes", "no", "unknown"] | None = None
+    # The phase that did not finish, and the resources it was going to
+    # create. These are INTENTS and not claims: the phase is not finished,
+    # so nothing here says that this tool made them. The next apply and the
+    # next rollback settle them FIRST, against what the host holds.
+    pending: list[PendingResource] = []
+    # The retirement that did not finish: the slot files it closed and the
+    # modes they had. Written before the modes change, so a process that
+    # dies in between leaves the record that says how to put them back.
+    retirement: RetirementRecord | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -201,6 +296,24 @@ class State(_Model):
         if version in (1, 2):
             migrated["version"] = 3
             migrated["linger"] = "unknown"
+        if version is not None and version < 4:
+            migrated["version"] = 4
+            # A record from before the write-ahead existed says NOTHING
+            # about what to restore: a rollback restores every snapshot it
+            # has, the way it always did. None is that answer.
+            #
+            # A record with NO version is not an old record: it is a record
+            # that was never written (a fresh journal), and it says what it
+            # says: this apply changed nothing yet.
+            migrated["restore_required"] = None
+        if version is not None and version < 5:
+            migrated["version"] = 5
+            # A record from before the unfinished phase existed names no
+            # unfinished phase and no unfinished retirement. Nothing is
+            # inferred from them: an empty pending list means "no phase is
+            # unfinished", never "the phase finished and made nothing".
+            migrated["pending"] = []
+            migrated["retirement"] = None
         return migrated
 
     @field_validator("targets")
@@ -276,6 +389,9 @@ def _next_state(
     passwd: str | None = ...,  # type: ignore[assignment]
     removed_groups: list[RemovedGroup] | None = None,
     targets: dict[str, TargetRecord] | None = None,
+    restore_required: list[str] | None = ...,  # type: ignore[assignment]
+    pending: list[PendingResource] | None = None,
+    retirement: RetirementRecord | None = ...,  # type: ignore[assignment]
     grants: list[GrantRecord] | None = None,
     sudoers: SudoersRecord | None = ...,  # type: ignore[assignment]
     linger: Literal["yes", "no", "unknown"] | None = ...,  # type: ignore[assignment]
@@ -287,6 +403,9 @@ def _next_state(
         passwd=state.passwd if passwd is ... else passwd,  # type: ignore[arg-type]
         removed_groups=_copy_removed_groups(state.removed_groups) if removed_groups is None else _copy_removed_groups(removed_groups),
         targets=_copy_targets(state.targets) if targets is None else _copy_targets(targets),
+        restore_required=state.restore_required if restore_required is ... else restore_required,  # type: ignore[arg-type]
+        pending=[r.model_copy(deep=True) for r in state.pending] if pending is None else [r.model_copy(deep=True) for r in pending],
+        retirement=state.retirement if retirement is ... else retirement,  # type: ignore[arg-type]
         grants=_copy_grants(state.grants) if grants is None else _copy_grants(grants),
         sudoers=state.sudoers if sudoers is ... else sudoers,  # type: ignore[arg-type]
         linger=state.linger if linger is ... else linger,  # type: ignore[arg-type]
@@ -427,6 +546,152 @@ def record_target(state: State, path: str, kind: str, dump: str | None) -> State
     return _next_state(state, targets=targets)
 
 
+def record_restore_required(state: State, paths: Sequence[str]) -> State:
+    """Mark the targets a rollback has to restore -- THE WHOLE LIST, ONCE.
+
+    The WRITE-AHEAD: it happens BEFORE the mutation that can change the
+    targets, so a failure after that mutation still leaves the record that
+    says the snapshots have to go back.
+
+    The list is ONE update and not one update per target: a write-ahead
+    that saved after every target would leave the record naming HALF the
+    targets when the save of the third one failed -- a record that says
+    "these two may have changed" when the phase that may change them never
+    ran. The journal is written once here, so it names the whole set or
+    none of it.
+
+    The mark STICKS: a target that was marked stays marked until the
+    journal is destroyed. The snapshot it names is the FIRST one -- the
+    state before the first apply -- so the mark has to outlive the apply
+    that wrote it: a later apply that fails before its own ACL phase
+    still leaves a host whose ACLs the first apply changed, and the
+    snapshot that puts them back is the only one there is.
+
+    A record that does not say (None) is a record written before the
+    write-ahead existed: it names every target it has, and every one of
+    them is a snapshot a rollback has to put back. Marking such a record
+    changes nothing: it already says everything.
+    """
+    if state.restore_required is None:
+        return state
+    required = list(state.restore_required)
+    for path in paths:
+        if path not in required:
+            required.append(path)
+    return _next_state(state, restore_required=sorted(required))
+
+
+#: What the intents of an unfinished phase are called, for the message the
+#: operator reads when one of them cannot be attributed to this apply.
+_PENDING_NAMES = {
+    "user": "the agent account",
+    "group": "the collaboration group",
+    "own-group": "the private group of the agent",
+    "heavy-base": "the shared base directory",
+    "heavy-pool": "the shared pool",
+}
+
+
+def record_pending(state: State, resources: Sequence[PendingResource]) -> State:
+    """Record the intents of the phase that is about to run -- ONE write.
+
+    The whole set is ONE transition: a write that saved after every
+    resource would leave the record naming HALF the intents when the save
+    of the third one failed -- a record that says "this phase was going to
+    create these" when the phase never started.
+    """
+    return _next_state(state, pending=list(resources))
+
+
+def resolve_pending(
+    state: State, facts: Mapping[str, PendingFact], *, finished: bool = False
+) -> tuple[State, list[str]]:
+    """Settle the phase that did not finish.
+
+    A resource that is NOT on the host was never created: the intent goes
+    away, and nothing is claimed.
+
+    A resource that IS on the host and carries the number this apply
+    RESERVED for it was made by this apply: the claim is confirmed, and a
+    rollback removes it.
+
+    A resource that is on the host and carries ANOTHER number was not made
+    by this apply -- the account on the host is somebody else's, or the
+    number was taken over. The intent STAYS, the resource is NOT touched,
+    and the operator is told to look at it: a rollback that removed it
+    would remove somebody else's account.
+
+    A resource this apply reserved NO number for -- a directory -- is
+    settled by what it was before: it did not exist when the intent was
+    written, this apply held the lock for the whole run, and the playbook
+    is the only thing in it that creates such a resource. A resource that
+    is there now was made by this apply.
+
+    THE PHASE THAT RAN TO THE END is settled by what it did: everything it
+    was going to create, it created. The number is still checked -- a
+    resource that carries another number is somebody else's, whoever made
+    it -- but the resource is not asked whether it is there: the phase
+    that finished is the evidence that it is.
+    """
+    owned = _copy_owned(state.owned)
+    pending: list[PendingResource] = []
+    notes: list[str] = []
+    for resource in state.pending:
+        fact = facts.get(resource.key)
+        if finished:
+            if (
+                fact is not None
+                and fact.exists
+                and resource.reserved is not None
+                and fact.identity != resource.reserved
+            ):
+                pending.append(resource)
+                notes.append(_the_note_about_a_number_that_is_not_ours(resource, fact.identity))
+                continue
+            owned[resource.key] = "created"
+            continue
+        if fact is None or not fact.exists:
+            continue
+        reserved = resource.reserved
+        if reserved is not None and fact.identity != reserved:
+            pending.append(resource)
+            notes.append(_the_note_about_a_number_that_is_not_ours(resource, fact.identity))
+            continue
+        owned[resource.key] = "created"
+    return _next_state(state, owned=owned, pending=pending), notes
+
+
+def _the_note_about_a_number_that_is_not_ours(resource: PendingResource, identity: int | None) -> str:
+    """What the operator is told about a resource that is not this apply's."""
+    name = _PENDING_NAMES.get(resource.key, resource.key)
+    return (
+        f"{name} is on the host, but it carries the number {identity} and not "
+        f"the {resource.reserved} this apply reserved: it cannot be attributed to this apply, "
+        "so it was left as it is -- check it by hand"
+    )
+
+
+def holds_nothing(state: State) -> bool:
+    """Whether the record says nothing at all.
+
+    A run that changed nothing leaves a record that says nothing: no
+    claim, no snapshot, no intent and no unfinished retirement. Such a
+    record is not worth keeping, and a file that says nothing is a file a
+    later rollback would read as a journal to undo.
+    """
+    return state == State(restore_required=[])
+
+
+def record_retirement(state: State, record: RetirementRecord) -> State:
+    """Record the retirement that is about to close the slot files."""
+    return _next_state(state, retirement=record)
+
+
+def clear_retirement(state: State) -> State:
+    """The retirement is over: nothing of it is left to put back."""
+    return _next_state(state, retirement=None)
+
+
 def record_grants(state: State, records: Sequence[GrantRecord]) -> State:
     """Replace the grant set with the grants this apply wrote.
 
@@ -459,8 +724,41 @@ def unescape_var(text: str) -> str:
     return os.fsdecode(bytes(out))
 
 
+def _fsync_the_directory(path: Path) -> None:
+    """Make what a directory HOLDS durable, not only what a file holds.
+
+    An fsync on a file makes its BYTES durable; the name it is found under
+    lives in the directory that holds it, and that name is durable only
+    after the DIRECTORY is synced. The journal is written with a rename,
+    and a rename that was not synced can be lost by a power cut -- with it
+    the record of what the last phase created.
+    """
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _make_a_durable_directory(path: Path) -> None:
+    """Create a directory, and make its NAME durable.
+
+    The name of a directory lives in its parent, so the parent is synced
+    after the directory is created: a power cut that loses the name loses
+    the directory with everything in it.
+    """
+    missing: list[Path] = []
+    probe = path
+    while not probe.exists():
+        missing.append(probe)
+        probe = probe.parent
+    path.mkdir(parents=True, exist_ok=True)
+    for created in reversed(missing):
+        _fsync_the_directory(created.parent)
+
+
 def atomic_write(path: Path, text: str, mode: int = 0o644) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _make_a_durable_directory(path.parent)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as handle:
@@ -469,6 +767,11 @@ def atomic_write(path: Path, text: str, mode: int = 0o644) -> None:
             os.fsync(handle.fileno())
         os.chmod(tmp, mode)
         os.replace(tmp, path)
+        # The BYTES are on the disk; the NAME they are found under lives in
+        # the directory, and the rename is durable only once the directory
+        # is synced. This is what makes the journal survive a power cut and
+        # not only the death of a process.
+        _fsync_the_directory(path.parent)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp)
@@ -504,12 +807,15 @@ class StateStore:
             return State.from_json(self.path.read_text(encoding="utf-8"))
         if self.exists():
             return self._load_legacy()
-        return State()
+        # A journal that does not exist yet says what it says: this apply has
+        # changed nothing yet, and every snapshot it takes has to be marked
+        # before the ACL phase writes it.
+        return State(restore_required=[])
 
     def save(self, state: State) -> None:
         if self.dry_run:
             return
-        self.directory.mkdir(parents=True, exist_ok=True)
+        _make_a_durable_directory(self.directory)
         os.chmod(self.directory, 0o755)
         atomic_write(self.path, state.to_json())
 
@@ -519,7 +825,7 @@ class StateStore:
 
     def write_dump(self, target: str, text: str) -> str:
         name = self.dump_name(target)
-        self.acl_dir.mkdir(parents=True, exist_ok=True)
+        _make_a_durable_directory(self.acl_dir)
         # 0755 on the directory, 0600 on the dumps: `rollback --dry-run` runs
         # unprivileged and has to `stat` them to know whether a target has one.
         os.chmod(self.acl_dir, 0o755)
@@ -572,7 +878,10 @@ class StateStore:
 
     def _load_legacy(self) -> State:
         """Read what the fish version wrote (`state`, `targets`, `acl/<escaped>.acl`)."""
-        state = State()
+        # A record from before the write-ahead existed says NOTHING about
+        # what to restore: None is that answer, and it is the answer that
+        # restores every snapshot, the way it always did.
+        state = State(restore_required=None)
         legacy_state = self.directory / "state"
         if legacy_state.exists():
             for line in legacy_state.read_text(encoding="utf-8", errors="surrogateescape").split("\n"):
@@ -673,6 +982,35 @@ class Journal:
 
     def target(self, path: str, kind: str, dump: str) -> None:
         self._commit(record_target(self.state, path, kind, dump))
+
+    def restore_required(self, paths: Sequence[str]) -> None:
+        """Mark the targets a rollback has to restore -- ONE write for all of them."""
+        self._commit(record_restore_required(self.state, paths))
+
+    def pending(self, resources: Sequence[PendingResource]) -> None:
+        """Record the intents of the phase that is about to run -- ONE write."""
+        self._commit(record_pending(self.state, resources))
+
+    def resolve_pending(
+        self, facts: Mapping[str, PendingFact], *, finished: bool = False
+    ) -> tuple[State, list[str]]:
+        """Settle the phase that did not finish.
+
+        Returns the state it settled on and what the operator has to see.
+        """
+        next_state, notes = resolve_pending(self.state, facts, finished=finished)
+        self._commit(next_state)
+        return next_state, notes
+
+    def retirement(self, record: RetirementRecord) -> None:
+        """Record the retirement that is about to close the slot files."""
+        self._commit(record_retirement(self.state, record))
+
+    def clear_retirement(self) -> None:
+        """The retirement is over: nothing of it is left to put back."""
+        if self.state.retirement is None:
+            return
+        self._commit(clear_retirement(self.state))
 
     def grants(self, records: Sequence[GrantRecord]) -> None:
         self._commit(record_grants(self.state, records))
