@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, mo
 
 from .claims import CLAIM_KEYS, ClaimKey
 from .config import _absolute_utf8, require_storable
+from .durability import sync_the_directory
 from .errors import AgentAccountError, describe_validation_error
 from .sudoers_fs import FileIdentity
 
@@ -667,15 +668,29 @@ def unescape_var(text: str) -> str:
 
 
 def atomic_write(path: Path, text: str, mode: int = 0o644) -> None:
+    """Write a file so that neither a kill nor a power loss can leave half of it.
+
+    The file is written under a name of its own, the bytes are flushed, and
+    only then does it take the name it was asked for: a reader sees the old
+    file or the new one, never a mix.
+
+    THE ORDER IS THE DURABILITY, and it has two parts. The MODE goes on
+    BEFORE the last flush, so the file that survives a power loss is the
+    file this tool meant to write — bytes and mode together. And the
+    DIRECTORY is synced after the rename: the name of the file lives in the
+    directory, and a directory that was not synced does not know about a file
+    that was put into it.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as handle:
             handle.write(text)
             handle.flush()
+            os.fchmod(handle.fileno(), mode)
             os.fsync(handle.fileno())
-        os.chmod(tmp, mode)
         os.replace(tmp, path)
+        sync_the_directory(path.parent)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp)
@@ -746,12 +761,21 @@ class StateStore:
         if self.dry_run:
             yield
             return
-        self.directory.mkdir(parents=True, exist_ok=True)
+        try:
+            self.directory.mkdir(parents=True)
+            created = True
+        except FileExistsError:
+            created = False
         # 0755, and not the umask's idea of it: the state directory holds the
         # SHARED POOL, and both identities read the pool's budget inside it —
         # so it has to be traversable by the developer, and it is not writable
         # by anybody but root.
         os.chmod(self.directory, 0o755)
+        if created:
+            # The state directory is an ENTRY in its parent, and an entry that
+            # was not synced does not survive a power loss: the journal inside
+            # it would sit in a directory the machine forgot.
+            sync_the_directory(self.directory.parent)
         descriptor = os.open(lock_path(self.directory), os.O_WRONLY | os.O_CREAT, 0o600)
         try:
             try:

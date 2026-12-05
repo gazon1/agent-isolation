@@ -277,6 +277,46 @@ and the run says "the cleanup did not finish". When the run had already
 failed, the failure that caused it is kept as the CAUSE of that message: the
 first error is not lost by being said twice.
 
+## What `durable` means here
+
+A `SIGKILL` and a power loss are two different contracts, and the word
+"durable" has to pick one.
+
+A `SIGKILL` ends the PROCESS. The bytes the kernel already accepted stay
+in the page cache, and the next process reads them — so under a kill, a file
+that was written and flushed is there, and the flush is what matters.
+
+A power loss ends the MACHINE. The page cache is gone, and what survived is
+what reached the disk — so under a power loss, TWO things have to reach
+the disk: the BYTES of the file, and the NAME it has. The name lives in the
+DIRECTORY that holds it, and a directory that was not synced does not know
+about the file that was put into it.
+
+This tool promises the second one, and the promise has three parts:
+
+* the journal is written under a name of its own: the bytes go into the
+  file, the MODE is set on the descriptor, the file is flushed, and only
+  then does it take the name it was asked for — so a reader sees the old
+  file or the new one and never a mix, and the file that survives a power
+  loss is the file this tool meant to write, bytes and mode together;
+* the directory that holds the journal is synced after that rename, and the
+  state directory is synced into ITS parent when it is created;
+* a publish syncs the directory that holds the prepared name AND the
+  directory that holds the published name — the rename changed both of
+  them. The sudoers rule is written by the sudoers protocol, which has the
+  same order and makes a failing directory sync fail the apply.
+
+What is NOT promised:
+
+* a `fsync` is only as good as the filesystem's `fsync`. A filesystem that
+  cannot sync a directory answers with an error, and the error is REPORTED
+  and never swallowed — but a filesystem that lies is not caught;
+* the chain of PARENTS above the state directory is not synced: the state
+  directory is synced into its parent, and its parent is not synced into
+  ITS parent;
+* the contents of a pool directory are not synced file by file. The publish
+  syncs the NAMES, and what a pool directory holds is the playbook's business.
+
 ## What the battery does not prove
 
 The battery is a battery of fakes: the playbook is recorded instead of played,
@@ -292,12 +332,36 @@ directories are published through a prepared directory. What the battery
 proves about a retry is the convergence after a failure that RAISED.
 
 The kills have their own battery: `tests/test_crash.py` kills a real
-process at every durable boundary — after the staging directory is created,
-after the pending claim is written, after the rename, between the two
-publishes, after the retirement intent, after the mode change, and after the
-mode is put back but before the record is deleted — and then runs the
-recovery and looks at the host. What a `SIGKILL` leaves behind is looked
-at, not assumed.
+process at eleven checkpoints, and after every kill it runs the recovery
+and LOOKS at the host — the files, the accounts, the ACLs and the journal.
+What a `SIGKILL` leaves behind is looked at, not assumed.
+
+The eleven checkpoints are:
+
+* the publish — the staging directory is created, the pending claim is
+  written, the rename is done, and the base is published while the pool is
+  not;
+* the retirement — the retirement intent is written, and the mode is changed;
+* the recovery — the mode is back and the record is not deleted;
+* the provisioning — the snapshots are taken, the sudoers rule is installed,
+  the account is created and the claim is not settled, and the ACLs are
+  written and the grants are not recorded.
+
+What that does NOT cover, stated plainly:
+
+* the audits. They change nothing durable, so they have no boundary of
+  their own;
+* a kill INSIDE a journal write. The journal write is atomic — a reader
+  sees the old file or the new one — so the kill leaves the journal as it
+  was, and that is atomicity rather than a boundary of its own;
+* a real Ansible run. The host is a controlled fake whose accounts and whose
+  ACLs live in a FILE, so a killed child leaves them behind and the recovery
+  is checked against them — but the playbook is recorded, not played, and
+  the account removal is asserted through the recorded playbook variables
+  and not by a real `userdel`. A real playbook in a disposable VM is a
+  separate integration test;
+* a power loss. The kills are `SIGKILL`s, and a power loss is a different
+  contract — see "What `durable` means here" above.
 
 ## The residual contracts of #60, #61 and #62
 

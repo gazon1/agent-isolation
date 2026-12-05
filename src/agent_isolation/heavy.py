@@ -73,6 +73,7 @@ from typing import IO
 
 from . import renameat2
 from .config import Config
+from .durability import sync_the_directory
 from .errors import AgentAccountError, eprint
 
 #: The pool's name. `heavy` keeps one directory per pool under `HEAVY_DIR`, so
@@ -1208,6 +1209,10 @@ def publish_directory(
         raise AgentAccountError(
             f"cannot prepare the shared pool's directory {target} ({error.strerror or error})"
         ) from error
+    # The prepared directory is an ENTRY in the staging parent, and an entry
+    # that was not synced does not survive a power loss: the directory this
+    # tool prepared could be gone while the tool was still preparing it.
+    sync_the_directory(staging_parent)
     descriptor: int | None = None
     published = False
     try:
@@ -1221,6 +1226,7 @@ def publish_directory(
         if code != 0:
             raise AgentAccountError(_why_the_publish_failed(target, code))
         published = True
+        _the_publish_is_durable(staging_parent, target)
         return identity
     except BaseException:
         # The prepared directory goes away again; the PUBLISHED one does
@@ -1243,6 +1249,28 @@ def publish_directory(
                         f"({error.strerror or error}); the directory is published and the journal keeps "
                         "its claim"
                     )
+
+
+def _the_publish_is_durable(staging_parent: Path, target: Path) -> None:
+    """Make the published NAME durable — and say so when it cannot be.
+
+    The rename changed a directory, and a directory that was not synced does
+    not know about it: after a power loss the pool could be gone while the
+    journal says it is there. So both directories are synced — the one the
+    directory came from, and the one it went to.
+
+    A sync that fails does NOT undo the publish: the directory IS published,
+    and the claim about it stays in the journal. The failure is REPORTED, so
+    the operator knows the host may lose the pool if the power goes.
+    """
+    for directory in dict.fromkeys((staging_parent, target.parent)):
+        try:
+            sync_the_directory(directory)
+        except OSError as error:
+            eprint(
+                f"note: the directory {directory} could not be synced ({error.strerror or error}); "
+                f"the published directory {target} is there, but the host may lose it if the power goes"
+            )
 
 
 def _why_the_publish_failed(target: Path, code: int) -> str:

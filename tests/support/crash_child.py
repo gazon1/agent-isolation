@@ -26,7 +26,7 @@ from support.builders import (
     the_reserved_gid,
     the_reserved_uid,
 )
-from support.crash import patch_the_checkpoint, the_host
+from support.crash import _the_entry_of, patch_the_checkpoint, the_host
 
 
 def main() -> None:
@@ -55,16 +55,39 @@ def main() -> None:
 
 
 def _the_playbook_makes_the_account(ctx, uid: int, gid: int, home: str) -> None:
-    """The fake host's answer to phase 1: the account and its private group."""
+    """The fake host's answer to the two phases of the playbook.
+
+    Phase 1 creates the account and its private group, and phase 2 writes
+    the ACL grants. Both are written to the STATE FILE as well, so a kill
+    leaves them behind: the recovery has to meet the account the killed run
+    made, and the ACLs the killed run changed.
+    """
     real = ctx.ansible.run
 
     def run(variables, check=False):
         result = real(variables, check=check)
+        grants = variables.get("agent_acl_grants") or []
+        if grants:
+            _the_phase_two_writes_the_grants(ctx, grants)
+            return result
         ctx.accounts.users[AGENT] = PasswdEntry(AGENT, uid, gid, home, "/bin/bash")
         ctx.accounts.groups[AGENT] = GroupEntry(AGENT, gid, ())
+        ctx.host_state.add_user(AGENT, uid, gid, home)
+        ctx.host_state.add_group(AGENT, gid)
         return result
 
     ctx.ansible.run = run
+
+
+def _the_phase_two_writes_the_grants(ctx, grants) -> None:
+    """The ACLs the second phase writes, the way `setfacl` would write them."""
+    for grant in grants:
+        entry = _the_entry_of(grant)
+        path = grant.get("path", "")
+        if grant.get("state") == "absent":
+            ctx.host_state.remove(path, [entry])
+            continue
+        ctx.host_state.add(path, entry)
 
 
 if __name__ == "__main__":

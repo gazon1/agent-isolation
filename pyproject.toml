@@ -152,8 +152,10 @@ layers = [
     "agent_isolation.claims",
     # The filesystem the sudoers protocol speaks through: BELOW the leaves,
     # because the journal and the protocol have to name the same file and may
-    # not import each other.
-    "agent_isolation.sudoers_fs",
+    # not import each other. The durability helper sits here too: the journal
+    # and the publisher of the pool both need to sync a directory, and they
+    # may not import each other either.
+    "agent_isolation.sudoers_fs | agent_isolation.durability",
     "agent_isolation.accounts",
     "agent_isolation.config | agent_isolation.runner",
     "agent_isolation.errors",
