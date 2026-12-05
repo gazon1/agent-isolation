@@ -11,7 +11,7 @@ import time
 import pytest
 from click.testing import CliRunner
 
-from agent_isolation import bootstrap, heavy
+from agent_isolation import bootstrap, heavy, systemd
 from agent_isolation.accounts import GroupEntry
 from agent_isolation.bootstrap import BuiltConfig, Deps
 from agent_isolation.cli import cli
@@ -136,6 +136,116 @@ class TestTheLingeringIsRestored:
         assert ctx.ansible.variables['agent_linger_marker_path'].endswith(f'/{AGENT}')
 
 
+class TestAnUnknownLingeringKeepsTheAccount:
+    """AN UNKNOWN BASELINE IS NOT A BASELINE.
+
+    A record that never said whether the account lingered cannot be undone:
+    turning the lingering off would take away a manager this script did not
+    start, and leaving it on may leave a manager running that it did. So the
+    rollback refuses to remove the account, keeps the journal, and says what
+    has to be restored by hand.
+
+    THE DECISION IS THE PLAN'S. It is a value of `AccountAction`, so the
+    playbook is told what to do — the refusal does not happen inside Ansible,
+    where it would be a condition nobody can read.
+    """
+
+    def _saved(self, tree, owned=None, version=3):
+        """A host with a journal that says nothing about the lingering."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(version=version, owned=owned or {'user': 'created', 'group': 'created'}))
+        return ctx, store
+
+    def test_the_plan_refuses_to_remove_the_account(self, tree, quiet):
+        ctx, store = self._saved(tree)
+        plan = build_rollback(ctx, store).build_plan()
+        assert plan.account.remove_user is False
+        assert plan.account.restorable is False
+        assert plan.destroy_journal is False
+
+    def test_the_playbook_is_told_not_to_remove_the_account(self, tree, quiet):
+        ctx, store = self._saved(tree)
+        rollback = build_rollback(ctx, store)
+        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        assert not ctx.ansible.variables['agent_remove_user']
+        assert ctx.ansible.variables['agent_linger_baseline'] == 'unknown'
+
+    def test_the_journal_is_kept(self, tree, quiet):
+        """Nothing is destroyed until every step could run, and a step that
+        could not be run is the journal's own survival."""
+        ctx, store = self._saved(tree)
+        complete, _out, err = quiet(build_rollback(ctx, store).run)
+        assert not complete, 'a rollback that cannot restore the account is not complete'
+        assert store.exists(), 'the journal was destroyed'
+        assert 'was kept' in err, err
+
+    def test_the_message_says_what_to_restore_by_hand(self, tree, quiet):
+        ctx, store = self._saved(tree)
+        _complete, _out, err = quiet(build_rollback(ctx, store).run)
+        assert 'never recorded' in err, err
+        assert 'by hand' in err, err
+
+    def test_the_marker_of_a_lingering_account_is_left_alone(self, tree, quiet, monkeypatch):
+        """The marker belongs to systemd, and it is not this tool's to remove
+        by hand: the rollback does not touch the file itself."""
+        marker_dir = tree.tmp / 'linger'
+        marker_dir.mkdir()
+        (marker_dir / AGENT).write_text('', encoding='utf-8')
+        monkeypatch.setattr(systemd, 'LINGER_DIR', marker_dir)
+        ctx, store = self._saved(tree)
+        quiet(build_rollback(ctx, store).run)
+        assert (marker_dir / AGENT).exists(), 'the marker was removed'
+
+    def test_a_running_manager_is_not_stopped(self, tree, quiet):
+        """A manager this script did not start is not this script's to stop —
+        the baseline says nothing about it, so nothing is asked of it."""
+        ctx, store = self._saved(tree)
+        rollback = build_rollback(ctx, store)
+        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        assert ctx.ansible.variables['agent_linger_baseline'] == 'unknown'
+
+    def test_an_adopted_account_is_a_restore_that_cannot_be_confirmed(self, tree, quiet):
+        """The apply enables the lingering for an ADOPTED account too, so an
+        unknown baseline is just as much of an unknown there: the journal is
+        kept, because nothing can confirm that the account is back."""
+        ctx, store = self._saved(tree, owned={'user': 'adopted', 'group': 'adopted'})
+        plan = build_rollback(ctx, store).build_plan()
+        assert plan.account.restorable is False
+        assert plan.destroy_journal is False
+
+    def test_a_journal_of_the_old_version_keeps_the_account_too(self, tree, quiet):
+        """A journal written before the baseline existed is migrated to
+        "unknown" — and the account it created is kept, exactly as it is for
+        any other unknown."""
+        ctx, store = self._saved(tree, version=2)
+        plan = build_rollback(ctx, store).build_plan()
+        assert plan.account.remove_user is False
+        assert plan.destroy_journal is False
+
+    def test_a_baseline_of_no_still_removes_the_account(self, tree, quiet):
+        """THE CONTROL: a recorded baseline is a baseline, and the rollback
+        behaves as it always did."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'no'))
+        rollback = build_rollback(ctx, store)
+        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        assert ctx.ansible.variables['agent_remove_user']
+        assert ctx.ansible.variables['agent_linger_baseline'] == 'no'
+
+    def test_a_baseline_of_yes_still_removes_the_account(self, tree, quiet):
+        """The control for the other baseline: the manager pre-existed, so
+        only the account is this tool's to remove."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'yes'))
+        rollback = build_rollback(ctx, store)
+        quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
+        assert ctx.ansible.variables['agent_remove_user']
+        assert ctx.ansible.variables['agent_linger_baseline'] == 'yes'
+
+
 class TestRollback:
     def test_nothing_to_roll_back_without_a_record(self, tree, quiet):
         ctx = tree.context()
@@ -155,7 +265,7 @@ class TestRollback:
     def test_a_created_account_is_removed_through_the_playbook(self, tree, quiet):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'user': 'created', 'group': 'created'}))
+        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'no'))
         rollback = build_rollback(ctx, store)
         quiet(rollback._account_and_groups, ctx.accounts.passwd(AGENT))
         assert ctx.ansible.variables['agent_remove_user']
@@ -482,7 +592,7 @@ class TestTheSharedPool:
         # rollback that could not restore the password state keeps the journal
         # on purpose, and this test is about the ORDER of the pool's removal
         # and the record's destruction.
-        store.save(State(owned={'heavy-pool': 'created'}, passwd='L'))
+        store.save(record_linger(State(owned={'heavy-pool': 'created'}, passwd='L'), 'yes'))
         rollback = build_rollback(ctx, store)
         seen = []
         inner = ctx.ansible.run
@@ -825,7 +935,7 @@ class TestPasswordRollback:
         sudoers.write_text('agent ALL=(ALL) ALL\n', encoding='utf-8')
         sudoers.chmod(0o000)
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'user': 'adopted', 'group': 'adopted', 'sudoers': 'created'}, passwd='L'))
+        store.save(record_linger(State(owned={'user': 'adopted', 'group': 'adopted', 'sudoers': 'created'}, passwd='L'), 'yes'))
         rollback = build_rollback(ctx, store)
         restorable, out, err = quiet(rollback.run)
         assert 'cannot read' in (out + err), out + err
@@ -965,12 +1075,12 @@ class TestRollbackPlanning:
         return facts.__class__(**{**facts.__dict__, **overrides})
 
     def test_plan_rollback_is_pure_and_never_plans_deleting_adopted_resources(self):
-        state = State(
+        state = record_linger(State(
             owned={'user': 'adopted', 'group': 'adopted', 'own-group': 'adopted', 'sudoers': 'adopted'},
             passwd='P',
             grants=[{'path': '/a', 'entity': 'agent', 'etype': 'user'}],
             targets={'/a': {'kind': 'tree', 'dump': 'a.acl'}},
-        )
+        ), 'yes')
         before = state.model_copy(deep=True)
         facts = self._facts()
 
@@ -995,10 +1105,10 @@ class TestRollbackPlanning:
         assert plan.destroy_journal is True
 
     def test_plan_rollback_plans_created_resources_for_removal(self):
-        state = State(
+        state = record_linger(State(
             owned={'user': 'created', 'group': 'created', 'own-group': 'created', 'heavy-pool': 'created', 'heavy-base': 'created'},
             passwd='L',
-        )
+        ), 'no')
         plan = plan_rollback(
             state,
             self._facts(sudoers_path_exists=False),
@@ -1073,7 +1183,7 @@ class TestRollbackCli:
         ctx = tree.context()
         ctx.runner.responses = ((('passwd', '--status'), Result(0, 'agent L 01/01/2026\n', '')),)
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'user': 'adopted', 'group': 'adopted'}, passwd='P'))
+        store.save(record_linger(State(owned={'user': 'adopted', 'group': 'adopted'}, passwd='P'), 'yes'))
         result = self._invoke_rollback(monkeypatch, ctx, store)
         assert result.exit_code == 0, result.output
 

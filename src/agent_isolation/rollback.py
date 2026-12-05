@@ -107,6 +107,10 @@ class AccountAction:
     #: stops the manager: a manager this script did not start is not this
     #: script's to stop.
     linger_baseline: str = "unknown"
+    #: WHY the rollback could not be completed, in one sentence — or None
+    #: when it was. It is the reason the journal is kept, and the reason the
+    #: caller is told the host is not back the way it was.
+    incomplete: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "user_updates", _freeze_updates(self.user_updates))
@@ -249,6 +253,7 @@ def _plan_account(
     updates: list[dict[str, object]] = []
     notes: list[str] = []
     restorable = True
+    incomplete: str | None = None
 
     if not state.owns("user"):
         notes.append(f"kept the {agent} account: this script adopted it rather than created it")
@@ -326,6 +331,9 @@ def _plan_account(
     # ownership: a manager that pre-existed is not this tool's to stop, and a
     # baseline that was never recorded is not one to guess at.
     linger_baseline = state.linger_baseline
+    # The unknown baseline refuses the removal — and the refusal is a value of
+    # the plan, not a condition that happens inside Ansible.
+    lingering_unknown = linger_baseline == "unknown" and facts.agent_exists
     if linger_baseline == "yes":
         notes.append(
             f"kept the {agent} manager alive: it was already lingering before apply, "
@@ -336,15 +344,40 @@ def _plan_account(
             f"note: the pre-apply lingering state of {agent} was never recorded, so it "
             "was not restored; the lingering is left as it is"
         )
+        # AN UNKNOWN BASELINE IS NOT A BASELINE. The rollback cannot undo a
+        # lingering it never saw: turning it off would take away a manager this
+        # script did not start, and leaving it on may leave a manager running
+        # that it did. So while the account is still there, the rollback REFUSES
+        # to remove it and says so: the account stays, the journal stays, and the
+        # operator restores the lingering by hand.
+        if facts.agent_exists:
+            if state.owns("user"):
+                notes.append(
+                    f"kept the {agent} account: the pre-apply lingering state was never "
+                    "recorded, so the rollback cannot confirm that the account would be "
+                    "back the way it was"
+                )
+            notes.append(
+                f"note: the {agent} account and its lingering were left as they are: "
+                "restore them by hand, then run the rollback again"
+            )
+            restorable = False
+            incomplete = (
+                f"the pre-apply lingering state of {agent} was never recorded, so the "
+                "rollback cannot confirm that the account is back the way it was"
+            )
 
     return AccountAction(
         agent=agent,
         group=group,
         agent_home=facts.agent_home,
         agent_exists=facts.agent_exists,
-        remove_user=state.owns("user") and facts.agent_exists,
+        remove_user=state.owns("user") and facts.agent_exists and not lingering_unknown,
         remove_group=state.owns("group") and facts.group_exists,
-        remove_own_group=state.owns("own-group") and facts.own_group_exists,
+        # The account's OWN group belongs to the account: an account that stays
+        # keeps the private group it was given, or it is left without the group
+        # its files are owned by.
+        remove_own_group=state.owns("own-group") and facts.own_group_exists and not lingering_unknown,
         group_exists=facts.group_exists,
         own_group_exists=facts.own_group_exists,
         user_updates=tuple(updates),
@@ -355,6 +388,7 @@ def _plan_account(
         restorable=restorable,
         notes=tuple(notes),
         linger_baseline=linger_baseline,
+        incomplete=incomplete,
     )
 
 
@@ -541,7 +575,8 @@ class Rollback:
                 self.store.destroy()
                 print("=== rolled back; the worktrees, their branches and their git data were not touched ===")
             else:
-                eprint(f"the journal for {cfg.agent_user} was kept: its password state could not be restored, so the rollback is incomplete")
+                reason = plan.account.incomplete or "its password state could not be restored"
+                eprint(f"the journal for {cfg.agent_user} was kept: {reason}, so the rollback is incomplete")
             return complete
         finally:
             self._release_pool()
