@@ -1,0 +1,111 @@
+# The release record for candidate ea54e04.
+#
+# YAML, not Markdown: this file is checked by tests/test_release_evidence.py,
+# so it is a data structure. The process that produces it is
+# docs/release-checklist.md.
+schema_version: 1
+
+candidate:
+  # The commit the suites ran against, named in full.
+  commit: "ea54e044a35303621c5a0a256f943bb59fcdde1b"
+  # The tag that names it. The two must be the same object.
+  tag: "candidate/ea54e04"
+  date: "2026-12-05"
+
+# The checkout the suites ran FROM: the harness, the fixtures and the
+# subprocess helper that produced the evidence. The candidate above is the
+# product; this is the version of the tests that judged it. Both suite logs
+# carry the line "release evidence: verification_commit=<this commit> tree=clean",
+# so the logs prove which harness judged the candidate.
+verification_commit: "38235e9dd102ef3f32ba7835b1bd9b805137f97b"
+
+environment:
+  host_os: "Fedora Linux 44 (Workstation Edition)"
+  kernel: "7.2.10-200.fc44.x86_64"
+  docker_version: "29.9.0"
+  qemu_version: "10.2.2"
+
+suites:
+  container:
+    result: PASS
+    command: "AGENT_ISOLATION_CONTAINER_TEST=1 pytest tests/test_container_install.py -v"
+    environment:
+      image: "agent-account-vm:latest"
+      distribution: "Fedora release 45 (Forty Five), Container Image"
+      versions: "Python 3.15.2, ansible-core 2.22.0"
+    date: "2026-12-05"
+    duration_seconds: 489
+    log: "logs/ea54e04-container.txt"
+
+  vm:
+    result: FAIL
+    command: "AGENT_ISOLATION_VM_TEST=1 pytest tests/test_vm_install.py -v"
+    environment:
+      image: "Fedora-Cloud-Base-Generic-43-1.6.x86_64.qcow2"
+      distribution: "Fedora Linux 43 (Cloud Edition)"
+      versions: "guest kernel 6.17.1-300.fc43.x86_64, image sha256 846574c8a97cd2d8dc1f231062d73107cc85cbbbda56335e264a46e3a6c8ab2f"
+    date: "2026-12-05"
+    duration_seconds: 617
+    log: "logs/ea54e04-vm.txt"
+
+  process_runner:
+    result: NOT_RUN
+    date: "2026-12-05"
+    reason: "The external process-runner contract suite is not implemented yet; it is issue #66, and nothing else checks that contract."
+    accepted_risk: "The launcher/process-runner contract - argument passing, cancellation, scope cleanup, child processes, inherited descriptors - is not covered by this candidate's evidence. Accepted by the author of this record, on the ground that this candidate changes documentation and adds a file-reading test only."
+
+baseline:
+  commit: "4ffb7a9e6d2f66868453fe4fa879dbc88aa7b295"
+  suite: "vm"
+  result: FAIL
+  log: "logs/ea54e04-vm-baseline-4ffb7a9.txt"
+  matching_failures:
+    - "tests/test_vm_install.py::TestVMInstall::test_apply_and_check_work_through_the_installed_tool"
+    - "tests/test_vm_install.py::TestVMInstall::test_run_works_for_the_documented_narrow_rule_developer"
+    - "tests/test_vm_install.py::TestVMInstall::test_a_shared_toolchain_is_usable_and_the_home_stays_closed"
+    - "tests/test_vm_install.py::TestVMInstall::test_a_sigkill_during_apply_leaves_a_journal_rollback_can_use"
+  note: >-
+    The same four cases fail on the unmodified base commit. The run was made in a
+    separate checkout at commit ea54e044a35303621c5a0a256f943bb59fcdde1b - the
+    commit that holds the same tests and the same product as the candidate run -
+    with AGENT_ISOLATION_BASELINE_COMMIT=4ffb7a9... The log says so itself:
+    "release evidence: baseline_commit=4ffb7a9... verification_commit=ea54e04...
+    tree=clean". The gate asks git about the three commits, and they form one
+    chain: 4ffb7a9 is an ancestor of ea54e04, and ea54e04 is an ancestor of the
+    harness 38235e9. Between the baseline and that checkout no product changed -
+    not the source, not the lock, and not the runtime or build tables of
+    pyproject.toml - and between that checkout and the harness no test changed.
+    This shows the failures are not new in this candidate; it does not make them a
+    pass. Their cause is the guest's systemd user-scope setup over SSH ("Failed to
+    connect to user scope bus via local transport") and the fixture developer not
+    being in the group that owns the shared heavy pool ("Permission denied" on
+    /var/lib/agent-account/heavy/default).
+
+release:
+  decision: HELD
+  reason: "The VM suite reports FAIL and the process-runner contract suite has not run. The container PASS is recorded separately and substitutes for neither."
+
+notes: >-
+  The suites ran against commit ea54e044a35303621c5a0a256f943bb59fcdde1b, the
+  implementation without this record and its logs. The record and the logs are
+  added after the run, so they cannot change what that commit did; the tested
+  commit stays reachable as the tag candidate/ea54e04. Between that commit and
+  the harness named by verification_commit no product code changed - only the
+  documentation - so the product the suites judged is the product the candidate
+  names; a file moved out of the product into the tests directory would count as
+  a product change, and the gate asks git for the changed paths without rename
+  detection for that reason. Both suite logs carry the provenance line of the
+  harness commit that produced them, so the claim about the harness is checked
+  against the logs and not only declared here. The baseline log was produced in a
+  separate clean checkout of the same host; it names the baseline it reproduces
+  and the checkout it ran in, and the gate checks that this run really tested the
+  baseline product with this harness - by asking git about the history of the
+  three commits, not only about what they hold. The candidate is the merged
+  branch: the product did not change when main came in - the source, the
+  installer, the playbooks and the lock are the same as on the base commit - and
+  the suite that judged it is the merged one, with the host lifecycle cases of
+  main in it. One earlier run of the container suite, on the tree before the
+  fixture of main was reconciled, failed while the Ansible collections were
+  being installed ("the collections failed; keeping the previous install"); the
+  same suite on the tree this record names passed all twenty-two cases, and the
+  failure was not reproduced.

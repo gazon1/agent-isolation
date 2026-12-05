@@ -1782,6 +1782,31 @@ sudoers rule alone.
 $ pytest
 ```
 
+The heavy suites are marked, so the mode is a command. A marker never STARTS
+anything — the environment variable is what opts in, so an ordinary run stays
+offline:
+
+```console
+# every ordinary test — no docker, no KVM
+$ uv run pytest -m "not container and not vm"
+
+# the container E2E suite
+$ AGENT_ISOLATION_CONTAINER_TEST=1 uv run pytest -m container -v
+
+# the VM E2E suite
+$ AGENT_ISOLATION_VM_TEST=1 uv run pytest -m vm -v
+```
+
+For a diagnosis, pytest itself answers — no extra plugin is needed:
+
+```console
+$ uv run pytest --collect-only -q      # what would run
+$ uv run pytest --durations=20         # what took the time
+$ uv run pytest --setup-show           # what each fixture built
+$ uv run pytest --lf                   # the failures of the last run
+$ uv run pytest --ff                   # the failures of the last run, first
+```
+
 The suite runs **against `src/`**, not the installed copy, and needs no root: the seams
 are objects (`Deps.accounts`, `Runner._exec`, `Deps.ansible_factory`, `Deps.execvp`)
 rather than stub binaries. Tests that exercise real `setfacl`/`getfacl` create throwaway
@@ -1789,7 +1814,13 @@ trees and skip when the tools are absent.
 
 The suite is pytest: tests are plain functions/classes, shared setup lives in fixtures
 (`tests/conftest.py` plus `tests/support/`), and the per-case scratch tree is the
-built-in `tmp_path` fixture.
+built-in `tmp_path` fixture. A test that runs a command goes through the one
+helper in `tests/support/proc.py`: an argv (never a shell string), a timeout
+that cannot be switched off, and a failure that says what ran, how it ended and
+what it said. A command that timed out and a command that refused are different
+exceptions, so the two are never confused. The timeout ends the command it
+started; a process that command spawned outlives it, so a case that needs the
+whole tree gone starts it in its own session and signals the group.
 
 `apply` needs root and is not covered by that suite; `check` is the verdict you run on a
 real host.
@@ -1863,12 +1894,18 @@ $ AGENT_ISOLATION_CONTAINER_TEST=1 pytest tests/test_container_install.py -v   #
 $ AGENT_ISOLATION_VM_TEST=1        pytest tests/test_vm_install.py -v          # ~10 min
 ```
 
-These are a pair, and the split is not arbitrary. The **container** suite is the filter:
-real root, real `chown`, real `runuser`, a real network, one throwaway container per case.
-The **VM** suite is the authority. A container cannot answer what the VM can —
-recorded example: Fedora Cloud ships `/` at 0775 while the container image has 0755, so the
-"install is impossible on a stock image" bug was invisible in the container and only the VM
-caught it. Run the container one first, the VM one before release.
+These are a pair, and the split is not arbitrary. The **container** suite is an opt-in
+integration/E2E suite: real root, real `chown`, real `runuser`, a real network, one
+throwaway container per case. The **VM** suite is the authoritative host-environment
+evidence. A container cannot answer what the VM can — recorded example: Fedora Cloud
+ships `/` at 0775 while the container image has 0755, so the "install is impossible on
+a stock image" bug was invisible in the container and only the VM caught it.
+
+Running the container suite first is a convenience, not a gate: it fails faster, so it
+saves the ~10 minutes a VM run costs before it reports the same broken install. It says
+nothing about the host environment the VM suite covers, and a container PASS is never a
+substitute for a VM result. The VM evidence is what a release candidate rests on; the
+container evidence is recorded separately, as its own result.
 
 Both suites are order-independent: every case establishes the state it needs — an
 installed tree, a provisioned host — instead of inheriting it from the case before, so a
@@ -1876,13 +1913,37 @@ case can be selected on its own and means the same thing.
 
 Neither suite runs in ordinary CI — CI has neither docker nor KVM — so they are also not
 run automatically before a release. That makes them easy to forget, and a green CI run
-says nothing about the privileged paths they cover. Before a release, run both by hand
-and treat a failure in either as blocking:
+says nothing about the privileged paths they cover.
+
+Before a release, run the suites by hand and record every result — a failure in
+any of them is blocking, and a suite that could not run is **NOT RUN**, never a
+pass. The third suite, the external process-runner contract suite (issue #66),
+does not exist yet, so until it does it is recorded as `NOT RUN` with a reason
+and the risk that leaves uncovered:
 
 ```console
 $ AGENT_ISOLATION_CONTAINER_TEST=1 pytest tests/test_container_install.py -v   # ~17 min
 $ AGENT_ISOLATION_VM_TEST=1        pytest tests/test_vm_install.py -v          # ~10 min
 ```
+
+The record is a YAML file per candidate under `docs/releases/`, and
+[`docs/release-checklist.md`](docs/release-checklist.md) is the process that produces
+it: the exact candidate commit and the tag that names it, and for each of the three
+suites — container, VM, and the process-runner contract — the command, the
+environment, the date, the result and the retained log. A `NOT RUN` carries a reason
+and an explicit acceptance of the risk it leaves uncovered, so missing infrastructure
+is visible instead of silently green. `RELEASED` is possible only when all three
+suites are `PASS`; any `FAIL` and any `NOT RUN` mean `HELD`.
+`tests/test_release_evidence.py` checks every record in three levels — the shape of
+the record, the claims that point at a file or at git, and whether the decision may
+follow from the results — so one that drops a suite, points at a log that is not
+there, or claims a decision the results do not support fails CI.
+
+`tests/support/release_evidence.py` has ONE entry point for that: `validate_release_record(path,
+repo_root)` checks a whole record and returns it, in the order a reader meets the
+record — the YAML (a key written twice is refused), the schema, the logs, the tag and
+the commit, the baseline, the decision. CI calls exactly that. The individual checks
+stay public, because a unit test wants to break one thing at a time.
 
 It is opt-in and skips without that variable, so the ordinary suite stays fast and
 offline. It needs `/dev/kvm`, `qemu-system-x86_64`, `genisoimage` and `ssh`, and downloads
@@ -1892,7 +1953,7 @@ destroyed afterwards even on failure.
 
 | Variable | Meaning |
 |---|---|
-| `AGENT_ISOLATION_CONTAINER_TEST` | opt in to the fast container suite |
+| `AGENT_ISOLATION_CONTAINER_TEST` | opt in to the container integration/E2E suite |
 | `AGENT_ISOLATION_VM_IMAGE` | use this local qcow2 instead of downloading |
 | `AGENT_ISOLATION_VM_IMAGE_SHA256` | verify that image (required for a non-default URL) |
 | `AGENT_ISOLATION_VM_CACHE` | where the download is cached |
@@ -1935,8 +1996,9 @@ src/agent_isolation/
   rollback.py       rollback
   ansible/agent-account.yml   the declarative half: group, account, home, ACLs
   ansible/requirements.yml    the pinned collection
-tests/conftest.py             the shared fixtures (scratch tree, quiet runner)
+tests/conftest.py             the shared fixtures (the scratch tree)
 tests/support/                the fakes and builders the fixtures build on
+tests/support/proc.py         the one helper every subprocess test runs through
 tests/test_accounts.py        passwd/group records and the boundary predicates
 tests/test_acl.py             ACL parsing, mask policy and the grant calculation
 tests/test_ansible.py         playbook invocation and the trusted temp environment
@@ -1948,7 +2010,9 @@ tests/test_policy.py          the group and account naming policy
 tests/test_provision.py       apply
 tests/test_runner.py          Result and Runner
 tests/test_rollback.py        rollback
+tests/test_rollback_matrix.py  the failure boundaries of a rollback, and what each must leave
 tests/test_state.py           State, the atomic store, its lock, and the Journal
+tests/test_proc.py             the contract of the one subprocess helper
 tests/test_kernel_acl.py      the boundary, answered by the kernel in a user namespace
 tests/test_ansible_acl.py     the declarative ACLs, matched against the kernel's answer
 tests/test_artifact.py        the wheel preparation: selection, validation, refusals
@@ -1957,11 +2021,15 @@ tests/test_container_install.py  install.sh end to end in a container (opt-in, f
 tests/test_vm_install.py      install.sh end to end on a booted VM (opt-in, authoritative)
 tests/test_launcher_live.py   the production launcher's hand-off on a real host (opt-in)
 tests/vm_harness.py           the cloud-init/KVM harness that suite uses
+tests/test_release_evidence.py  the release records in docs/releases, checked
+tests/support/release_evidence.py  the release record model, the three checks, and the one entry point
 docs/verification.md          how the claims are proven on a host: the evidence labels, the
                               procedure, the phase matrix and the recorded evidence
 docs/verification-records/    the dated record of a run: the environment, the observed verdicts
                               and what the run did not prove
 install.sh                    the root-owned install
+docs/release-checklist.md     the process that produces a release record
+docs/releases/                one YAML record per release candidate, and its logs
 ```
 
 Dependencies point one way: `cli` → `bootstrap` → the four workflows → the

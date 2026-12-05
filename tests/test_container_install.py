@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""`install.sh` end to end in a CONTAINER — the fast half of the E2E pair.
+"""`install.sh` end to end in a CONTAINER — an opt-in container integration/E2E suite.
 
-The VM suite (`test_vm_install.py`) is the authority: real modes, real package
-metadata, a real boot. It also costs minutes and a KVM device. This suite is the
-filter that runs first: a Fedora container with real root, real `chown`, real
-`runuser` and a real network.
+The VM suite (`test_vm_install.py`) is the authoritative host-environment evidence:
+real modes, real package metadata, a real boot. It also costs minutes and a KVM
+device. This suite is a container integration suite: a Fedora container with real
+root, real `chown`, real `runuser` and a real network.
 
 Both are needed because a container cannot answer everything, and one specific
 example is on record: the Fedora Cloud image ships `/` at 0775 while the container
@@ -12,6 +12,10 @@ image has it at 0755, so the "install is impossible on a stock image" bug was
 invisible here and only the VM caught it. This suite therefore asserts layout,
 ownership, the console script, the upgrade path and uninstall — and explicitly
 NOT the host's own directory modes.
+
+Running it before the VM suite is a convenience — it fails faster — not a gate: a
+PASS here is not a substitute for the VM result, and the two are recorded
+separately for a release candidate (see `docs/release-checklist.md`).
 
 ISOLATION. Every case gets its own container and its own install. The installed
 tree is the only mutable thing this suite touches, and sharing it between cases
@@ -39,11 +43,18 @@ Opt-in, like the VM suite:
 
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
+import sys
+import time
 import uuid
+import warnings
+from collections.abc import Callable, Sequence
 
 import pytest
+
+from support.proc import describe, run_command
 
 TESTS_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
@@ -59,79 +70,166 @@ GUEST_SOURCE = f'/home/{BUILDER}/agent-isolation'
 
 
 def _skip_reason() -> str:
-    """Why this suite should skip, or "" when it was asked for and can run."""
+    """Why this suite should skip, or "" when it was asked for and can run.
+
+    Only a missing prerequisite is a SKIP: the suite was not asked for, or
+    docker is not installed at all. A docker that IS installed but whose
+    daemon does not answer is a FAILURE — the suite was asked for and the host
+    did not do it — so that case is not a reason to skip.
+    """
     if os.environ.get(OPT_IN) not in ('1', 'true', 'yes'):
         return f'set {OPT_IN}=1 to run the container install suite (needs docker, ~17 minutes)'
     if shutil.which('docker') is None:
         return 'docker is not installed'
-    probe = subprocess.run(['docker', 'info', '--format', '{{.ServerVersion}}'],
-                           capture_output=True, text=True, check=False)
-    if probe.returncode != 0:
-        return f'the docker daemon is not reachable: {probe.stderr.strip()[:120]}'
     return ''
 
 
+def _require_a_reachable_daemon() -> None:
+    """The daemon has to answer, and the suite fails when it does not.
+
+    Skipping here would turn a broken host into a green run: the record would
+    say the suite did not run, when in fact the suite was asked for and the
+    host refused to run it.
+    """
+    probe = run_command(['docker', 'info', '--format', '{{.ServerVersion}}'], check=False)
+    if probe.returncode != 0:
+        pytest.fail(f'the docker daemon is not reachable: {probe.stderr.strip()[:200]}')
+
+
 class Container:
-    """One throwaway container, kept alive for the length of one case."""
+    """One throwaway container: it knows its name and runs commands in it.
 
-    def __init__(self, image: str = DEFAULT_IMAGE):
-        self.image = image
-        self.name = ''
+    The lifecycle belongs to the fixtures, not to this object. Starting and
+    removing a container is a decision about the case, and a case that cannot
+    start is a failure, not a skip.
+    """
 
-    def start(self) -> 'Container':
-        # The name carries a random suffix: every case gets its own container, so
-        # two of them must never collide — not even when one was left behind.
-        self.name = f'aa-ct-{os.getpid()}-{uuid.uuid4().hex[:8]}'
-        # The checkout is mounted READ-ONLY and copied in: `install.sh` builds from
-        # a tree the build user owns, and a bind mount of the host tree would carry
-        # the host's ownership, which root in the container cannot reconcile.
-        result = subprocess.run([
-            'docker', 'run', '-d', '--name', self.name,
-            '-v', f'{REPO_ROOT}:/src:ro',
-            self.image, 'sleep', 'infinity',
-        ], capture_output=True, text=True, check=False)
-        if result.returncode != 0:
-            raise pytest.skip.Exception(
-                f'cannot start the container: {result.stderr.strip()[:200]}'
-            )
-        return self
+    def __init__(self, name: str):
+        self.name = name
 
-    def stop(self) -> None:
-        if self.name:
-            subprocess.run(['docker', 'rm', '-f', self.name],
-                           capture_output=True, text=True, check=False)
-            self.name = ''
-
-    def __enter__(self) -> 'Container':
-        return self.start()
-
-    def __exit__(self, *exc_info) -> None:
-        self.stop()
-
-    def sh(self, script: str, *, check: bool = True, timeout: int = 900) -> subprocess.CompletedProcess:
-        result = subprocess.run(['docker', 'exec', self.name, 'sh', '-c', script],
-                                capture_output=True, text=True, check=False, timeout=timeout)
+    def exec(self, *argv: str, check: bool = True, timeout: int = 900) -> subprocess.CompletedProcess:
+        """Run argv inside the container, without a shell."""
+        command = ['docker', 'exec', self.name, *argv]
+        result = run_command(command, check=False, timeout=timeout)
         if check and result.returncode != 0:
-            raise AssertionError(
-                f'failed in the container ({result.returncode}):\n{script}\n'
-                f'--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}'
-            )
+            raise AssertionError(f'the command failed in the container:\n{describe(argv, result.returncode, result.stdout, result.stderr)}')
         return result
 
-    def prepare(self) -> None:
-        """Prerequisites and a checkout owned by the build user."""
-        # The container runs as the unprivileged build user, so package installation
-        # needs sudo — the same shape a real operator has.
-        self.sh('sudo dnf -y install util-linux uv git acl tar gzip >/dev/null 2>&1')
-        self.sh(f'mkdir -p {GUEST_SOURCE} && cp -a /src/. {GUEST_SOURCE}/ && '
-                f'rm -rf {GUEST_SOURCE}/.git {GUEST_SOURCE}/build {GUEST_SOURCE}/tests/__pycache__')
-        self.sh(f'chown -R {BUILDER}:{BUILDER} {GUEST_SOURCE}')
+    def sh(self, script: str, *, check: bool = True, timeout: int = 900) -> subprocess.CompletedProcess:
+        """Run a shell script inside the container.
 
-    def install(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-        """`sudo ./install.sh` as the build user — the documented production shape."""
-        quoted = ' '.join(args)
-        return self.sh(f'cd {GUEST_SOURCE} && sudo ./install.sh {quoted}'.strip(),
-                       check=check, timeout=1200)
+        The shell is here because the cases really do use it — pipelines,
+        redirections, `find`. A script is never built from unquoted input:
+        `install()` quotes every argument it passes on.
+        """
+        return self.exec('sh', '-c', script, check=check, timeout=timeout)
+
+
+def start_container(image: str) -> Container:
+    """Start a container from `image` and return it.
+
+    A container that does not start is a FAILURE: docker is there, the suite
+    was asked for, and the host refused. It is not a skip.
+    """
+    # The name carries a random suffix: every case gets its own container, so
+    # two of them must never collide — not even when one was left behind.
+    name = f'aa-ct-{os.getpid()}-{uuid.uuid4().hex[:8]}'
+    # The checkout is mounted READ-ONLY and copied in: `install.sh` builds from
+    # a tree the build user owns, and a bind mount of the host tree would carry
+    # the host's ownership, which root in the container cannot reconcile.
+    result = run_command(
+                 [
+        'docker', 'run', '-d', '--name', name,
+        '-v', f'{REPO_ROOT}:/src:ro',
+        image, 'sleep', 'infinity',
+    ],
+                 check=False,
+             )
+    if result.returncode != 0:
+        raise RuntimeError(f'cannot start a container from {image}:\n{describe(["docker", "run"], result.returncode, result.stdout, result.stderr)}')
+    return Container(name)
+
+
+def remove_container(container: Container) -> None:
+    """Remove the container.
+
+    A container left behind changes what the next run sees, so a failure here
+    is a failure — unless the case has already failed, and then the case's own
+    failure stays the primary one.
+    """
+    result = run_command(['docker', 'rm', '-f', container.name], check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f'cannot remove the container {container.name}:\n{describe(["docker", "rm"], result.returncode, result.stdout, result.stderr)}')
+
+
+def commit_container(container: Container, tag: str) -> None:
+    """Commit the prepared container to `tag`."""
+    result = run_command(['docker', 'commit', container.name, tag], check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f'cannot commit the image {tag}:\n{describe(["docker", "commit"], result.returncode, result.stdout, result.stderr)}')
+
+
+def remove_image(tag: str) -> None:
+    """Remove the prepared image."""
+    result = run_command(['docker', 'rmi', '-f', tag], check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f'cannot remove the image {tag}:\n{describe(["docker", "rmi"], result.returncode, result.stdout, result.stderr)}')
+
+
+def prepare_builder(builder: Container) -> None:
+    """Prerequisites and a checkout owned by the build user."""
+    # The container runs as the unprivileged build user, so package installation
+    # needs sudo — the same shape a real operator has.
+    builder.sh('sudo dnf -y install util-linux uv git acl tar gzip >/dev/null 2>&1')
+    builder.sh(f'mkdir -p {GUEST_SOURCE} && cp -a /src/. {GUEST_SOURCE}/ && '
+               f'rm -rf {GUEST_SOURCE}/.git {GUEST_SOURCE}/build {GUEST_SOURCE}/tests/__pycache__')
+    builder.sh(f'chown -R {BUILDER}:{BUILDER} {GUEST_SOURCE}')
+
+
+def install(container: Container, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    """`sudo ./install.sh` as the build user — the documented production shape.
+
+    Every argument is quoted: the arguments are the suite's own, but a shell
+    that receives an unquoted argument is a shell that can be surprised.
+    """
+    quoted = ' '.join(shlex.quote(arg) for arg in args)
+    return container.sh(f'cd {GUEST_SOURCE} && sudo ./install.sh {quoted}'.strip(),
+                        check=check, timeout=1200)
+
+
+def _cleanup(actions: Sequence[tuple[str, Callable[[], None]]], original: BaseException | None = None) -> None:
+    """Run every cleanup action, then report what went wrong.
+
+    The actions are independent of each other: a container that refuses to be
+    removed must not keep the image from being removed too. So every action is
+    attempted and the problems are collected, instead of the first failure
+    ending the cleanup.
+
+    When an error is already on its way (`original`), that error stays the one
+    that propagates and the cleanup problems ride along as notes on it. A
+    warning would not do: under `-W error` a warning IS an exception, and it
+    would replace the reason the test failed with the reason the cleanup
+    failed. When there is no other error, a cleanup problem fails the suite —
+    the suite was asked for and the host refused.
+    """
+    problems = []
+    for what, action in actions:
+        try:
+            action()
+        except Exception as error:
+            problems.append(f'could not {what}: {error}')
+    if not problems:
+        return
+    summary = 'the container suite was not cleaned up completely: ' + '; '.join(problems)
+    if original is None:
+        # An exception being handled right now is the reason the run is about.
+        original = sys.exc_info()[1]
+    if original is not None:
+        # The error that is already on its way stays the primary one; the
+        # cleanup problems ride along as notes.
+        original.add_note(summary)
+        return
+    raise RuntimeError(summary)
 
 
 @pytest.fixture(scope='module')
@@ -143,26 +241,55 @@ def prepared_image():
     they are installed ONCE and the result is committed to a throwaway image.
     Every case then starts from that image — a fresh container with the same
     prerequisites — without paying for the packages again.
+
+    The preparation is TRANSACTIONAL: the builder container is removed whether
+    the preparation succeeded or not, and the image is removed when the suite
+    is done. The tag carries a random suffix, so two runs never share it.
+
+    The cleanup is a PART of the suite, not a courtesy: a builder or an image
+    left behind changes what the next run sees. So when the suite itself
+    passed, a cleanup that fails fails the suite. When the suite has already
+    failed, the cleanup problem is attached to that failure as a note — the
+    reason the suite failed stays the reason.
     """
     reason = _skip_reason()
     if reason:
         pytest.skip(reason)
-    tag = f'aa-prepared-{os.getpid()}'
-    builder = Container().start()
+    _require_a_reachable_daemon()
+    tag = f'aa-prepared-{os.getpid()}-{uuid.uuid4().hex[:8]}'
+    builder = None
     try:
-        builder.prepare()
-        committed = subprocess.run(['docker', 'commit', builder.name, tag],
-                                   capture_output=True, text=True, check=False)
-        if committed.returncode != 0:
-            raise pytest.skip.Exception(
-                f'cannot prepare the image: {committed.stderr.strip()[:200]}'
-            )
-    finally:
-        builder.stop()
+        builder = start_container(DEFAULT_IMAGE)
+        prepare_builder(builder)
+        commit_container(builder, tag)
+    except BaseException as failure:
+        # The builder must not survive a failed preparation — but the reason
+        # the preparation failed is the reason this run is about, so a cleanup
+        # problem rides along as a note instead of replacing it.
+        actions = []
+        if builder is not None:
+            actions.append((f'remove the builder container {builder.name}', lambda: remove_container(builder)))
+        _cleanup(actions, original=failure)
+        raise
+    # The preparation succeeded, so the builder container has to go now.
+    try:
+        remove_container(builder)
+    except Exception as failure:
+        # The image must go as well — a preparation that could not clean up
+        # after itself leaves nothing worth keeping — and the refusal to
+        # remove the builder stays the reason the run is about.
+        _cleanup([(f'remove the prepared image {tag}', lambda: remove_image(tag))], original=failure)
+        raise
     try:
         yield tag
-    finally:
-        subprocess.run(['docker', 'rmi', '-f', tag], capture_output=True, text=True, check=False)
+    except BaseException as failure:
+        # The suite has already failed. The image must still go, and a cleanup
+        # problem rides along as a note instead of replacing the reason the
+        # suite failed.
+        _cleanup([(f'remove the prepared image {tag}', lambda: remove_image(tag))], original=failure)
+        raise
+    # The suite passed, so the cleanup must succeed too.
+    _cleanup([(f'remove the prepared image {tag}', lambda: remove_image(tag))])
 
 
 @pytest.fixture
@@ -173,18 +300,36 @@ def container(prepared_image):
     shares it is a suite whose cases depend on each other; a container is cheap
     enough to hand every case its own.
     """
-    running = Container(image=prepared_image).start()
+    running = start_container(prepared_image)
     try:
         yield running
-    finally:
-        running.stop()
+    except BaseException as failure:
+        # The case has already failed. The container must still go, and a
+        # cleanup problem rides along as a note instead of replacing the
+        # reason the case failed.
+        _cleanup([(f'remove the container {running.name}', lambda: remove_container(running))], original=failure)
+        raise
+    # The case passed, so the cleanup must succeed too.
+    _cleanup([(f'remove the container {running.name}', lambda: remove_container(running))])
 
 
-def text(container, script: str, *, check: bool = True) -> str:
-    """Run `script` in the container and return its trimmed stdout."""
+def text(container: Container, script: str, *, check: bool = True) -> str:
+    """Run `script` in the container and return its trimmed stdout.
+
+    Only for the cases that need the output and nothing else. A case that needs
+    the exit code calls `container.sh(..., check=False)` and reads the result
+    itself, so that nothing hides the code, the stdout and the stderr at once.
+    """
     return container.sh(script, check=check).stdout.strip()
 
 
+#: The Docker cases need docker and minutes per case, and they are opt-in by
+#: an environment variable — the marker says what they are, it does not start
+#: them. The markers sit on the cases themselves, so the ordinary unit tests
+#: of the cleanup handling stay unmarked and run everywhere.
+@pytest.mark.container
+@pytest.mark.integration
+@pytest.mark.slow
 class TestContainerInstall:
     """`install.sh` end to end in a container.
 
@@ -197,14 +342,14 @@ class TestContainerInstall:
     def test_a_fresh_install_succeeds_and_is_root_owned(self, container):
         """The single hardest thing for the shimmed suite to guarantee: that the
         shipped script completes at all, as root, over a real network."""
-        result = container.install()
+        result = install(container)
         assert 'Installed:' in result.stdout
         assert text(container, f'stat -c "%u:%g" {LIB}') == '0:0', f'{LIB} is not root-owned'
 
     def test_the_dependencies_came_from_the_lock(self, container):
         """`--require-hashes` with `--no-deps`/`--no-build` is only meaningful if the
         lock actually produced the versions that are present."""
-        container.install()
+        install(container)
         exported = text(container, 'cd /src && uv export --format requirements-txt '
                              '--frozen --no-emit-project 2>/dev/null | grep -E "^(click|pydantic)==" | head -2')
         assert exported, 'the lock exported no pinned click/pydantic'
@@ -217,7 +362,7 @@ class TestContainerInstall:
     def test_the_ansible_entry_points_actually_run(self, container):
         """The bug that motivated the version work: a Python too new for the pinned
         Ansible installs cleanly and leaves `ansible-galaxy` dead."""
-        container.install()
+        install(container)
         assert (container.sh(
             f'{LIB}/agent-isolation/bin/ansible-galaxy --version', check=False).returncode == 0), 'ansible-galaxy does not run — the Ansible/Python pair is broken'
         assert (container.sh(
@@ -225,12 +370,12 @@ class TestContainerInstall:
         assert ('ansible' in text(container, f'{LIB}/agent-isolation/bin/ansible-galaxy --version'))
 
     def test_the_collections_are_where_resolve_ansible_looks(self, container):
-        container.install()
+        install(container)
         assert (container.sh(
             f'test -d {LIB}/collections/ansible_collections/ansible/posix', check=False).returncode == 0), 'the collections are not where resolve_ansible looks'
 
     def test_the_console_script_runs_for_an_unprivileged_user(self, container):
-        container.install()
+        install(container)
         # A symlink into the venv or a regular file both count, so the check is
         # "the path resolves", not "the path is a symlink".
         assert container.sh(f'test -e {BIN}', check=False).returncode == 0, f'{BIN} is missing'
@@ -239,7 +384,7 @@ class TestContainerInstall:
     def test_the_installed_code_is_not_the_checkout(self, container):
         """The promise that makes the install meaningful: editing the checkout
         afterwards changes nothing about what runs as root."""
-        container.install()
+        install(container)
         installed = text(container,
             f'{LIB}/agent-isolation/bin/python -I -c '
             f'"import agent_isolation, os; print(os.path.dirname(agent_isolation.__file__))"')
@@ -248,8 +393,8 @@ class TestContainerInstall:
 
     def test_an_upgrade_keeps_working_and_leaves_no_staging_dir(self, container):
         # The first install creates the tree, the second one is the upgrade.
-        container.install()
-        upgraded = container.install()
+        install(container)
+        upgraded = install(container)
         assert 'Installed:' in upgraded.stdout
         assert 'agent-account' in text(container, f'{BIN} --help')
         leftovers = text(container, 'find /var/lib/agent-isolation -maxdepth 1 '
@@ -258,7 +403,7 @@ class TestContainerInstall:
 
     def test_a_broken_lock_fails_the_install_and_keeps_the_old_tree(self, container):
         """A failed upgrade must leave a working install, not a half-upgraded one."""
-        container.install()
+        install(container)
         marker = f'{LIB}/agent-isolation/MARKER'
         # LIB is root-owned — that is the invariant — so the marker is written as root.
         container.sh(f'sudo tee {marker} >/dev/null <<"EOF"\nprevious\nEOF')
@@ -266,7 +411,7 @@ class TestContainerInstall:
         container.sh(f'cp -a {lock} /tmp/uv.lock.saved')  # the checkout is the builder's
         try:
             container.sh(f'printf "not a lock\\n" > {lock}')
-            broken = container.install(check=False)
+            broken = install(container, check=False)
             assert broken.returncode != 0, 'install.sh accepted a broken lock'
         finally:
             container.sh(f'cp -a /tmp/uv.lock.saved {lock}')
@@ -274,8 +419,8 @@ class TestContainerInstall:
         assert 'agent-account' in text(container, f'{BIN} --help')
 
     def test_uninstall_removes_code_and_leaves_no_staging_dirs(self, container):
-        container.install()
-        result = container.install('--uninstall')
+        install(container)
+        result = install(container, '--uninstall')
         assert 'Removed' in result.stdout
         assert container.sh(f'test -e {LIB}', check=False).returncode != 0, 'the install tree survived --uninstall'
         assert container.sh(f'test -e {BIN}', check=False).returncode != 0, 'the console script survived --uninstall'
@@ -287,7 +432,7 @@ class TestContainerInstall:
 
         A container's `/` is 0755 while Fedora Cloud ships 0775 — the difference that
         hid a real "install is impossible" bug. Suite-level, not product-level: this
-        case documents the boundary of the fast filter.
+        case documents the boundary of the container suite.
         """
         root_mode = text(container, 'stat -c %a /')
         # The VM suite asserts the image's real modes; here the container's root is
@@ -305,6 +450,7 @@ class TestContainerInstall:
 TAKE_A_SLOT = '''
 import fcntl, os, sys
 slot, hold = sys.argv[1], float(sys.argv[2])
+marker = sys.argv[3] if len(sys.argv) > 3 else None
 fd = os.open(slot, os.O_RDWR)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -313,6 +459,11 @@ except OSError:
     raise SystemExit(0)
 os.ftruncate(fd, 0)
 os.write(fd, str(os.getpid()).encode() + b"\\n")
+if marker:
+    # The lock is HELD. Say so, so the case can wait for the lock instead
+    # of hoping that a fixed delay was long enough.
+    with open(marker, "w") as handle:
+        handle.write(str(os.getpid()))
 print("taken")
 if hold:
     import time
@@ -320,6 +471,9 @@ if hold:
 '''
 
 
+@pytest.mark.container
+@pytest.mark.integration
+@pytest.mark.slow
 class TestTheSharedPoolAcrossUsers:
     """The shared pool, with the two identities being two REAL uids.
 
@@ -350,6 +504,39 @@ class TestTheSharedPoolAcrossUsers:
         )
         container.sh("cat > /tmp/take.py <<'EOF'\n" + TAKE_A_SLOT + "EOF")
 
+    def _wait_for_the_holder(self, container, marker: str, timeout: float = 60.0) -> None:
+        """Wait until the holder says it holds the slot.
+
+        The holder writes its PID into the marker once it has the lock. The
+        case waits for THAT: a fixed sleep is a hope, and on a loaded host
+        the hope is wrong.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            answer = container.sh(f'cat {marker}', check=False)
+            if answer.returncode == 0 and answer.stdout.strip():
+                return
+            time.sleep(0.2)
+        pytest.fail('the developer never took the slot')
+
+    def _wait_for_the_release(self, container, timeout: float = 60.0) -> None:
+        """Wait until the slot is free again.
+
+        The holder holds the lock, and a case that ends while it still runs
+        leaves a busy slot behind. The slot is free when a participant can
+        take it again.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            answer = container.sh(
+                f'sudo runuser -u {BUILDER} -- python3 /tmp/take.py {self.POOL}/slot-0 0',
+                check=False,
+            )
+            if answer.stdout.strip() == 'taken':
+                return
+            time.sleep(0.2)
+        pytest.fail('the holder of the slot never released it')
+
     def test_the_two_identities_count_against_the_same_budget(self, container):
         """The whole point of the shared pool: a slot taken by the developer is
         a slot the agent cannot take.
@@ -359,19 +546,24 @@ class TestTheSharedPoolAcrossUsers:
         one holds the lock, not because it is a different user.
         """
         self._provision(container)
-        # The developer takes the slot and holds it for a few seconds.
+        marker = '/tmp/slot-held'
+        # The developer takes the slot and holds it. It SAYS so - the marker
+        # is written once the lock is held - so the case waits for the lock
+        # instead of hoping that a second was enough. The holder is detached
+        # and quiet, so it outlives the shell that started it.
         container.sh(
-            f'sudo runuser -u {BUILDER} -- python3 /tmp/take.py {self.POOL}/slot-0 5 & '
-            'sleep 1; true'
+            f'sudo runuser -u {BUILDER} -- setsid python3 /tmp/take.py {self.POOL}/slot-0 5 {marker} '
+            '>/tmp/holder.log 2>&1 &'
         )
         try:
+            self._wait_for_the_holder(container, marker)
             answer = text(
                 container,
                 f'sudo runuser -u agent -- python3 /tmp/take.py {self.POOL}/slot-0 0',
             )
             assert answer == 'busy', answer
         finally:
-            container.sh('sleep 5')
+            self._wait_for_the_release(container)
 
     def test_both_identities_may_open_a_slot_and_write_into_it(self, container):
         """The slot files are group read/write, so both identities can open them,
@@ -433,3 +625,104 @@ class TestTheSharedPoolAcrossUsers:
         assert '2750' in modes, modes
         assert '660' in modes, modes
         assert '644' in modes, modes
+
+
+class TestTheCleanupHandling:
+    """How the cleanup reports itself — without a docker daemon.
+
+    The Docker cases above are opt-in and slow, so the decision that matters
+    most — what is reported when a cleanup fails, and what still propagates —
+    lives in `_cleanup`, and these cases exercise it directly. No daemon, no
+    image, no container: they are ordinary unit tests and they run everywhere.
+    """
+
+    @pytest.mark.parametrize('warnings_are_errors', [False, True])
+    def test_a_cleanup_problem_never_replaces_the_failure_that_is_already_on_its_way(self, warnings_are_errors):
+        """The reason the test failed is the reason the run is about.
+
+        The cleanup still happens, in full, and its problems ride along as
+        notes on the original error. A warning would not do: with warnings
+        turned into errors it would become an exception of its own and take
+        the place of the original one.
+        """
+        original = AssertionError('the install did not complete')
+        attempted = []
+
+        def remove_the_container():
+            attempted.append('container')
+            raise RuntimeError('the container is in use')
+
+        def remove_the_image():
+            attempted.append('image')
+
+        with warnings.catch_warnings():
+            if warnings_are_errors:
+                warnings.simplefilter('error')
+            with pytest.raises(AssertionError) as caught:
+                try:
+                    raise original
+                except BaseException as failure:
+                    _cleanup([
+                        ('remove the container', remove_the_container),
+                        ('remove the prepared image', remove_the_image),
+                    ], original=failure)
+                    raise
+
+        assert caught.value is original
+        assert attempted == ['container', 'image'], 'the cleanup did not run to completion'
+        notes = '\n'.join(getattr(original, '__notes__', []))
+        assert 'the container is in use' in notes, notes
+
+    def test_an_exception_in_flight_keeps_the_cleanup_problem_as_a_note(self):
+        """The exception being handled IS the reason the run is about."""
+        original = AssertionError('the install did not complete')
+
+        def remove_the_container():
+            raise RuntimeError('the container is in use')
+
+        with pytest.raises(AssertionError) as caught:
+            try:
+                raise original
+            except BaseException:
+                _cleanup([('remove the container', remove_the_container)])
+                raise
+
+        assert caught.value is original
+        notes = '\n'.join(getattr(original, '__notes__', []))
+        assert 'the container is in use' in notes, notes
+
+    def test_a_cleanup_failure_fails_the_suite_when_nothing_else_failed(self):
+        """The suite was asked for and the host refused: that is a failure."""
+
+        def remove_the_container():
+            raise RuntimeError('the container is in use')
+
+        with pytest.raises(RuntimeError) as caught:
+            _cleanup([('remove the container', remove_the_container)])
+
+        assert 'the container is in use' in str(caught.value)
+        assert 'remove the container' in str(caught.value)
+
+    def test_a_failing_cleanup_action_does_not_stop_the_others(self):
+        """Every cleanup action is attempted, and all the problems are reported."""
+        attempted = []
+
+        def remove_the_container():
+            attempted.append('container')
+            raise RuntimeError('the container is in use')
+
+        def remove_the_image():
+            attempted.append('image')
+
+        with pytest.raises(RuntimeError) as caught:
+            _cleanup([
+                ('remove the container', remove_the_container),
+                ('remove the prepared image', remove_the_image),
+            ])
+
+        assert attempted == ['container', 'image'], 'a failed action stopped the cleanup'
+        assert 'the container is in use' in str(caught.value)
+
+    def test_a_cleanup_that_succeeds_reports_nothing(self):
+        """No problems, no noise: the common case stays silent."""
+        _cleanup([('remove the prepared image', lambda: None)])

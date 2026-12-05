@@ -237,20 +237,20 @@ class TestTheSudoersIsRecoverable:
         monkeypatch.setattr(os, 'link', linking)
         return state
 
-    def test_the_installed_file_is_taken_back_when_the_claim_fails(self, tree, quiet, monkeypatch):
+    def test_the_installed_file_is_taken_back_when_the_claim_fails(self, tree, capsys, monkeypatch):
         """The claim cannot be written: the file this apply created goes back."""
         ctx = self._host(tree)
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
         self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
         with pytest.raises(OSError):
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert not ctx.cfg.sudoers_path.exists(), 'the file was installed and nobody owns it'
         saved = State.from_json(store.path.read_text())
         assert saved.sudoers is None, saved.sudoers
         assert self._leftovers(ctx) == [], self._leftovers(ctx)
 
-    def test_the_installed_file_is_taken_back_when_the_persist_fails(self, tree, quiet, monkeypatch):
+    def test_the_installed_file_is_taken_back_when_the_persist_fails(self, tree, capsys, monkeypatch):
         """The claim is written, and the STATE FILE cannot be persisted."""
         ctx = self._host(tree)
         store = StateStore(tree.tmp / 'state')
@@ -264,12 +264,12 @@ class TestTheSudoersIsRecoverable:
 
         monkeypatch.setattr(store, 'save', failing_save)
         with pytest.raises(OSError):
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert not ctx.cfg.sudoers_path.exists(), 'the file was installed and nobody owns it'
         saved = State.from_json(store.path.read_text())
         assert saved.sudoers is None, saved.sudoers
 
-    def test_an_adopted_file_stays_and_the_next_apply_records_it(self, tree, quiet, monkeypatch):
+    def test_an_adopted_file_stays_and_the_next_apply_records_it(self, tree, capsys, monkeypatch):
         """The file was there BEFORE: it is not this script's to take back.
 
         The next apply finds the very same rule and records it as adopted —
@@ -283,14 +283,17 @@ class TestTheSudoersIsRecoverable:
         provisioner = build_provisioner(ctx, store)
         self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
         with pytest.raises(OSError):
-            quiet(provisioner.apply)
+            provisioner.apply()
+            capsys.readouterr()
         assert path.exists(), 'the file was there before the apply; it is not this script to remove'
         assert path.read_text(encoding='utf-8').strip() == ctx.cfg.sudoers_rule
-        quiet(build_provisioner(ctx, store).apply)
+        capsys.readouterr()
+        build_provisioner(ctx, store).apply()
+        capsys.readouterr()
         saved = State.from_json(store.path.read_text())
         assert saved.sudoers is not None and saved.sudoers.ownership == 'adopted', saved.sudoers
 
-    def test_the_take_back_leaves_nothing_of_its_own_next_to_the_rule(self, tree, quiet, monkeypatch):
+    def test_the_take_back_leaves_nothing_of_its_own_next_to_the_rule(self, tree, capsys, monkeypatch):
         """The file is taken back onto a name of its own — and that name is gone.
 
         The name carries a dot, so `sudo` does not read it in an include
@@ -301,11 +304,11 @@ class TestTheSudoersIsRecoverable:
         provisioner = build_provisioner(ctx, store)
         self._claim_that_cannot_be_recorded(provisioner, monkeypatch)
         with pytest.raises(OSError):
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert not ctx.cfg.sudoers_path.exists(), 'the file of this apply was not taken back'
         assert self._leftovers(ctx) == [], self._leftovers(ctx)
 
-    def test_a_file_that_replaced_ours_is_put_back_and_not_deleted(self, tree, quiet, monkeypatch):
+    def test_a_file_that_replaced_ours_is_put_back_and_not_deleted(self, tree, capsys, monkeypatch):
         """Somebody else replaces the file while it is being taken back.
 
         The file that is moved aside is the one that is inspected, so a file
@@ -327,13 +330,13 @@ class TestTheSudoersIsRecoverable:
 
         monkeypatch.setattr(os, 'rename', replacing_rename)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert 'not what this apply wrote' in str(caught.value), str(caught.value)
         assert ctx.cfg.sudoers_path.exists(), 'the file of somebody else was deleted'
         assert ctx.cfg.sudoers_path.read_text(encoding='utf-8') == 'somebody else\n'
         assert self._leftovers(ctx) == [], self._leftovers(ctx)
 
-    def test_a_file_with_the_same_rule_and_another_inode_is_not_deleted(self, tree, quiet, monkeypatch):
+    def test_a_file_with_the_same_rule_and_another_inode_is_not_deleted(self, tree, capsys, monkeypatch):
         """Somebody else puts a DIFFERENT file there that holds the same rule.
 
         The bytes are not proof: a look-alike is still somebody else's file. The
@@ -358,14 +361,14 @@ class TestTheSudoersIsRecoverable:
 
         monkeypatch.setattr(os, 'rename', replacing_rename)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert 'not what this apply wrote' in str(caught.value), str(caught.value)
         assert installed['other'].st_ino != installed['status'].st_ino, 'the test did not replace the file'
         assert ctx.cfg.sudoers_path.exists(), 'the file of somebody else was deleted'
         assert ctx.cfg.sudoers_path.read_text(encoding='utf-8').strip() == ctx.cfg.sudoers_rule
         assert self._leftovers(ctx) == [], self._leftovers(ctx)
 
-    def test_a_symlink_to_the_rule_is_not_deleted(self, tree, quiet, monkeypatch):
+    def test_a_symlink_to_the_rule_is_not_deleted(self, tree, capsys, monkeypatch):
         """Somebody else puts a LINK there whose target holds the rule.
 
         A link is not the file this apply installed, and the tool never looks
@@ -388,14 +391,14 @@ class TestTheSudoersIsRecoverable:
 
         monkeypatch.setattr(os, 'rename', replacing_rename)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert 'not what this apply wrote' in str(caught.value), str(caught.value)
         assert ctx.cfg.sudoers_path.is_symlink(), 'the link of somebody else was deleted'
         assert os.readlink(ctx.cfg.sudoers_path) == str(target)
         assert target.exists(), 'the file the link pointed at was deleted'
         assert self._leftovers(ctx) == [], self._leftovers(ctx)
 
-    def test_a_replacement_before_the_take_back_is_not_deleted(self, tree, quiet, monkeypatch):
+    def test_a_replacement_before_the_take_back_is_not_deleted(self, tree, capsys, monkeypatch):
         """The path is taken by somebody else BEFORE the file is taken back.
 
         What is at the path is then their file, not ours: it is not removed,
@@ -411,13 +414,13 @@ class TestTheSudoersIsRecoverable:
 
         self._claim_that_cannot_be_recorded(provisioner, monkeypatch, before=somebody_else)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert 'not the one this apply installed' in str(caught.value), str(caught.value)
         assert ctx.cfg.sudoers_path.exists(), 'the file of somebody else was deleted'
         assert ctx.cfg.sudoers_path.read_text(encoding='utf-8') == 'somebody else\n'
         assert self._leftovers(ctx) == [], self._leftovers(ctx)
 
-    def test_the_file_that_appeared_after_the_move_is_not_removed(self, tree, quiet, monkeypatch):
+    def test_the_file_that_appeared_after_the_move_is_not_removed(self, tree, capsys, monkeypatch):
         """The path is taken while the file of this apply is taken back.
 
         The file of this apply is moved onto a name of its own and removed
@@ -440,12 +443,12 @@ class TestTheSudoersIsRecoverable:
 
         monkeypatch.setattr(os, 'rename', replacing_rename)
         with pytest.raises(OSError):
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert ctx.cfg.sudoers_path.exists(), 'the file of somebody else was deleted'
         assert ctx.cfg.sudoers_path.read_text(encoding='utf-8') == 'somebody else\n'
         assert self._leftovers(ctx) == [], self._leftovers(ctx)
 
-    def test_the_file_that_took_the_name_of_ours_is_not_installed(self, tree, quiet, monkeypatch):
+    def test_the_file_that_took_the_name_of_ours_is_not_installed(self, tree, capsys, monkeypatch):
         """Somebody else takes the name of the file this apply wrote.
 
         The file this apply installs is the file it WROTE, and it knows that
@@ -481,7 +484,7 @@ class TestTheSudoersIsRecoverable:
 
         monkeypatch.setattr(os, 'fsync', taking_fsync)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert 'is not the file this apply wrote' in str(caught.value), str(caught.value)
         assert taken['done'], 'the name of the file was not taken over'
         assert not ctx.cfg.sudoers_path.exists(), 'the file of somebody else was installed'
@@ -490,7 +493,7 @@ class TestTheSudoersIsRecoverable:
         assert saved.sudoers is None, saved.sudoers
 
     def test_the_file_that_took_the_name_of_ours_after_the_check_is_not_installed(
-        self, tree, quiet, monkeypatch
+        self, tree, capsys, monkeypatch
     ):
         """Somebody else takes the name of the temporary file AFTER the check.
 
@@ -506,7 +509,7 @@ class TestTheSudoersIsRecoverable:
         provisioner = build_provisioner(ctx, store)
         taken = self._somebody_elses_file_lands(monkeypatch, ctx)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert 'does not hold the file this apply wrote' in str(caught.value), str(caught.value)
         assert taken['done'], 'the name of the temporary file was not taken over'
         assert not ctx.cfg.sudoers_path.exists(), \
@@ -516,7 +519,7 @@ class TestTheSudoersIsRecoverable:
         saved = State.from_json(store.path.read_text())
         assert saved.sudoers is None, saved.sudoers
 
-    def test_a_filesystem_that_cannot_link_refuses_the_rule(self, tree, quiet, monkeypatch):
+    def test_a_filesystem_that_cannot_link_refuses_the_rule(self, tree, capsys, monkeypatch):
         """The link fails: the rule is not installed, and nothing is touched.
 
         A filesystem that does not support links cannot have the rule put in
@@ -528,14 +531,14 @@ class TestTheSudoersIsRecoverable:
         provisioner = build_provisioner(ctx, store)
         self._somebody_elses_file_lands(monkeypatch, ctx, refuse_to_link=True)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert 'could not be written' in str(caught.value), str(caught.value)
         assert not ctx.cfg.sudoers_path.exists(), 'the rule was installed without a link'
         saved = State.from_json(store.path.read_text())
         assert saved.sudoers is None, saved.sudoers
 
     def test_the_file_that_took_the_name_of_ours_after_the_verification_is_not_claimed(
-        self, tree, quiet, monkeypatch
+        self, tree, capsys, monkeypatch
     ):
         """Somebody else takes the place of the file BETWEEN the two checks.
 
@@ -567,7 +570,7 @@ class TestTheSudoersIsRecoverable:
 
         monkeypatch.setattr(os, 'stat', substituting_stat)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert 'does not hold the file this apply wrote' in str(caught.value), str(caught.value)
         assert checks['count'] == 2, 'the file was not checked twice'
         assert ctx.cfg.sudoers_path.read_text(encoding='utf-8') == 'somebody else\n', \
@@ -576,7 +579,7 @@ class TestTheSudoersIsRecoverable:
         assert saved.sudoers is None, saved.sudoers
 
     def test_the_claim_is_taken_back_when_the_file_is_taken_over_after_it(
-        self, tree, quiet, monkeypatch
+        self, tree, capsys, monkeypatch
     ):
         """Somebody else takes the place of the file AFTER the claim is written.
 
@@ -598,7 +601,7 @@ class TestTheSudoersIsRecoverable:
 
         monkeypatch.setattr(provisioner.journal, 'record_sudoers', substituting_record)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert 'does not hold the file this apply wrote' in str(caught.value), str(caught.value)
         saved = State.from_json(store.path.read_text())
         assert saved.sudoers is None, saved.sudoers
@@ -629,7 +632,7 @@ class TestWhatIsLeftBehind:
             for entry in ctx.cfg.sudoers_path.parent.glob(f'.{ctx.cfg.sudoers_path.name}.*')
         )
 
-    def test_the_copy_of_the_rule_that_was_taken_over_is_not_removed(self, tree, quiet, monkeypatch):
+    def test_the_copy_of_the_rule_that_was_taken_over_is_not_removed(self, tree, capsys, monkeypatch):
         """Somebody else takes the name of the copy BETWEEN visudo and its removal.
 
         The copy is removed BY ITS IDENTITY, so the file that took the name
@@ -655,7 +658,10 @@ class TestWhatIsLeftBehind:
             return result
 
         monkeypatch.setattr(ctx.runner, '_exec', swapping_exec)
-        _result, _out, err = quiet(promoter.check)
+        _result = promoter.check()
+        _captured = capsys.readouterr()
+        _out = _captured.out
+        err = _captured.err
         assert taken['path'], 'the name of the copy was not taken over'
         assert taken['path'].read_text(encoding='utf-8') == 'somebody else\n', \
             'the file of somebody else was removed'
@@ -663,7 +669,7 @@ class TestWhatIsLeftBehind:
         assert str(taken['path']) in err, err
 
     def test_the_link_that_was_made_is_given_back_when_the_check_of_it_fails(
-        self, tree, quiet, monkeypatch
+        self, tree, capsys, monkeypatch
     ):
         """The link is made, and the check of what landed fails.
 
@@ -683,7 +689,7 @@ class TestWhatIsLeftBehind:
 
         monkeypatch.setattr(sudoers_fs, 'identity_of_entry', failing_identity)
         with pytest.raises(AgentAccountError) as caught:
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert 'could not be checked' in str(caught.value), str(caught.value)
         assert not ctx.cfg.sudoers_path.exists(), \
             'a rule that nobody owns was left in the sudoers directory'
@@ -711,7 +717,7 @@ class TestWhatIsLeftBehind:
         monkeypatch.setattr(sudoers, 'identity_of_entry', failing_identity)
         return looks
 
-    def test_the_first_check_that_fails_takes_the_installation_back(self, tree, quiet, monkeypatch):
+    def test_the_first_check_that_fails_takes_the_installation_back(self, tree, capsys, monkeypatch):
         """The file at the path cannot be looked at BEFORE the claim is written.
 
         Nothing was claimed, and the file this apply installed is taken back:
@@ -722,7 +728,7 @@ class TestWhatIsLeftBehind:
         provisioner = build_provisioner(ctx, store)
         looks = self._the_check_of_the_file_that_fails(monkeypatch, ctx, 1)
         with pytest.raises(OSError):
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert looks['count'] == 1, 'the check did not fail where it was told to'
         assert not ctx.cfg.sudoers_path.exists(), 'the rule was installed and nobody owns it'
         saved = State.from_json(store.path.read_text())
@@ -730,7 +736,7 @@ class TestWhatIsLeftBehind:
         assert self._leftovers(ctx) == [], self._leftovers(ctx)
 
     def test_the_claim_that_cannot_be_written_takes_the_installation_back(
-        self, tree, quiet, monkeypatch
+        self, tree, capsys, monkeypatch
     ):
         """The claim cannot be persisted: the file this apply installed goes with it.
 
@@ -746,14 +752,14 @@ class TestWhatIsLeftBehind:
 
         monkeypatch.setattr(Journal, 'record_sudoers', failing_record)
         with pytest.raises(OSError):
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert not ctx.cfg.sudoers_path.exists(), 'the rule was installed and nobody owns it'
         saved = State.from_json(store.path.read_text())
         assert saved.sudoers is None, saved.sudoers
         assert self._leftovers(ctx) == [], self._leftovers(ctx)
 
     def test_the_second_check_that_fails_takes_the_claim_and_the_file_back(
-        self, tree, quiet, monkeypatch
+        self, tree, capsys, monkeypatch
     ):
         """The claim was written, and the file at the path cannot be looked at.
 
@@ -765,7 +771,7 @@ class TestWhatIsLeftBehind:
         provisioner = build_provisioner(ctx, store)
         looks = self._the_check_of_the_file_that_fails(monkeypatch, ctx, 2)
         with pytest.raises(OSError):
-            quiet(provisioner.apply)
+            provisioner.apply()
         assert looks['count'] == 2, 'the check did not fail where it was told to'
         assert not ctx.cfg.sudoers_path.exists(), 'the rule was installed and nobody owns it'
         saved = State.from_json(store.path.read_text())
@@ -774,7 +780,7 @@ class TestWhatIsLeftBehind:
 
 
     def test_the_rule_that_was_installed_is_kept_when_the_temporary_file_cannot_be_read(
-        self, tree, quiet, monkeypatch
+        self, tree, capsys, monkeypatch
     ):
         """The link worked, and the temporary file cannot be read afterwards.
 
@@ -798,7 +804,10 @@ class TestWhatIsLeftBehind:
             return real_read(descriptor, size)
 
         monkeypatch.setattr(os, 'read', failing_read)
-        _result, _out, err = quiet(promoter.install, ownership)
+        _result = promoter.install(ownership)
+        _captured = capsys.readouterr()
+        _out = _captured.out
+        err = _captured.err
         assert failed['done'], 'the read did not fail where it was told to'
         assert path.read_text(encoding='utf-8').strip() == ctx.cfg.sudoers_rule, \
             'the rule was not installed'
@@ -809,7 +818,7 @@ class TestWhatIsLeftBehind:
             'the temporary file was removed as if the name were free'
 
     def test_the_rule_that_was_installed_is_kept_when_the_descriptor_cannot_be_closed(
-        self, tree, quiet, monkeypatch
+        self, tree, capsys, monkeypatch
     ):
         """The link worked, and the descriptor of the source cannot be closed.
 
@@ -848,7 +857,10 @@ class TestWhatIsLeftBehind:
         monkeypatch.setattr(os, 'open', recording_open)
         monkeypatch.setattr(os, 'close', failing_close)
         monkeypatch.setattr(os, 'link', taking_link)
-        _result, _out, err = quiet(promoter.install, ownership)
+        _result = promoter.install(ownership)
+        _captured = capsys.readouterr()
+        _out = _captured.out
+        err = _captured.err
         assert victim.get('fd'), 'the link was not made where it was told to'
         assert path.read_text(encoding='utf-8').strip() == ctx.cfg.sudoers_rule, \
             'the rule was not installed'
@@ -956,22 +968,28 @@ class TestTheRuleIsOursAcrossApplies:
     sudo right the operator took away.
     """
 
-    def test_the_second_apply_still_records_the_rule_as_created(self, tree, quiet):
+    def test_the_second_apply_still_records_the_rule_as_created(self, tree, capsys):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
+        capsys.readouterr()
+        capsys.readouterr()
+        build_provisioner(ctx, store).apply()
+        capsys.readouterr()
         saved = State.from_json(store.path.read_text())
         assert saved.sudoers is not None and saved.sudoers.ownership == 'created', saved.sudoers
 
-    def test_the_second_apply_leaves_the_file_it_wrote_in_place(self, tree, quiet):
+    def test_the_second_apply_leaves_the_file_it_wrote_in_place(self, tree, capsys):
         """The rule is left exactly as it is: the second apply does not write
         another file over it."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
+        build_provisioner(ctx, store).apply()
+        capsys.readouterr()
         before = os.stat(ctx.cfg.sudoers_path).st_ino
-        quiet(build_provisioner(ctx, store).apply)
+        capsys.readouterr()
+        build_provisioner(ctx, store).apply()
+        capsys.readouterr()
         assert os.stat(ctx.cfg.sudoers_path).st_ino == before, 'the rule was replaced by a new file'
 
     def test_a_rule_this_tool_wrote_is_still_ours(self, tree):
@@ -991,12 +1009,17 @@ class TestTheRuleIsOursAcrossApplies:
         )
         assert again.check() == 'created', 'the file this tool wrote is still ours'
 
-    def test_the_rollback_removes_the_rule_the_second_apply_found(self, tree, quiet):
+    def test_the_rollback_removes_the_rule_the_second_apply_found(self, tree, capsys):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        quiet(build_provisioner(ctx, store).apply)
-        quiet(build_provisioner(ctx, store).apply)
-        quiet(build_rollback(ctx, store).run)
+        build_provisioner(ctx, store).apply()
+        capsys.readouterr()
+        capsys.readouterr()
+        build_provisioner(ctx, store).apply()
+        capsys.readouterr()
+        capsys.readouterr()
+        build_rollback(ctx, store).run()
+        capsys.readouterr()
         assert not ctx.cfg.sudoers_path.exists(), 'the rule this tool wrote was kept'
 
 
@@ -1089,7 +1112,7 @@ class TestADryRunAsksTheSameQuestions:
             promoter.check()
         assert 'does not parse' in str(caught.value), str(caught.value)
 
-    def test_a_dry_run_says_what_it_did_not_verify(self, tree, quiet):
+    def test_a_dry_run_says_what_it_did_not_verify(self, tree, capsys):
         """A dry run is not a run: the plan says what was checked and what was not.
 
         The rule parses — that was asked of `visudo`. The file at the path was
@@ -1101,8 +1124,13 @@ class TestADryRunAsksTheSameQuestions:
         path.write_text(ctx.cfg.sudoers_rule + '\n', encoding='utf-8')
         path.chmod(0o000)
         _, promoter, _ = _the_promoter(tree, ctx, path, dry_run=True)
-        quiet(promoter.check)
-        _result, out, _err = quiet(promoter.install, None)
+        promoter.check()
+        capsys.readouterr()
+        capsys.readouterr()
+        _result = promoter.install(None)
+        _captured = capsys.readouterr()
+        out = _captured.out
+        _err = _captured.err
         assert 'parses' in out, out
         assert 'was NOT read' in out, out
         assert 'were NOT verified' in out, out
@@ -1158,7 +1186,7 @@ class TestTheFileIsReadThroughItsName:
             promoter.check()
         assert 'cannot read' in str(caught.value), str(caught.value)
 
-    def test_a_dry_run_says_the_file_could_not_be_verified(self, tree, quiet):
+    def test_a_dry_run_says_the_file_could_not_be_verified(self, tree, capsys):
         """A dry run runs without root, so it cannot read the rule.
 
         The status says exactly that: the file is there, and its content was
@@ -1169,7 +1197,10 @@ class TestTheFileIsReadThroughItsName:
         path.write_text(ctx.cfg.sudoers_rule + '\n', encoding='utf-8')
         path.chmod(0o000)
         _, promoter, _ = _the_promoter(tree, ctx, path, dry_run=True)
-        status, _out, err = quiet(promoter.check)
+        status = promoter.check()
+        _captured = capsys.readouterr()
+        _out = _captured.out
+        err = _captured.err
         assert status == 'unverifiable', status
         assert 'was NOT verified' in err, err
 
@@ -1181,7 +1212,7 @@ class TestTheFileIsReadThroughItsName:
             promoter.install('unverifiable')
         assert 'could not be verified' in str(caught.value), str(caught.value)
 
-    def test_a_temporary_file_that_cannot_be_removed_is_reported(self, tree, quiet, monkeypatch):
+    def test_a_temporary_file_that_cannot_be_removed_is_reported(self, tree, capsys, monkeypatch):
         """A file of this tool's in the directory `sudo` reads is reported.
 
         The temporary name carries a dot, so `sudo` does not read it — but a
@@ -1199,8 +1230,15 @@ class TestTheFileIsReadThroughItsName:
             return real_unlink(target, *args, **kwargs)
 
         monkeypatch.setattr(os, 'unlink', refusing_unlink)
-        _result, _out, err = quiet(promoter.check)
-        _result, _out, err = quiet(promoter.install, 'created')
+        _result = promoter.check()
+        _captured = capsys.readouterr()
+        _out = _captured.out
+        err = _captured.err
+        capsys.readouterr()
+        _result = promoter.install('created')
+        _captured = capsys.readouterr()
+        _out = _captured.out
+        err = _captured.err
         assert 'could not be removed' in err, err
         assert path.exists(), 'the rule was not installed'
 

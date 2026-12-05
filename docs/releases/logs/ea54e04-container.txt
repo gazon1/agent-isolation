@@ -1,0 +1,40 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.8, pytest-9.2.0, pluggy-1.7.0 -- /home/max/orca/workspaces/agent-isolation/make-docker-kvm-e2e-verification-an-explicit-rel/.venv/bin/python
+cachedir: .pytest_cache
+hypothesis profile 'default'
+rootdir: /home/max/orca/workspaces/agent-isolation/make-docker-kvm-e2e-verification-an-explicit-rel
+configfile: pyproject.toml
+plugins: cov-7.1.0, hypothesis-6.170.27
+collecting ... collected 22 items
+
+tests/test_container_install.py::TestContainerInstall::test_a_fresh_install_succeeds_and_is_root_owned PASSED [  4%]
+tests/test_container_install.py::TestContainerInstall::test_the_dependencies_came_from_the_lock PASSED [  9%]
+tests/test_container_install.py::TestContainerInstall::test_the_ansible_entry_points_actually_run PASSED [ 13%]
+tests/test_container_install.py::TestContainerInstall::test_the_collections_are_where_resolve_ansible_looks PASSED [ 18%]
+tests/test_container_install.py::TestContainerInstall::test_the_console_script_runs_for_an_unprivileged_user PASSED [ 22%]
+tests/test_container_install.py::TestContainerInstall::test_the_installed_code_is_not_the_checkout PASSED [ 27%]
+tests/test_container_install.py::TestContainerInstall::test_an_upgrade_keeps_working_and_leaves_no_staging_dir PASSED [ 31%]
+tests/test_container_install.py::TestContainerInstall::test_a_broken_lock_fails_the_install_and_keeps_the_old_tree PASSED [ 36%]
+tests/test_container_install.py::TestContainerInstall::test_uninstall_removes_code_and_leaves_no_staging_dirs PASSED [ 40%]
+tests/test_container_install.py::TestContainerInstall::test_the_host_directory_modes_are_out_of_scope_here PASSED [ 45%]
+tests/test_container_install.py::TestTheSharedPoolAcrossUsers::test_the_two_identities_count_against_the_same_budget PASSED [ 50%]
+tests/test_container_install.py::TestTheSharedPoolAcrossUsers::test_both_identities_may_open_a_slot_and_write_into_it PASSED [ 54%]
+tests/test_container_install.py::TestTheSharedPoolAcrossUsers::test_neither_identity_may_extend_the_pool PASSED [ 59%]
+tests/test_container_install.py::TestTheSharedPoolAcrossUsers::test_neither_identity_may_replace_a_slot_file PASSED [ 63%]
+tests/test_container_install.py::TestTheSharedPoolAcrossUsers::test_neither_identity_may_raise_the_ceiling PASSED [ 68%]
+tests/test_container_install.py::TestTheSharedPoolAcrossUsers::test_the_pool_directory_is_never_world_writable PASSED [ 72%]
+tests/test_container_install.py::TestTheCleanupHandling::test_a_cleanup_problem_never_replaces_the_failure_that_is_already_on_its_way[False] PASSED [ 77%]
+tests/test_container_install.py::TestTheCleanupHandling::test_a_cleanup_problem_never_replaces_the_failure_that_is_already_on_its_way[True] PASSED [ 81%]
+tests/test_container_install.py::TestTheCleanupHandling::test_an_exception_in_flight_keeps_the_cleanup_problem_as_a_note PASSED [ 86%]
+tests/test_container_install.py::TestTheCleanupHandling::test_a_cleanup_failure_fails_the_suite_when_nothing_else_failed PASSED [ 90%]
+tests/test_container_install.py::TestTheCleanupHandling::test_a_failing_cleanup_action_does_not_stop_the_others PASSED [ 95%]
+tests/test_container_install.py::TestTheCleanupHandling::test_a_cleanup_that_succeeds_reports_nothing PASSED [100%]
+
+=============================== warnings summary ===============================
+.venv/lib64/python3.14/site-packages/_hypothesis_pytestplugin.py:487
+  /home/max/orca/workspaces/agent-isolation/make-docker-kvm-e2e-verification-an-explicit-rel/.venv/lib64/python3.14/site-packages/_hypothesis_pytestplugin.py:487: UserWarning: Skipping collection of '.hypothesis' directory - this usually means you've explicitly set the `norecursedirs` pytest config option, replacing rather than extending the default ignores.
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+release evidence: verification_commit=38235e9dd102ef3f32ba7835b1bd9b805137f97b tree=clean
+================== 22 passed, 1 warning in 489.61s (0:08:09) ===================

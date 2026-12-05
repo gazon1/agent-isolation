@@ -42,7 +42,6 @@ checked.
 import os
 import pwd
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 
@@ -56,6 +55,11 @@ from agent_isolation.namespace import BWRAP, unavailable_reason
 from agent_isolation.policy import ExecutionPlan
 from agent_isolation.runner import Runner
 from agent_isolation.systemd import SYSTEMD_RUN, agent_runtime_dir
+from support.proc import run_command
+
+#: This suite needs a real host (sudo, the agent account, bubblewrap), and it
+#: is opt-in by an environment variable.
+pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
 #: Opt in to the suite at all.
 OPT_IN = 'AGENT_ISOLATION_LAUNCHER_TEST'
@@ -136,10 +140,10 @@ def _developer_file(path, content, gid, mode):
     mechanism an operator would use.
     """
     path.unlink(missing_ok=True)
-    created = subprocess.run(
-        ['sg', _group_name(gid), '-c', f'umask 077; printf "%s\\n" "{content}" > {path}'],
-        capture_output=True, text=True, check=False,
-    )
+    created = run_command(
+                  ['sg', _group_name(gid), '-c', f'umask 077; printf "%s\\n" "{content}" > {path}'],
+                  check=False,
+              )
     if created.returncode != 0:
         _skipped_or_failed([
             f'a developer-owned file in group {_group_name(gid)} could not be created '
@@ -163,13 +167,11 @@ def _sudo_reaches_the_agent(account):
     writes is `(<agent>) NOPASSWD: /usr/bin/env`, so a probe that tried
     `/usr/bin/id` would be refused by a host that is configured correctly.
     """
-    result = subprocess.run(
-        ['sudo', '--non-interactive', f'--user={AGENT_USER}', '--', '/usr/bin/env', '-i', '/usr/bin/id', '-u'],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
+    result = run_command(
+                 ['sudo', '--non-interactive', f'--user={AGENT_USER}', '--', '/usr/bin/env', '-i', '/usr/bin/id', '-u'],
+                 check=False,
+                 timeout=120,
+             )
     return result.returncode == 0 and result.stdout.strip() == str(account.pw_uid)
 
 
@@ -286,12 +288,12 @@ def launched(tmp_path, monkeypatch):
 def _git_init(tree):
     """A real repository: `Git.common_dir` refuses anything else."""
     def git(*arguments):
-        return subprocess.run(
-            ['git', '-C', str(tree), *arguments],
-            capture_output=True, text=True, check=True,
-            env=dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t',
+        return run_command(
+                   ['git', '-C', str(tree), *arguments],
+                   check=True,
+                   env=dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t',
                      GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@t'),
-        )
+               )
 
     git('init', '-q', '.')
     (tree / 'README').write_text('probe\n', encoding='utf-8')
@@ -307,10 +309,7 @@ def _grant(tree):
     """
     if shutil.which('setfacl') is None:
         _skipped_or_failed(['setfacl is not installed, so the tree cannot be granted to the agent'])
-    result = subprocess.run(
-        ['setfacl', '-m', f'u:{AGENT_USER}:rwx', str(tree)],
-        capture_output=True, text=True, check=False,
-    )
+    result = run_command(['setfacl', '-m', f'u:{AGENT_USER}:rwx', str(tree)], check=False)
     if result.returncode != 0:
         _skipped_or_failed([
             f'the tree could not be granted to {AGENT_USER} '
@@ -385,14 +384,12 @@ def _build(base, tree, monkeypatch):
 
 def _observe(launched):
     """Run the launcher's argv as the caller does, and parse the probe."""
-    result = subprocess.run(
-        launched['argv'],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=300,
-        env=dict(os.environ, **{SECRET_NAME: SECRET_VALUE}),
-    )
+    result = run_command(
+                 launched['argv'],
+                 check=False,
+                 timeout=300,
+                 env=dict(os.environ, **{SECRET_NAME: SECRET_VALUE}),
+             )
     assert result.returncode == 0, (
         f'the production launcher argv failed ({result.returncode}):\n'
         f'argv: {launched["argv"]}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}'
@@ -457,10 +454,7 @@ class TestTheProductionHandOff:
             '-c',
             f'/usr/bin/cat {by_group} 2>&1; echo "---"; /usr/bin/cat {owner_only} 2>&1',
         ]
-        result = subprocess.run(
-            launcher.command(probe), capture_output=True, text=True, check=False,
-            timeout=300, env=dict(os.environ),
-        )
+        result = run_command(launcher.command(probe), check=False, timeout=300, env=dict(os.environ))
         readable, _, denied = result.stdout.partition('---')
 
         assert 'group-visible' in readable, (
@@ -541,14 +535,7 @@ class TestTheArgvIsTheOneThatRuns:
         os.chdir(tree)
         literal = 'printf "<%s>\\n" \'${TMPDIR}\''
         probe = ['/bin/sh', '-c', literal]
-        result = subprocess.run(
-            launched['launcher'].command(probe),
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=300,
-            env=dict(os.environ),
-        )
+        result = run_command(launched['launcher'].command(probe), check=False, timeout=300, env=dict(os.environ))
         assert result.returncode == 0, result.stderr
         assert '${TMPDIR}' in result.stdout, (
             'the agent\'s own command was rewritten before it ran: '

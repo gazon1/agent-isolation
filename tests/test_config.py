@@ -9,6 +9,72 @@ from agent_isolation.config import Config, systemd_size_bytes
 from agent_isolation.errors import AgentAccountError
 from support.builders import AGENT, DEV, declared_grants
 
+# The three shapes a shared path can have INSIDE the developer's home, and the
+# two shapes that HOLD it. Each builder returns the keyword arguments that name
+# the path, so the refusal can be asked about all of them in one test.
+
+
+def _a_path_inside_the_home(tmp_path):
+    """The path is written inside the home."""
+    home = tmp_path / "home"
+    home.mkdir()
+    return {"dev_home": home, "sdk_dir_spec": str(home / ".local/share/mise")}
+
+
+def _a_link_inside_the_home(tmp_path):
+    """A symlink INSIDE the home pointing outside it.
+
+    The RESOLVED form is outside the home, so the resolved form alone accepted
+    it — while the ACL grants are derived from the path AS WRITTEN, whose
+    intermediate directories include the home itself.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (home / "shared-tools").symlink_to(outside)
+    return {
+        "dev_home": home,
+        "shared_root": tmp_path / "shared",
+        "toolchain_specs": (str(home / "shared-tools"),),
+    }
+
+
+def _a_link_outside_pointing_in(tmp_path):
+    """A path written outside the home that points INTO it."""
+    home = tmp_path / "home"
+    (home / "tools").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "link").symlink_to(home / "tools")
+    return {
+        "dev_home": home,
+        "shared_root": tmp_path / "shared",
+        "toolchain_specs": (str(outside / "link"),),
+    }
+
+
+def _a_shared_root_that_holds_the_home(tmp_path):
+    """The resource HOLDS the home: the grant on it is recursive."""
+    home = tmp_path / "home"
+    home.mkdir()
+    return {"dev_home": home, "toolchain_specs": ("/",)}
+
+
+def _a_link_that_holds_the_home(tmp_path):
+    """The RESOLVED form counts too: a link outside the home that points at a
+    directory HOLDING it is the same recursive grant."""
+    home = tmp_path / "home"
+    home.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "link").symlink_to(tmp_path)
+    return {
+        "dev_home": home,
+        "shared_root": tmp_path / "shared",
+        "toolchain_specs": (str(outside / "link"),),
+    }
+
 
 class TestTheMemorySpelling:
     """systemd's suffixes are UPPERCASE, and a lowercase one is not a size.
@@ -28,33 +94,37 @@ class TestTheMemorySpelling:
     def test_a_plain_number_is_a_size(self):
         assert systemd_size_bytes('1048576') == 1048576
 
-    def test_a_lowercase_suffix_is_refused_and_not_normalised(self):
+    @pytest.mark.parametrize(
+        ('size', 'expected'),
+        (
+            pytest.param('512m', ('UPPERCASE', '512M'), id='a_lowercase_suffix'),
+            pytest.param('', ('is not a size',), id='an_empty_size'),
+        ),
+    )
+    def test_a_size_systemd_would_not_read_is_refused(self, size, expected):
         with pytest.raises(AgentAccountError) as caught:
-            systemd_size_bytes('512m')
+            systemd_size_bytes(size)
         message = str(caught.value)
-        assert 'UPPERCASE' in message, message
-        assert '512M' in message, 'the message says how it is spelled'
-
-    def test_an_empty_size_is_refused(self):
-        with pytest.raises(AgentAccountError):
-            systemd_size_bytes('')
+        for fragment in expected:
+            assert fragment in message, message
 
 
 class TestConfig:
-    def test_the_agent_cannot_be_the_developer(self):
+    @pytest.mark.parametrize(
+        ('identity', 'expected'),
+        (
+            pytest.param({'agent_user': DEV}, 'cannot be the developer', id='the_agent_is_the_developer'),
+            pytest.param({'agent_user': 'root'}, 'cannot be root', id='the_agent_is_root'),
+            pytest.param({'dev_name': 'root'}, 'name the developer', id='the_developer_is_root'),
+        ),
+    )
+    def test_an_impossible_identity_is_refused(self, identity, expected):
+        """The three identities that cannot be: the agent as the developer, the
+        agent as root, and the developer as root. Each of them would make the
+        boundary between the two identities meaningless."""
         with pytest.raises(ValueError) as caught:
-            Config(dev_name=DEV, dev_home=pathlib.Path('/home/x'), agent_user=DEV)
-        assert 'cannot be the developer' in str(caught.value), str(caught.value)
-
-    def test_the_agent_cannot_be_root(self):
-        with pytest.raises(ValueError) as caught:
-            Config(dev_name=DEV, dev_home=pathlib.Path('/home/x'), agent_user='root')
-        assert 'cannot be root' in str(caught.value), str(caught.value)
-
-    def test_the_developer_cannot_be_root(self):
-        with pytest.raises(ValueError) as caught:
-            Config(dev_name='root', dev_home=pathlib.Path('/home/x'))
-        assert 'name the developer' in str(caught.value), str(caught.value)
+            Config(dev_home=pathlib.Path('/home/x'), **{'dev_name': DEV, **identity})
+        assert expected in str(caught.value), str(caught.value)
 
     def test_the_sdk_path_cannot_leave_the_shared_root(self):
         """A relative path is resolved against the shared root — and `..` is
@@ -72,16 +142,38 @@ class TestConfig:
         assert cfg.sdk_dir == tree.shared / 'Android/Sdk'
         assert cfg.toolchain_dirs == (tree.shared / 'mise', tree.shared / 'bin')
 
-    def test_a_shared_path_inside_the_developer_home_is_refused(self):
+    @pytest.mark.parametrize(
+        "build",
+        (
+            pytest.param(_a_path_inside_the_home, id="the_path_is_inside_the_home"),
+            pytest.param(_a_link_inside_the_home, id="a_link_inside_the_home_points_out"),
+            pytest.param(_a_link_outside_pointing_in, id="a_link_outside_points_in"),
+        ),
+    )
+    def test_a_shared_path_inside_the_developers_home_is_refused(self, tmp_path, build):
         """The home carries no grant for the agent, so a resource under it would be
         unreachable. Refused at the configuration, not discovered by a failing
-        check."""
+        check.
+
+        The RESOLVED form counts too, in both directions: a link outside the
+        home that points into it is the same thing, and a link inside the home
+        that points out of it is the bypass a review found — the ACL grants are
+        derived from the path AS WRITTEN, whose intermediate directories include
+        the home itself, and the traverse grant on the home is exactly the
+        access issue #9 removes.
+        """
         with pytest.raises(ValueError) as caught:
-            Config(dev_name=DEV, dev_home=pathlib.Path('/home/x'),
-                   sdk_dir_spec='/home/x/.local/share/mise')
+            Config(dev_name=DEV, **build(tmp_path))
         assert "inside the developer's home" in str(caught.value), str(caught.value)
 
-    def test_a_shared_path_that_CONTAINS_the_developer_home_is_refused(self):
+    @pytest.mark.parametrize(
+        "build",
+        (
+            pytest.param(_a_shared_root_that_holds_the_home, id="the_resource_holds_the_home"),
+            pytest.param(_a_link_that_holds_the_home, id="a_link_holds_the_home"),
+        ),
+    )
+    def test_a_shared_path_that_contains_the_developers_home_is_refused(self, tmp_path, build):
         """The other direction, and the dangerous one: the resource HOLDS the home.
 
         The grant on a shared resource is RECURSIVE, so `--toolchain /` handed
@@ -92,56 +184,8 @@ class TestConfig:
         configuration, before the first write.
         """
         with pytest.raises(ValueError) as caught:
-            Config(dev_name=DEV, dev_home=pathlib.Path('/home/x'),
-                   toolchain_specs=('/',))
+            Config(dev_name=DEV, **build(tmp_path))
         assert "contains the developer's home" in str(caught.value), str(caught.value)
-
-    def test_a_shared_path_that_contains_the_home_through_a_symlink_is_refused(self, tmp_path):
-        """The RESOLVED form counts too: a link outside the home that points at
-        a directory HOLDING it is the same recursive grant."""
-        home = tmp_path / 'home'
-        home.mkdir()
-        outside = tmp_path / 'outside'
-        outside.mkdir()
-        (outside / 'link').symlink_to(tmp_path)
-        with pytest.raises(ValueError) as caught:
-            Config(dev_name=DEV, dev_home=home,
-                   shared_root=tmp_path / 'shared',
-                   toolchain_specs=(str(outside / 'link'),))
-        assert "contains the developer's home" in str(caught.value), str(caught.value)
-
-    def test_a_symlink_inside_the_home_is_refused(self, tmp_path):
-        """The bypass a review found: a symlink INSIDE the home pointing outside it.
-
-        The RESOLVED path is outside the home, so the resolved form alone
-        accepted it — while the ACL grants are derived from the path AS
-        WRITTEN, whose intermediate directories include the home itself. The
-        traverse grant on the home is exactly the access issue #9 removes.
-        """
-        home = tmp_path / 'home'
-        home.mkdir()
-        outside = tmp_path / 'outside'
-        outside.mkdir()
-        (home / 'shared-tools').symlink_to(outside)
-        with pytest.raises(ValueError) as caught:
-            Config(dev_name=DEV, dev_home=home,
-                   shared_root=tmp_path / 'shared',
-                   toolchain_specs=(str(home / 'shared-tools'),))
-        assert "inside the developer's home" in str(caught.value), str(caught.value)
-
-    def test_a_shared_path_that_resolves_into_the_home_is_refused(self, tmp_path):
-        """The other direction: the path is written outside the home and points
-        INTO it. The resolved form is what the agent would really open."""
-        home = tmp_path / 'home'
-        (home / 'tools').mkdir(parents=True)
-        outside = tmp_path / 'outside'
-        outside.mkdir()
-        (outside / 'link').symlink_to(home / 'tools')
-        with pytest.raises(ValueError) as caught:
-            Config(dev_name=DEV, dev_home=home,
-                   shared_root=tmp_path / 'shared',
-                   toolchain_specs=(str(outside / 'link'),))
-        assert "inside the developer's home" in str(caught.value), str(caught.value)
 
     def test_a_missing_required_toolchain_is_refused_clearly(self, tree):
         """A toolchain the agent needs but cannot reach is a broken host.

@@ -15,7 +15,6 @@ the pool still looks the way the launcher found it.
 import fcntl
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -27,6 +26,7 @@ from agent_isolation.errors import AgentAccountError
 from agent_isolation.launcher import Launcher
 from agent_isolation.namespace import BWRAP
 from support.builders import build_launcher
+from support.proc import run_command
 
 
 def make_pool(cfg, slots=4):
@@ -171,12 +171,7 @@ class TestTheConcurrentLifecycle:
 
     def _run(self, step):
         # `step` ends with the launcher's own `--`: the command goes after it.
-        return subprocess.run(
-            [*step, '/bin/true'],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
+        return run_command([*step, '/bin/true'], timeout=120, check=False)
 
     def test_the_launcher_decided_the_private_pool_before_the_pool_existed(self, tree):
         """The decision the step checks is the launcher's own, and it was

@@ -71,7 +71,15 @@ python_files = ["test_*.py"]
 # `support.builders` are importable from every test module. This is pytest's
 # own path setting, not a `sys.path.insert` in a test file.
 pythonpath = ["tests"]
-addopts = "-ra"
+addopts = "-ra --strict-config --strict-markers"
+# The heavy suites are marked, but a marker never STARTS docker or KVM: the
+# environment variable is what opts in, so an ordinary run stays offline.
+markers = [
+    "container: requires Docker and runs the container E2E suite",
+    "vm: requires KVM and runs the VM E2E suite",
+    "integration: uses external system resources",
+    "slow: takes several minutes",
+]
 
 [tool.ruff]
 line-length = 120

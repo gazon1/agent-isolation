@@ -436,35 +436,38 @@ class TestTheVerdict:
         )
         return build_checker(ctx)
 
-    def test_a_host_without_limits_is_a_note_and_not_a_failure(self, tree, quiet, monkeypatch):
+    def test_a_host_without_limits_is_a_note_and_not_a_failure(self, tree, capsys, monkeypatch):
         """Nothing was promised, so nothing is missing — as long as the session
         can hold the scope every launch needs."""
         checker = self._checker(tree)
         monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
         monkeypatch.setattr(check_module, 'scope_reachable', lambda uid: True)
-        _, out, _ = quiet(checker._resource_limits)
+        checker._resource_limits()
+        out = capsys.readouterr().out
         assert 'NOTE' in out, out
         assert 'FAIL' not in out, out
 
-    def test_a_session_without_a_user_manager_cannot_launch_an_agent(self, tree, quiet, monkeypatch):
+    def test_a_session_without_a_user_manager_cannot_launch_an_agent(self, tree, capsys, monkeypatch):
         """The scope is what makes the agent's process tree a unit, so the
         manager is needed even when the policy declares no limits — the launch
         refuses without it."""
         checker = self._checker(tree)
         monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
         monkeypatch.setattr(check_module, 'scope_reachable', lambda uid: False)
-        _, out, _ = quiet(checker._resource_limits)
+        checker._resource_limits()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, out
         assert 'no systemd user manager' in out, out
 
-    def test_limits_without_a_user_manager_are_a_failure(self, tree, quiet, monkeypatch):
+    def test_limits_without_a_user_manager_are_a_failure(self, tree, capsys, monkeypatch):
         """A cap that cannot be applied is a broken promise, not a note."""
         checker = self._with_limits(tree, monkeypatch, manager=False)
-        _, out, _ = quiet(checker._resource_limits)
+        checker._resource_limits()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, out
         assert 'no systemd user manager' in out, out
 
-    def test_a_manager_that_cannot_be_established_is_unverified(self, tree, quiet, monkeypatch):
+    def test_a_manager_that_cannot_be_established_is_unverified(self, tree, capsys, monkeypatch):
         """"I COULD NOT BE TOLD" IS NEITHER A YES NOR A NO.
 
         The developer's processes could not be read, so the directory their
@@ -476,11 +479,12 @@ class TestTheVerdict:
         checker = self._checker(tree)
         monkeypatch.setattr(check_module, 'read_host_limits', lambda path: None)
         monkeypatch.setattr(check_module, 'scope_reachable', lambda uid: None)
-        _, out, _ = quiet(checker._resource_limits)
+        checker._resource_limits()
+        out = capsys.readouterr().out
         assert 'UNVERIFIED' in out, out
         assert 'FAIL' not in out, out
 
-    def test_a_scope_that_cannot_be_created_without_limits_is_a_failure(self, tree, quiet, monkeypatch):
+    def test_a_scope_that_cannot_be_created_without_limits_is_a_failure(self, tree, capsys, monkeypatch):
         """The scope is not only the cap, it is the UNIT that owns the agent's
         process tree. A host that cannot hold one is a host whose `run`
         refuses, and a check that passes such a host certifies a lifecycle
@@ -494,11 +498,12 @@ class TestTheVerdict:
             (('sudo',), Result(1, '', 'Failed to create scope')),
         )
         checker = build_checker(ctx)
-        _, out, _ = quiet(checker._resource_limits)
+        checker._resource_limits()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, out
         assert 'a scope cannot be created here' in out, out
 
-    def test_the_kernel_is_the_authority(self, tree, quiet, monkeypatch):
+    def test_the_kernel_is_the_authority(self, tree, capsys, monkeypatch):
         """The declaration is a request; the cgroup files are the answer."""
         answer = json.dumps({
             'cpu.max': '50000 100000',
@@ -509,13 +514,14 @@ class TestTheVerdict:
             'hierarchy': 'unified',
         })
         checker = self._with_limits(tree, monkeypatch, answer=answer)
-        _, out, _ = quiet(checker._resource_limits)
+        checker._resource_limits()
+        out = capsys.readouterr().out
         assert 'FAIL' not in out, out
         assert 'cpu.max = 50000 100000' in out, out
         assert 'memory.max = 1073741824' in out, out
         assert 'memory.swap.max = 0' in out, out
 
-    def test_a_cgroup_that_holds_something_else_is_a_failure(self, tree, quiet, monkeypatch):
+    def test_a_cgroup_that_holds_something_else_is_a_failure(self, tree, capsys, monkeypatch):
         """The whole point of reading the kernel back: a limit that was asked
         for and is not what the cgroup holds is not enforced."""
         answer = json.dumps({
@@ -526,11 +532,12 @@ class TestTheVerdict:
             'hierarchy': 'unified',
         })
         checker = self._with_limits(tree, monkeypatch, answer=answer)
-        _, out, _ = quiet(checker._resource_limits)
+        checker._resource_limits()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, out
         assert 'not what the kernel enforces' in out, out
 
-    def test_a_scope_that_cannot_be_created_is_a_failure(self, tree, quiet, monkeypatch):
+    def test_a_scope_that_cannot_be_created_is_a_failure(self, tree, capsys, monkeypatch):
         monkeypatch.setattr(check_module, 'read_host_limits', lambda path: LIMITS)
         monkeypatch.setattr(check_module, 'scope_reachable', lambda uid: True)
         ctx = tree.context()
@@ -539,11 +546,12 @@ class TestTheVerdict:
             (('sudo',), Result(1, '', 'Failed to create scope')),
         )
         checker = build_checker(ctx)
-        _, out, _ = quiet(checker._resource_limits)
+        checker._resource_limits()
+        out = capsys.readouterr().out
         assert 'FAIL' in out, out
         assert 'could not be enforced here' in out, out
 
-    def test_a_legacy_hierarchy_is_unverified_and_not_a_failure(self, tree, quiet, monkeypatch):
+    def test_a_legacy_hierarchy_is_unverified_and_not_a_failure(self, tree, capsys, monkeypatch):
         """The probe reads the UNIFIED hierarchy's files. A host that runs the
         legacy (v1) controllers has no `cpu.max` and no `memory.max` to read.
 
@@ -563,13 +571,14 @@ class TestTheVerdict:
             'pids.max': None,
             'hierarchy': 'legacy',
         }))
-        _, out, _ = quiet(checker._resource_limits)
+        checker._resource_limits()
+        out = capsys.readouterr().out
         assert 'FAIL' not in out, out
         assert 'UNVERIFIED' in out, out
         assert 'legacy cgroup v1' in out, out
         assert 'not VERIFIED' in out, out
 
-    def test_a_hybrid_hierarchy_is_unverified_too(self, tree, quiet, monkeypatch):
+    def test_a_hybrid_hierarchy_is_unverified_too(self, tree, capsys, monkeypatch):
         """A hybrid host mounts both: the unified hierarchy is there for some
         controllers and the v1 ones for the rest. The probe's files are not
         the ones the limits are enforced through, so the answer is the same."""
@@ -580,12 +589,13 @@ class TestTheVerdict:
             'pids.max': None,
             'hierarchy': 'hybrid',
         }))
-        _, out, _ = quiet(checker._resource_limits)
+        checker._resource_limits()
+        out = capsys.readouterr().out
         assert 'FAIL' not in out, out
         assert 'UNVERIFIED' in out, out
         assert 'hybrid' in out, out
 
-    def test_a_probe_that_does_not_say_which_hierarchy_is_unverified(self, tree, quiet, monkeypatch):
+    def test_a_probe_that_does_not_say_which_hierarchy_is_unverified(self, tree, capsys, monkeypatch):
         """"I could not look" is not "it is the unified one": an answer that
         does not name the hierarchy cannot be used to certify a limit."""
         checker = self._with_limits(tree, monkeypatch, answer=json.dumps({
@@ -594,11 +604,12 @@ class TestTheVerdict:
             'memory.max': '1073741824',
             'pids.max': '64',
         }))
-        _, out, _ = quiet(checker._resource_limits)
+        checker._resource_limits()
+        out = capsys.readouterr().out
         assert 'FAIL' not in out, out
         assert 'UNVERIFIED' in out, out
 
-    def test_the_probe_asks_the_agents_own_manager(self, tree, quiet, monkeypatch):
+    def test_the_probe_asks_the_agents_own_manager(self, tree, capsys, monkeypatch):
         """A verdict about a different manager would be about a different
         host: systemd's user manager only answers the user it belongs to, and
         the scope that holds the agent's tree is the agent's own manager's
@@ -615,7 +626,7 @@ class TestTheVerdict:
             'pids.max': '64',
             'hierarchy': 'unified',
         }))
-        quiet(checker._resource_limits)
+        checker._resource_limits()
         asked = [argv for argv in checker.runner.executed if argv[0] in ('/usr/bin/env', 'sudo')]
         assert asked, checker.runner.executed
         assert asked[0][:3] == ['sudo', '--non-interactive', '--user=agent'], asked

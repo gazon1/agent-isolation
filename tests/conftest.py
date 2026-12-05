@@ -1,12 +1,15 @@
 """The fixtures every test module can ask for.
 
-Two, and both are about the TEST's own machine, not the tool's:
+One, and it is about the TEST's own machine, not the tool's:
 
 * `tree` — the filesystem a test works on: the developer's home, the agent's
   home, one worktree and its common git dir. Function scoped, because a test
   that writes to it must not see another test's leftovers.
-* `quiet` — run something that prints and hand back what it printed, captured
-  by pytest's own `capsys` instead of a hand-rolled redirect.
+
+Output is captured by pytest itself: a test asks for `capsys` (or `capfd`
+when a subprocess inherits the pytest file descriptors) and reads what the
+call printed. There is no wrapper around the capture — the fixture would only
+decide, on the test's behalf, which stream to look at.
 
 And two more about the KERNEL's answer, for the shared pool's retirement:
 
@@ -16,9 +19,69 @@ And two more about the KERNEL's answer, for the shared pool's retirement:
   that may not.
 """
 
+import os
+import pathlib
+
 import pytest
 
 from support.builders import Tree
+from support.release_evidence import describe_the_run
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+#: The line that says which checkout this run is from. It is asked of git
+#: BEFORE the first test runs, so it describes the run and not the state the
+#: run left behind.
+_the_run: str | None = None
+
+#: The baseline a run reproduces, when the run IS a baseline run. A baseline
+#: log names two commits - the baseline and the checkout it ran in - and the
+#: gate asks git about both.
+BASELINE_COMMIT = 'AGENT_ISOLATION_BASELINE_COMMIT'
+
+
+def pytest_sessionstart(session):
+    """Say which checkout this run is from, before anything runs.
+
+    The line goes into the log the run leaves behind, and the gate reads it
+    back: a record that names a harness commit is a declaration, and this
+    is the fact it is checked against.
+    """
+    global _the_run
+    try:
+        _the_run = describe_the_run(REPO_ROOT, os.environ.get(BASELINE_COMMIT))
+    except Exception:
+        # A checkout without git cannot say which commit it is, so it says
+        # nothing: a log without the line is a log the gate refuses.
+        _the_run = None
+
+
+def pytest_terminal_summary(terminalreporter, exitstatus, config):
+    """Write the provenance into the log the run leaves behind.
+
+    The terminal summary is the one part of a pytest run that is written
+    whatever the run did, so the line is in the log of a passing run and of
+    a failing one alike.
+    """
+    if _the_run is not None:
+        terminalreporter.write_line(_the_run)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Keep the outcome of a test phase on the item itself.
+
+    A fixture that runs after the test needs to know whether the test failed —
+    that is the moment the diagnostics are worth collecting. pytest reports
+    the outcome, but nothing hangs it off the item for a fixture to read.
+
+    The EXCEPTION is kept as well, and the FIRST one wins: a teardown that
+    fails afterwards must not overwrite the reason the case failed.
+    """
+    outcome = yield
+    outcome.get_result()
+    if call.excinfo is not None and getattr(item, 'aa_error', None) is None:
+        item.aa_error = call.excinfo.value
 
 
 @pytest.fixture
@@ -32,22 +95,6 @@ def tree(tmp_path, monkeypatch):
     tree = Tree(tmp_path)
     monkeypatch.chdir(tree.wt)
     return tree
-
-
-@pytest.fixture
-def quiet(capsys):
-    """Run `fn` and return `(result, stdout, stderr)`.
-
-    The capture is pytest's; this only says WHICH call is the interesting one.
-    """
-
-    def run(fn, *args, **kwargs):
-        capsys.readouterr()  # anything printed before this call is not this call's
-        result = fn(*args, **kwargs)
-        captured = capsys.readouterr()
-        return result, captured.out, captured.err
-
-    return run
 
 
 @pytest.fixture
