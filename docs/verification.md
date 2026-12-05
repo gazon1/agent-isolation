@@ -786,6 +786,17 @@ the case the durable record of the retirement exists for. The kill is a line
 in the installed module, and it dies with `os._exit`, so nothing unwinds:
 no cleanup, no journal rewrite, no `finally`.
 
+The injected fault must not leave the test's own code on the guest, and the
+cleanup cannot live in the test process: the process that is killed never runs
+its `finally`, and a test that dies leaves its cleanup undone too. So the
+cleanup lives ON THE GUEST: a detached reaper restores the installed playbook,
+restores the patched module from the copy it made, removes the injected sudo
+rule and removes the fault directory. The case waits for that to be done
+BEFORE it ends, so a guest that still carries the test's code fails the case
+instead of being cleaned up by the next one. The killed process puts its own
+module back before it dies, and the reaper of a LATER fault takes over only
+while its token still matches, so a stale reaper cannot undo a newer fault.
+
 Like every suite that needs a guest, it is opt-in:
 
     AGENT_ISOLATION_VM_TEST=1 pytest tests/test_vm_install.py -k TestTheRecoveryMatrixOnARealHost -v
@@ -809,3 +820,31 @@ on the commit this branch points at is
 
 Every case ends the same way: the rollback runs a **second** time. A recovery
 that cannot be repeated is not a recovery.
+
+### 8.5 The models the property tests draw
+
+The property tests do not draw the models that are easiest to draw. The ACL of
+a path is drawn in the THREE shapes the domain allows: MASKED (a mask caps
+the group class, and the effective bits of an entry under it are its own bits
+capped by that mask), UNMASKED (no mask at all — nothing caps the group class,
+so a mask appearing later can only CAP an entry) and INCONSISTENT (a mask is
+there, but the REPORTED effective bits are not what that mask implies — a
+stale snapshot, or a report that came from somewhere else).
+
+The third shape is not decoration: it is what the policy has to survive. The
+comparison of "what somebody has now" with "what somebody would have" is made
+over the KERNEL's own bits — the entry's bits capped by the mask — and not
+over the bits a report claims are effective. With the reported bits, an
+inconsistent model can make a narrowing look like a widening, and a third
+party can gain a bit in silence. The two shape-agnostic properties FAIL
+against the old comparison and PASS against the new one: that is the evidence
+that the models reach the code and not only the generator.
+
+The state the property tests draw is the state the domain allows: an
+unfinished phase with ONE intent per resource, an unfinished retirement with
+the files it closed, and the record of a FINISHED rollback. An intent and a
+claim about the same resource never coexist, because a resource the apply
+still intends to create is not a resource it has claimed yet. And the intent
+is settled by the number it RESERVED: a resource on the host that carries
+another number is somebody else's, so it stays an intent, is not claimed, and
+is reported to the operator.

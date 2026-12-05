@@ -2833,6 +2833,83 @@ FAULT_DIR = '/var/tmp/aa-fault'
 ESCALATION_FILE = '/etc/sudoers.d/99-injected-escalation'
 ESCALATION_RULE = 'agent ALL=(ALL) NOPASSWD: ALL'
 
+#: How long the fault may sit unused on the guest before the reaper takes it
+#: away, and how long it may live at all. Both are bounds, not a plan.
+FAULT_IDLE_SECONDS = 300
+FAULT_MAX_AGE_SECONDS = 3600
+
+#: The reaper: the fault's artifacts go away even when the test process dies.
+#: It runs ON THE GUEST and it is detached, so it does not depend on the
+#: test process at all. Its arguments say what it cleans up.
+THE_REAPER = """#!/usr/bin/python3
+# The reaper. It waits for the tool process that used the fault to be gone --
+# or for the fault to go unused -- and then it puts the tool back the way it
+# was. It is on the guest, so a test process that dies changes nothing here.
+import os
+import shutil
+import sys
+import time
+
+
+def _read(state, name):
+    try:
+        with open(os.path.join(state, name)) as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _restore_the_module(state):
+    path = _read(state, "module")
+    backup = os.path.join(state, "module.backup")
+    if path and os.path.exists(backup):
+        shutil.copyfile(backup, path + ".aa-restore")
+        os.replace(path + ".aa-restore", path)
+        os.remove(backup)
+
+
+def main():
+    mine, state, playbook, escalation, idle, max_age = sys.argv[1:7]
+    idle = int(idle)
+    max_age = int(max_age)
+    started = time.time()
+    while True:
+        if _read(state, "token") != mine:
+            return
+        pid = _read(state, "pid")
+        if pid:
+            if not _alive(int(pid)):
+                break
+        else:
+            try:
+                beat = os.path.getmtime(os.path.join(state, "hb"))
+            except OSError:
+                beat = started
+            if time.time() - beat > idle:
+                break
+        if time.time() - started > max_age:
+            break
+        time.sleep(1)
+    if _read(state, "token") != mine:
+        return
+    if os.path.exists(playbook + ".real"):
+        os.replace(playbook + ".real", playbook)
+    _restore_the_module(state)
+    if os.path.exists(escalation):
+        os.remove(escalation)
+    shutil.rmtree(state, ignore_errors=True)
+
+
+main()
+"""
 #: The wrapper that takes the playbook's place. It counts the runs and lets
 #: the plan break the one the case names; the real playbook is right there,
 #: under its own name.
@@ -2845,6 +2922,10 @@ STATE=/var/tmp/aa-fault
 mkdir -p "$STATE"
 n=$(( $(cat "$STATE/count" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$STATE/count"
+# The reaper waits for THIS process to be gone before it cleans up, and the
+# heartbeat tells it that the fault is still in use.
+printf %s "$PPID" > "$STATE/pid"
+touch "$STATE/hb"
 AA_N=$n
 AA_REAL=$REAL
 export AA_N AA_REAL
@@ -2979,6 +3060,24 @@ def install_the_fault_injector(vm, plan: str) -> None:
     write_a_file_on_the_guest(vm, f'{FAULT_DIR}/plan', plan)
     write_a_file_on_the_guest(vm, PLAYBOOK_BIN, THE_FAULT_INJECTOR, mode=0o755)
     vm.ssh('sudo', 'rm', '-f', f'{FAULT_DIR}/count')
+    start_the_reaper(vm)
+
+
+def start_the_reaper(vm) -> None:
+    """Start the reaper that takes the fault away when the test process dies.
+
+    It runs on the GUEST and it is detached, so it does not depend on the
+    test process: a test that is killed leaves the guest clean anyway.
+    """
+    write_a_file_on_the_guest(vm, f'{FAULT_DIR}/reaper.py', THE_REAPER, mode=0o755)
+    token = guest_text(vm, 'sudo', '/usr/bin/python3', '-c',
+                       'import uuid; print(uuid.uuid4())').strip()
+    vm.ssh('sudo', 'sh', '-c',
+           f'printf %s {token} > {FAULT_DIR}/token; touch {FAULT_DIR}/hb')
+    vm.ssh('sudo', 'sh', '-c',
+           f'nohup setsid /usr/bin/python3 {FAULT_DIR}/reaper.py {token} {FAULT_DIR} '
+           f'{PLAYBOOK_BIN} {ESCALATION_FILE} {FAULT_IDLE_SECONDS} {FAULT_MAX_AGE_SECONDS} '
+           '>/dev/null 2>&1 &')
 
 
 def remove_the_fault_injector(vm) -> None:
@@ -2991,6 +3090,38 @@ def remove_the_fault_injector(vm) -> None:
 def remove_the_escalation(vm) -> None:
     """Take the injected sudo rule away: the agent must not keep it."""
     vm.ssh('sudo', 'rm', '-f', ESCALATION_FILE, check=False)
+
+
+def the_fault_is_gone(vm) -> bool:
+    """Whether the guest is free of the fault's artifacts.
+
+    Read from the GUEST, not from what the test thinks it did: the fault
+    directory, the injected sudo rule and the kill in the installed code.
+    """
+    if the_state_of_a_path(vm, FAULT_DIR).state != ABSENT:
+        return False
+    if the_state_of_a_path(vm, ESCALATION_FILE).state != ABSENT:
+        return False
+    patched = vm.ssh('sudo', 'grep', '-c', '_os._exit(9)',
+                     the_installed_provision_module(vm), check=False)
+    return patched.stdout.strip() in ('', '0')
+
+
+def wait_until_the_fault_is_gone(vm, seconds: int = 120) -> None:
+    """Wait for the GUEST to take the fault away.
+
+    The test does not do it: the point is that the guest does it, whatever
+    happens to the test process. A test that is killed does not run its
+    finally, and the guest must be clean anyway.
+    """
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if the_fault_is_gone(vm):
+            return
+        time.sleep(1)
+    raise AssertionError(
+        f'the fault was still on the guest after {seconds} seconds: '
+        'the cleanup depends on the test process')
 
 
 def the_record_on_disk(vm) -> dict | None:
@@ -3060,16 +3191,32 @@ def the_installed_provision_module(vm) -> str:
     return found.strip().splitlines()[0]
 
 
-def _the_kill_in_the_retirement() -> str:
+def _the_kill_in_the_retirement(path: str) -> str:
     """The sed that puts the kill into the installed code.
 
     The pattern is ANCHORED and the replacement keeps the line it replaces:
     the kill goes right after the close, and nowhere else.
+
+    The kill puts the tool's own code back BEFORE it dies: the guest must
+    not keep the test's code in the installed tool, not even for a moment,
+    and the killed process is the one that can do it.
     """
     slash = chr(92)
+    lines = [
+        '        import os as _os, shutil as _sh',
+        '        with open(' + repr(f'{FAULT_DIR}/pid') + ', ' + repr('w') + ') as _f: '
+        '_f.write(str(_os.getpid()))',
+        '        open(' + repr(f'{FAULT_DIR}/hb') + ', ' + repr('w') + ').close()',
+        '        _sh.copyfile(' + repr(f'{FAULT_DIR}/module.backup') + ', '
+        + repr(path + '.aa-restore') + ')',
+        '        _os.replace(' + repr(path + '.aa-restore') + ', ' + repr(path) + ')',
+        '        _os.remove(' + repr(f'{FAULT_DIR}/module.backup') + ')',
+        '        _os._exit(9)',
+    ]
+    body = (slash + 'n').join(lines)
     return ('s|^        self' + slash + '._retirement' + slash + '.close()$|'
             '        self._retirement.close()' + slash + 'n'
-            '        import os as _os; _os._exit(9)|')
+            + body + '|')
 
 
 def kill_the_run_after_the_retirement(vm) -> None:
@@ -3081,18 +3228,23 @@ def kill_the_run_after_the_retirement(vm) -> None:
     closed slot files, and the record of what they were.
     """
     path = the_installed_provision_module(vm)
-    vm.ssh('sudo', 'cp', path, f'{path}.aa-backup')
-    vm.ssh('sudo', 'sed', '-i', _the_kill_in_the_retirement(), path)
+    vm.ssh('sudo', 'mkdir', '-p', FAULT_DIR)
+    vm.ssh('sudo', 'cp', path, f'{FAULT_DIR}/module.backup')
+    vm.ssh('sudo', 'sh', '-c', f'printf %s {path} > {FAULT_DIR}/module')
+    vm.ssh('sudo', 'sed', '-i', _the_kill_in_the_retirement(path), path)
     patched = vm.ssh('sudo', 'grep', '-c', '_os._exit(9)', path, check=False)
     assert patched.returncode == 0 and patched.stdout.strip() == '1', (
         'the kill was not installed in the guest:\n' + patched.stdout + patched.stderr)
+    start_the_reaper(vm)
 
 
 def undo_the_kill(vm) -> None:
     """Give the installed tool its own code back."""
     path = the_installed_provision_module(vm)
     vm.ssh('sudo', 'sh', '-c',
-           f'if [ -f {path}.aa-backup ]; then mv {path}.aa-backup {path}; fi')
+           f'if [ -f {FAULT_DIR}/module.backup ]; then '
+           f'cp {FAULT_DIR}/module.backup {path}.aa-restore '
+           f'&& mv {path}.aa-restore {path} && rm -f {FAULT_DIR}/module.backup; fi')
 
 
 class TestTheRecoveryMatrixOnARealHost:
@@ -3170,6 +3322,10 @@ class TestTheRecoveryMatrixOnARealHost:
             assert applied.returncode == 2, ('the apply did not stop at the audit:\n'
                                              + applied.stdout + applied.stderr)
             assert 'sudo rule' in applied.stdout + applied.stderr, applied.stdout + applied.stderr
+            # The GUEST takes the fault away: the test process is not
+            # what cleans the host up, because a test that dies does
+            # not run its finally.
+            wait_until_the_fault_is_gone(ready)
         finally:
             remove_the_fault_injector(ready)
             remove_the_escalation(ready)
@@ -3365,6 +3521,10 @@ class TestTheRecoveryMatrixOnARealHost:
             assert applied.returncode == 2, ('the apply did not stop at the final audit:\n'
                                              + applied.stdout + applied.stderr)
             assert 'sudo rule' in applied.stdout + applied.stderr, applied.stdout + applied.stderr
+            # The GUEST takes the fault away: the test process is not
+            # what cleans the host up, because a test that dies does
+            # not run its finally.
+            wait_until_the_fault_is_gone(ready)
         finally:
             remove_the_fault_injector(ready)
             remove_the_escalation(ready)
@@ -3422,6 +3582,10 @@ class TestTheRecoveryMatrixOnARealHost:
             assert killed.returncode == 9, (
                 'the apply did not die where the kill was put:\n'
                 + killed.stdout + killed.stderr)
+            # The GUEST takes the fault away: the test process is not
+            # what cleans the host up, because a test that dies does
+            # not run its finally.
+            wait_until_the_fault_is_gone(ready)
         finally:
             undo_the_kill(ready)
 

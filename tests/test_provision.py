@@ -15,7 +15,7 @@ from agent_isolation.errors import AgentAccountError
 from agent_isolation.heavy import base_dir, budget_path, pool_dir
 from agent_isolation.provision import Provisioner
 from agent_isolation.runner import Result
-from agent_isolation.state import State, StateStore
+from agent_isolation.state import State, StateStore, record_rolled_back
 from support.builders import (
     AGENT,
     DEV,
@@ -3712,10 +3712,10 @@ class TestTheRecoveryOfAPartlyExecutedApply:
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
 
-        def failing_record(plan):
+        def failing_record(resources):
             raise AgentAccountError('the ownership record failed')
 
-        monkeypatch.setattr(provisioner, '_record_ownership', failing_record)
+        monkeypatch.setattr(provisioner, '_record_the_adopted', failing_record)
         with pytest.raises(AgentAccountError) as caught:
             provisioner.apply()
         assert 'the ownership record failed' in str(caught.value), str(caught.value)
@@ -3891,3 +3891,21 @@ class TestTheCleanupThatFails:
         with pytest.raises(AgentAccountError) as caught:
             provisioner.apply()
         assert 'could not be put back' in str(caught.value), str(caught.value)
+
+
+class TestTheLeftoverOfARollback:
+    """A record that says the rollback is over is leftover data.
+
+    It is not the record of an apply: it claims an account this apply never
+    made, and a claim the rollback believes is a claim about somebody
+    else's account.
+    """
+
+    def test_an_apply_does_not_believe_a_record_that_says_the_rollback_is_over(self, tree):
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_rolled_back(State(owned={'user': 'created', 'group': 'created'})))
+        provisioner = build_provisioner(ctx, store)
+        assert provisioner.journal.state.owned == {}, 'the leftover record must not be believed'
+        assert provisioner.journal.state.targets == {}, 'the leftover record must not be believed'
+        assert not store.exists(), 'the leftover record must be removed'

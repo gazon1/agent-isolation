@@ -1,30 +1,20 @@
 """`apply`: the account, its ACLs, and the journal that records what it made.
 
-The refusals that can be known are asked BEFORE the first change, so a
-preflight refusal leaves the host untouched. A refusal LATER in the run — the
-preflight audit runs after the identity phase, the final audit after the ACL
-phase — leaves the changes of the earlier stages and their journal records in
-place. Every journal write happens BEFORE the change it describes, so a
-rollback has a record to work from. The playbook owns the declared system
-state; this owns the decisions Ansible cannot make — which resources may be
-removed, what the ACLs were, and who wrote the sudoers file.
-
 `apply` is a sequence of stages, and every stage has a contract: what it
 changes on the host, what the journal says afterwards, what a failure after it
 leaves, and what a retry does. The contract of every stage, in full, is
-[`docs/recovery.md`](../../docs/recovery.md); this is the shape of it.
+[docs/recovery.md](../../docs/recovery.md); this docstring is the shape of it.
 
-| Stage | What it changes on the host | What the journal says afterwards |
-|---|---|---|
-| the retirement | the surplus slot files are closed to new participants | the record of the retirement: the files, their modes and their identity — written before the change |
-| the snapshots and the baseline | nothing | the targets with their dumps, and the baseline facts |
-| the sudoers rule | the file is created, or left exactly as it is | the claim about the file: created or adopted |
-| phase 1 | the account, its groups, its home, the pool | the intents — the resources it was going to create, written before the playbook |
-| the ownership claims | nothing | the claims about what the apply found: adopted |
-| the preflight audit | nothing | nothing; the record is unchanged |
-| phase 2 | the ACL grants | nothing yet — the grants are recorded after the playbook |
-| the grant claims | nothing | the grant records — the current state of the grants |
-| the final audit | nothing | nothing; the record is complete |
+EVERY PHASE THAT HAS SIDE EFFECTS HAS A WRITE-AHEAD: the record of what the
+phase may change is written BEFORE it runs. The claims that only a FINISHED
+phase can justify -- the grants -- are written AFTER it. An INTENT says "this
+phase was going to create this"; a CLAIM says "this is here, and it is this
+tool's". The journal says which is which.
+
+A refusal BEFORE the first change leaves the host untouched. A refusal LATER in
+the run leaves the changes of the earlier stages and their journal records in
+place, and the recovery of such a run follows the rules of the stage that
+refused it.
 
 FOUR INVARIANTS THE STAGES OBEY
 
@@ -45,15 +35,12 @@ journal records as "created" is this tool's and a rollback removes it, a
 resource it records as "adopted" is somebody else's and a rollback keeps it,
 and a resource a failed phase created and never recorded SURVIVES a rollback.
 
-The ACL phase is preceded by a WRITE-AHEAD: every snapshot target it may touch
+THE ACL PHASE IS PRECEDED BY A WRITE-AHEAD: every snapshot target it may touch
 is marked in the journal in ONE write, immediately before the playbook runs, so
 a rollback restores the targets that may have changed and leaves the ones this
-apply never touched alone. The mark says "may have changed", never "changed
-exactly this": the phase writes a whole tree in one run.
-
-AND THE LIMIT IS STATED: a marked target goes back to the state before the
-first apply, so a change the operator made INSIDE it does not survive a
-rollback. A change OUTSIDE the marked targets does survive.
+apply never touched alone. AND THE LIMIT IS STATED: a marked target goes back
+to the state before the first apply, so a change the operator made INSIDE it
+does not survive a rollback. A change OUTSIDE the marked targets does survive.
 
 THE UNFINISHED WORK OF AN EARLIER RUN COMES FIRST: a retirement that did not
 finish is put back, and a phase that did not finish is settled against what
@@ -61,12 +48,14 @@ the host holds. Both are settled before this run changes anything, so the
 journal this run writes says what is true of the host. A resource that cannot
 be attributed to this apply is left alone, and the operator is told.
 """
+
 from __future__ import annotations
 
 import os
 import shlex
 import stat
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple
 
@@ -160,9 +149,6 @@ class AccountPlan(NamedTuple):
     and `rollback` believes such a claim.
     """
 
-    #: (key, how) for `journal.owned`: whether this tool CREATED the resource or
-    #: merely adopted it.
-    ownership: tuple[tuple[str, str], ...]
     #: The password state the account had before this apply, when there is one.
     passwd_code: str | None
     #: The privileged groups this apply takes back, and the gid they had.
@@ -206,6 +192,9 @@ class Preflight(NamedTuple):
     heavy_status: tuple[Status, Status]
     #: The account plan and the memberships, as decided in the preflight.
     plan: AccountPlan
+    #: THE ONE PLAN of the resources this apply touches: what the playbook
+    #: will create, and what it will find there.
+    resources: ResourcePlan
     updates: tuple[AccountUpdate, ...]
     members: tuple[tuple[str, str, bool], ...]
     #: The LINGERING the account had before this apply: "yes", "no", or
@@ -219,25 +208,106 @@ class Preflight(NamedTuple):
     sudoers: SudoersCheck
 
 
-def account_ownership(
-    created: bool, group_status: Status, own_group_status: Status
-) -> tuple[tuple[str, str], ...]:
-    """The (key, how) pairs the journal records for the account and its groups.
+#: The resources an apply can touch. Every one of them is either CREATED by
+#: the playbook or FOUND by it -- never both.
+ResourceKey = Literal["user", "group", "own-group", "heavy-base", "heavy-pool"]
 
-    Pure: the facts are read once, in the preflight, and the answer is the same
-    whether the account is new or adopted. The group is INDEPENDENT of the
-    account: a host may carry the collaboration group and no `agent`, and
-    recording it as created without asking would make rollback delete a group
-    this script never made.
+#: What this apply does with a resource: CREATE it, or ADOPT what is there.
+Disposition = Literal["create", "adopt"]
 
-    Only an ABSENT group is this tool's to create: a group that is there, or
-    a group nobody could look at, is not a group this script may claim.
+
+@dataclass(frozen=True)
+class Resource:
+    """ONE resource this apply INTENDS to do something with."""
+
+    #: The key the journal records this resource under.
+    key: ResourceKey
+    #: Whether the playbook CREATES it, or finds it there.
+    disposition: Disposition
+    #: The uid this apply RESERVED for it, when it has one.
+    expected_uid: int | None = None
+    #: The gid this apply RESERVED for it, when it has one.
+    expected_gid: int | None = None
+
+
+@dataclass(frozen=True)
+class ResourcePlan:
+    """What this apply INTENDS to do with every resource it touches -- ONE plan.
+
+    The plan is built ONCE, after the preflight has read the host, and it is
+    the only thing that says what the playbook will create and what it will
+    find there. Everything else is derived from it: the INTENTS the journal
+    writes before the playbook, and the CLAIMS it writes after it.
+
+    A resource is in the CREATE list only when the playbook really creates
+    it. The private group is the case that proves it: a host that carries the
+    account but not the group, and whose primary group is not privileged,
+    never gets the group -- so the plan does not put it in the list, and the
+    journal never claims it.
     """
-    return (
-        ("user", "created" if created else "adopted"),
-        ("group", "adopted" if group_status != "absent" else "created"),
-        ("own-group", "adopted" if own_group_status != "absent" else "created"),
-    )
+
+    resources: tuple[Resource, ...]
+
+    @property
+    def creations(self) -> tuple[Resource, ...]:
+        """The resources the playbook is going to create."""
+        return tuple(resource for resource in self.resources if resource.disposition == "create")
+
+    @property
+    def adoptions(self) -> tuple[Resource, ...]:
+        """The resources the playbook is going to find there."""
+        return tuple(resource for resource in self.resources if resource.disposition == "adopt")
+
+    def intents(self) -> tuple[PendingResource, ...]:
+        """The intents of the phase that is about to run: the CREATE list.
+
+        The reserved numbers go with them: a uid and a gid are the identity of
+        a resource, and a resource that carries another number is somebody
+        else's.
+        """
+        return tuple(
+            PendingResource(key=resource.key, uid=resource.expected_uid, gid=resource.expected_gid)
+            for resource in self.creations
+        )
+
+
+def plan_the_resources(
+    *,
+    account_exists: bool,
+    group_status: Status,
+    own_group_status: Status,
+    create_own_group: bool,
+    heavy_status: tuple[Status, Status],
+    expected_uid: int | None = None,
+    expected_gid: int | None = None,
+) -> ResourcePlan:
+    """The ONE plan of the resources this apply touches.
+
+    Pure: the facts are what the preflight read -- whether the account is
+    there, whether the two groups are, whether the private group has to be
+    created, and whether the pool's two directories are. The plan says what
+    the playbook will do with each of them, and the numbers this apply
+    RESERVED for the ones that carry one.
+
+    The private group is NOT in the plan when it is absent and is not
+    created: this apply does not touch it, so it is neither an intent nor a
+    claim.
+    """
+    resources: list[Resource] = [
+        Resource(
+            "user",
+            "adopt" if account_exists else "create",
+            expected_uid=None if account_exists else expected_uid,
+        ),
+        Resource("group", "adopt" if group_status != "absent" else "create"),
+    ]
+    if own_group_status != "absent":
+        resources.append(Resource("own-group", "adopt"))
+    elif create_own_group:
+        resources.append(Resource("own-group", "create", expected_gid=expected_gid))
+    resources.append(Resource("heavy-base", "create" if heavy_status[0] == "absent" else "adopt"))
+    resources.append(Resource("heavy-pool", "create" if heavy_status[1] == "absent" else "adopt"))
+    return ResourcePlan(tuple(resources))
 
 
 def needs_own_group(
@@ -352,7 +422,18 @@ class Provisioner:
         #: the manager's answer does not answer: a manager that is running
         #: because a session of the agent's happens to be open stops with it.
         self.linger_state = linger_state or systemd.linger_state
-        self.journal = Journal(store, store.load())
+        state = store.load()
+        if state.rolled_back:
+            # The record says a rollback ALREADY removed what this tool made:
+            # it is leftover data and not the record of an apply. It is
+            # removed, and this run starts from a clean record -- a record
+            # that claims an account this apply never made is a claim the
+            # rollback believes.
+            if not store.dry_run:
+                for problem in store.destroy():
+                    eprint(f"note: {problem}")
+            state = State(restore_required=[])
+        self.journal = Journal(store, state)
         #: Whether a journal was there before this run. A run that changed
         #: nothing leaves no journal behind, and a run that finds one is not
         #: allowed to take it away.
@@ -526,7 +607,7 @@ class Provisioner:
         # a kill cannot take with it: the account would be on the host and
         # the journal would know nothing about it, and the rollback that
         # follows would have nothing to undo.
-        self._record_the_intents(preflight.plan, preflight.heavy_status)
+        self._record_the_intents(preflight.resources)
         try:
             self.ansible.run(
                 self._variables(agent_home_dir, account, updates, include_acl_grants=False),
@@ -544,8 +625,7 @@ class Provisioner:
         # The claims about the resources this apply FOUND are written HERE —
         # after the playbook. A resource that was there BEFORE this apply
         # cannot be ours, and a claim about it cannot be wrong.
-        self._record_ownership(preflight.plan)
-        self._record_heavy_pool(preflight.heavy_status)
+        self._record_the_adopted(preflight.resources)
         if account is None:
             # Newly created account: verify effective sudo permissions after
             # identity/group setup and before granting worktree access.
@@ -628,7 +708,7 @@ class Provisioner:
         # It is a reading of the host, and NOTHING is recorded yet: a record
         # written before the observations would claim an account this script may
         # never create — and `rollback` believes such a claim.
-        plan = self._plan_account(account, group_status, own_group_status)
+        plan = self._plan_account(account)
         updates, members = self._plan_memberships(account, plan.passwd_code)
         # The IDENTITY the declaration is calculated for: the uid the account
         # will have and the groups it will be in. Both are decided BEFORE the
@@ -640,9 +720,11 @@ class Provisioner:
         # below: a gid nobody will use is a number nobody asked for, and
         # reserving it would make this apply scan the ownership scope — and
         # refuse the host — over an identity that does not exist.
-        self._planned_gid = (
-            self._planned_agent_gid() if needs_own_group(own_group_status, account is None, updates) else None
-        )
+        # Whether the private group has to be CREATED is decided ONCE: the
+        # gid is reserved only when it is, and the plan of the resources says
+        # the same thing.
+        create_own_group = needs_own_group(own_group_status, account is None, updates)
+        self._planned_gid = self._planned_agent_gid() if create_own_group else None
         self._planned_groups = self._planned_agent_groups(account, updates)
         # The shared toolchain belongs to the HOST: the agent reads it and runs it,
         # and never writes it. A shared path the agent can write is a path it can
@@ -726,12 +808,26 @@ class Provisioner:
             _entry_status(base_dir(cfg)),
             _entry_status(pool_dir(cfg)),
         )
+        # THE ONE PLAN of the resources this apply touches. It is built here,
+        # after every reading and before the first write, and it is the only
+        # thing that says what the playbook will CREATE and what it will find
+        # there: the intents and the claims are both derived from it.
+        resources = plan_the_resources(
+            account_exists=account is not None,
+            group_status=group_status,
+            own_group_status=own_group_status,
+            create_own_group=create_own_group,
+            heavy_status=heavy_status,
+            expected_uid=self._planned_uid,
+            expected_gid=self._planned_gid,
+        )
         return Preflight(
             agent_home=agent_home_dir,
             account=account,
             group_status=group_status,
             heavy_status=heavy_status,
             plan=plan,
+            resources=resources,
             updates=updates,
             members=members,
             linger=self._linger_baseline(account),
@@ -1660,25 +1756,19 @@ class Provisioner:
             "verified" if self.accounts.group(self.cfg.agent_user) is not None else "absent",
         )
 
-    def _plan_account(
-        self,
-        account: PasswdEntry | None,
-        group_status: Status,
-        own_group_status: Status,
-    ) -> AccountPlan:
+    def _plan_account(self, account: PasswdEntry | None) -> AccountPlan:
         """Everything about the ACCOUNT that must be known before it is written.
 
         Nothing is recorded here: this is the plan, and the plan becomes a
         record only once every reading of the host has succeeded.
 
-        The ownership is DECIDED by `account_ownership`, over facts the
-        preflight read: the account is new or not, and the two groups are
-        there or not.
+        What this apply does with the account and its groups is NOT decided
+        here: it is the ONE resource plan, and it is built out of the facts
+        the preflight read.
         """
         cfg = self.cfg
-        ownership = account_ownership(account is None, group_status, own_group_status)
         if account is None:
-            return AccountPlan(ownership, None, ())
+            return AccountPlan(None, ())
 
         print(
             f"account exists: {account.name} (uid {account.uid}, home {account.home}, shell {account.shell})"
@@ -1707,7 +1797,7 @@ class Provisioner:
             entry = self.accounts.group(group)
             held_as_primary = primary == group
             removed.append(RemovedGroup(group=group, gid=entry.gid if entry else None, primary=held_as_primary))
-        return AccountPlan(ownership, passwd_code, tuple(removed))
+        return AccountPlan(passwd_code, tuple(removed))
 
     def _retire_surplus_slots(self) -> None:
         """Take the slot files the budget no longer covers away from the pool.
@@ -1812,36 +1902,26 @@ class Provisioner:
             return
         if not holds_nothing(self.journal.state):
             return
-        self.store.destroy()
+        for problem in self.store.destroy():
+            eprint(f"note: {problem}")
 
-    def _record_the_intents(self, plan: AccountPlan, status_before: tuple[Status, Status]) -> None:
-        """The intents of the identity phase — ONE write, and NOT a claim.
+    def _record_the_intents(self, resources: ResourcePlan) -> None:
+        """The intents of the identity phase -- ONE write, and NOT a claim.
 
-        The journal says what this apply was GOING to create, and the number
-        it RESERVED for the resources that have one. It does not say that
-        anything was created: the phase that was to create them may never
-        run, and a claim of "created" for a resource that is not there makes
-        a later rollback delete somebody else's account.
+        The intents are the CREATE list of the plan: the resources the
+        playbook is really going to create, and the number this apply
+        RESERVED for the ones that carry one. The journal says what this
+        apply was GOING to create, and it does not say that anything was
+        created: the phase that was to create them may never run, and a
+        claim of "created" for a resource that is not there makes a later
+        rollback delete somebody else's account.
 
         It is ONE write for the whole set: a write per resource would leave
         the record naming HALF the intents when the save of the third one
-        failed — a record that says "this phase was going to create these"
+        failed -- a record that says "this phase was going to create these"
         when the phase never started.
         """
-        intents: list[PendingResource] = []
-        for key, how in plan.ownership:
-            if how != "created":
-                continue
-            if key == "user":
-                intents.append(PendingResource(key="user", uid=self._planned_uid))
-            elif key == "own-group":
-                intents.append(PendingResource(key="own-group", gid=self._planned_gid))
-            else:
-                intents.append(PendingResource(key=key))
-        for key, status in (("heavy-base", status_before[0]), ("heavy-pool", status_before[1])):
-            if status != "absent":
-                continue
-            intents.append(PendingResource(key=key))
+        intents = resources.intents()
         if not intents:
             return
         self.journal.pending(intents)
@@ -1950,39 +2030,22 @@ class Provisioner:
             f"{SELF_NAME} apply again, or {SELF_NAME} rollback, to continue from here"
         )
 
-    def _record_ownership(self, plan: AccountPlan) -> None:
-        """The claims about the account and its groups that this apply FOUND.
+    def _record_the_adopted(self, resources: ResourcePlan) -> None:
+        """The claims about the resources this apply FOUND.
 
         The claim says whether this script CREATED the resource or only found
         it there, and `rollback` believes it. A resource that was there
         BEFORE this apply cannot be ours, so its claim follows the playbook
         that confirmed it; the claims about the resources this apply CREATES
-        are intents, written before (see `_record_intents`).
+        are intents, written before it (see `_record_the_intents`).
+
+        The pool's two directories are claimed here as well: they have
+        independent lifetimes, and one ownership unit for the whole tree
+        cannot say that a base that predated apply may hold a pool this tool
+        created.
         """
-        for key, how in plan.ownership:
-            if how == "created":
-                continue
-            self.journal.owned(key, how)
-
-    def _record_heavy_pool(self, status_before: tuple[Status, Status]) -> None:
-        """Whether the shared `heavy` pool, and the base that holds it, are ours.
-
-        Recorded SEPARATELY: the two directories have independent lifetimes. A
-        base directory that predated `apply` may hold a pool this tool created
-        — and then rollback has to remove that pool and LEAVE the base exactly
-        as it found it. One ownership unit for the whole tree cannot say that,
-        and would either leave a pool of ours behind or delete a base that was
-        not ours.
-
-        "Created" and "adopted" are asked about the moment BEFORE the
-        playbook ran: a path that was not there AT ALL is the only thing this
-        tool may claim it made; everything else is adopted. The "created" ones
-        are intents, written before the playbook; the "adopted" ones follow it.
-        """
-        for key, status in (("heavy-base", status_before[0]), ("heavy-pool", status_before[1])):
-            if status == "absent":
-                continue
-            self.journal.owned(key, "adopted")
+        for resource in resources.adoptions:
+            self.journal.owned(resource.key, "adopted")
 
     def _refuse_foreign_members(self) -> None:
         """The seam group is the developer's and the agent's — nobody else.

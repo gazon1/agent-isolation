@@ -22,6 +22,10 @@ from agent_isolation.errors import AgentAccountError
 from agent_isolation.rollback import RollbackFacts, plan_rollback
 from agent_isolation.state import (
     GrantRecord,
+    PendingFact,
+    PendingResource,
+    RetirementRecord,
+    SlotRecord,
     State,
     observe_member,
     record_grants,
@@ -30,6 +34,7 @@ from agent_isolation.state import (
     record_removed_group,
     record_sudoers,
     record_target,
+    resolve_pending,
     unown,
 )
 
@@ -89,6 +94,67 @@ def a_path_with_a_mask(draw):
         entries.append(AclEntry(tag=tag, qualifier=qualifier, perms=perms, effective=capped(perms)))
     return entries
 
+
+@st.composite
+def a_path_with_its_acl(draw, shape=None):
+    """One path's ACL in any of the shapes the domain model allows.
+
+    Three shapes, because three are allowed:
+
+      - MASKED: a mask caps the group class, and the effective bits of an
+        entry under it are its own bits capped by the mask.
+      - UNMASKED: no mask at all -- a path with no named entry prints no
+        mask line, and nothing caps the group class.
+      - INCONSISTENT: a mask is there, but the REPORTED effective bits are
+        not what that mask implies -- a stale snapshot, or a report that came
+        from somewhere else. The kernel's own bits are still the entry's own
+        bits capped by the mask.
+
+    The masked shape is the one a live kernel produces; the other two are
+    the ones a REPORT can carry, and the policy has to answer all three.
+    """
+    if shape is None:
+        shape = draw(st.sampled_from(["masked", "unmasked", "inconsistent"]))
+    mask = draw(PERM_STR) if shape != "unmasked" else None
+    named = draw(
+        st.lists(
+            st.tuples(st.sampled_from(["user", "group"]), THIRD_PARTY_QUAL, PERM_STR),
+            max_size=3,
+            unique_by=lambda item: (item[0], item[1]),
+        )
+    )
+    owner = draw(PERM_STR)
+    other = draw(PERM_STR)
+    group_obj = draw(PERM_STR)
+    agent = draw(PERM_STR)
+
+    def capped(perms: str) -> str | None:
+        if mask is None:
+            return None
+        capped_bits = "".join(bit if (bit in perms and bit in mask) else "-" for bit in "rwx")
+        # The kernel names the effective bits only when they DIFFER from the
+        # entry's own; None means "the mask does not limit this entry".
+        return None if capped_bits == perms else capped_bits
+
+    def reported(perms: str) -> str | None:
+        if shape == "inconsistent":
+            return draw(PERM_STR)
+        return capped(perms)
+
+    entries = []
+    if mask is not None:
+        entries.append(AclEntry(tag="mask", qualifier="", perms=mask))
+    # The owner and other sit OUTSIDE the mask: their bits are their own.
+    entries.append(AclEntry(tag="user", qualifier="", perms=owner, effective=None))
+    entries.append(AclEntry(tag="other", qualifier="", perms=other, effective=None))
+    # The owning group is INSIDE it.
+    entries.append(AclEntry(tag="group", qualifier="", perms=group_obj, effective=reported(group_obj)))
+    entries.append(AclEntry(tag="user", qualifier="agent", perms=agent, effective=reported(agent)))
+    for tag, qualifier, perms in named:
+        entries.append(AclEntry(tag=tag, qualifier=qualifier, perms=perms, effective=reported(perms)))
+    return entries
+
+
 def _owned_dict(keys: list[str], levels: list[str]) -> dict[str, str]:
     return dict(zip(keys, levels, strict=True))
 
@@ -142,6 +208,46 @@ def states(draw):
         )
         for _ in range(draw(st.integers(min_value=0, max_value=3)))
     ]
+    # The unfinished phase, the unfinished retirement, and the record of a
+    # FINISHED rollback: the states the domain model allows, and the ones a
+    # rollback has to settle before it touches the host.
+    rolled_back = draw(st.booleans())
+    pending: list[PendingResource] = []
+    retirement: RetirementRecord | None = None
+    if not rolled_back:
+        # A leftover record of a FINISHED rollback carries no unfinished work:
+        # the rollback settled the phase and the retirement before it ended.
+        # One intent per resource: the plan has one entry per key.
+        for key in draw(
+            st.lists(
+                st.sampled_from(["user", "group", "own-group", "heavy-base", "heavy-pool"]),
+                unique=True,
+                max_size=2,
+            )
+        ):
+            number = draw(st.one_of(st.none(), st.integers(min_value=0, max_value=65535)))
+            pending.append(
+                PendingResource(key=key, uid=number) if key == "user" else PendingResource(key=key, gid=number)
+            )
+        # An intent and a claim about the SAME resource never coexist: a
+        # resource the apply still intends to create is not a resource it
+        # has claimed yet. A resource that already exists is ADOPTED, and
+        # an adopted resource is never an intent.
+        owned = {key: level for key, level in owned.items() if key not in {r.key for r in pending}}
+        if draw(st.booleans()):
+            retirement = RetirementRecord(
+                action=draw(st.sampled_from(["retire", "restore"])),
+                slots=[
+                    SlotRecord(
+                        path=draw(PATH),
+                        mode=draw(st.integers(min_value=0, max_value=0o777)),
+                        device=draw(st.integers(min_value=1, max_value=4096)),
+                        inode=draw(st.integers(min_value=1, max_value=100000)),
+                    )
+                    for _ in range(draw(st.integers(min_value=0, max_value=2)))
+                ],
+            )
+
     return State(
         owned=owned,
         observed_members=observed,
@@ -149,6 +255,9 @@ def states(draw):
         removed_groups=removed_groups,
         targets=targets,
         grants=grants,
+        pending=pending,
+        retirement=retirement,
+        rolled_back=rolled_back,
     )
 
 
@@ -224,7 +333,7 @@ def test_a_grant_the_mask_already_covers_widens_nothing(entries, is_dir):
     assert unrelated_would_widen(entries, ("agent",), needed, is_dir) == []
 
 
-@given(a_path_with_a_mask(), PERM_STR, st.booleans())
+@given(a_path_with_its_acl(), PERM_STR, st.booleans())
 @settings(max_examples=150)
 def test_the_refusal_is_exactly_the_widening(entries, needed, is_dir):
     # The refusal and the widening are the SAME question, asked twice: one
@@ -243,7 +352,7 @@ def test_the_refusal_is_exactly_the_widening(entries, needed, is_dir):
         assert mask_covers_grant(entries, needed, is_dir, our_entities=("agent",)) is False
 
 
-@given(a_path_with_a_mask(), PERM_STR, st.booleans())
+@given(a_path_with_its_acl(), PERM_STR, st.booleans())
 @settings(max_examples=150)
 def test_the_widening_names_third_parties_only(entries, needed, is_dir):
     # A refusal may name only entries the agent does not own: the owner,
@@ -259,6 +368,16 @@ def test_the_widening_names_third_parties_only(entries, needed, is_dir):
         for bit in "rwx":
             if bit in before:
                 assert bit in after
+
+
+@given(a_path_with_its_acl("unmasked"), PERM_STR, st.booleans())
+@settings(max_examples=120)
+def test_a_path_without_a_mask_widens_nothing(entries, needed, is_dir):
+    # No mask: nothing caps the group class, so a mask appearing later can
+    # only CAP an entry, never widen it. There is nobody to widen.
+    assert mask_covers(entries, needed, is_dir) is False
+    assert unrelated_would_widen(entries, ("agent",), needed, is_dir) == []
+    assert mask_covers_grant(entries, needed, is_dir, our_entities=("agent",)) is False
 
 VALID_LINE = st.builds(
     lambda default, tag, qual, perms, eff: (
@@ -378,6 +497,47 @@ def test_pure_state_transitions_do_not_mutate_input(state):
     _ = unown(state, "user", "adopted")
     _ = record_sudoers(state, "created", None)
     assert state == before
+
+
+@given(
+    states(),
+    st.dictionaries(
+        CLAIM_KEY,
+        st.tuples(st.booleans(), st.one_of(st.none(), st.integers(min_value=0, max_value=65535))),
+        max_size=4,
+    ),
+    st.booleans(),
+)
+@settings(max_examples=120, suppress_health_check=[HealthCheck.too_slow])
+def test_an_intent_is_settled_by_the_number_it_reserved(state, drawn, finished):
+    # The one decision of an unfinished phase: a resource that carries the
+    # number this apply RESERVED is this apply's, and a resource that
+    # carries another number is somebody else's -- so it stays an intent, is
+    # NOT claimed, and the operator is told about it.
+    if not state.pending:
+        return
+    facts = {
+        key: PendingFact(exists=exists, identity=identity)
+        for key, (exists, identity) in drawn.items()
+    }
+    resolved, notes = resolve_pending(state, facts, finished=finished)
+    still_pending = {resource.key for resource in resolved.pending}
+    for resource in state.pending:
+        fact = facts.get(resource.key)
+        if fact is None or not fact.exists:
+            if not finished:
+                # The phase did not run to the end: the resource is not there,
+                # so the intent goes away and nothing is claimed.
+                assert resource.key not in resolved.owned
+                assert resource.key not in still_pending
+            continue
+        if resource.reserved is not None and fact.identity != resource.reserved:
+            assert resource.key not in resolved.owned
+            assert resource.key in still_pending
+        else:
+            assert resolved.owned.get(resource.key) == "created"
+    if still_pending:
+        assert notes
 
 
 # ---------------------------------------------------------------------------

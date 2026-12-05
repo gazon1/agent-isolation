@@ -3,6 +3,7 @@
 import fcntl
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from agent_isolation.state import (
     TargetRecord,
     record_linger,
     record_removed_group,
+    record_rolled_back,
     record_target,
 )
 from support.builders import AGENT, DEV, SEAM, build_provisioner, build_rollback
@@ -1342,3 +1344,57 @@ class TestTheSudoersFileIsRemovedOnlyWhenItIsOurs:
         err = self._rolled_back(ctx, store, capsys)
         assert path.exists(), 'a file that could not be confirmed was removed'
         assert 'cannot confirm which file it created' in err, err
+
+
+class TestTheCompletionOfARollback:
+    """A rollback is over when its record says so -- and the record says so
+    BEFORE it is removed.
+
+    A power cut between the end of the rollback and the removal of the
+    record can bring the record back. A record that comes back says the
+    rollback is over, so the next run removes the leftover and does not undo
+    the host a second time.
+    """
+
+    def _a_store_with_a_snapshot(self, tree, state):
+        store = StateStore(tree.tmp / 'state')
+        store.save(state)
+        store.write_dump('/a/b', 'getfacl output')
+        return store
+
+    def test_a_record_that_says_the_rollback_is_over_does_not_undo_the_host_again(self, tree, capsys):
+        ctx = tree.context()
+        state = State(owned={'user': 'created', 'group': 'created'}, restore_required=['/a/b'])
+        store = self._a_store_with_a_snapshot(tree, record_rolled_back(state))
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+        captured = capsys.readouterr()
+        assert complete, 'the leftover record is removed'
+        assert not any('setfacl' in command for command in ctx.runner.commands()), ctx.runner.commands()
+        assert not ctx.ansible.calls, 'the host must not be changed a second time'
+        assert not store.exists(), 'the leftover record must be gone'
+        assert 'the rollback had already completed' in captured.out, captured.out
+
+    def test_a_record_that_could_not_be_removed_keeps_the_rollback_incomplete(self, tree, capsys, monkeypatch):
+        ctx = tree.context(agent_exists=False)
+        state = State(owned={'user': 'adopted', 'group': 'adopted'}, restore_required=['/a/b'])
+        state = record_target(state, '/a/b', 'tree', StateStore.dump_name('/a/b'))
+        store = self._a_store_with_a_snapshot(tree, state)
+        real = shutil.rmtree
+
+        def refuse(path, *args, **kwargs):
+            if pathlib.Path(path) == store.acl_dir:
+                raise OSError(13, 'Permission denied')
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, 'rmtree', refuse)
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+        captured = capsys.readouterr()
+        assert not complete, 'a rollback whose record could not be removed is not complete'
+        assert '=== rolled back' not in captured.out, captured.out
+        assert 'could not be removed' in (captured.out + captured.err), captured.out + captured.err
+        assert store.exists(), 'the record must stay'
+        assert State.from_json(store.path.read_text()).rolled_back, (
+            'the record must say the rollback is over: it was written before the removal'
+        )

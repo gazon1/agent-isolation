@@ -517,6 +517,11 @@ class Rollback:
         """
         cfg = self.cfg
         self._recover_the_unfinished_work()
+        if self.state.rolled_back:
+            # The record says the rollback ALREADY removed what this tool
+            # made: it is leftover data and not the record of an apply. The
+            # host is not touched a second time.
+            return self._remove_the_leftover_record()
         facts = self.collect_facts()
         plan = self.build_plan(facts)
         # Without a record there is nothing that says what is this script's.
@@ -585,7 +590,19 @@ class Rollback:
             # An unresolvable step is the same shape: nothing is destroyed until every
             # step that could run has run, and the journal is kept when one could not.
             if complete and not plan.unresolved:
-                self.store.destroy()
+                # THE ROLLBACK IS OVER, and the record says so BEFORE the
+                # record is removed: a record that comes back after a power
+                # cut is a record of a rollback that is over, and the next run
+                # must not undo the host a second time.
+                self.journal.mark_rolled_back()
+                problems = self.store.destroy()
+                if problems:
+                    eprint(
+                        "the rollback finished, but its record could not be removed: "
+                        + "; ".join(problems)
+                    )
+                    eprint("the record was kept: run the rollback again to remove it")
+                    return False
                 print("=== rolled back; the worktrees, their branches and their git data were not touched ===")
             else:
                 reason = plan.account.incomplete or (
@@ -596,6 +613,24 @@ class Rollback:
             return complete and not plan.unresolved
         finally:
             self._release_pool()
+
+    def _remove_the_leftover_record(self) -> bool:
+        """A record that says the rollback is over is only leftover data.
+
+        It is removed, and the host is NOT touched: the rollback that
+        removed what this tool made has already run, and the host is not to
+        be undone a second time.
+        """
+        problems = self.store.destroy()
+        if problems:
+            eprint(
+                "the rollback had already completed, but its record could not be removed: "
+                + "; ".join(problems)
+            )
+            eprint("the record was kept: run the rollback again to remove it")
+            return False
+        print("the rollback had already completed; its leftover record was removed")
+        return True
 
     def _recover_the_unfinished_work(self) -> None:
         """Settle what an earlier run left unfinished, before this one undoes anything.

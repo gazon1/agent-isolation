@@ -264,6 +264,12 @@ class State(_Model):
     # modes they had. Written before the modes change, so a process that
     # dies in between leaves the record that says how to put them back.
     retirement: RetirementRecord | None = None
+    # The rollback that removed what this tool made is OVER. The record
+    # survives then only as LEFTOVER DATA: a power cut between the end of
+    # the rollback and the removal of the record can bring it back, and a
+    # record that comes back says the rollback is over -- so the next run
+    # does not undo the host a second time.
+    rolled_back: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -395,6 +401,7 @@ def _next_state(
     grants: list[GrantRecord] | None = None,
     sudoers: SudoersRecord | None = ...,  # type: ignore[assignment]
     linger: Literal["yes", "no", "unknown"] | None = ...,  # type: ignore[assignment]
+    rolled_back: bool | None = None,
 ) -> State:
     return State(
         version=state.version,
@@ -409,6 +416,7 @@ def _next_state(
         grants=_copy_grants(state.grants) if grants is None else _copy_grants(grants),
         sudoers=state.sudoers if sudoers is ... else sudoers,  # type: ignore[arg-type]
         linger=state.linger if linger is ... else linger,  # type: ignore[arg-type]
+        rolled_back=state.rolled_back if rolled_back is None else rolled_back,
     )
 
 
@@ -692,6 +700,19 @@ def clear_retirement(state: State) -> State:
     return _next_state(state, retirement=None)
 
 
+def record_rolled_back(state: State) -> State:
+    """Say that the rollback is over: the host is already the way it was.
+
+    The rollback writes this BEFORE it removes its own record. A record
+    that comes back after a power cut then says what it means: the rollback
+    that removed what this tool made has already run, and the host is not
+    to be undone a second time.
+    """
+    if state.rolled_back:
+        return state
+    return _next_state(state, rolled_back=True)
+
+
 def record_grants(state: State, records: Sequence[GrantRecord]) -> State:
     """Replace the grant set with the grants this apply wrote.
 
@@ -861,20 +882,65 @@ class StateStore:
         finally:
             os.close(descriptor)
 
-    def destroy(self) -> None:
-        """Remove everything this store wrote. Nothing else in the directory."""
+    def destroy(self) -> list[str]:
+        """Remove everything this store wrote, and say what could not be removed.
 
-        def remove() -> None:
-            for name in ("state.json", "state", "targets", "lock"):
-                (self.directory / name).unlink(missing_ok=True)
-            shutil.rmtree(self.acl_dir, ignore_errors=True)
-            with contextlib.suppress(OSError):
-                self.directory.rmdir()
+        THE ORDER IS THE CONTRACT: the snapshots go first and the RECORD goes
+        last. A cleanup that fails half way therefore leaves the record -- the
+        one thing that says what has to be put back -- and the next run
+        retries the cleanup instead of finding a record that describes
+        nothing that could be restored.
 
+        THE REMOVAL IS DURABLE: the directory that held a name is synced
+        after the name is gone, so a power cut cannot bring back a record
+        that was removed. The record goes last, and it goes only when
+        everything else is gone.
+
+        THE LOCK FILE STAYS. It is not data: its INODE is the lock, and a
+        second file under the same name is a second lock. A cleanup that
+        removed it would let the next apply take a lock nobody else holds.
+
+        The problems it could not solve are returned: an empty list means the
+        recovery data is gone.
+        """
+        problems: list[str] = []
         if self.dry_run:
-            print(f"# rm --force --recursive {self.directory}/{{state.json,state,targets,lock,acl}}")
+            print(f"# rm --force --recursive {self.directory}/{{state.json,state,targets,acl}}")
+            return problems
+
+        def remove_file(path: Path) -> None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as error:
+                problems.append(f"{path}: {error.strerror or error}")
+                return
+            # The NAME is what a record is found under, and a name lives in
+            # the directory that holds it: the removal is durable only once
+            # that directory is synced.
+            _fsync_the_directory(path.parent)
+
+        if self.acl_dir.exists():
+            try:
+                shutil.rmtree(self.acl_dir)
+            except OSError as error:
+                problems.append(f"{self.acl_dir}: {error.strerror or error}")
+            else:
+                _fsync_the_directory(self.directory)
+        for name in ("state", "targets"):
+            remove_file(self.directory / name)
+        if problems:
+            # The record stays: it is the one thing that says what has to be
+            # put back, and the one thing the next run needs.
+            return problems
+        remove_file(self.path)
+        try:
+            self.directory.rmdir()
+        except OSError:
+            # The directory holds the lock file and the shared pool: it stays.
+            pass
         else:
-            remove()
+            _fsync_the_directory(self.directory.parent)
+        return problems
 
     def _load_legacy(self) -> State:
         """Read what the fish version wrote (`state`, `targets`, `acl/<escaped>.acl`)."""
@@ -1011,6 +1077,10 @@ class Journal:
         if self.state.retirement is None:
             return
         self._commit(clear_retirement(self.state))
+
+    def mark_rolled_back(self) -> None:
+        """Say that the rollback is over -- BEFORE the record is removed."""
+        self._commit(record_rolled_back(self.state))
 
     def grants(self, records: Sequence[GrantRecord]) -> None:
         self._commit(record_grants(self.state, records))

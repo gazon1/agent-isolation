@@ -15,46 +15,97 @@ from agent_isolation.accounts import AccountUpdate
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.provision import (
     _entry_status,
-    account_ownership,
     missing_toolchain_refusal,
     needs_own_group,
     optional_toolchain_refusal,
+    plan_the_resources,
 )
 from agent_isolation.state import State, StateStore
 from support.builders import build_provisioner
 
 
-class TestTheOwnershipTheJournalRecords:
-    """What the journal claims about the account and its groups.
+class TestTheOnePlanOfTheResources:
+    """What this apply INTENDS to do with every resource it touches.
 
-    The claim is STICKY — `rollback` believes it — so "created" and "adopted"
-    are decided from facts, once, and never from a later reading.
+    The plan is built ONCE, out of the facts the preflight read, and it is
+    the only thing that says what the playbook will create and what it will
+    find there. A resource is in the CREATE list only when the playbook
+    really creates it -- the claim the journal writes afterwards follows the
+    plan, and `rollback` believes that claim.
     """
 
-    def test_a_new_account_creates_what_is_not_there(self):
-        assert account_ownership(True, "absent", "absent") == (
-            ("user", "created"),
-            ("group", "created"),
-            ("own-group", "created"),
-        )
+    @staticmethod
+    def _plan(**overrides):
+        facts = {
+            "account_exists": False,
+            "group_status": "absent",
+            "own_group_status": "absent",
+            "create_own_group": True,
+            "heavy_status": ("absent", "absent"),
+            "expected_uid": 1000,
+            "expected_gid": 1000,
+        }
+        facts.update(overrides)
+        return plan_the_resources(**facts)
+
+    def test_a_new_account_on_an_empty_host_creates_everything(self):
+        plan = self._plan()
+        assert [resource.key for resource in plan.creations] == [
+            "user",
+            "group",
+            "own-group",
+            "heavy-base",
+            "heavy-pool",
+        ]
+        assert plan.adoptions == ()
 
     def test_an_adopted_account_is_never_claimed(self):
-        assert account_ownership(False, "verified", "verified") == (
-            ("user", "adopted"),
-            ("group", "adopted"),
-            ("own-group", "adopted"),
+        plan = self._plan(
+            account_exists=True,
+            group_status="verified",
+            own_group_status="verified",
+            create_own_group=False,
+            heavy_status=("verified", "verified"),
         )
+        assert [resource.key for resource in plan.adoptions] == [
+            "user",
+            "group",
+            "own-group",
+            "heavy-base",
+            "heavy-pool",
+        ]
+        assert plan.creations == ()
 
     def test_the_group_is_independent_of_the_account(self):
         """A host may carry the collaboration group and no `agent`: claiming the
         group as created there would make rollback delete a group this script
         never made."""
-        assert dict(account_ownership(True, "verified", "absent"))["group"] == "adopted"
-        assert dict(account_ownership(False, "absent", "verified"))["group"] == "created"
+        plan = self._plan(group_status="verified")
+        assert {r.key: r.disposition for r in plan.resources}["group"] == "adopt"
+        plan = self._plan(
+            account_exists=True,
+            group_status="absent",
+            own_group_status="verified",
+            create_own_group=False,
+        )
+        assert {r.key: r.disposition for r in plan.resources}["group"] == "create"
 
-    def test_the_private_group_is_independent_of_the_account_too(self):
-        assert dict(account_ownership(True, "absent", "verified"))["own-group"] == "adopted"
-        assert dict(account_ownership(False, "absent", "absent"))["own-group"] == "created"
+    def test_the_private_group_is_only_planned_when_the_playbook_creates_it(self):
+        """The private group is created for a NEW account, and for an adopted
+        one only when the account is moved onto it. A host that carries the
+        account but not the group, and whose primary group is not privileged,
+        never gets the group -- so the plan does not put it in the CREATE
+        list, and the journal never claims it."""
+        plan = self._plan(account_exists=True, create_own_group=False, own_group_status="absent")
+        assert "own-group" not in [resource.key for resource in plan.resources]
+        assert "own-group" not in [resource.key for resource in plan.creations]
+
+    def test_the_intents_carry_the_numbers_the_apply_reserved(self):
+        plan = self._plan()
+        intents = {intent.key: intent for intent in plan.intents()}
+        assert intents["user"].uid == 1000
+        assert intents["own-group"].gid == 1000
+        assert intents["heavy-pool"].reserved is None
 
 
 class TestThePrivateGroup:
@@ -80,7 +131,14 @@ class TestTheOneVocabulary:
     def test_a_group_nobody_could_look_at_is_never_claimed(self):
         """An entry that could not be read is NOT an absent one: claiming it
         would make rollback delete a group this script never made."""
-        assert dict(account_ownership(True, "unverifiable", "unverifiable"))["group"] == "adopted"
+        plan = plan_the_resources(
+            account_exists=False,
+            group_status="unverifiable",
+            own_group_status="unverifiable",
+            create_own_group=False,
+            heavy_status=("verified", "verified"),
+        )
+        assert {r.key: r.disposition for r in plan.resources}["group"] == "adopt"
 
     def test_a_private_group_nobody_could_look_at_is_not_created(self):
         assert needs_own_group("unverifiable", True, ()) is False
@@ -168,5 +226,16 @@ class TestTheDecisionsAreTheSameOnEveryPath:
         store = StateStore(tree.tmp / 'state')
         build_provisioner(ctx, store).apply()
         saved = State.from_json(store.path.read_text())
-        expected = dict(account_ownership(False, "verified", "verified"))
+        plan = plan_the_resources(
+            account_exists=True,
+            group_status="verified",
+            own_group_status="verified",
+            create_own_group=False,
+            heavy_status=("verified", "verified"),
+        )
+        expected = {
+            resource.key: ("created" if resource.disposition == "create" else "adopted")
+            for resource in plan.resources
+            if resource.key in ("user", "group", "own-group")
+        }
         assert {key: saved.owned.get(key) for key in expected} == expected

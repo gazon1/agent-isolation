@@ -1851,9 +1851,8 @@ there.
 
 ## Recovery of a partly executed apply
 
-An `apply` that dies half way leaves the host in a state the journal describes,
-and `rollback` undoes exactly what the journal says this tool made. Three rules
-follow for the operator.
+An `apply` that dies half way leaves the host in a state the journal
+describes, and `rollback` undoes exactly what the journal says this tool made.
 
 A rollback is **not** "the host as it was". A resource the journal records as
 **created** is this tool's, and a rollback removes it; a resource it records as
@@ -1861,49 +1860,27 @@ A rollback is **not** "the host as it was". A resource the journal records as
 phase created and never recorded **survives** a rollback, because the journal
 does not know about it — it has to be removed by hand.
 
-An apply that is killed in the middle of the identity phase leaves the
-**intents** of that phase in the journal: the resources it was going to create
-and the numbers it had reserved for them — and not a claim that they were
-created. The next apply or the next rollback settles them against the host: a
-resource that carries the number this apply reserved is this tool's, and a
-rollback removes it, while a resource that carries another number is somebody
-else's — it is **left alone**, the operator is told, and the journal is kept.
+| Situation | What is left on the host | What the operator does |
+|---|---|---|
+| The apply was refused before its first change | nothing: the host is as it was found | do what the refusal named, and run the apply again |
+| The apply died in the middle of the identity phase | the account and the groups that are really there | run the rollback: the resources that carry the number this apply reserved are removed, and the ones that carry another number are left alone and named |
+| The apply died during the ACL phase | the grants it may have written | run the rollback: the targets it may have touched go back to the ACL they had before the first apply, and every other path is left alone |
+| The apply was refused by an audit | a provisioned host | remove the sudo rule the audit named, and run the rollback |
+| The rollback itself could not finish | the host as far as the rollback got, and the journal | the journal is kept on purpose — run the rollback again |
 
-A rollback restores the ACLs this apply may have written, and only those. The
-ACL phase is preceded by a write-ahead in the journal, so a failure before that
-phase leaves every ACL alone, and a failure during it restores the targets it
-may have touched.
+A rollback restores only the ACLs the journal marks, and the limit of that is
+worth stating: a change the operator made **outside** the marked targets
+survives, and a change made **inside** one of them does **not** — a marked
+target goes back to the state before the first apply.
 
-The limit of that write-ahead is worth stating: a change the operator made
-**outside** the targets it names survives a rollback, and a change the operator
-made **inside** one of them does **not** — a marked target goes back to the
-state before the first apply. Keeping it would need a second snapshot of the
-state this tool wrote, and this tool does not have one.
-
-A retry **converges**, or it **refuses with a concrete reason**: what is on the
-host, and what the operator has to do about it. It never claims something it
-did not do, and it never removes a resource it did not make. That is a claim
-about the failure boundaries the recovery matrix breaks on purpose — before the
-first mutation, in the middle of the identity, after the identity, during the
-ACL phase, after the ACL phase and before the record, and during the final audit
-— and not a promise about every failure there is.
-
-A refusal leaves the host in one of two states. A refusal in the **preflight**
-— before the first change — leaves the host exactly as it was found. A refusal
-**later** in the run leaves the changes of the earlier stages and their journal
-records in place: the preflight audit runs after the identity phase and the
-final audit after the ACL phase, so those two refusals leave a provisioned host
-behind. The recovery of such a refusal follows the rules of the stage that
-refused it.
-
-The journal survives the death of the process that wrote it and a power cut: it
-is written with a rename, and the directory that holds the new name is synced
-afterwards. Nothing is promised about the playbook's own writes to the host.
+A retry **converges**, or it **refuses with a concrete reason**: what is on
+the host, and what the operator has to do about it. It never claims something
+it did not do, and it never removes a resource it did not make.
 
 The contract of every stage — what it changes, what the journal says
 afterwards, what a failure after it leaves, what a retry does — is written down
-in [`docs/recovery.md`](docs/recovery.md). How each of those lines is proven is
-in [`docs/verification.md`](docs/verification.md).
+in [`docs/recovery.md`](docs/recovery.md). How each of those lines is proven
+is in [`docs/verification.md`](docs/verification.md).
 
 ## Install
 

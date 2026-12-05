@@ -1,8 +1,10 @@
 """The journal: what is recorded, and what it records first."""
 
+import shutil
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -293,7 +295,7 @@ class TestJournal:
         ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 2001, 969, str(tree.agent_home), '/bin/bash')
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
-        plan = provisioner._plan_account(ctx.accounts.passwd(AGENT), *provisioner._group_facts())
+        plan = provisioner._plan_account(ctx.accounts.passwd(AGENT))
         primary = [r for r in plan.removed if r.primary]
         assert [r.group for r in primary] == ['docker']
 
@@ -367,7 +369,7 @@ class TestPasswordState:
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
         account = ctx.accounts.passwd(AGENT)
-        plan = provisioner._plan_account(account, *provisioner._group_facts())
+        plan = provisioner._plan_account(account)
         return provisioner._plan_memberships(account, plan.passwd_code)[0]
 
     def _locked(self, tree, ctx) -> bool:
@@ -570,3 +572,62 @@ class TestTheLingerBaseline:
         journal = Journal(store, State())
         journal.linger('no')
         assert State.from_json(store.path.read_text()).linger == 'no'
+
+
+class TestTheCleanupOfTheRecoveryData:
+    """The cleanup of the recovery data has a VERIFIABLE result.
+
+    It says what it could not remove, it removes the record LAST, and every
+    removal is made durable: a name lives in the directory that holds it, so
+    the directory is synced after the name is gone.
+    """
+
+    def _a_store_with_a_snapshot(self, tree):
+        store = StateStore(tree.tmp / 'state')
+        store.save(State())
+        store.write_dump('/a/b', 'getfacl output')
+        return store
+
+    def _refuse_the_snapshots(self, monkeypatch, store):
+        real = shutil.rmtree
+
+        def refuse(path, *args, **kwargs):
+            if Path(path) == store.acl_dir:
+                raise OSError(13, 'Permission denied')
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, 'rmtree', refuse)
+
+    def test_a_cleanup_that_cannot_remove_the_snapshots_says_so(self, tree, monkeypatch):
+        store = self._a_store_with_a_snapshot(tree)
+        self._refuse_the_snapshots(monkeypatch, store)
+        problems = store.destroy()
+        assert problems, 'a cleanup that removed nothing must say so'
+        assert store.exists(), 'the record must stay when the snapshots could not be removed'
+
+    def test_a_cleanup_that_removes_everything_leaves_nothing(self, tree):
+        store = self._a_store_with_a_snapshot(tree)
+        problems = store.destroy()
+        assert problems == [], problems
+        assert not store.exists(), 'the record must be gone'
+        assert not store.acl_dir.exists(), 'the snapshots must be gone'
+
+    def test_the_removal_is_made_durable(self, tree, monkeypatch):
+        """A power cut cannot bring back a record that was removed: the
+        directory that held its name is synced after the name is gone."""
+        store = self._a_store_with_a_snapshot(tree)
+        synced = []
+        monkeypatch.setattr(
+            'agent_isolation.state._fsync_the_directory', lambda path: synced.append(Path(path))
+        )
+        store.destroy()
+        assert store.directory in synced, 'the directory that held the record must be synced'
+
+    def test_the_lock_file_stays(self, tree):
+        """The lock file is not data: its INODE is the lock, and a second file
+        under the same name is a second lock."""
+        store = self._a_store_with_a_snapshot(tree)
+        lock = store.directory / 'lock'
+        lock.touch()
+        store.destroy()
+        assert lock.exists(), 'the lock file must stay'
