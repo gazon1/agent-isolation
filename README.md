@@ -2063,11 +2063,31 @@ The journal holds two kinds of claim, and the ORDER is the difference between a
 rollback that can undo an interrupted `apply` and one that cannot. A resource this apply
 **found** is claimed **after** the playbook that confirmed it: a resource that predated
 `apply` cannot be ours, so the claim about it cannot be wrong. A resource this apply
-**creates** is claimed **before** the playbook, as an **intent** — because a claim written
-after it is a claim a `kill -9` can take with it, and the account would then be on the
-host with nothing in the journal to undo it. An intent the playbook did not carry out is
-**taken back**: the journal goes back to what it was before this apply, so a failed `apply`
-still leaves no claim about a resource that is not there.
+**creates** is claimed **before** the playbook, as a **pending claim** — because a claim
+written after it is a claim a `kill -9` can take with it, and the account would then be on
+the host with nothing in the journal to undo it.
+
+A pending claim is an INTENT and not a fact, so the rollback does not believe it: it
+confirms it against the host first, and each resource carries its own **proof** — the
+account answers to the uid this apply reserved, the private group to the gid it
+reserved, the collaboration group to the gid the playbook was told to use, and the
+heavy directories to the identity (device and inode) of the object this tool created.
+The proof decides one of four verdicts: **confirmed** (ours, so it may be undone),
+**absent** (nothing to undo, so the claim is taken back), **foreign** (somebody else's,
+so it is kept), and **unknown** (present, but not provable — it is kept, the journal is
+kept, and the operator is told). Existence is not ownership: a retry never turns an
+unknown claim into ours just because a path with that name is there.
+
+The pool directories are PUBLISHED, not created in place: the directory is prepared
+under a name of its own inside the tool's own state directory, the claim about it — its
+(device, inode) — is written to the journal BEFORE it is published, and the publish never
+replaces a name. So a directory that somebody else made while the apply was running is
+refused, not adopted and not chmodded.
+
+An apply is not atomic — it is ten mutating stages, and a failure after any of them
+leaves the earlier ones applied. What each stage leaves behind, what a retry does with
+it, and what `rollback` cannot undo are written down in
+[**docs/recovery.md**](docs/recovery.md).
 
 ## Supported interface
 
@@ -2383,6 +2403,9 @@ src/agent_isolation/
   ansible.py        playbook invocation and the trusted temp/config environment
   acl.py            ACL reading (from the kernel's xattr), mask policy and the grant calculation
   state.py          State, the atomic store, its lock, and the Journal
+  claims.py         the one place that decides whether a resource is ours: the proof
+                    of each resource, and the confirmed/absent/foreign/unknown verdicts
+  renameat2.py      the rename that publishes a directory without ever replacing a name
   artifact.py       the wheel preparation the installer runs as the invoking user
   provision.py      apply
   check.py          check, and the three-outcome Report
@@ -2405,6 +2428,8 @@ tests/test_provision.py       apply
 tests/test_runner.py          Result and Runner
 tests/test_rollback.py        rollback
 tests/test_rollback_matrix.py  the failure boundaries of a rollback, and what each must leave
+tests/test_recovery.py         the recovery contract: the failure injection after every
+                              mutating stage, and what a retry does with what it leaves
 tests/test_state.py           State, the atomic store, its lock, and the Journal
 tests/test_proc.py             the contract of the one subprocess helper
 tests/test_kernel_acl.py      the boundary, answered by the kernel in a user namespace
@@ -2419,6 +2444,9 @@ tests/test_release_evidence.py  the release records in docs/releases, checked
 tests/support/release_evidence.py  the release record model, the three checks, and the one entry point
 docs/verification.md          how the claims are proven on a host: the evidence labels, the
                               procedure, the phase matrix and the recorded evidence
+docs/recovery.md              the recovery contract of a partly executed apply: the ten
+                              stages, the pending claims and their proofs, the retry,
+                              and what rollback cannot undo
 docs/verification-records/    the dated record of a run: the environment, the observed verdicts
                               and what the run did not prove
 install.sh                    the root-owned install

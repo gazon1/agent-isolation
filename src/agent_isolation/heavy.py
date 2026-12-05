@@ -64,11 +64,14 @@ import contextlib
 import errno
 import fcntl
 import os
+import secrets
+import shutil
 import stat
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import IO
 
+from . import renameat2
 from .config import Config
 from .errors import AgentAccountError
 
@@ -1089,6 +1092,133 @@ def open_holders(paths: Sequence[Path]) -> list[int] | None:
     return holders
 
 
+#: The prefix of the name a directory is PREPARED under, before it is
+#: published under the name the host knows it by.
+PUBLISH_PREFIX = ".publish-"
+
+
+def publish_directory(
+    staging_parent: Path,
+    target: Path,
+    mode: int,
+    on_prepared: Callable[[Path, tuple[int, int]], None] | None = None,
+) -> tuple[int, int]:
+    """Create `target` and PROVE that this process created it.
+
+    THE PROTOCOL, and the order is the whole of it:
+
+    * PREPARE — the directory is created under a name nobody else can
+      guess, inside the tool's own state directory. It is a real
+      directory with this process's own inode, so this process KNOWS it
+      created it — and the name is the ownership marker: a `.publish-`
+      entry in the tool's own root-owned state directory is this tool's,
+      and the next run sweeps it;
+    * RECORD — `on_prepared` is called with the identity of the prepared
+      directory, BEFORE it is published. The journal therefore knows the
+      inode the pool will carry before the pool is visible under its own
+      name: a claim written after the publish is a claim a `kill -9` can
+      take with it;
+    * PUBLISH — the prepared directory is renamed onto its own name with
+      `RENAME_NOREPLACE`, so the publish never replaces a name somebody
+      else took in the meantime. A directory that appeared while the
+      apply was running stays THEIRS: it is not chmodded, not claimed
+      and not removed.
+
+    The mode is set THROUGH the descriptor, and the descriptor is opened
+    with `O_NOFOLLOW`: there is no path left to re-resolve between the
+    check and the change, and a symlink at the prepared name cannot make
+    the kernel change something else.
+
+    The answer is the (device, inode) of the published directory — the
+    same inode before and after the rename, because a rename does not
+    change what the object IS.
+    """
+    staging_parent.mkdir(parents=True, exist_ok=True)
+    staging = staging_parent / f"{PUBLISH_PREFIX}{secrets.token_hex(8)}"
+    try:
+        os.mkdir(staging, 0o700)
+    except OSError as error:
+        raise AgentAccountError(
+            f"cannot prepare the shared pool's directory {target} ({error.strerror or error})"
+        ) from error
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        os.fchmod(descriptor, mode)
+        info = os.fstat(descriptor)
+        identity = (info.st_dev, info.st_ino)
+        if on_prepared is not None:
+            on_prepared(staging, identity)
+        code = renameat2.answer(staging, target)
+        if code != 0:
+            raise AgentAccountError(_why_the_publish_failed(target, code))
+        return identity
+    except BaseException:
+        # The prepared directory goes away again; the PUBLISHED one does
+        # not, and there is none: the publish is the last thing that
+        # happens here.
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _why_the_publish_failed(target: Path, code: int) -> str:
+    """What the kernel said about the publish, in words about the host."""
+    if code == errno.EEXIST:
+        return (
+            f"the shared pool's directory {target} is there, and this apply did not create it — "
+            "it appeared while the apply was running, and it is not this tool's to change or to "
+            "claim"
+        )
+    if code in (errno.ENOSYS, errno.EINVAL):
+        return (
+            f"the shared pool's directory {target} cannot be published safely: this kernel cannot "
+            "rename a name without replacing it, and a replaced directory is a directory whose "
+            "identity nobody recorded"
+        )
+    if code == errno.EXDEV:
+        return (
+            f"the shared pool's directory {target} is on another filesystem than the tool's state "
+            "directory, and the directory cannot be published from there"
+        )
+    return (
+        f"cannot publish the shared pool's directory {target} "
+        f"({os.strerror(code) if code else 'unknown error'})"
+    )
+
+
+def sweep_unpublished(directory: Path) -> list[str]:
+    """Remove the directories a KILLED publish left behind.
+
+    A prepared directory is this tool's: the name carries a random token
+    and it lives in the tool's own root-owned state directory, and only
+    this tool (as root) writes there. So a leftover is ours to remove —
+    and it is removed before the next publish, or the state directory
+    keeps the debris of every killed run.
+
+    The store's lock is held for the whole run, so no other run can be in
+    the middle of a publish while this sweeps.
+    """
+    removed: list[str] = []
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return removed
+    for entry in entries:
+        if not entry.name.startswith(PUBLISH_PREFIX):
+            continue
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            shutil.rmtree(entry)
+        except OSError:
+            continue
+        removed.append(str(entry))
+    return removed
+
+
 class Retirement:
     """The admission lock the pool's own maintenance takes before it takes a
     slot away.
@@ -1122,8 +1252,18 @@ class Retirement:
     `O_NOFOLLOW` and everything is done through that descriptor.
     """
 
-    def __init__(self, paths: Sequence[Path], action: str = "shrink"):
+    def __init__(
+        self,
+        paths: Sequence[Path],
+        action: str = "shrink",
+        on_closed: Callable[[Path, int, tuple[int, int]], None] | None = None,
+    ):
         self.paths = list(paths)
+        #: What is told about a file RIGHT AFTER it was closed: the path, the
+        #: mode it had before, and the identity it carried. It is called while
+        #: the file is still open and locked, so the journal names the file
+        #: that was closed and not whatever the path may point at later.
+        self._on_closed = on_closed
         #: What the maintenance is doing, in the words of the refusal: the pool
         #: cannot "shrink", and it cannot "be removed". The same three facts,
         #: said about the two operations that need them.
@@ -1132,7 +1272,12 @@ class Retirement:
         #: before it was closed. The mode is kept next to the DESCRIPTOR it
         #: belongs to, so it goes back onto the file that was closed and never
         #: onto whatever a path may point at by then.
-        self._files: list[tuple[IO[bytes], int]] = []
+        self._files: list[tuple[IO[bytes], int, Path]] = []
+        #: Every file whose mode this retirement could NOT put back, and why.
+        #: The list GROWS: a release that is called twice — once when the
+        #: retirement gives up, once when the run ends — must not lose what
+        #: the first one could not restore.
+        self.failures: list[tuple[Path, str]] = []
         #: The descriptor of the POOL directory, locked for as long as this
         #: retirement lasts. One retirement at a time per pool: two of them at
         #: once would close each other's files and put the modes back in the
@@ -1273,6 +1418,18 @@ class Retirement:
                     "has to be closed before it can be taken away, or a participant may open it in the "
                     "gap and wait for a lock nobody will ever give it"
                 ) from error
+            if self._on_closed is not None:
+                # The journal names the file that was closed — and it names it
+                # by its IDENTITY, because the mode goes back onto that file
+                # and not onto whatever the path may point at by then.
+                try:
+                    self._on_closed(path, original, (info.st_dev, info.st_ino))
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.fchmod(descriptor, original)
+                    os.close(descriptor)
+                    self.release()
+                    raise
             try:
                 # Not a context manager: the file has to stay open (and
                 # locked) until the playbook has removed it.
@@ -1297,11 +1454,11 @@ class Retirement:
                 os.close(descriptor)
                 self.release()
                 raise
-            self._files.append((handle, original))
+            self._files.append((handle, original, path))
 
     def _lock_the_files(self) -> None:
         """Take the exclusive lock on every file: a held file is a refusal."""
-        for path, (handle, _) in zip(self.paths, self._files, strict=True):
+        for path, (handle, _, _) in zip(self.paths, self._files, strict=True):
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as error:
@@ -1320,7 +1477,7 @@ class Retirement:
         """
         prove_the_pool_is_free(self.paths, self.action)
 
-    def release(self) -> None:
+    def release(self) -> list[tuple[Path, str]]:
         """Let go of the files, and put their modes back.
 
         The modes go back because a retirement that did not happen must not
@@ -1340,11 +1497,27 @@ class Retirement:
         file that nobody asked for. The retired mode is the only one this
         retirement may put back.
         """
+        failures: list[tuple[Path, str]] = []
         while self._files:
-            handle, mode = self._files.pop()
-            with contextlib.suppress(OSError, ValueError):
-                if stat.S_IMODE(os.fstat(handle.fileno()).st_mode) == RETIRED_MODE:
-                    os.fchmod(handle.fileno(), mode)
+            handle, mode, path = self._files.pop()
+            try:
+                current = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
+            except (OSError, ValueError) as error:
+                failures.append((path, f"could not be looked at ({error})"))
+            else:
+                if current == mode:
+                    # It already carries the mode it had: there is nothing
+                    # to put back, and nothing that could have gone wrong.
+                    pass
+                elif current == RETIRED_MODE:
+                    try:
+                        os.fchmod(handle.fileno(), mode)
+                    except (OSError, ValueError) as error:
+                        failures.append((path, f"could not be put back ({error})"))
+                else:
+                    failures.append(
+                        (path, f"carries mode {current:04o}, which this retirement did not set")
+                    )
             with contextlib.suppress(OSError, ValueError):
                 handle.close()
         if self._pool is not None:
@@ -1353,3 +1526,5 @@ class Retirement:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
             with contextlib.suppress(OSError):
                 os.close(descriptor)
+        self.failures.extend(failures)
+        return self.failures
