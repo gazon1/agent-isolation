@@ -32,6 +32,7 @@ Opt-in by design — it needs KVM, ~600 MB of image, and a few minutes:
 Without that variable every case skips, so `pytest` stays fast and offline.
 """
 
+import base64
 import json
 import os
 import pathlib
@@ -2815,3 +2816,494 @@ class TestVMHostLifecycle:
         rooted = ready.ssh('sudo', BIN, 'check', '--dev', dev, wt, check=False, timeout=600)
         assert rooted.returncode == 0, f'{rooted.stdout}\n{rooted.stderr}'
         assert 'every invariant holds' in rooted.stdout
+
+# -- the recovery matrix, on a host that really changes ----------------------
+
+#: The playbook of the INSTALLED tool. It is the one place where a failure
+#: can be put exactly at the boundary a case is about: the tool runs it
+#: twice -- once for the identity, once for the ACLs -- and the injector
+#: counts the runs.
+PLAYBOOK_BIN = f'{LIB}/agent-isolation/bin/ansible-playbook'
+
+#: Where the fault injector keeps its count and its plan.
+FAULT_DIR = '/var/tmp/aa-fault'
+
+#: The rule the injected fault gives the agent. It is what the audit exists
+#: to catch, and the case that injected it takes it away again.
+ESCALATION_FILE = '/etc/sudoers.d/99-injected-escalation'
+ESCALATION_RULE = 'agent ALL=(ALL) NOPASSWD: ALL'
+
+#: The wrapper that takes the playbook's place. It counts the runs and lets
+#: the plan break the one the case names; the real playbook is right there,
+#: under its own name.
+THE_FAULT_INJECTOR = """#!/bin/sh
+# The FAULT INJECTOR. It counts the runs of the playbook and lets the plan
+# break the one the case names. The real playbook is right here, under its
+# own name, and everything else about the host stays the real thing.
+REAL=$(dirname "$0")/ansible-playbook.real
+STATE=/var/tmp/aa-fault
+mkdir -p "$STATE"
+n=$(( $(cat "$STATE/count" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$STATE/count"
+AA_N=$n
+AA_REAL=$REAL
+export AA_N AA_REAL
+if [ -f "$STATE/plan" ]; then . "$STATE/plan"; fi
+exec "$REAL" "$@"
+"""
+
+#: The identity playbook is broken AFTER some of its tasks ran: the private
+#: directories of the agent are made after the account and its home, so a
+#: private directory that cannot be made fails the task with the account,
+#: the groups and the home already there.
+PLAN_BREAK_THE_IDENTITY = """if [ "$AA_N" = 1 ]; then
+    for arg in "$@"; do
+        case "$arg" in @*) vars="${arg#@}";; esac
+    done
+    /usr/bin/python3 /var/tmp/aa-fault/break_the_identity.py "$vars"
+fi
+"""
+
+#: The private directory that cannot be made: it is under a file.
+BREAK_THE_IDENTITY = '''"""Put a private directory on the list that cannot be made.
+
+The identity playbook makes the private directories of the agent AFTER the
+account and its home, so the tasks before this one have already run when the
+task on this path fails.
+"""
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as handle:
+    variables = json.load(handle)
+directories = list(variables.get("agent_private_dirs") or [])
+directories.append("/etc/hostname/aa-no-such-dir")
+variables["agent_private_dirs"] = directories
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(variables, handle)
+'''
+
+#: The ACL phase is not allowed to run at all: the failure lands before it.
+PLAN_FAIL_THE_ACL_PHASE = """if [ "$AA_N" = 2 ]; then
+    echo "the injected fault: the ACL phase was not allowed to run" >&2
+    exit 7
+fi
+"""
+
+#: The ACL phase runs, and one of its grants cannot land: the grants before
+#: it stay where they landed.
+PLAN_BREAK_THE_GRANTS = """if [ "$AA_N" = 2 ]; then
+    for arg in "$@"; do
+        case "$arg" in @*) vars="${arg#@}";; esac
+    done
+    /usr/bin/python3 /var/tmp/aa-fault/break_the_grants.py "$vars"
+fi
+"""
+
+#: The journal cannot be written once the ACL phase is through: the grants
+#: are on the host and the record of them is not.
+PLAN_FREEZE_THE_JOURNAL = f"""if [ "$AA_N" = 2 ]; then
+    "$AA_REAL" "$@"
+    rc=$?
+    chattr +i {STATE_FILE}
+    exit $rc
+fi
+"""
+
+#: The agent is given a sudo rule right after the identity phase. The audit
+#: that runs before the ACL phase catches it, and the apply stops with the
+#: identity there and no grant written.
+PLAN_ESCALATE_AFTER_THE_IDENTITY = f"""if [ "$AA_N" = 1 ]; then
+    "$AA_REAL" "$@"
+    rc=$?
+    printf '{ESCALATION_RULE}\\n' > {ESCALATION_FILE}
+    chmod 0440 {ESCALATION_FILE}
+    exit $rc
+fi
+"""
+
+#: The same rule, right after the ACL phase: the final audit catches it.
+PLAN_ESCALATE_AFTER_THE_ACL_PHASE = f"""if [ "$AA_N" = 2 ]; then
+    "$AA_REAL" "$@"
+    rc=$?
+    printf '{ESCALATION_RULE}\\n' > {ESCALATION_FILE}
+    chmod 0440 {ESCALATION_FILE}
+    exit $rc
+fi
+"""
+
+#: The grant that cannot land: a path that is not there.
+BREAK_THE_GRANTS = '''"""Put a grant on the ACL list that cannot land.
+
+The playbook applies the grants in the order they are given, so the ones
+before this one are on the host when the ACL task fails on it. That is the
+state a failure in the middle of the ACL phase leaves behind.
+"""
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as handle:
+    variables = json.load(handle)
+grants = list(variables.get("agent_acl_grants") or [])
+grants.append({
+    "path": "/proc/aa-no-such-path",
+    "entity": "agent",
+    "etype": "user",
+    "permissions": "r-x",
+})
+variables["agent_acl_grants"] = grants
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(variables, handle)
+'''
+
+
+def write_a_file_on_the_guest(vm, path: str, text: str, mode: int = 0o644) -> None:
+    """Write a file on the guest, as root, without a quoting puzzle."""
+    payload = base64.b64encode(text.encode('utf-8')).decode('ascii')
+    quoted = shlex.quote(path)
+    vm.ssh('sudo', 'sh', '-c',
+           f'mkdir -p "$(dirname {quoted})" && printf %s {payload} | base64 -d > {quoted} '
+           f'&& chmod {mode:o} {quoted}')
+
+
+def install_the_fault_injector(vm, plan: str) -> None:
+    """Put a fault between the tool and its playbook.
+
+    The real playbook is moved aside under its own name and the wrapper takes
+    its place. The wrapper counts the runs, so the plan can break exactly the
+    one the case is about.
+    """
+    vm.ssh('sudo', 'mv', PLAYBOOK_BIN, f'{PLAYBOOK_BIN}.real')
+    write_a_file_on_the_guest(vm, f'{FAULT_DIR}/plan', plan)
+    write_a_file_on_the_guest(vm, PLAYBOOK_BIN, THE_FAULT_INJECTOR, mode=0o755)
+    vm.ssh('sudo', 'rm', '-f', f'{FAULT_DIR}/count')
+
+
+def remove_the_fault_injector(vm) -> None:
+    """Give the tool its own playbook back."""
+    vm.ssh('sudo', 'sh', '-c',
+           f'if [ -f {PLAYBOOK_BIN}.real ]; then mv {PLAYBOOK_BIN}.real {PLAYBOOK_BIN}; fi; '
+           f'rm -rf {FAULT_DIR}')
+
+
+def remove_the_escalation(vm) -> None:
+    """Take the injected sudo rule away: the agent must not keep it."""
+    vm.ssh('sudo', 'rm', '-f', ESCALATION_FILE, check=False)
+
+
+def the_record_on_disk(vm) -> dict | None:
+    """The journal AS IT IS ON THE DISK -- read, not reported.
+
+    None when there is no journal. A journal that is there and cannot be read
+    is an error and not an absence: it is not read as "nothing was claimed".
+    """
+    state = the_state_of_a_path(vm, STATE_FILE)
+    if state.state == ABSENT:
+        return None
+    if state.state != PRESENT:
+        raise AssertionError(
+            f'the journal at {STATE_FILE} could not be read (exit code {state.code}), '
+            'so what it says is unknown'
+        )
+    raw = guest_text(vm, 'sudo', 'cat', STATE_FILE)
+    try:
+        return json.loads(raw)
+    except ValueError as error:
+        raise AssertionError(f'the journal at {STATE_FILE} could not be read: {error}') from error
+
+
+class TestTheRecoveryMatrixOnARealHost:
+    """The recovery of a partly executed apply, on a host that really changes.
+
+    The unit suite (tests/test_recovery.py) proves the RECOVERY LOGIC against a
+    host that is simulated: it changes the files, it answers the journal, and
+    it fails where the case says. This class is the other half -- the real
+    playbook, the real kernel ACLs, the real journal on the real disk -- and it
+    walks the apply's stages in order, failing at each of them in turn.
+
+    THE FAILURE IS INJECTED AT ONE PLACE: the playbook run. The tool runs it
+    twice -- once for the identity, once for the ACLs -- so a wrapper that
+    counts the runs can break exactly the boundary a case is about. Nothing
+    else about the host is faked: the account, the groups, the ACLs and the
+    journal are the real ones, and they are read back from the host.
+
+    Every case walks the same road: the host is read, the journal is read FROM
+    THE DISK, the rollback runs, the host is read again, and the rollback runs
+    a second time. The last step matters as much as the first: a recovery that
+    cannot be repeated is not a recovery.
+    """
+
+    def _the_rollback_again(self, ready, wt, baseline):
+        """A second rollback: it succeeds, and it changes nothing."""
+        again = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert again.returncode == 0, again.stdout + again.stderr
+        after = acl_dump(ready, wt)
+        assert after == baseline, ('the second rollback changed the ACL state:\n'
+                                  + where_two_dumps_differ(baseline, after))
+
+    def test_a_failure_before_the_first_mutation_leaves_the_host_alone(self, ready, fresh_host):
+        """Nothing of the apply is on the host, and the rollback has nothing to do.
+
+        The toolchain the host is asked for is not there, and the preflight
+        refuses BEFORE the first write: no journal, no account, no ACL.
+        """
+        wt = fresh_host
+        baseline = acl_dump(ready, wt)
+
+        applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, '--toolchain',
+                            '/srv/agent-work/no-such-toolchain', wt, check=False, timeout=900)
+        assert applied.returncode == 2, ('the apply did not refuse a toolchain that is not there:\n'
+                                         + applied.stdout + applied.stderr)
+        assert 'toolchain' in applied.stdout + applied.stderr, applied.stdout + applied.stderr
+
+        # The host: nothing of the apply is on it.
+        assert acl_dump(ready, wt) == baseline, 'the refused apply changed an ACL'
+        assert_absent('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
+                      'the refused apply created the account')
+        assert the_record_on_disk(ready) is None, 'the refused apply left a journal behind'
+
+        # The rollback: there is nothing to undo, and it says so.
+        rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+        assert 'nothing to roll back' in rolled.stdout, rolled.stdout
+        assert acl_dump(ready, wt) == baseline, 'the rollback of a refused apply changed an ACL'
+
+        self._the_rollback_again(ready, wt, baseline)
+
+    def test_a_failure_after_the_identity_restores_no_acl(self, ready, fresh_host):
+        """The identity is there, the ACL phase never ran, and no ACL is restored.
+
+        The agent is given a sudo rule right after the identity phase, and the
+        audit that runs before the ACL phase catches it: the apply stops with
+        the account created and no grant written. The journal names no target
+        to restore -- this apply changed no ACL -- so the rollback takes the
+        account away and leaves every ACL alone.
+        """
+        wt = fresh_host
+        baseline = acl_dump(ready, wt)
+        install_the_fault_injector(ready, PLAN_ESCALATE_AFTER_THE_IDENTITY)
+        try:
+            applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+            assert applied.returncode == 2, ('the apply did not stop at the audit:\n'
+                                             + applied.stdout + applied.stderr)
+            assert 'sudo rule' in applied.stdout + applied.stderr, applied.stdout + applied.stderr
+        finally:
+            remove_the_fault_injector(ready)
+            remove_the_escalation(ready)
+
+        # The host: the identity is there, and the ACLs are untouched.
+        assert_present('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
+                       'the failed apply left no identity to recover from')
+        assert acl_dump(ready, wt) == baseline, 'the ACL phase that never ran changed an ACL'
+
+        # The journal, read from the disk: it names no target to restore.
+        record = the_record_on_disk(ready)
+        assert record is not None, 'the failed apply left no journal, so there is nothing to roll back from'
+        assert record.get('owned', {}).get('user') == 'created', record
+        assert record.get('restore_required') == [], (
+            'the journal names targets to restore although this apply wrote no ACL: '
+            f'{record.get("restore_required")}'
+        )
+
+        # The rollback: the account goes, and no ACL is rewritten.
+        rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+        after = acl_dump(ready, wt)
+        assert after == baseline, ('the rollback rewrote an ACL although this apply wrote none:\n'
+                                   + where_two_dumps_differ(baseline, after))
+        assert_absent('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
+                      'the rollback left the account behind')
+        assert_the_recovery_data_is_gone(ready)
+
+        self._the_rollback_again(ready, wt, baseline)
+
+    def test_a_failure_in_the_middle_of_the_identity_is_rolled_back(self, ready, fresh_host):
+        """The identity playbook fails with part of its work already done.
+
+        The collaboration group, the private group, the account and the home
+        are made before the task that fails, so the host is half provisioned
+        and the journal says what is really there. The rollback takes it
+        back, the ACLs are not touched -- the ACL phase never ran -- and the
+        retry converges.
+        """
+        wt = fresh_host
+        baseline = acl_dump(ready, wt)
+        install_the_fault_injector(ready, PLAN_BREAK_THE_IDENTITY)
+        write_a_file_on_the_guest(ready, f'{FAULT_DIR}/break_the_identity.py', BREAK_THE_IDENTITY)
+        try:
+            applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+            assert applied.returncode != 0, ('the apply reported success although the identity playbook failed:\n'
+                                             + applied.stdout + applied.stderr)
+            assert 'playbook failed' in applied.stdout + applied.stderr, applied.stdout + applied.stderr
+        finally:
+            remove_the_fault_injector(ready)
+
+        # The host: the tasks before the failing one really ran.
+        assert_present('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
+                       'the failed apply left no identity to recover from')
+        assert_present("the agent's private group", the_state_of_a_name(ready, ('getent', 'group', 'agent')),
+                       'the failed apply left no private group to recover from')
+
+        # The journal, read from the disk: the intents the host supports stay.
+        record = the_record_on_disk(ready)
+        assert record is not None, 'the failed apply left no journal, so there is nothing to roll back from'
+        assert record.get('owned', {}).get('user') == 'created', record
+        assert record.get('owned', {}).get('own-group') == 'created', record
+        assert record.get('restore_required') == [], (
+            'the journal names targets to restore although the ACL phase never ran: '
+            f'{record.get("restore_required")}'
+        )
+
+        # The rollback: the account goes, and no ACL is rewritten.
+        rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+        after = acl_dump(ready, wt)
+        assert after == baseline, ('the rollback rewrote an ACL although the ACL phase never ran:\n'
+                                   + where_two_dumps_differ(baseline, after))
+        assert_absent('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
+                      'the rollback left the account behind')
+        assert_absent("the agent's private group", the_state_of_a_name(ready, ('getent', 'group', 'agent')),
+                      'the rollback left the private group behind')
+        assert_the_recovery_data_is_gone(ready)
+
+        self._the_rollback_again(ready, wt, baseline)
+
+        # And the apply again: the host is clean, so it converges.
+        again = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert again.returncode == 0, again.stdout + again.stderr
+
+    def test_a_failure_in_the_middle_of_the_acl_phase_is_rolled_back(self, ready, fresh_host):
+        """The ACL phase fails with its grants half written, and the rollback
+        puts the ACL state back.
+
+        One grant of the phase cannot land, so the grants before it stay where
+        they landed and the task fails on it. The write-ahead says which
+        targets the phase may have written, and that record is what lets the
+        rollback undo them.
+        """
+        wt = fresh_host
+        baseline = acl_dump(ready, wt)
+        install_the_fault_injector(ready, PLAN_BREAK_THE_GRANTS)
+        write_a_file_on_the_guest(ready, f'{FAULT_DIR}/break_the_grants.py', BREAK_THE_GRANTS)
+        try:
+            applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+            assert applied.returncode != 0, ('the apply reported success although the ACL task failed:\n'
+                                             + applied.stdout + applied.stderr)
+            assert 'playbook failed' in applied.stdout + applied.stderr, applied.stdout + applied.stderr
+        finally:
+            remove_the_fault_injector(ready)
+
+        # The host: the grants landed, and that is the premise of the case.
+        granted = acl_dump(ready, wt)
+        assert granted != baseline, 'the ACL phase that failed wrote nothing, so this case proves nothing'
+
+        # The journal: it names the targets a rollback has to put back.
+        record = the_record_on_disk(ready)
+        assert record is not None, 'the failed apply left no journal, so there is nothing to roll back from'
+        assert record.get('restore_required'), 'the journal names no target to restore, so a rollback would change nothing'
+
+        # The rollback: the ACL state comes back.
+        rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+        after = acl_dump(ready, wt)
+        assert after == baseline, ('the rollback did not restore the ACL state:\n'
+                                   + where_two_dumps_differ(baseline, after))
+        assert_absent('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
+                      'the rollback left the account behind')
+        assert_the_recovery_data_is_gone(ready)
+
+        self._the_rollback_again(ready, wt, baseline)
+
+        # And the apply again: the host is clean, so it converges.
+        again = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert acl_dump(ready, wt) != baseline, 'the second apply granted nothing, so it proves nothing'
+
+    def test_a_failure_after_the_acl_phase_and_before_the_record(self, ready, fresh_host):
+        """The ACLs are written and the record of them is not.
+
+        The journal cannot be written once the ACL phase is through, so the
+        grants are on the host and the record of them is not. The rollback
+        still puts the ACL state back: the write-ahead named the targets the
+        phase may have written, and that record is on the disk.
+        """
+        wt = fresh_host
+        baseline = acl_dump(ready, wt)
+        install_the_fault_injector(ready, PLAN_FREEZE_THE_JOURNAL)
+        try:
+            applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+            assert applied.returncode != 0, ('the apply reported success although the journal '
+                                             'could not be written:\n'
+                                             + applied.stdout + applied.stderr)
+            assert STATE_FILE in applied.stderr, applied.stdout + applied.stderr
+        finally:
+            remove_the_fault_injector(ready)
+            take_the_immutable_flag_away(ready, STATE_FILE)
+
+        # The host: the grants landed.
+        granted = acl_dump(ready, wt)
+        assert granted != baseline, 'the ACL phase wrote nothing, so this case proves nothing'
+
+        # The journal: the grants are NOT in it -- the write failed before they
+        # were recorded -- and the targets to restore ARE.
+        record = the_record_on_disk(ready)
+        assert record is not None, 'the failed apply left no journal, so there is nothing to roll back from'
+        assert record.get('grants') == [], (
+            f'the grants were recorded although the write failed: {record.get("grants")}'
+        )
+        assert record.get('restore_required'), 'the journal names no target to restore, so a rollback would change nothing'
+
+        # The rollback: the ACL state comes back, even though the record of
+        # the grants was never made.
+        rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+        after = acl_dump(ready, wt)
+        assert after == baseline, ('the rollback did not restore the ACL state:\n'
+                                   + where_two_dumps_differ(baseline, after))
+        assert_absent('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
+                      'the rollback left the account behind')
+        assert_the_recovery_data_is_gone(ready)
+
+        self._the_rollback_again(ready, wt, baseline)
+
+    def test_a_failure_in_the_final_audit_is_rolled_back(self, ready, fresh_host):
+        """The apply is through with the ACLs and stops at the last audit.
+
+        The agent is given a sudo rule right after the ACL phase, and the
+        final audit catches it: the apply fails with the grants written and
+        recorded. The rollback puts the ACL state back and takes the account
+        away.
+        """
+        wt = fresh_host
+        baseline = acl_dump(ready, wt)
+        install_the_fault_injector(ready, PLAN_ESCALATE_AFTER_THE_ACL_PHASE)
+        try:
+            applied = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+            assert applied.returncode == 2, ('the apply did not stop at the final audit:\n'
+                                             + applied.stdout + applied.stderr)
+            assert 'sudo rule' in applied.stdout + applied.stderr, applied.stdout + applied.stderr
+        finally:
+            remove_the_fault_injector(ready)
+            remove_the_escalation(ready)
+
+        # The host: the grants landed and were recorded.
+        granted = acl_dump(ready, wt)
+        assert granted != baseline, 'the ACL phase wrote nothing, so this case proves nothing'
+        record = the_record_on_disk(ready)
+        assert record is not None, 'the failed apply left no journal, so there is nothing to roll back from'
+        assert record.get('grants'), 'the grants were not recorded, so the audit stopped earlier than it claims'
+        assert record.get('restore_required'), 'the journal names no target to restore, so a rollback would change nothing'
+
+        # The rollback: the ACL state comes back.
+        rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+        after = acl_dump(ready, wt)
+        assert after == baseline, ('the rollback did not restore the ACL state:\n'
+                                   + where_two_dumps_differ(baseline, after))
+        assert_absent('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
+                      'the rollback left the account behind')
+        assert_the_recovery_data_is_gone(ready)
+
+        self._the_rollback_again(ready, wt, baseline)

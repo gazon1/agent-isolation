@@ -4,8 +4,53 @@ Every refusal and every journal write happens BEFORE the playbook runs, so a
 refused host is untouched and a rollback has a record to work from. The playbook
 owns the declared system state; this owns the decisions Ansible cannot make —
 which resources may be removed, what the ACLs were, and who wrote the sudoers file.
-"""
 
+`apply` is a sequence of stages, and every stage has a contract: what it
+changes on the host, what the journal says afterwards, what a failure after it
+leaves, and what a retry does. The contract of every stage, in full, is
+[`docs/recovery.md`](../../docs/recovery.md); this is the shape of it.
+
+| Stage | What it changes on the host | What the journal says afterwards |
+|---|---|---|
+| the retirement | the surplus slot files are closed to new participants | nothing — it comes before the journal is written |
+| the snapshots and the baseline | nothing | the targets with their dumps, and the baseline facts |
+| the sudoers rule | the file is created, or left exactly as it is | the claim about the file: created or adopted |
+| phase 1 | the account, its groups, its home, the pool | the intents — the created claims written before the playbook |
+| the ownership claims | nothing | the claims about what the apply found: adopted |
+| the preflight audit | nothing | nothing; the record is unchanged |
+| phase 2 | the ACL grants | nothing yet — the grants are recorded after the playbook |
+| the grant claims | nothing | the grant records — the current state of the grants |
+| the final audit | nothing | nothing; the record is complete |
+
+FOUR INVARIANTS THE STAGES OBEY
+
+A retry CONVERGES, or it REFUSES with a concrete reason: what is on the host,
+and what the operator has to do about it. It never claims something it did not
+do, and it never removes a resource it did not make. The claim is about the
+failure boundaries that were PROVED -- the ones the recovery matrix breaks on
+purpose -- and not about every failure there is; the states it does not cover
+are named in docs/recovery.md.
+
+An apply is NOT atomic, and the journal IS the record: each stage writes what
+it changed as it goes, so a failure in the middle leaves the earlier stages
+done and recorded and the later ones not done and not recorded. The retry of a
+partly executed apply is a re-apply, not a repair.
+
+`rollback` undoes what the journal records, and ONLY that: a resource the
+journal records as "created" is this tool's and a rollback removes it, a
+resource it records as "adopted" is somebody else's and a rollback keeps it,
+and a resource a failed phase created and never recorded SURVIVES a rollback.
+
+The ACL phase is preceded by a WRITE-AHEAD: every snapshot target it may touch
+is marked in the journal in ONE write, immediately before the playbook runs, so
+a rollback restores the targets that may have changed and leaves the ones this
+apply never touched alone. The mark says "may have changed", never "changed
+exactly this": the phase writes a whole tree in one run.
+
+AND THE LIMIT IS STATED: a marked target goes back to the state before the
+first apply, so a change the operator made INSIDE it does not survive a
+rollback. A change OUTSIDE the marked targets does survive.
+"""
 from __future__ import annotations
 
 import os
@@ -338,8 +383,18 @@ class Provisioner:
         """
         try:
             self._apply()
-        finally:
-            self._release_surplus_slots()
+        except BaseException:
+            # The cleanup must not REPLACE the error that got us here: that
+            # error is the one the operator has to see. The cleanup problems
+            # are printed next to it.
+            for problem in self._release_surplus_slots():
+                eprint(f"note: {problem}")
+            raise
+        problems = self._release_surplus_slots()
+        if problems:
+            raise AgentAccountError(
+                "the shared pool could not be put back the way it was: " + "; ".join(problems)
+            )
 
     def _apply(self) -> None:
         """The ORDER of the run, and nothing else.
@@ -349,6 +404,10 @@ class Provisioner:
         apply is about to create are written → the playbook runs its two
         phases → the claims about what it found are recorded → the grants are
         recorded → the host is verified.
+
+        What every one of those stages changes, what the journal says after
+        it, what a failure after it leaves, and what a retry does is written
+        down in the module docstring: THE CONTRACT OF EVERY STAGE.
         """
         cfg = self.cfg
         preflight = self._preflight()
@@ -455,6 +514,18 @@ class Provisioner:
             # Newly created account: verify effective sudo permissions after
             # identity/group setup and before granting worktree access.
             self.audit_sudo(preflight=True, account_expected=True)
+        # THE WRITE-AHEAD. The ACL phase is what overwrites the snapshots, so
+        # the targets it may write are marked BEFORE it runs: a failure in the
+        # middle of it leaves the record that says which snapshots have to go
+        # back. A target this apply never writes is not marked, and a rollback
+        # leaves its ACL alone -- an operator's own change to a path this tool
+        # never touched is not this tool's to undo.
+        #
+        # It is marked HERE and not at the start of the apply: a failure
+        # BEFORE this point changed no ACL, so there is nothing to restore,
+        # and a rollback that restored a snapshot anyway would put the host's
+        # ACLs back to a state the operator may have changed since.
+        self._require_the_restore_of_the_acl_targets()
         # Phase 2: grant worktree/SDK/toolchain ACLs after sudo preflight.
         self.ansible.run(
             self._variables(agent_home_dir, self.accounts.passwd(cfg.agent_user), updates, include_acl_grants=True),
@@ -1644,12 +1715,18 @@ class Provisioner:
         self._retirement = Retirement(paths)
         self._retirement.close()
 
-    def _release_surplus_slots(self) -> None:
-        """Let go of the slot files this run retired."""
+    def _release_surplus_slots(self) -> tuple[str, ...]:
+        """Let go of the slot files this run retired.
+
+        What could not be let go of is returned: a slot that stayed closed
+        to new participants is a slot the pool has lost, and nobody would
+        look for it if the release said nothing.
+        """
         if self._retirement is None:
-            return
-        self._retirement.release()
+            return ()
+        problems = self._retirement.release()
         self._retirement = None
+        return problems
 
     def _record_intents(self, plan: AccountPlan, status_before: tuple[Status, Status]) -> list[tuple[str, str | None]]:
         """The claims about the resources this apply is about to CREATE.
@@ -1948,6 +2025,31 @@ class Provisioner:
                     targets.append(SnapshotTarget(target, "tree"))
         for snapshot in targets:
             self._snapshot(snapshot.path, snapshot.kind)
+
+    def _require_the_restore_of_the_acl_targets(self) -> None:
+        """Mark the snapshots a rollback has to restore, BEFORE the ACL phase.
+
+        The mark is PER TARGET: a target the ACL phase may write is marked,
+        and a target it does not touch is not. The phase writes a whole tree
+        in one run, so every snapshot inside that tree is marked -- the record
+        says "this apply MAY have changed these", never "this apply changed
+        exactly these".
+
+        The whole list is written ONCE. A journal that names half the
+        targets is a journal that says the ACL phase may have changed them
+        when it never ran, and a rollback would put back snapshots of a
+        phase that did not happen.
+        """
+        written = [Path(grant.path) for grant in self._grants()]
+        marked = [
+            key
+            for key in sorted(self.state.targets)
+            if any(Path(key) == path or Path(key) in path.parents for path in written)
+        ]
+        # ONE write for the whole list: a journal that names half the targets
+        # is a journal that says the ACL phase may have changed them when it
+        # never ran.
+        self.journal.restore_required(marked)
 
     def _snapshot(self, target: Path, kind: str) -> None:
         flags = ["--absolute-names", "--physical"] + (["--recursive"] if kind == "tree" else [])

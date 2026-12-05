@@ -138,7 +138,7 @@ class GrantRecord(_Model):
 
 
 class State(_Model):
-    version: Literal[1, 2, 3] = 3
+    version: Literal[1, 2, 3, 4] = 4
     # user | group | own-group | heavy-pool | heavy-base -> created | adopted
     # "sudoers" was here before version 2: it is MIGRATED into its own field,
     # and the key is only read to do that.
@@ -151,6 +151,19 @@ class State(_Model):
     passwd: str | None = None  # `passwd -S` state before the first lock: P | L | NP
     removed_groups: list[RemovedGroup] = []
     targets: dict[str, TargetRecord] = {}
+    # The targets this apply MAY have changed, so a rollback must restore
+    # their snapshot. A snapshot on its own says only that the state was
+    # READ: a rollback that restored every snapshot would put back a state
+    # over an ACL the operator changed after this apply -- and that change
+    # is not this tool's to undo. The write-ahead is PER TARGET and happens
+    # BEFORE the mutation that can change it, so a failure after the
+    # mutation still leaves the record that says the snapshot has to go back.
+    #
+    # None means THE RECORD DOES NOT SAY: a record written before the
+    # write-ahead existed names no target, and a rollback restores every
+    # snapshot it has -- the way it always did. A list says exactly which
+    # targets, and an empty list says that this apply changed none of them.
+    restore_required: list[str] | None = None
     # The ACL entries the last apply WROTE. The next apply compares them with
     # what it writes now and removes the ones that are no longer declared: a
     # resource the operator dropped must not keep its grant.
@@ -201,6 +214,16 @@ class State(_Model):
         if version in (1, 2):
             migrated["version"] = 3
             migrated["linger"] = "unknown"
+        if version is not None and version < 4:
+            migrated["version"] = 4
+            # A record from before the write-ahead existed says NOTHING
+            # about what to restore: a rollback restores every snapshot it
+            # has, the way it always did. None is that answer.
+            #
+            # A record with NO version is not an old record: it is a record
+            # that was never written (a fresh journal), and it says what it
+            # says: this apply changed nothing yet.
+            migrated["restore_required"] = None
         return migrated
 
     @field_validator("targets")
@@ -276,6 +299,7 @@ def _next_state(
     passwd: str | None = ...,  # type: ignore[assignment]
     removed_groups: list[RemovedGroup] | None = None,
     targets: dict[str, TargetRecord] | None = None,
+    restore_required: list[str] | None = ...,  # type: ignore[assignment]
     grants: list[GrantRecord] | None = None,
     sudoers: SudoersRecord | None = ...,  # type: ignore[assignment]
     linger: Literal["yes", "no", "unknown"] | None = ...,  # type: ignore[assignment]
@@ -287,6 +311,7 @@ def _next_state(
         passwd=state.passwd if passwd is ... else passwd,  # type: ignore[arg-type]
         removed_groups=_copy_removed_groups(state.removed_groups) if removed_groups is None else _copy_removed_groups(removed_groups),
         targets=_copy_targets(state.targets) if targets is None else _copy_targets(targets),
+        restore_required=state.restore_required if restore_required is ... else restore_required,  # type: ignore[arg-type]
         grants=_copy_grants(state.grants) if grants is None else _copy_grants(grants),
         sudoers=state.sudoers if sudoers is ... else sudoers,  # type: ignore[arg-type]
         linger=state.linger if linger is ... else linger,  # type: ignore[arg-type]
@@ -427,6 +452,41 @@ def record_target(state: State, path: str, kind: str, dump: str | None) -> State
     return _next_state(state, targets=targets)
 
 
+def record_restore_required(state: State, paths: Sequence[str]) -> State:
+    """Mark the targets a rollback has to restore -- THE WHOLE LIST, ONCE.
+
+    The WRITE-AHEAD: it happens BEFORE the mutation that can change the
+    targets, so a failure after that mutation still leaves the record that
+    says the snapshots have to go back.
+
+    The list is ONE update and not one update per target: a write-ahead
+    that saved after every target would leave the record naming HALF the
+    targets when the save of the third one failed -- a record that says
+    "these two may have changed" when the phase that may change them never
+    ran. The journal is written once here, so it names the whole set or
+    none of it.
+
+    The mark STICKS: a target that was marked stays marked until the
+    journal is destroyed. The snapshot it names is the FIRST one -- the
+    state before the first apply -- so the mark has to outlive the apply
+    that wrote it: a later apply that fails before its own ACL phase
+    still leaves a host whose ACLs the first apply changed, and the
+    snapshot that puts them back is the only one there is.
+
+    A record that does not say (None) is a record written before the
+    write-ahead existed: it names every target it has, and every one of
+    them is a snapshot a rollback has to put back. Marking such a record
+    changes nothing: it already says everything.
+    """
+    if state.restore_required is None:
+        return state
+    required = list(state.restore_required)
+    for path in paths:
+        if path not in required:
+            required.append(path)
+    return _next_state(state, restore_required=sorted(required))
+
+
 def record_grants(state: State, records: Sequence[GrantRecord]) -> State:
     """Replace the grant set with the grants this apply wrote.
 
@@ -504,7 +564,10 @@ class StateStore:
             return State.from_json(self.path.read_text(encoding="utf-8"))
         if self.exists():
             return self._load_legacy()
-        return State()
+        # A journal that does not exist yet says what it says: this apply has
+        # changed nothing yet, and every snapshot it takes has to be marked
+        # before the ACL phase writes it.
+        return State(restore_required=[])
 
     def save(self, state: State) -> None:
         if self.dry_run:
@@ -572,7 +635,10 @@ class StateStore:
 
     def _load_legacy(self) -> State:
         """Read what the fish version wrote (`state`, `targets`, `acl/<escaped>.acl`)."""
-        state = State()
+        # A record from before the write-ahead existed says NOTHING about
+        # what to restore: None is that answer, and it is the answer that
+        # restores every snapshot, the way it always did.
+        state = State(restore_required=None)
         legacy_state = self.directory / "state"
         if legacy_state.exists():
             for line in legacy_state.read_text(encoding="utf-8", errors="surrogateescape").split("\n"):
@@ -673,6 +739,10 @@ class Journal:
 
     def target(self, path: str, kind: str, dump: str) -> None:
         self._commit(record_target(self.state, path, kind, dump))
+
+    def restore_required(self, paths: Sequence[str]) -> None:
+        """Mark the targets a rollback has to restore -- ONE write for all of them."""
+        self._commit(record_restore_required(self.state, paths))
 
     def grants(self, records: Sequence[GrantRecord]) -> None:
         self._commit(record_grants(self.state, records))

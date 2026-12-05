@@ -175,6 +175,10 @@ def plan_rollback(
     Pure: it reads only its arguments and returns a plan value. Host facts are
     collected at the infrastructure boundary before calling this.
     """
+    # ONLY the targets the write-ahead marked. A snapshot says that the
+    # state was READ; the mark says that this apply MAY have changed it, and
+    # only a changed target is one a rollback has to put back. A target this
+    # apply never wrote keeps whatever the operator made of it.
     targets = tuple(
         TargetAction(
             path=key,
@@ -184,6 +188,7 @@ def plan_rollback(
             path_exists=facts.target_exists.get(key, False),
         )
         for key, record in state.targets.items()
+        if state.restore_required is None or key in state.restore_required
     )
     sudoers = _plan_sudoers(state, facts, sudoers_path=sudoers_path, sudoers_rule=sudoers_rule)
     account = _plan_account(
@@ -201,7 +206,7 @@ def plan_rollback(
         group=group,
         has_record=facts.has_record,
         agent_exists=facts.agent_exists,
-        has_targets=bool(state.targets),
+        has_targets=bool(targets),
         owns_group=state.owns("group"),
         owns_heavy_pool=state.owns("heavy-pool"),
         owns_heavy_base=state.owns("heavy-base"),
@@ -617,7 +622,8 @@ class Rollback:
         """
         if self._retirement is None:
             return
-        self._retirement.release()
+        for problem in self._retirement.release():
+            eprint(f"note: {problem}")
         self._retirement = None
 
     def _restore(self, key: str, record: TargetRecord) -> bool:

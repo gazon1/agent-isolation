@@ -2047,6 +2047,40 @@ class TestTheRetirementThatIsGivenUp:
         second.close()
         second.release()
 
+    def test_a_mode_that_could_not_be_put_back_is_reported_and_the_others_are_still_released(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A slot that stayed closed to new participants is a slot the pool
+        has lost -- and a caller that is told "released" would never look
+        for it.
+
+        So the failure is REPORTED, the OTHER files are released anyway (one
+        file that cannot be put back does not keep the others closed), and
+        the release does not raise: the caller may be in the middle of a
+        failure of its own, and that error is the one the operator has to
+        see.
+        """
+        slots = self._slots(tmp_path, count=2)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        real = os.fchmod
+        seen = []
+
+        def failing(descriptor, mode):
+            seen.append(descriptor)
+            if len(seen) == 1:
+                raise OSError(errno.EACCES, 'the mode could not be put back')
+            return real(descriptor, mode)
+
+        monkeypatch.setattr(os, 'fchmod', failing)
+        problems = retirement.release()
+
+        assert len(problems) == 1, problems
+        assert 'could not be put back' in problems[0], problems
+        assert any(str(slot) in problems[0] for slot in slots), problems
+        restored = [slot for slot in slots if stat.S_IMODE(slot.stat().st_mode) == 0o660]
+        assert len(restored) == 1, f'one slot was left closed: {[slot.stat().st_mode for slot in slots]}'
+
     def test_a_participant_that_opens_the_slot_during_the_retirement_is_refused(
         self, tmp_path, monkeypatch
     ):
