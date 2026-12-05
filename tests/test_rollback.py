@@ -27,6 +27,7 @@ from agent_isolation.state import (
     record_linger,
     record_removed_group,
     record_target,
+    require_restore,
 )
 from support.builders import AGENT, DEV, SEAM, build_provisioner, build_rollback
 
@@ -510,6 +511,7 @@ class TestRollback:
         store = StateStore(tree.tmp / 'state')
         state = State(owned={'user': 'adopted'})
         state = record_target(state, str(tree.tmp / 'gone'), 'tree', None)
+        state = require_restore(state, [str(tree.tmp / 'gone')])
         store.save(state)
         build_rollback(ctx, store).run()
         _captured = capsys.readouterr()
@@ -792,6 +794,7 @@ class TestTheSharedPool:
         target = tree.tmp / 'worktree'
         target.mkdir()
         state = record_target(state, str(target), 'tree', None)
+        state = require_restore(state, [str(target)])
         store.save(state)
         seen = {}
         inner = ctx.runner.run

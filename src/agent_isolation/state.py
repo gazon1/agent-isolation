@@ -25,7 +25,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
 
+from .claims import CLAIM_KEYS, ClaimKey
 from .config import _absolute_utf8, require_storable
+from .durability import sync_the_directory
 from .errors import AgentAccountError, describe_validation_error
 from .sudoers_fs import FileIdentity
 
@@ -75,6 +77,13 @@ class RemovedGroup(_Model):
 class TargetRecord(_Model):
     kind: Literal["node", "tree"]  # "node": the path alone | "tree": everything under it
     dump: str | None  # file name under acl/, the `getfacl` output from BEFORE apply
+    # Whether the ACLs of this path are OURS to put back. A snapshot is taken
+    # before ANY write, so it exists even for an apply that never reached the
+    # phase that writes the ACLs — and a rollback that restored it would put
+    # back the state of a tree an administrator changed in the meantime. So
+    # the OBLIGATION is a thing of its own, and it is recorded BEFORE the
+    # phase that writes the ACLs starts.
+    restore_required: bool = False
 
 
 # `FileIdentity` is the identity of a file: device, inode, change time (ns),
@@ -112,6 +121,46 @@ class SudoersRecord(_Model):
         return FileIdentity(self.device, self.inode, self.ctime_ns, self.size, self.sha256)
 
 
+class PendingClaim(_Model):
+    """A resource this apply was ABOUT to create, and the fact that proves it is ours.
+
+    A pending claim is NOT a claim. `rollback` does not believe it: it confirms
+    it against the host first, and acts only on the resource the host agrees is
+    this tool's.
+
+    It exists because a kill cannot be survived. The account would be on the
+    host and the journal would know nothing about it, and the rollback that
+    follows would have nothing to undo. And it carries the FACT that tells our
+    resource from somebody else's — the uid the account was reserved with, the
+    gid of the private group — so a rollback removes only what this tool made.
+    """
+
+    #: What is about to be created. The keys are the ones this tool knows how
+    #: to PROVE: a key outside them is not a claim about anything.
+    key: ClaimKey
+    #: How the host is asked whether the resource is ours: the uid or the gid
+    #: this apply reserved, or the identity of the object it created.
+    fact: str = ""
+
+
+class RetiredSlot(_Model):
+    """A slot file this apply CLOSED, and the mode it had before.
+
+    The retirement is a change of the host: the slot file is closed to new
+    participants until the playbook removes it. A journal that does not name it
+    cannot explain a closed slot file it did not close, and a rollback that
+    does not know the mode cannot put it back.
+    """
+
+    path: str
+    mode: int
+    #: The identity of the file that was closed: the device and the inode it
+    #: carried. The mode goes back onto THAT file, and not onto whatever a
+    #: path may point at by then.
+    device: int | None = None
+    inode: int | None = None
+
+
 class GrantRecord(_Model):
     """One ACL entry this tool WROTE, kept so a later apply can take it back.
 
@@ -138,7 +187,7 @@ class GrantRecord(_Model):
 
 
 class State(_Model):
-    version: Literal[1, 2, 3] = 3
+    version: Literal[1, 2, 3, 4, 5] = 5
     # user | group | own-group | heavy-pool | heavy-base -> created | adopted
     # "sudoers" was here before version 2: it is MIGRATED into its own field,
     # and the key is only read to do that.
@@ -169,6 +218,23 @@ class State(_Model):
     # host as it was, and a rollback that turns off a manager it did not start
     # destroys state this tool never created.
     linger: Literal["yes", "no", "unknown"] | None = None
+    # What this apply was ABOUT to create, and the fact that tells our resource
+    # from somebody else's. A PENDING claim is not a claim: `rollback` confirms
+    # it against the host before it acts on it. It is what a failed apply leaves
+    # behind — a resource on the host and a journal that says what it was.
+    pending: dict[str, PendingClaim] = {}
+    # The slot files this apply CLOSED, and the mode each had before. The
+    # retirement is a change of the host, and a journal that does not name it
+    # cannot explain a closed slot file.
+    retired: list[RetiredSlot] = []
+    # The PROOF that a resource this apply CREATED is ours: the uid, the gid
+    # or the identity it was created with. It is what the rollback checks the
+    # host against before it removes anything — a name can be taken over by
+    # somebody else, and a number this apply reserved cannot.
+    #
+    # A record written before the proofs comes forward WITHOUT one, and the
+    # journal's own word is the proof it always was.
+    proofs: dict[str, str] = {}
 
     @model_validator(mode="before")
     @classmethod
@@ -201,6 +267,25 @@ class State(_Model):
         if version in (1, 2):
             migrated["version"] = 3
             migrated["linger"] = "unknown"
+        if version in (1, 2, 3):
+            # A record written before the pending claims and the retired slots
+            # comes forward with NEITHER: no pending claim was ever written for
+            # it, and no slot file was ever closed by it.
+            migrated["version"] = 4
+            migrated["pending"] = {}
+            migrated["retired"] = []
+        if version in (1, 2, 3, 4):
+            # A record written before the RESTORE OBLIGATION comes forward with
+            # the obligation it always had: every rollback restored the
+            # snapshot of every target, and a rollback that stopped doing
+            # that would leave the ACLs of an earlier apply behind.
+            migrated["version"] = 5
+            targets = migrated.get("targets")
+            if isinstance(targets, dict):
+                migrated["targets"] = {
+                    path: {**record, "restore_required": True} if isinstance(record, dict) else record
+                    for path, record in targets.items()
+                }
         return migrated
 
     @field_validator("targets")
@@ -209,6 +294,26 @@ class State(_Model):
         for key in targets:
             _absolute_utf8(Path(key))
         return targets
+
+    @property
+    def empty(self) -> bool:
+        """Whether this record says anything at all.
+
+        A run that recorded nothing must not leave a journal behind: a refused
+        host is untouched, and an empty state file is a change of the host.
+        """
+        return not (
+            self.owned
+            or self.observed_members
+            or self.removed_groups
+            or self.targets
+            or self.grants
+            or self.sudoers
+            or self.pending
+            or self.retired
+            or self.passwd is not None
+            or self.linger is not None
+        )
 
     def owns(self, key: str) -> bool:
         if key == "sudoers":
@@ -268,6 +373,18 @@ def _copy_grants(grants: list[GrantRecord]) -> list[GrantRecord]:
     return [g.model_copy(deep=True) for g in grants]
 
 
+def _copy_pending(pending: dict[str, PendingClaim]) -> dict[str, PendingClaim]:
+    return {k: v.model_copy(deep=True) for k, v in pending.items()}
+
+
+def _copy_retired(retired: list[RetiredSlot]) -> list[RetiredSlot]:
+    return [r.model_copy(deep=True) for r in retired]
+
+
+def _copy_proofs(proofs: dict[str, str]) -> dict[str, str]:
+    return dict(proofs)
+
+
 def _next_state(
     state: State,
     *,
@@ -279,6 +396,9 @@ def _next_state(
     grants: list[GrantRecord] | None = None,
     sudoers: SudoersRecord | None = ...,  # type: ignore[assignment]
     linger: Literal["yes", "no", "unknown"] | None = ...,  # type: ignore[assignment]
+    pending: dict[str, PendingClaim] | None = None,
+    retired: list[RetiredSlot] | None = None,
+    proofs: dict[str, str] | None = None,
 ) -> State:
     return State(
         version=state.version,
@@ -290,6 +410,9 @@ def _next_state(
         grants=_copy_grants(state.grants) if grants is None else _copy_grants(grants),
         sudoers=state.sudoers if sudoers is ... else sudoers,  # type: ignore[arg-type]
         linger=state.linger if linger is ... else linger,  # type: ignore[arg-type]
+        pending=_copy_pending(state.pending) if pending is None else _copy_pending(pending),
+        retired=_copy_retired(state.retired) if retired is None else _copy_retired(retired),
+        proofs=_copy_proofs(state.proofs) if proofs is None else _copy_proofs(proofs),
     )
 
 
@@ -427,6 +550,91 @@ def record_target(state: State, path: str, kind: str, dump: str | None) -> State
     return _next_state(state, targets=targets)
 
 
+def record_pending(state: State, key: str, fact: str) -> State:
+    """Record what this apply is ABOUT to create, before the stage that makes it.
+
+    It is a pending claim and not a claim: `rollback` does not believe it until
+    the host confirms it. What it is FOR is the kill: a playbook that created
+    the account and never returned leaves the account on the host, and a
+    journal that knows nothing about it is a journal a rollback cannot act on.
+    """
+    if key not in CLAIM_KEYS:
+        raise AgentAccountError(f"unknown pending claim: {key}")
+    pending = _copy_pending(state.pending)
+    pending[key] = PendingClaim(key=key, fact=fact)
+    return _next_state(state, pending=pending)
+
+
+def record_proof(state: State, key: str, fact: str) -> State:
+    """Record the PROOF that a resource this apply created is ours.
+
+    FIRST-WRITE-WINS, like every other fact here: the proof is what the FIRST
+    apply reserved, and a later apply must not overwrite it with what it
+    finds. A proof that changes is a proof that says something else, and the
+    rollback would then remove a resource it cannot show to be ours.
+    """
+    if not fact or key in state.proofs:
+        return _next_state(state)
+    proofs = _copy_proofs(state.proofs)
+    proofs[key] = fact
+    return _next_state(state, proofs=proofs)
+
+
+def unpending(state: State, key: str) -> State:
+    """Take back a pending claim: the resource is not on the host after all."""
+    if key not in state.pending:
+        return _next_state(state)
+    pending = _copy_pending(state.pending)
+    pending.pop(key, None)
+    return _next_state(state, pending=pending)
+
+
+def record_retired(
+    state: State, path: str, mode: int, device: int | None = None, inode: int | None = None
+) -> tuple[State, bool]:
+    """Record a slot file this apply closed, and the mode it had before.
+
+    FIRST-WRITE-WINS: the first mode recorded for a path is the mode the slot
+    had before this tool ever closed it, and a later apply that finds the file
+    already closed must not overwrite it with the mode it closed it with.
+
+    The answer says whether the record was NEW. A compensation that takes a
+    record back takes back only what THIS run wrote: a record of an earlier
+    apply is the recovery record of that apply, and dropping it would leave a
+    closed slot file that nobody may open and nobody explains.
+    """
+    if any(slot.path == path for slot in state.retired):
+        return _next_state(state), False
+    retired = _copy_retired(state.retired)
+    retired.append(RetiredSlot(path=path, mode=mode, device=device, inode=inode))
+    return _next_state(state, retired=retired), True
+
+
+def require_restore(state: State, paths: Sequence[str]) -> State:
+    """Record that the ACLs of these paths are OURS to put back.
+
+    The OBLIGATION and the SNAPSHOT are two things: the snapshot is taken
+    before any write, and the obligation is recorded before the phase that
+    writes the ACLs starts. A rollback restores a snapshot only where the
+    obligation says so — a snapshot without an obligation is the state of a
+    tree an administrator changed in the meantime, and putting it back would
+    take their change away.
+    """
+    targets = _copy_targets(state.targets)
+    for path in paths:
+        record = targets.get(path)
+        if record is None:
+            continue
+        targets[path] = record.model_copy(update={"restore_required": True})
+    return _next_state(state, targets=targets)
+
+
+def unretired(state: State, path: str) -> State:
+    """Forget a slot file: the playbook removed it, so there is nothing to put back."""
+    retired = [slot for slot in state.retired if slot.path != path]
+    return _next_state(state, retired=retired)
+
+
 def record_grants(state: State, records: Sequence[GrantRecord]) -> State:
     """Replace the grant set with the grants this apply wrote.
 
@@ -460,15 +668,29 @@ def unescape_var(text: str) -> str:
 
 
 def atomic_write(path: Path, text: str, mode: int = 0o644) -> None:
+    """Write a file so that neither a kill nor a power loss can leave half of it.
+
+    The file is written under a name of its own, the bytes are flushed, and
+    only then does it take the name it was asked for: a reader sees the old
+    file or the new one, never a mix.
+
+    THE ORDER IS THE DURABILITY, and it has two parts. The MODE goes on
+    BEFORE the last flush, so the file that survives a power loss is the
+    file this tool meant to write — bytes and mode together. And the
+    DIRECTORY is synced after the rename: the name of the file lives in the
+    directory, and a directory that was not synced does not know about a file
+    that was put into it.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as handle:
             handle.write(text)
             handle.flush()
+            os.fchmod(handle.fileno(), mode)
             os.fsync(handle.fileno())
-        os.chmod(tmp, mode)
         os.replace(tmp, path)
+        sync_the_directory(path.parent)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp)
@@ -539,12 +761,21 @@ class StateStore:
         if self.dry_run:
             yield
             return
-        self.directory.mkdir(parents=True, exist_ok=True)
+        try:
+            self.directory.mkdir(parents=True)
+            created = True
+        except FileExistsError:
+            created = False
         # 0755, and not the umask's idea of it: the state directory holds the
         # SHARED POOL, and both identities read the pool's budget inside it —
         # so it has to be traversable by the developer, and it is not writable
         # by anybody but root.
         os.chmod(self.directory, 0o755)
+        if created:
+            # The state directory is an ENTRY in its parent, and an entry that
+            # was not synced does not survive a power loss: the journal inside
+            # it would sit in a directory the machine forgot.
+            sync_the_directory(self.directory.parent)
         descriptor = os.open(lock_path(self.directory), os.O_WRONLY | os.O_CREAT, 0o600)
         try:
             try:
@@ -676,3 +907,33 @@ class Journal:
 
     def grants(self, records: Sequence[GrantRecord]) -> None:
         self._commit(record_grants(self.state, records))
+
+    def pending(self, key: str, fact: str = "") -> None:
+        """Record what this apply is about to create, before it creates it."""
+        self._commit(record_pending(self.state, key, fact))
+
+    def unpending(self, key: str) -> None:
+        """Take back a pending claim: the resource is not on the host."""
+        self._commit(unpending(self.state, key))
+
+    def retired(self, path: str, mode: int, device: int | None = None, inode: int | None = None) -> bool:
+        """Record a slot file this apply closed, and the mode it had before.
+
+        Returns whether the record was NEW, so a compensation takes back only
+        what this run wrote.
+        """
+        next_state, is_new = record_retired(self.state, path, mode, device, inode)
+        self._commit(next_state)
+        return is_new
+
+    def proof(self, key: str, fact: str) -> None:
+        """Record the proof that a resource this apply created is ours."""
+        self._commit(record_proof(self.state, key, fact))
+
+    def require_restore(self, paths: Sequence[str]) -> None:
+        """Record that the ACLs of these paths are ours to put back."""
+        self._commit(require_restore(self.state, paths))
+
+    def unretired(self, path: str) -> None:
+        """Forget a slot file the playbook removed."""
+        self._commit(unretired(self.state, path))

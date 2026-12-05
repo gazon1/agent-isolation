@@ -1,0 +1,383 @@
+# The recovery contract of a partly executed `apply`
+
+An apply is NOT atomic. It is ten mutating stages, and a failure after any of
+them leaves the earlier ones applied. This file is the written contract: what
+each stage changes, what the journal says after it, what a failure leaves
+behind, and what a retry does.
+
+This file is the ONE place the contract is written down: the module
+docstring of [`src/agent_isolation/provision.py`](../src/agent_isolation/provision.py)
+points here, and the failure-injection battery in
+[`tests/test_recovery.py`](../tests/test_recovery.py) pins it down — one test
+per stage, one test per rule below, and a test that says the stage list here
+and the stage list there are the same list.
+
+## The ten stages
+
+| Stage | What it changes | What the journal says after it | What a failure leaves | What a retry does |
+|---|---|---|---|---|
+| the retirement | the mode of the slot files the budget no longer covers | the INTENT to close each slot, with the mode it has and the identity of the file — written BEFORE the file is closed | the slots closed, and the journal names them; a slot that was not named was not closed | the retirement is repeated, and the FIRST mode and identity are kept |
+| the snapshot | nothing on the host — the ACLs are READ | one snapshot per target | the snapshots taken so far | the first snapshot of a target wins, and the retry finishes the rest |
+| the sudoers rule | the file the rule is installed into | the claim, with the identity of the file | no rule and no claim: the install is taken back | the install is repeated |
+| the heavy directories | the base and the pool are PUBLISHED | the pending claim about each, with the (device, inode) it was created with | the base that was published, named by the journal | the publish is repeated, and a directory that is already there is adopted |
+| phase 1 | the account, the groups, the home, the memberships | PENDING claims, each with the proof that tells our resource from somebody else's | the resources it managed to create, named by the pending claims | the playbook is repeated, and the pending claims become facts |
+| the ownership record | nothing on the host | the claims, now as facts, with their proofs | the pending claims stay pending | the claims are written |
+| the audit | nothing on the host | nothing | the host is provisioned, and the audit says it is not clean | the audit is repeated |
+| phase 2 | the ACLs of the targets | the OBLIGATION to put the ACLs back — recorded BEFORE the phase starts | the ACLs that were written; the snapshots restore them | phase 2 is repeated |
+| the grants record | nothing on the host | the grants this apply wrote | the PREVIOUS grants stay in the journal | the record is written |
+| the final audit | nothing on the host | nothing | the grants are recorded, and the audit says the host is not clean | the audit is repeated |
+
+## A closed slot is named BEFORE it is closed
+
+The retirement closes the slot files the budget no longer covers: a file
+nobody may open is a slot no participant can take. A slot that is closed
+and NOT named is a slot the pool lost and nobody can explain — so the
+intent is written to the journal FIRST, and the mode is changed only
+after the record is there.
+
+The record is taken back in exactly one case: the change provably did
+not happen — the file is still the one the record named, and it still
+carries the mode it had. In any doubt the record STAYS and the run ends
+with an error: a file that MIGHT be closed is a file the rollback has to
+be able to open again.
+
+The file that is closed has to be a plain file. `chmod` and `open` both
+follow a symlink, and an open of a FIFO blocks for as long as nobody
+writes to it — so the file is opened without following a link and without
+waiting, and the file that answers the open has to be a regular file. A
+slot file that became a link or a FIFO is refused, and the refusal says
+so instead of hanging.
+
+The pool directories are created by `apply` itself, before the playbook runs,
+and not by the playbook: the IDENTITY of what this tool created is the proof
+that tells our pool from a pool somebody else made at the same path — and a
+playbook cannot say WHICH object it made.
+
+## The pool directories are PUBLISHED, not created in place
+
+`mkdir` with `exist_ok` says "the directory is there" — and a directory
+somebody else made between the preflight and the creation would be chmodded,
+claimed as ours, and taken away by a later rollback. So the creation is a
+PUBLISH, and it is three steps in this order:
+
+1. **PREPARE.** The directory is created under a name of its own —
+   `.publish-<token>` inside the tool's own root-owned state directory — and
+   its mode is set through a descriptor opened with `O_NOFOLLOW`. The name is
+   the ownership marker: an entry in the tool's own state directory is the
+   tool's, and the next run sweeps it.
+2. **RECORD.** The claim about the directory — its (device, inode) — is
+   written to the journal BEFORE the publish. A rename does not change what
+   the object IS, so the journal knows the pool's inode before the pool is
+   visible under its own name: a claim written after the publish is a claim
+   a `kill -9` can take with it.
+3. **PUBLISH.** The prepared directory is renamed onto its own name with
+   `renameat2(RENAME_NOREPLACE)`, so the publish never replaces a name
+   somebody else took in the meantime.
+
+So the three answers the host can give are all honest:
+
+* a directory that was already there is ADOPTED: this tool did not make it,
+  and no identity is recorded for it;
+* a directory that appears while the apply is running is a REFUSAL: it stays
+  THEIRS — not chmodded, not claimed, not removed — and the prepared
+  directory goes away with the refusal;
+* a directory that IS published is OURS, and the journal names the object it
+  really is.
+
+A publish whose intent could not be recorded does not happen at all: a
+directory nobody can prove is not published, and the prepared directory goes
+away with it. A publish that was KILLED leaves the prepared directory
+behind; it is swept by the next apply and by the rollback, because it is
+this tool's own debris.
+
+A publish that SUCCEEDED is a published directory, whatever the cleanup
+that follows it does. The descriptor of the published directory is closed
+locally, and a close that fails is REPORTED — the directory stays
+published, and the claim about it stays in the journal: a claim taken back
+for a directory that IS published would leave a directory on the host that
+no record names.
+
+And a state directory that cannot be listed is NOT an empty one: the debris
+of a killed publish cannot be ruled out, so the run refuses instead of
+publishing on top of somebody else's leftovers.
+
+## A claim carries a proof
+
+A claim about a resource is a promise, and the promise is only worth
+something when the host can check it. So every claim carries a **proof**: what
+this apply created the resource AS.
+
+| Resource | The proof |
+|---|---|
+| the account | the uid this apply reserved |
+| the private group | the gid this apply reserved |
+| the collaboration group | the gid this apply reserved |
+| the shared pool's base and pool | the (device, inode) this apply created the directory with |
+
+The proof is asked about in ONE place — `agent_isolation.claims` — and the
+apply and the rollback both ask it there, so the two cannot drift apart. It
+has four answers, and only one of them permits an action:
+
+* **CONFIRMED** — the host proves it. The rollback may undo it.
+* **ABSENT** — the resource is not on the host. There is nothing to undo.
+* **FOREIGN** — the resource is there and it is provably somebody else's. It
+  is KEPT, and the rollback says so.
+* **UNKNOWN** — the resource is there and it cannot be told apart from the
+  one this apply made. It is KEPT, the journal is KEPT, and the operator is
+  told.
+
+"I could not tell" is not "it is mine": a claim that cannot be proven never
+becomes an action, and an UNKNOWN never becomes an APPLIED.
+
+## A pending claim is not a fact
+
+The journal holds two kinds of claim about a resource, and the difference is
+the whole contract:
+
+* a **fact** says this tool CREATED the resource. It is written AFTER the
+  playbook confirmed it, and `rollback` believes it — after checking the
+  proof against the host.
+* a **pending claim** says this apply was ABOUT to create the resource. It is
+  written BEFORE the playbook — a claim written after it is a claim a
+  `kill -9` can take with it — and `rollback` does NOT believe it. The
+  rollback confirms it against the host first, and acts only on the resource
+  the host agrees is this tool's.
+
+So:
+
+* an account carrying the reserved uid is OURS: the rollback removes it;
+* an account carrying another uid is FOREIGN: it is kept, and the rollback
+  says so;
+* a resource the host cannot tell apart from ours is KEPT, and the rollback
+  reports that it is not finished.
+
+An intent the playbook did not carry out is taken back: a pending claim about
+a resource that is not on the host is dropped, because there is nothing to
+undo and a claim about a resource that does not exist is a claim nobody should
+believe.
+
+A retry does not turn a claim into a fact because a path or a name exists: a
+pool somebody else made at our path stays FOREIGN, and the retry calls it
+adopted.
+
+## The snapshot is not an obligation
+
+The ACL snapshot is taken before ANY write, so it exists even for an apply
+that never reached the phase that writes the ACLs. A rollback that put such a
+snapshot back would take an administrator's change away — the tree was
+changed by somebody else in the meantime, and the snapshot is the state
+BEFORE our change, not the state the administrator wanted.
+
+So the **obligation** is a thing of its own, and it is recorded BEFORE the
+phase that writes the ACLs starts. The rollback restores a snapshot only where
+the obligation says so; everywhere else it leaves the ACLs alone. A record
+written before the obligation existed comes forward WITH it: every earlier
+rollback restored every snapshot, and a rollback that stopped doing that would
+leave the ACLs of an earlier apply behind.
+
+## No failure path writes a false `created`
+
+A `created` claim is a promise about the host, and `rollback` believes it:
+a false one makes the rollback remove somebody else's account or file. So a
+failure at any of the ten stages leaves a journal that agrees with the host —
+the battery asserts exactly that, stage by stage.
+
+## A retry converges — after a failure at any stage that RAISES
+
+A second `apply` after a failed one is the normal way forward, and it
+converges. The battery proves it for each of the stages, one by one: the
+retry finishes, and the journal it leaves agrees with the host.
+
+The failures the battery injects are EXCEPTIONS — a stage that raises. A
+`SIGKILL` cannot be caught, and the battery proves nothing about it; see
+"What the battery does not prove".
+
+* the pending claims from the failed run are still there, so the retry finds
+  the account the failed run created and still calls it OURS — a retry that
+  called it "adopted" would make the rollback keep an account this tool made;
+* the retirement is repeated, and the FIRST recorded mode and identity are
+  kept, so a slot closed twice is not opened twice;
+* the snapshots of the targets that were taken are kept, and the retry finishes
+  the ones that were not;
+* the previous grants stay in the journal when the grants record failed, so
+  the retry reconciles against what was really written.
+
+When a retry cannot converge, it REFUSES, and it names the thing in the way —
+the missing toolchain, the toolchain path that is not a directory, the agent
+that is still running, the sudo rule the audit found. A refusal takes nothing
+back: the account, the grants and the journal stay, so the next attempt
+continues from there.
+
+## `rollback` is not a universal undo
+
+**`rollback` undoes what the journal records, and only that.**
+
+It cannot undo:
+
+* a resource a failed phase created and never recorded — with the pending
+  claims such a resource is now named, and the rollback confirms it against
+  the host, so it IS undone when the host agrees it is ours. What it cannot
+  undo is a resource the host cannot tell apart from ours: it is kept, and the
+  rollback says that it is not finished;
+* anything the journal does not mention: a file somebody else made, a
+  membership the apply never added, an account that predated the tool;
+* the mode of a slot file it did not close, or a slot file the playbook
+  removed — the slot files belong to the pool, not to this tool.
+
+What it does undo, and how:
+
+* the account and the groups it created, the memberships it added and the
+  privileged groups it took away — each of them only when the host confirms
+  the proof;
+* the sudoers file it installed, but only when the file's identity — device,
+  inode, change time, size, digest — still matches the recorded one. A file
+  that was touched since is KEPT;
+* the ACLs of the targets, restored from the `getfacl` dump taken before the
+  write — and only where the obligation says the ACLs are ours to put back;
+* the mode of every slot file the retirement closed, put back to the mode the
+  journal recorded — and only onto the file that journal names, by its
+  identity. A slot file that was REPLACED is somebody else's file: its mode is
+  left alone, and the rollback says so;
+
+and the mode of a slot file is judged by THREE answers, not two:
+
+* it already carries the mode it had — there is nothing to put back, and the
+  record is taken back;
+* it carries the retired mode — this apply set it, so this apply may put it
+  back;
+* it carries a mode that is NEITHER — somebody else changed it. That mode is
+  NOT overwritten, the record is KEPT, and the rollback says it is not
+  finished.
+
+A record that names no identity — one written before the identities were
+kept — cannot be acted on at all: a path says WHERE, not WHICH, and the file
+at that path cannot be told apart from the one this apply closed. The verdict
+is UNKNOWN: the mode is not changed, the record is kept, and the operator is
+told.
+* the lingering it enabled, when it was the apply that enabled it — an account
+  that already lingered keeps its lingering and its manager.
+
+**The journal is kept while the restoration is unfinished.** A slot file whose
+mode could not be put back, a slot file that could not even be looked at, and
+a slot file that was replaced: the record stays, the rollback says the host is
+not back the way it was, and the next rollback finishes the job once the cause
+is gone. The journal is destroyed LAST — after every step that could run has
+run — so a failed step leaves the recovery state behind instead of destroying
+it.
+
+## A cleanup that did not finish says so
+
+The retirement puts the mode of a closed slot file back when the run ends. A
+run that could not put it back — the file could not be looked at, or the mode
+could not be written — leaves a pool with a slot nobody may open, and a
+journal that does not name it cannot explain that.
+
+So the release REPORTS what it could not do, the record of the slot is KEPT,
+and the run says "the cleanup did not finish". When the run had already
+failed, the failure that caused it is kept as the CAUSE of that message: the
+first error is not lost by being said twice.
+
+## What `durable` means here
+
+A `SIGKILL` and a power loss are two different contracts, and the word
+"durable" has to pick one.
+
+A `SIGKILL` ends the PROCESS. The bytes the kernel already accepted stay
+in the page cache, and the next process reads them — so under a kill, a file
+that was written and flushed is there, and the flush is what matters.
+
+A power loss ends the MACHINE. The page cache is gone, and what survived is
+what reached the disk — so under a power loss, TWO things have to reach
+the disk: the BYTES of the file, and the NAME it has. The name lives in the
+DIRECTORY that holds it, and a directory that was not synced does not know
+about the file that was put into it.
+
+This tool promises the second one, and the promise has three parts:
+
+* the journal is written under a name of its own: the bytes go into the
+  file, the MODE is set on the descriptor, the file is flushed, and only
+  then does it take the name it was asked for — so a reader sees the old
+  file or the new one and never a mix, and the file that survives a power
+  loss is the file this tool meant to write, bytes and mode together;
+* the directory that holds the journal is synced after that rename, and the
+  state directory is synced into ITS parent when it is created;
+* a publish syncs the directory that holds the prepared name AND the
+  directory that holds the published name — the rename changed both of
+  them. The sudoers rule is written by the sudoers protocol, which has the
+  same order and makes a failing directory sync fail the apply.
+
+What is NOT promised:
+
+* a `fsync` is only as good as the filesystem's `fsync`. A filesystem that
+  cannot sync a directory answers with an error, and the error is REPORTED
+  and never swallowed — but a filesystem that lies is not caught;
+* the chain of PARENTS above the state directory is not synced: the state
+  directory is synced into its parent, and its parent is not synced into
+  ITS parent;
+* the contents of a pool directory are not synced file by file. The publish
+  syncs the NAMES, and what a pool directory holds is the playbook's business.
+
+## What the battery does not prove
+
+The battery is a battery of fakes: the playbook is recorded instead of played,
+and the runner answers instead of running. So it proves the CONTRACT — the
+journal, the plans, the refusals and the messages — and not the behaviour of a
+real kernel, a real Ansible and a real pool. The host-level evidence lives in
+[`docs/verification.md`](verification.md).
+
+And the failures the battery injects are EXCEPTIONS. A `SIGKILL` is not an
+exception, and nothing the battery says is proved about it: it is the reason
+the journal writes the INTENT before the write, and the reason the pool
+directories are published through a prepared directory. What the battery
+proves about a retry is the convergence after a failure that RAISED.
+
+The kills have their own battery: `tests/test_crash.py` kills a real
+process at eleven checkpoints, and after every kill it runs the recovery
+and LOOKS at the host — the files, the accounts, the ACLs and the journal.
+What a `SIGKILL` leaves behind is looked at, not assumed.
+
+The eleven checkpoints are:
+
+* the publish — the staging directory is created, the pending claim is
+  written, the rename is done, and the base is published while the pool is
+  not;
+* the retirement — the retirement intent is written, and the mode is changed;
+* the recovery — the mode is back and the record is not deleted;
+* the provisioning — the snapshots are taken, the sudoers rule is installed,
+  the account is created and the claim is not settled, and the ACLs are
+  written and the grants are not recorded.
+
+What that does NOT cover, stated plainly:
+
+* the audits. They change nothing durable, so they have no boundary of
+  their own;
+* a kill INSIDE a journal write. The journal write is atomic — a reader
+  sees the old file or the new one — so the kill leaves the journal as it
+  was, and that is atomicity rather than a boundary of its own;
+* a real Ansible run. The host is a controlled fake whose accounts and whose
+  ACLs live in a FILE, so a killed child leaves them behind and the recovery
+  is checked against them — but the playbook is recorded, not played, and
+  the account removal is asserted through the recorded playbook variables
+  and not by a real `userdel`. A real playbook in a disposable VM is a
+  separate integration test;
+* a power loss. The kills are `SIGKILL`s, and a power loss is a different
+  contract — see "What `durable` means here" above.
+
+## The residual contracts of #60, #61 and #62
+
+* **#60 — the apply is not atomic.** Accepted, and written down here: the
+  ten stages above, and the per-stage contract of what a failure leaves.
+  The apply is deliberately not atomic; the journal is what makes a partly
+  executed apply explicable.
+* **#61 — the retirement is the first write.** Accepted as a contract, and
+  written down in its new shape: the retirement is still the first write, and
+  the journal names the closed slots — but it names them BEFORE they are
+  closed, from inside the retirement, with the identity of the file it is
+  about to close. A record is written for the file that is about to be closed
+  and not for whatever the path may point at by then, and the record belongs
+  to the apply that wrote it: a later apply that fails does not take it back.
+* **#62 — the resources of a failed phase 1 are unrecorded.** Accepted as a
+  contract, and closed by the pending claim: the intent is recorded before
+  the playbook, the fact only after it, and the rollback confirms the intent
+  against the host before it acts on it. A pending claim is never treated as a
+  fact.

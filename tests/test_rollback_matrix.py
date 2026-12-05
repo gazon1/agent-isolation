@@ -31,7 +31,14 @@ from agent_isolation.bootstrap import BuiltConfig, Deps
 from agent_isolation.cli import cli
 from agent_isolation.rollback import Rollback
 from agent_isolation.runner import Result
-from agent_isolation.state import State, StateStore, SudoersRecord, record_linger, record_target
+from agent_isolation.state import (
+    State,
+    StateStore,
+    SudoersRecord,
+    record_linger,
+    record_target,
+    require_restore,
+)
 from agent_isolation.sudoers_fs import read_the_file_at
 from support.builders import Host, Tree
 
@@ -144,6 +151,7 @@ def _after_the_acl(tree: Tree) -> Setup:
     store = StateStore(tree.tmp / "state")
     state = _a_journal_that_may_be_undone(State(owned={"user": "created", "group": "created"}, passwd="P"))
     state = record_target(state, str(tree.wt), "tree", None)
+    state = require_restore(state, [str(tree.wt)])
     store.save(state)
     return Setup(ctx, store, _foreign_file(tree))
 
@@ -210,6 +218,7 @@ def _a_partial_restore(tree: Tree) -> Setup:
     state = _a_journal_that_may_be_undone(State(owned={"user": "created", "group": "created"}, passwd="P"))
     state = record_target(state, str(restored), "tree", good)
     state = record_target(state, str(broken), "tree", bad)
+    state = require_restore(state, [str(restored), str(broken)])
     store.save(state)
     real_exec = ctx.runner._exec
 
