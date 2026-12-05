@@ -3242,7 +3242,12 @@ class TestTheSudoersIsJournaledBeforeTheDirectorySync:
     """
 
     def test_a_failed_directory_sync_leaves_no_unjournaled_file(self, tree, capsys, monkeypatch):
-        ctx = tree.context(roots=(tree.wt,))
+        # The rule lives in a directory of ITS OWN, so the fake below can
+        # fail exactly that directory: the state directory is created in the
+        # same tree, and creating it syncs the parent it is made in.
+        sudoers_dir = tree.tmp / 'sudoers.d'
+        sudoers_dir.mkdir()
+        ctx = tree.context(roots=(tree.wt,), sudoers_path=str(sudoers_dir / 'rule'))
         store = StateStore(tree.tmp / 'state')
         real_fsync = os.fsync
 
