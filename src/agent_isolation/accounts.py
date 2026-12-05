@@ -311,8 +311,22 @@ def parse_sudo_rules(text: str) -> list[str]:
 
 
 def agent_home(cfg: Config, accounts: SystemAccounts) -> str:
+    """The home of the agent's account.
+
+    The passwd database has the answer when the account EXISTS — even an
+    adopted one, whose home is then somebody else's decision and is checked
+    elsewhere. When the account does NOT exist, the home is the one this run
+    will create: the configured one, or the default layout.
+
+    The order matters: an adopted account keeps its own home, so configuring a
+    home never moves a home that is already there.
+    """
     entry = accounts.passwd(cfg.agent_user)
-    return entry.home if entry and entry.home else f"/home/{cfg.agent_user}"
+    if entry and entry.home:
+        return entry.home
+    if cfg.agent_home is not None:
+        return str(cfg.agent_home)
+    return f"/home/{cfg.agent_user}"
 
 
 def agent_uid(cfg: Config, accounts: SystemAccounts) -> int | None:
@@ -353,6 +367,7 @@ def home_problem(cfg: Config, accounts: SystemAccounts, home: str) -> str:
         return "it has no home directory in the passwd database"
     if not home.startswith("/"):
         return f"it is not absolute: {home}"
+    agent = accounts.passwd(cfg.agent_user)
     resolved = os.path.realpath(home)
     if resolved == "/":
         return "it is / — apply would write the agent's state into the root"
@@ -365,7 +380,13 @@ def home_problem(cfg: Config, accounts: SystemAccounts, home: str) -> str:
         if is_within(resolved, prefix):
             return f"it is under system path {prefix} ({resolved}) — not a dedicated private home"
     if resolved == "/home" or resolved.startswith("/home/"):
+        # The agent's OWN home: the default layout for an ADOPTED account (the
+        # home it was given is the operator's business, and a home under /home
+        # that belongs to somebody else is refused), and the CONFIGURED one for
+        # an account this run creates (there is no adoption to protect).
         agent_home_default = f"/home/{cfg.agent_user}"
+        if agent is None and cfg.agent_home is not None:
+            agent_home_default = str(cfg.agent_home)
         if resolved != agent_home_default and not resolved.startswith(agent_home_default + "/"):
             return f"it is under /home but not the agent's own home ({resolved})"
     dev_home = str(cfg.dev_home)
@@ -383,7 +404,6 @@ def home_problem(cfg: Config, accounts: SystemAccounts, home: str) -> str:
         return f"it is a symlink ({home}) — refusing unsafe adopted home"
     if not stat.S_ISDIR(st.st_mode):
         return f"it is not a directory ({home})"
-    agent = accounts.passwd(cfg.agent_user)
     if agent is not None and st.st_uid not in (agent.uid, 0, os.geteuid()):
         return f"it is owned by uid {st.st_uid}, not {cfg.agent_user} or root"
     if st.st_mode & 0o077:

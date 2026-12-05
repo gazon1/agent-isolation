@@ -54,6 +54,21 @@
     agent_create_group: true
     agent_create_user: true
     agent_remove_user: false
+    #: Whether the HOME goes with the account when it is removed. Only when
+    #: this apply created the home: a home that was already there belongs to
+    #: somebody else, and the apply refuses such a host in the first place.
+    agent_remove_home: false
+    #: Whether the HOME goes ON ITS OWN, without the account. It is a
+    #: resource of its own when this apply created the home and the ACCOUNT
+    #: stays: the home of an account this tool did not create may not be
+    #: taken away with that account, and an empty directory this tool made is
+    #: this tool's to take back. The removal is an RMDIR, so it happens only
+    #: while the home holds nothing.
+    agent_remove_home_dir: false
+    #: Whether the account's OWN group goes on its own. It is the account's own
+    #: group, so it goes only while no account depends on it — and that is
+    #: decided by the caller, which asks the host before it takes it away.
+    agent_remove_own_group: false
     agent_remove_group: false
     agent_private_dirs: []
     #: A group the task below needs to resolve. False only under --check on a host
@@ -93,6 +108,12 @@
     #: same reason: a gid that is in no group database may still own a directory.
     #: Unset when the group already exists.
     agent_gid:
+    #: The gid the COLLABORATION group is created with. The caller reserves it
+    #: before the phase runs, so the undo of a failed phase can check the group
+    #: against the identity it was TOLD to create — a gid read after the failure
+    #: is the gid of whatever holds the name by then. Unset when the group
+    #: already exists.
+    agent_group_gid:
     #: The ACL tasks name their entity, and `setfacl` resolves that name while it
     #: PLANS. On a fresh host under --check the account does not exist yet, so the
     #: entry cannot be built — same shape as `agent_group_exists` above.
@@ -118,6 +139,18 @@
     #: created, and then the pool goes and the base stays as it was found.
     agent_heavy_remove_pool: false
     agent_heavy_remove_base: false
+    #: The private state directories this tool CREATED inside the account's
+    #: home — the ones that did not exist before the run. They are removed
+    #: only when they are named here, so a directory the account owned before
+    #: is never taken away by the undo of a failed run.
+    agent_remove_private_dirs: []
+    #: WHICH part of the removal this run may act on. "all" is the whole scope
+    #: in one declaration — what the plain rollback does. A named step is ONE
+    #: resource: the compensation runs the scope one resource at a time, so a
+    #: resource that cannot be taken back does not take the others with it.
+    #: The decision which resources ARE to be taken back stays in Python; this
+    #: only says which of them this particular run may touch.
+    agent_step: all
 
   tasks:
     # -- the group ---------------------------------------------------------
@@ -130,6 +163,7 @@
     - name: Ensure the collaboration group exists
       ansible.builtin.group:
         name: "{{ agent_group }}"
+        gid: "{{ agent_group_gid | default(omit, true) }}"
         system: true
         state: present
       when:
@@ -179,6 +213,7 @@
         - agent_account_state == 'absent'
         - agent_linger_baseline == 'no'
         - not ansible_check_mode
+        - agent_step in ['all', 'account', 'linger']
       changed_when: false
       failed_when: false
 
@@ -201,6 +236,7 @@
         - agent_linger_baseline == 'no'
         - agent_account_uid | int > 0
         - not ansible_check_mode
+        - agent_step in ['all', 'account']
       changed_when: false
       failed_when: false
 
@@ -221,6 +257,7 @@
         - agent_account_state == 'absent'
         - agent_linger_baseline == 'no'
         - not ansible_check_mode
+        - agent_step in ['all', 'account', 'linger']
 
     - name: Ask whether the manager's unit is still active
       ansible.builtin.command:
@@ -236,6 +273,7 @@
         - agent_linger_baseline == 'no'
         - agent_account_uid | int > 0
         - not ansible_check_mode
+        - agent_step in ['all', 'account']
 
     # A marker that is still there means the lingering is still on, and a
     # unit that is still active means the manager is still running.
@@ -254,6 +292,7 @@
         - agent_linger_baseline == 'no'
         - not ansible_check_mode
         - agent_linger_marker.stat.exists | default(false)
+        - agent_step in ['all', 'account', 'linger']
 
     - name: Say that the manager was not stopped
       ansible.builtin.fail:
@@ -267,6 +306,7 @@
         - agent_account_uid | int > 0
         - not ansible_check_mode
         - (agent_manager_unit.rc | default(0)) not in [3, 4]
+        - agent_step in ['all', 'account']
 
     # `userdel --remove`, and ONLY for an account this tool created: the journal
     # answers that, so it arrives as `agent_remove_user`. `remove` also deletes the
@@ -275,11 +315,12 @@
     - name: Remove the agent account this tool created
       ansible.builtin.user:
         name: "{{ agent_user }}"
-        remove: true
+        remove: "{{ agent_remove_home | bool }}"
         state: absent
       when:
         - agent_account_state == 'absent'
         - agent_remove_user | bool
+        - agent_step in ['all', 'account']
 
     # `userdel --remove` deletes the account's own group only when USERGROUPS_ENAB
     # is yes in /etc/login.defs; on a host that sets it no, every apply/rollback
@@ -292,6 +333,55 @@
       when:
         - agent_account_state == 'absent'
         - agent_remove_own_group | bool
+        - agent_step in ['all', 'private-group']
+
+    # The private state directories the failed run CREATED, inside the
+    # account's own home. They are named one by one, and only the ones that
+    # did not exist before the run are named — a directory the account
+    # already had is the account's, and the undo does not take it away.
+    #
+    # The removal is an RMDIR and not a recursive `file: state=absent`: the
+    # phase creates these directories EMPTY, and an rmdir takes a directory
+    # only while it holds nothing. A directory that has data in it may not be
+    # this tool's to delete — the caller decides which of them are empty, and
+    # a directory that is not empty is kept and reported to the operator.
+    - name: Remove the private state directories this tool created
+      ansible.builtin.command:
+        argv:
+          - rmdir
+          - "{{ item }}"
+      loop: "{{ agent_remove_private_dirs | default([]) }}"
+      when:
+        - agent_account_state == 'absent'
+        - agent_step in ['all', 'private-state']
+
+    # The HOME this apply created, taken back ON ITS OWN — without the
+    # account. It is a resource of its own whenever the account stays: the
+    # home of an account this tool did not create may not be taken away with
+    # that account, and an empty directory this tool made is this tool's to
+    # take back.
+    #
+    # The removal is an RMDIR and not a recursive removal: what is in the
+    # home may not be this tool's to delete, and the rmdir takes a directory
+    # only while it holds nothing. A home that is not empty fails here, and
+    # the compensation reports it — the data survives and the operator is
+    # told.
+    #
+    # A home that is already gone is not a failure: there is nothing left to
+    # take back.
+    - name: Remove the home this apply created
+      ansible.builtin.command:
+        argv:
+          - rmdir
+          - "{{ agent_home }}"
+      register: agent_home_removed
+      failed_when:
+        - agent_home_removed.rc != 0
+        - "'No such file or directory' not in agent_home_removed.stderr"
+      when:
+        - agent_account_state == 'absent'
+        - agent_remove_home_dir | bool
+        - agent_step in ['all', 'home']
 
     # The collaboration group goes LAST. It is a separate ownership unit with
     # its own lifetime, and the removals above it are the ones that cannot be
@@ -303,6 +393,7 @@
       when:
         - agent_account_state == 'absent'
         - agent_remove_group | bool
+        - agent_step in ['all', 'collaboration-group']
 
     # -- the account -------------------------------------------------------
     #
@@ -416,6 +507,11 @@
         remove: "{{ item.remove | default(false) }}"
         state: "{{ item.state | default('present') }}"
       loop: "{{ agent_user_updates }}"
+      when: >
+        agent_step in ['all', 'memberships'] and not (ansible_check_mode and (
+        (not (agent_group_exists | bool) and item.groups is defined)
+        or (not (agent_own_group_exists | bool) and item.primary_group is defined)
+        ))
       # Measured: an EXISTING account's `groups` are validated at module execution,
       # so under --check on a fresh host ("would create agent-dev" is all check mode
       # can say) this task aborts the plan with "Group agent-dev does not exist".
@@ -423,11 +519,6 @@
       # group does not exist yet on a fresh host.
       # The caller prints those membership lines instead. Gated on the ITEM, not the
       # host: a removal or a password lock names no group and must still be planned.
-      when: >
-        not (ansible_check_mode and (
-        (not (agent_group_exists | bool) and item.groups is defined)
-        or (not (agent_own_group_exists | bool) and item.primary_group is defined)
-        ))
       loop_control:
         label: "{{ item.name }}: {{ item | dict2items | map(attribute='key') | reject('equalto', 'name') | join(',') }}"
 
@@ -453,6 +544,7 @@
       when:
         - (item.password_unlock_to_empty | default(false)) | bool
         - not ansible_check_mode
+        - agent_step in ['all', 'password']
       changed_when: true
       loop_control:
         label: "{{ item.name }}: password unset (it had none before apply)"
@@ -561,6 +653,7 @@
         - agent_account_state == 'absent'
         - agent_heavy_remove_pool | bool
         - agent_heavy_pool | length > 0
+        - agent_step in ['all', 'shared-pool']
 
     - name: Remove the shared heavy base directory this tool created
       ansible.builtin.file:
@@ -570,6 +663,7 @@
         - agent_account_state == 'absent'
         - agent_heavy_remove_base | bool
         - agent_heavy_base | length > 0
+        - agent_step in ['all', 'shared-pool']
 
     # -- ACLs --------------------------------------------------------------
     #

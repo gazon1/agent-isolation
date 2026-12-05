@@ -26,7 +26,7 @@ from .accounts import SystemAccounts
 from .ansible import Ansible
 from .check import Checker
 from .config import DEFAULT_HOST_POLICY_PATH, DEFAULT_STATE_DIR, DEFAULT_SUDOERS_PATH, Config
-from .errors import AgentAccountError, describe_validation_error
+from .errors import AgentAccountError, CompensationReport, describe_validation_error
 from .git import Git
 from .launcher import Launcher
 from .policy import ExecutionPlan, read_host_limits, resolve_project
@@ -34,7 +34,7 @@ from .pool import Pool
 from .provision import Provisioner
 from .rollback import Rollback
 from .runner import Runner
-from .state import StateStore
+from .state import StateStore, UndoRequest
 from .systemd import Scopes
 
 
@@ -286,7 +286,24 @@ def store(cfg: Config) -> StateStore:
 
 
 def provisioner(deps: Deps, cfg: Config, runner: Runner, store: StateStore) -> Provisioner:
-    return Provisioner(cfg, runner, deps.accounts, git(deps, cfg, runner), deps.ansible_factory(cfg, runner), store)
+    """The apply, and the undo of a failed phase 1.
+
+    The undo is wired HERE, in the composition root, because `provision` and
+    `rollback` are siblings and may not import each other. The apply says what
+    a failed phase MEANT to create — the intent, and the identity it was told
+    to create — and the rollback decides what to do about each resource; the
+    decision about what to put back stays in the one place that already makes
+    it.
+
+    The undo REPORTS what it did, and the report is what the apply tells the
+    operator about the host it left behind.
+    """
+    ansible = deps.ansible_factory(cfg, runner)
+
+    def undo(request: UndoRequest) -> CompensationReport:
+        return Rollback(cfg, runner, deps.accounts, ansible, store).compensate(request)
+
+    return Provisioner(cfg, runner, deps.accounts, git(deps, cfg, runner), ansible, store, undo=undo)
 
 
 def checker(deps: Deps, cfg: Config, runner: Runner, plan: ExecutionPlan | None = None) -> Checker:

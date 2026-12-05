@@ -17,6 +17,7 @@ hope.
 |---|---|---|---|---|
 | `unit` | pytest, no privileges, the tool's own seams replaced by fakes | `tests/` | the decision logic, the refusals, the journal transitions | anything about the kernel, about root, or about a real `chown` |
 | `container` | `install.sh` end to end in a throwaway container, real root inside it | `tests/test_container_install.py` | the shell logic against a real package manager and a real filesystem | the host: no systemd user session, no real `/dev/kvm`, no cloud image |
+| `container` | the real identity playbook against a real host in a throwaway container, with the host's own `useradd`/`usermod` broken | `tests/test_container_undo.py` | the take-back of a failed phase 1: the task boundaries of the real playbook, and the state of the host afterwards, read by the host's own tools | the host, and the rows the real task order cannot reach — see §4 |
 | `VM` | a booted Fedora Cloud guest under KVM, the shipped script as root, nothing stubbed in the guest | `tests/test_vm_install.py` | the host behaviour: ownership, ACLs, sudoers, the launcher hand-off, the rollback | anything about a host that is not the image of the record (§5) |
 | `manual-host` | a human ran the procedure of §3 on a disposable host | the record of the run (§5) | that the procedure is followable and produced the recorded results | anything beyond the host it ran on |
 
@@ -554,20 +555,56 @@ lives.
 
 | Phase | What changes on the host | What the journal holds | Failed on purpose | Verdict | Recovery data left behind | Evidence |
 |---|---|---|---|---|---|---|
-| Preflight | nothing | nothing | a refused precondition (a worktree in the home, a world-writable shared root) | exit 2, the host is untouched | none needed | `unit`: `test_provision.py::test_a_refused_apply_leaves_the_host_untouched` |
+| Preflight | nothing | nothing | a refused precondition (a worktree in the home, a world-writable shared root, a home that is on the disk without its account) | exit 2, the host is untouched | none needed | `unit`: `test_provision.py::test_a_refused_apply_leaves_the_host_untouched`, `test_provision.py::TestTheHomeIsNotTakenOver` — `container`: `test_container_undo.py::TestTheHostThatIsRefused` |
 | Snapshot | nothing yet | one `getfacl` dump per target | `getfacl` fails | exit 2, no grant was written | the dumps taken so far | `unit`: `test_provision.py::test_a_failed_getfacl_stops_the_run` |
 | Baseline | nothing yet | the password state, the memberships, the heavy pool ownership | — | — | the baseline | `unit`: `test_state.py` |
-| Sudoers promotion | `/etc/sudoers.d/50-agent-account` | `owns(sudoers)` and the identity of the file | the drop-in is owned by somebody else | exit 2, before the account exists | the journal and the baseline | `unit`: `test_sudoers.py` |
-| Identity phase (playbook 1) | group, account, home, memberships | the ownership claims, written AFTER the playbook | the playbook fails | exit 2, and NO claim about the account | the journal without the account claim | `unit`: `test_provision.py::test_a_failure_in_the_identity_phase_leaves_no_claim_about_the_account` |
+| Identity phase (playbook 1) | group, account, home, memberships | an **intent** about what the phase is about to create, written BEFORE the playbook, together with the uid and the gids it reserved; the ownership claims are written AFTER it | the playbook fails | exit 2, and NO **proven** claim about the account — the intent is settled by the compensation's **answer about each resource**: a resource that is gone loses its claim, one that is still ours keeps its claim and its identity, one that belongs to somebody else loses it, and one nobody could tell about is kept as **unresolved** — and the phase's own resources are taken back by the apply itself. The take-back is **compensated on failure**: it is completed, partial or failed, and on a partial or failed one the operator gets the exact list of what is left | the journal without the account claim; the account scope is undone — or, on a partial or failed take-back, the list of the resources that are left | `unit`: `test_provision.py::test_a_failure_in_the_identity_phase_leaves_no_claim_about_the_account`, `test_provision.py::TestTheFailedPhaseIsUndone`, `test_provision.py::TestTheCompensationBoundary`, `test_rollback.py::TestTheCompensationUnderFailure`, `test_compensation_resources.py` — `container`: `test_container_undo.py` |
+| Sudoers promotion (AFTER the identity phase) | `/etc/sudoers.d/50-agent-account` | `owns(sudoers)` and the identity of the file | the drop-in is owned by somebody else | exit 2 — the CHECK is in the preflight, before the account exists | the journal and the baseline | `unit`: `test_sudoers.py`, `test_provision.py::TestTheRuleIsInstalledAfterTheIdentity` |
 | ACL phase (playbook 2) | the grants on the roots and the shared tree | the grants, recorded after the playbook | the object store is made immutable | exit 2 | the snapshots and the ownership claims | `unit`: `test_provision.py::test_a_failure_in_the_acl_phase_still_leaves_the_snapshots` — `VM`: `test_a_failure_at_the_acl_phase_leaves_a_journal_a_rollback_can_use` |
 | Post-apply verification | nothing | — | the sudo rules cannot be read | `apply` prints a note; `check` exits 3 — never a success | the journal is intact | `unit`: `test_provision.py::test_an_unverifiable_FINAL_audit_is_only_a_warning`, `test_check.py` — `VM`: `test_a_verdict_that_cannot_be_taken_is_not_a_verdict` |
-| Rollback | the snapshots are restored, what the record says it created is removed | destroyed LAST | the restore fails (the granted path was made immutable) | exit non-zero, and the journal is KEPT | the journal and the snapshots | `unit`: `test_rollback.py` — `VM`: `test_a_rollback_that_cannot_finish_keeps_the_journal` |
+| Rollback | the snapshots are restored, what the record says it created is removed | the claims are reconciled FIRST — a resource that belongs to somebody else loses its claim, one nobody could confirm keeps it as **unresolved** — and the journal is destroyed LAST | the restore fails (the granted path was made immutable) | exit non-zero, and the journal is KEPT | the journal and the snapshots | `unit`: `test_rollback.py` — `VM`: `test_a_rollback_that_cannot_finish_keeps_the_journal` |
 | Retry after a partial rollback | the same, now finishing | destroyed when the last step succeeded | — | exit 0, the host is back to the baseline | — | `VM`: `test_a_rollback_that_cannot_finish_keeps_the_journal` |
 
 The rule the last three rows exist for: **the journal is destroyed last, or
 not at all.** A rollback that could not finish keeps the recovery data, because
 the next rollback falls back to REMOVING entries instead of restoring them when
 the snapshots are gone.
+
+A rollback also **learns from the host**, in the same two words the compensation
+learns from the phase: a resource that turned out to belong to somebody else
+loses its claim, and a resource nobody could confirm keeps it as **unresolved** —
+a trail, not a permission. The claims are reconciled before the journal may be
+destroyed, so a rollback that kept a resource it could not confirm **keeps the
+journal** and exits non-zero: the operator looks at the host by hand. A journal
+written before this tool kept identities therefore leaves its resources in place
+**and** stays on the host — the safe side of the rule, and a change in what a
+rollback does on such a host.
+
+The take-back of the identity phase is covered by the `unit` layer and by the
+`container` layer, and the `container` layer cannot reach two of its rows: a
+shared pool **this phase created** (the pool is made at the END of phase 1, so
+no task boundary fails after it exists) and the host the run happened on (a
+container is not a host — §1).
+
+Four decisions of the take-back are covered by the `unit` layer only, and
+the `container` layer does **not** reach them: the **home** of an ADOPTED
+account (the container faults a phase that CREATES an account, and an adopted
+account is a host state the container does not build), the **home** of an
+account that was REPLACED (a container does not replace an account between the
+failure and the take-back), the **lingering** of an
+adopted account (a container has no systemd to keep a manager alive), and the
+**private group** that is kept while the account still depends on it. Their
+evidence is `test_compensation_resources.py` and
+`test_ownership_and_identity.py` — a claim of the unit layer, and
+it is marked as such here rather than quietly made. The rows it does cover are in the records of
+[`2026-12-04-container-undo.md`](verification-records/2026-12-04-container-undo.md)
+and
+[`2026-12-05-container-undo.md`](verification-records/2026-12-05-container-undo.md),
+and the round itself is recorded in
+[`2026-12-05-review-round.md`](verification-records/2026-12-05-review-round.md),
+[`2026-12-05-review-round-2.md`](verification-records/2026-12-05-review-round-2.md)
+and
+[`2026-12-05-review-round-3.md`](verification-records/2026-12-05-review-round-3.md).
 
 ## 5. The record of a run
 
@@ -577,8 +614,19 @@ an empty table is an unverified procedure.
 
 A record is a DATED FILE of its own, in `docs/verification-records/` — so
 this file stays the procedure, and the record stays the record of ONE
-environment, ONE image and ONE commit. The latest record is
-[`2026-12-04.md`](verification-records/2026-12-04.md).
+environment, ONE image and ONE commit. There are four:
+[`2026-12-04.md`](verification-records/2026-12-04.md) — the host run, the
+`VM` layer —
+[`2026-12-04-container-undo.md`](verification-records/2026-12-04-container-undo.md)
+— the container run of the take-back of a failed phase 1, the `container`
+layer —
+[`2026-12-05-container-undo.md`](verification-records/2026-12-05-container-undo.md)
+— the container run after the take-back was changed: the rule is installed
+after the phase, and the home is only taken when this apply created it — and
+[`2026-12-05-review-round.md`](verification-records/2026-12-05-review-round.md)
+— the round that made the lingering, the home and the private group the
+resources they are, and that recorded what the unit layer covers and the
+container layer does not reach.
 
 A record holds:
 

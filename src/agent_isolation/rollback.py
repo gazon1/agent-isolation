@@ -7,8 +7,8 @@ What is removed is what the JOURNAL says this tool created. An account that pred
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 
@@ -24,10 +24,17 @@ from .accounts import (
 from .acl import dump_paths, walk_below
 from .ansible import Ansible
 from .config import Config
-from .errors import AgentAccountError, eprint
+from .errors import (
+    AccountKept,
+    AgentAccountError,
+    CompensationReport,
+    CompensationStatus,
+    ResourceOutcome,
+    eprint,
+)
 from .heavy import Retirement, base_dir, pool_dir, prove_the_pool_is_free, slot_files
 from .runner import Runner
-from .state import State, StateStore, TargetRecord
+from .state import Journal, State, StateStore, TargetRecord, UndoRequest
 from .sudoers_fs import FileIdentity, read_the_file_at, remove_the_file_at
 
 
@@ -106,6 +113,197 @@ class AccountAction:
     #: when it was. It is the reason the journal is kept, and the reason the
     #: caller is told the host is not back the way it was.
     incomplete: str | None = None
+    #: Whether the HOME goes with the account. Only when this apply created
+    #: it: a home that was already there belongs to somebody else, and the
+    #: apply refuses such a host before it changes anything.
+    remove_home: bool = False
+    #: Whether the HOME goes ON ITS OWN, without the account. It is a
+    #: resource of its own when this apply created the home and the ACCOUNT
+    #: stays: the home of an account this tool did not create may not be
+    #: taken away with that account, and an empty directory this tool made is
+    #: this tool's to take back.
+    remove_home_dir: bool = False
+    #: The uid the account must STILL carry for it to be this apply's to
+    #: remove. It is checked again right before the removal, so the window
+    #: between the check and the change is as small as it can be: a uid is an
+    #: identity check AT THE MOMENT it is observed, not a proof of ownership.
+    expected_uid: int | None = None
+    #: The private state directories the failed phase CREATED, and that are
+    #: EMPTY: the only ones the undo removes. A directory that was there
+    #: before the phase belongs to the account, and one that holds data is not
+    #: this tool's to delete.
+    remove_private_dirs: tuple[str, ...] = ()
+    #: What was NOT done, and why. A refusal the operator has to see: the undo
+    #: could not prove that a resource is the one this tool made, so it kept
+    #: it — and it says so.
+    refusals: tuple[str, ...] = ()
+    #: What the undo knows about the identity of each resource it had to
+    #: decide about: "ours", "foreign" or "unknown". The compensation reads
+    #: it to say what became of each resource, and the journal reconciles its
+    #: claims from that — a resource that is still there is not proof of
+    #: anything.
+    identity: Mapping[str, str] = field(default_factory=dict)
+    #: The claims the journal has to LEARN ABOUT, by journal key: what
+    #: became of the resource the claim is about. It is the same vocabulary
+    #: the compensation speaks, because the rule is one rule: a resource
+    #: that belongs to somebody else loses the claim, a resource nobody
+    #: could confirm keeps it as UNRESOLVED.
+    claims: tuple[tuple[str, ResourceOutcome], ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "identity", _freeze_mapping(self.identity))
+
+
+#: What a private state directory is, from the undo's point of view.
+#: ABSENT: nothing is there — the phase never got to it, and there is nothing
+#: to take back. EMPTY: it holds nothing, and the rmdir can take it.
+#: OCCUPIED: it holds something, or it is not a directory any more — and the
+#: undo does not delete what it cannot prove is its own. UNREADABLE: it could
+#: not be looked at, which is not the same as empty.
+PRIVATE_DIR_ABSENT = "absent"
+PRIVATE_DIR_EMPTY = "empty"
+PRIVATE_DIR_OCCUPIED = "occupied"
+PRIVATE_DIR_UNREADABLE = "unreadable"
+
+
+#: The steps of the compensation's account scope, and what each one is called
+#: in the operator's words. The report names what is still there, and a name
+#: the operator can act on is worth more than a number.
+UNDO_SCOPE_NAMES = {
+    "memberships": "the memberships",
+    "password": "the password state",
+    "linger": "the lingering",
+    "private-state": "the private state directories",
+    "home": "the home",
+    "account": "the account",
+    "private-group": "the private group",
+    "collaboration-group": "the collaboration group",
+    "shared-pool": "the shared pool",
+}
+
+#: The order the compensation takes the scope back in. It lives HERE, in one
+#: place, and the playbook is only the executor of the concrete operations —
+#: it says what a step does, and this says when it happens.
+#:
+#: The order is a set of DEPENDENCIES, not a preference:
+#:
+#: * the memberships come first, so an account that gets its primary group
+#:   back is not left pointing at a group that is about to be removed;
+#: * the private state directories come before the home, because they live
+#:   inside it and the home is only removable while it is empty;
+#: * the account comes before the private group, because the private group is
+#:   the account's own — and the group is kept whenever the account turns out
+#:   to depend on it still.
+UNDO_STEP_ORDER = (
+    "memberships",
+    "password",
+    "linger",
+    "private-state",
+    "home",
+    "account",
+    "private-group",
+    "collaboration-group",
+    "shared-pool",
+)
+
+#: The resources a compensation may take back, and the condition under which
+#: each one goes. It is the contract of the undo scope, in one place: a
+#: resource that is not named here is not taken back, and a resource whose
+#: condition does not hold is KEPT and named to the operator.
+UNDO_RESOURCES = (
+    ("memberships", "restored from the preflight baseline"),
+    ("password", "restored from the preflight baseline"),
+    ("linger", "restored from the preflight baseline"),
+    ("private-state", "the directories this apply created are empty"),
+    ("home", "this apply created it, the account that uses it is the one this apply created, and it holds nothing but what this compensation removes"),
+    ("account", "the account still carries the identity this apply gave it"),
+    ("private-group", "no remaining account depends on the group"),
+    ("collaboration-group", "this apply created it"),
+    ("shared-pool", "no participant holds the pool"),
+)
+
+#: The journal key of every resource the compensation may take back, and the
+#: step that takes it back. The journal reconciles its claims from what these
+#: steps DID, and both sides have to speak the same names — so the mapping is
+#: here, once.
+UNDO_RESOURCE_STEPS = {
+    "user": "account",
+    "own-group": "private-group",
+    "group": "collaboration-group",
+    "heavy-pool": "shared-pool",
+    "heavy-base": "shared-pool",
+}
+
+#: What the undo knows about the identity of a resource it was told to create.
+#:
+#: OURS: it still carries the identity this apply gave it. FOREIGN: it
+#: carries another one — it belongs to somebody else now. UNKNOWN: nobody
+#: could tell, because the identity was never recorded or could not be read —
+#: and an identity nobody could confirm is not a proof in either direction.
+IDENTITY_OURS = "ours"
+IDENTITY_FOREIGN = "foreign"
+IDENTITY_UNKNOWN = "unknown"
+
+
+def _the_identity(expected: int | None, actual: int | None) -> str:
+    """Is the resource still the one this apply created?
+
+    The number this apply gave a resource and the number the host carries now
+    are the whole question. Equal: it is ours. Different: it is somebody
+    else's — an administrator who created the same name in the seconds between
+    the failure and the undo. Unknown: nobody could read either side, and a
+    resource that cannot be confirmed is KEPT.
+    """
+    if expected is None or actual is None:
+        return IDENTITY_UNKNOWN
+    return IDENTITY_OURS if expected == actual else IDENTITY_FOREIGN
+
+
+def _the_identity_refusal(what: str, noun: str, verdict: str, expected: int | None, actual: int | None) -> str:
+    """Why a resource is kept: its identity did not confirm it.
+
+    The refusal is a sentence the operator reads, and it says WHICH of the
+    two failures it was: a number that does not match, or a number nobody
+    could read.
+    """
+    if verdict == IDENTITY_FOREIGN:
+        return (
+            f"kept the {what}: its {noun} is {actual}, not the {expected} this tool created "
+            "— look at it by hand"
+        )
+    if expected is None:
+        return (
+            f"kept the {what}: the {noun} this tool created is not recorded, so it cannot be "
+            "confirmed as this tool's"
+        )
+    return (
+        f"kept the {what}: its {noun} could not be read, so it cannot be confirmed as this tool's"
+    )
+
+
+def _the_ownership_note(state: State, key: str, noun: str) -> str:
+    """Why a resource is kept: this script did not create it, or cannot prove
+    that it did.
+
+    An UNRESOLVED claim is not an adopted one. It says a compensation could
+    not tell whether this script made the resource — so the resource stays,
+    and it stays because nobody has looked at the host by hand yet.
+    """
+    if state.owned.get(key) == "unresolved":
+        return f"kept the {noun}: this script cannot confirm it created it — look at it by hand"
+    return f"kept the {noun}: this script adopted it rather than created it"
+
+
+def _is_a_membership(update: AccountUpdate) -> bool:
+    """Does this account update change a MEMBERSHIP?
+
+    The groups the account is in, its primary group, and the lock on its
+    password are facets of the account that the playbook reconciles in one
+    task. The password that had NO hash to restore is a task of its own.
+    """
+    return (
+        update.groups is not None or update.primary_group is not None or update.password_lock is not None
+    )
 
 
 @dataclass(frozen=True)
@@ -114,6 +312,9 @@ class RollbackFacts:
 
     has_record: bool
     agent_exists: bool
+    #: The uid the account has NOW. It is the proof that the account in front
+    #: of the undo is the one the failed phase created.
+    agent_uid: int | None
     agent_home: str
     group_exists: bool
     own_group_exists: bool
@@ -126,11 +327,22 @@ class RollbackFacts:
     sudoers_path_exists: bool
     sudoers_content: str | None  # None when unreadable/not needed
     pool_paths: tuple[str, ...]
+    #: What every private state directory the failed phase created is: absent,
+    #: empty, or occupied. The undo removes the empty ones and keeps the rest.
+    private_dir_state: Mapping[str, str] = field(default_factory=dict)
+    #: What the agent's HOME is — the same vocabulary the private state
+    #: directories use — and the names it holds. The compensation needs both:
+    #: the emptiness is what makes an rmdir possible, and the names say
+    #: whether the home holds anything but the private directories this
+    #: compensation removes.
+    home_state: str = PRIVATE_DIR_ABSENT
+    home_entries: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "group_gid", _freeze_mapping(self.group_gid))
         object.__setattr__(self, "target_exists", _freeze_mapping(self.target_exists))
         object.__setattr__(self, "dump_present", _freeze_mapping(self.dump_present))
+        object.__setattr__(self, "private_dir_state", _freeze_mapping(self.private_dir_state))
 
 
 @dataclass(frozen=True)
@@ -169,11 +381,18 @@ def plan_rollback(
     heavy_base: str,
     heavy_pool: str,
     dry_run: bool,
+    undo: UndoRequest | None = None,
 ) -> RollbackPlan:
     """Decide rollback actions from persisted state and observed facts.
 
     Pure: it reads only its arguments and returns a plan value. Host facts are
     collected at the infrastructure boundary before calling this.
+
+    `undo` is the REQUEST of an undo of a failed phase, and None for a plain
+    rollback. It changes two things: what happens to an account this script
+    ADOPTED (the rollback closes the collaboration seam for good, the undo puts
+    the account back the way the failed phase found it), and what the undo may
+    remove (only what it can prove the phase made). See `_plan_account`.
     """
     targets = tuple(
         TargetAction(
@@ -195,6 +414,7 @@ def plan_rollback(
         heavy_base=heavy_base,
         heavy_pool=heavy_pool,
         dry_run=dry_run,
+        undo=undo,
     )
     return RollbackPlan(
         agent=agent,
@@ -240,17 +460,36 @@ def _plan_account(
     heavy_base: str,
     heavy_pool: str,
     dry_run: bool,
+    undo: UndoRequest | None = None,
 ) -> AccountAction:
-    """Decide account/group/password rollback actions from journal and facts."""
+    """Decide account/group/password rollback actions from journal and facts.
+
+    `undo` is the one difference between the two ways this decision is used:
+    the ROLLBACK closes the collaboration seam for good, and the UNDO puts the
+    account back the way the failed phase found it.
+
+    And the undo removes only what it can PROVE: the account, the groups and
+    the private state directories go only while they still carry the identity
+    the failed phase was told to give them. A resource whose identity does not
+    match is kept and named — it may belong to somebody else by now, and a
+    name is not a proof.
+    """
     updates: list[dict[str, object]] = []
     notes: list[str] = []
     restorable = True
     incomplete: str | None = None
 
     if not state.owns("user"):
-        notes.append(f"kept the {agent} account: this script adopted it rather than created it")
+        notes.append(_the_ownership_note(state, "user", f"{agent} account"))
         current = list(facts.supplementary_groups)
-        desired = [g for g in current if g != group]
+        # The ROLLBACK closes the seam: the account keeps its name but loses the
+        # collaboration access. The UNDO puts the account back: the seam stays
+        # when the baseline says the account held it before the failed phase —
+        # the failed phase took it away only if it took it away at all. A seam
+        # the failed phase CREATED is removed in the same run, so the list must
+        # not name it either way.
+        keep_seam = undo is not None and not state.owns("group") and state.was_member(agent, group)
+        desired = [g for g in current if g != group or keep_seam]
         restored: list[str] = []
         returned_primary: str | None = None
         for removed in state.removed_groups:
@@ -313,7 +552,7 @@ def _plan_account(
             )
 
     if not state.owns("group"):
-        notes.append(f"kept the {group} group: this script adopted it rather than created it")
+        notes.append(_the_ownership_note(state, "group", f"{group} group"))
         current = list(facts.dev_supplementary_groups)
         if group in current and not state.was_member(dev_name, group):
             updates.append(
@@ -322,58 +561,277 @@ def _plan_account(
                 )
             )
 
+    # THE IDENTITY CHECK. The undo of a failed phase removes only what it can
+    # PROVE the phase made: the account, the two groups and the private state
+    # directories go only while they still carry the identity the phase was
+    # told to give them. A resource whose identity does not match may belong to
+    # somebody else by now — an administrator who created the same name in the
+    # seconds between the failure and the undo — and it is KEPT and named.
+    refusals: list[str] = []
+    # The account goes with its HOME — but only when THIS apply created the
+    # home. `userdel --remove` takes both, and a home that was already there
+    # belongs to somebody else: the apply refuses such a host before it
+    # changes anything, so the home of an account it created is its own.
+    # The home of an account this apply only FOUND is a resource of its own
+    # — see the HOME block below.
+    remove_user = state.owns("user") and facts.agent_exists
+    remove_home = remove_user and (undo.created_home if undo is not None else True)
+    remove_group = state.owns("group") and facts.group_exists
+    remove_own_group = state.owns("own-group") and facts.own_group_exists
+    # THE IDENTITY, THE SAME QUESTION FOR EVERY RESOURCE. The COMPENSATION
+    # knows the identity the failed phase was told to create; the ROLLBACK
+    # knows the one the journal recorded. Neither is guessed: a resource
+    # whose identity cannot be read is kept, and so is one whose identity
+    # does not match — it may belong to somebody else by now, and a name is
+    # not a proof.
+    if undo is not None:
+        expected_uid = undo.account_uid
+        expected_own_gid = undo.own_group_gid
+        expected_group_gid = undo.group_gid
+    else:
+        # THE JOURNAL is the source of the identity, and an absent one is not
+        # a wildcard: a record that names no identity cannot confirm that the
+        # resource is this tool's, and a resource it cannot confirm is one it
+        # keeps. shortcut: a journal written before the identity was recorded
+        # keeps the account and the groups — upgrade when the host is applied
+        # again, and the apply writes the identity it reserved.
+        expected_uid = state.identity_of("user")
+        expected_own_gid = state.identity_of("own-group")
+        expected_group_gid = state.identity_of("group")
+    identity = {
+        "user": _the_identity(expected_uid, facts.agent_uid),
+        "own-group": _the_identity(expected_own_gid, facts.group_gid.get(agent)),
+        "group": _the_identity(expected_group_gid, facts.group_gid.get(group)),
+        # The two directories of the shared pool carry no number: a
+        # directory is this tool's when the phase CREATED it, and that is
+        # what the intent says.
+        "heavy-pool": IDENTITY_OURS if state.owns("heavy-pool") else IDENTITY_UNKNOWN,
+        "heavy-base": IDENTITY_OURS if state.owns("heavy-base") else IDENTITY_UNKNOWN,
+    }
+    if remove_user and identity["user"] != IDENTITY_OURS:
+        remove_user = False
+        refusals.append(
+            _the_identity_refusal(
+                f"{agent} account", "uid", identity["user"], expected_uid, facts.agent_uid
+            )
+        )
+    if remove_own_group and identity["own-group"] != IDENTITY_OURS:
+        remove_own_group = False
+        refusals.append(
+            _the_identity_refusal(
+                f"{agent} group",
+                "gid",
+                identity["own-group"],
+                expected_own_gid,
+                facts.group_gid.get(agent),
+            )
+        )
+    if remove_group and identity["group"] != IDENTITY_OURS:
+        remove_group = False
+        refusals.append(
+            _the_identity_refusal(
+                f"{group} group",
+                "gid",
+                identity["group"],
+                expected_group_gid,
+                facts.group_gid.get(group),
+            )
+        )
+
+    # THE CLAIMS THE JOURNAL HAS TO LEARN ABOUT. The ROLLBACK reconciles
+    # them here; the COMPENSATION reconciles them from its own outcome, in
+    # the provisioner that owns the intents.
+    #
+    # Two transitions, and they are the same two the compensation makes: a
+    # resource whose identity does not match is NOT this tool's, so the claim
+    # goes — a claim that is not true is worse than no claim; and a resource
+    # whose identity could not be read is not proven either way, so the claim
+    # stays but becomes UNRESOLVED — a trail, not a permission.
+    claims: list[tuple[str, ResourceOutcome]] = []
+    if undo is None:
+        for key, exists in (
+            ("user", facts.agent_exists),
+            ("own-group", facts.own_group_exists),
+            ("group", facts.group_exists),
+        ):
+            if not state.owns(key) or not exists:
+                continue
+            verdict = identity[key]
+            if verdict == IDENTITY_FOREIGN:
+                claims.append((key, ResourceOutcome.RETAINED_UNOWNED))
+            elif verdict == IDENTITY_UNKNOWN:
+                claims.append((key, ResourceOutcome.FAILED_UNKNOWN))
+                # A resource nobody could confirm is KEPT, so the account
+                # scope is NOT back the way it was: the rollback is
+                # incomplete, the journal is kept, and the operator looks at
+                # the host by hand.
+                restorable = False
+                incomplete = (
+                    "the identity of a resource this apply created could not be confirmed, so it "
+                    "was kept — look at the account and the groups by hand"
+                )
+
+    # The PRIVATE STATE DIRECTORIES. The phase creates them EMPTY, so the
+    # undo takes them back with an rmdir and not with a recursive removal: a
+    # directory that holds data may not be this tool's, and it is KEPT and
+    # named.
+    private_dirs: tuple[str, ...] = ()
+    if undo is not None:
+        removable: list[str] = []
+        for directory in undo.created_private_dirs:
+            what = facts.private_dir_state.get(directory, PRIVATE_DIR_ABSENT)
+            if what == PRIVATE_DIR_EMPTY:
+                removable.append(directory)
+            elif what == PRIVATE_DIR_OCCUPIED:
+                refusals.append(
+                    f"kept the private state directory {directory}: it is not empty, so what is "
+                    "in it may not be this tool's to delete"
+                )
+            elif what == PRIVATE_DIR_UNREADABLE:
+                refusals.append(
+                    f"kept the private state directory {directory}: it could not be read, so what is "
+                    "in it may not be this tool's to delete"
+                )
+        private_dirs = tuple(removable)
+
     # The LINGERING the account had before the apply decides what the
     # rollback does with the manager. It is a baseline and not a claim about
     # ownership: a manager that pre-existed is not this tool's to stop, and a
     # baseline that was never recorded is not one to guess at.
-    linger_baseline = state.linger_baseline
+    if undo is not None:
+        # The COMPENSATION restores the baseline THIS phase found, and the
+        # phase is the one that changed it: it enables the lingering whether
+        # the account is new or adopted. An account the phase CREATED had no
+        # manager before the phase, so its baseline is "no" whatever was
+        # recorded; an account the phase only FOUND keeps the baseline the
+        # preflight read — and the journal's baseline is about the FIRST
+        # apply, so it says nothing about this phase.
+        linger_baseline = "no" if state.owns("user") else undo.linger
+    else:
+        linger_baseline = state.linger_baseline
     # The unknown baseline refuses the removal — and the refusal is a value of
     # the plan, not a condition that happens inside Ansible.
-    lingering_unknown = linger_baseline == "unknown" and facts.agent_exists
     if linger_baseline == "yes":
         notes.append(
-            f"kept the {agent} manager alive: it was already lingering before apply, "
-            "and a manager this script did not start is not this script's to stop"
+            f"kept the {agent} manager alive: it was already lingering before "
+            + ("this phase" if undo is not None else "apply")
+            + ", and a manager this script did not start is not this script's to stop"
         )
     elif linger_baseline == "unknown":
-        notes.append(
-            f"note: the pre-apply lingering state of {agent} was never recorded, so it "
-            "was not restored; the lingering is left as it is"
-        )
-        # AN UNKNOWN BASELINE IS NOT A BASELINE. The rollback cannot undo a
-        # lingering it never saw: turning it off would take away a manager this
-        # script did not start, and leaving it on may leave a manager running
-        # that it did. So while the account is still there, the rollback REFUSES
-        # to remove it and says so: the account stays, the journal stays, and the
-        # operator restores the lingering by hand.
-        if facts.agent_exists:
-            if state.owns("user"):
-                notes.append(
-                    f"kept the {agent} account: the pre-apply lingering state was never "
-                    "recorded, so the rollback cannot confirm that the account would be "
-                    "back the way it was"
-                )
+        if undo is None:
             notes.append(
-                f"note: the {agent} account and its lingering were left as they are: "
-                "restore them by hand, then run the rollback again"
+                f"note: the pre-apply lingering state of {agent} was never recorded, so it "
+                "was not restored; the lingering is left as it is"
             )
-            restorable = False
-            incomplete = (
-                f"the pre-apply lingering state of {agent} was never recorded, so the "
-                "rollback cannot confirm that the account is back the way it was"
+            # AN UNKNOWN BASELINE IS NOT A BASELINE. The rollback cannot undo a
+            # lingering it never saw: turning it off would take away a manager this
+            # script did not start, and leaving it on may leave a manager running
+            # that it did. So while the account is still there, the rollback REFUSES
+            # to remove it and says so: the account stays, the journal stays, and the
+            # operator restores the lingering by hand.
+            if facts.agent_exists:
+                if state.owns("user"):
+                    notes.append(
+                        f"kept the {agent} account: the pre-apply lingering state was never "
+                        "recorded, so the rollback cannot confirm that the account would be "
+                        "back the way it was"
+                    )
+                notes.append(
+                    f"note: the {agent} account and its lingering were left as they are: "
+                    "restore them by hand, then run the rollback again"
+                )
+                restorable = False
+                incomplete = (
+                    f"the pre-apply lingering state of {agent} was never recorded, so the "
+                    "rollback cannot confirm that the account is back the way it was"
+                )
+                # The refusal is the PLAN: the account and its private group stay,
+                # and the home stays with them.
+                remove_user = False
+                remove_own_group = False
+        else:
+            # The COMPENSATION does not guess either — but it guesses LESS.
+            # It does not change a lingering whose original state nobody could
+            # read: turning it off would take away a manager this script did
+            # not start, and leaving it on may leave a manager running that it
+            # did. So the lingering is left alone and the operator is told.
+            refusals.append(
+                f"kept the {agent} manager as it is: the lingering state before this phase "
+                "could not be read, so the compensation does not change it"
             )
+    # The home goes WITH the account when the account goes.
+    remove_home = remove_home and remove_user
+
+    # THE HOME AS A RESOURCE OF ITS OWN. When the account goes, the home
+    # goes with it — the account's own home is the account's to lose. When
+    # the account STAYS, the home this apply created is still this tool's to
+    # take back: it did not exist before the apply, and the account it
+    # belongs to is not this tool's to remove.
+    #
+    # It goes only while it is EMPTY: the removal is an rmdir, and what is
+    # left in it after the private state directories have gone may not be
+    # this tool's to delete. A home that was already there is never touched.
+    remove_home_dir = False
+    if undo is not None and undo.created_home and not remove_user:
+        # THE ACCOUNT THAT USES THE HOME. A home is a directory, and a
+        # directory belongs to whoever uses it. The account this phase
+        # created is the one the phase was told to create: an account that
+        # carries another uid is somebody else's account now, and ITS home is
+        # not this tool's to delete — not even an empty one. A state that
+        # cannot be read keeps the home too: the compensation does not guess
+        # whose home it is.
+        if facts.agent_exists and identity["user"] != IDENTITY_OURS:
+            if identity["user"] == IDENTITY_FOREIGN:
+                refusals.append(
+                    f"kept the home {facts.agent_home}: the account that uses it carries the uid "
+                    f"{facts.agent_uid}, not the {expected_uid} this apply created — it is not this "
+                    "tool's to delete"
+                )
+            else:
+                refusals.append(
+                    f"kept the home {facts.agent_home}: the account that uses it could not be "
+                    "confirmed as the one this apply created, so the home is not this tool's to delete"
+                )
+        elif facts.home_state == PRIVATE_DIR_ABSENT:
+            pass  # nothing to take back: the home is already gone
+        elif facts.home_state == PRIVATE_DIR_UNREADABLE:
+            refusals.append(
+                f"kept the home {facts.agent_home}: it could not be read, so what is in it "
+                "may not be this tool's to delete"
+            )
+        else:
+            # Only the private state directories this compensation removes may
+            # be in it: they go first, and what is left has to be empty for
+            # the rmdir to be allowed at all.
+            # The names the home holds are NAMES; the private state
+            # directories are PATHS. The comparison is by name.
+            taken = {os.path.basename(directory) for directory in private_dirs}
+            left = [name for name in facts.home_entries if name not in taken]
+            if left:
+                refusals.append(
+                    f"kept the home {facts.agent_home}: it holds {', '.join(left)}, which is "
+                    "not this tool's to delete"
+                )
+            else:
+                remove_home_dir = True
+                notes.append(
+                    f"removing the home {facts.agent_home}: this apply created it and it "
+                    "holds nothing but what this compensation removes"
+                )
 
     return AccountAction(
         agent=agent,
         group=group,
         agent_home=facts.agent_home,
         agent_exists=facts.agent_exists,
-        remove_user=state.owns("user") and facts.agent_exists and not lingering_unknown,
-        remove_group=state.owns("group") and facts.group_exists,
+        remove_user=remove_user,
+        remove_home=remove_home,
+        remove_home_dir=remove_home_dir,
+        remove_group=remove_group,
         # The account's OWN group belongs to the account: an account that stays
         # keeps the private group it was given, or it is left without the group
         # its files are owned by.
-        remove_own_group=state.owns("own-group") and facts.own_group_exists and not lingering_unknown,
+        remove_own_group=remove_own_group,
         group_exists=facts.group_exists,
         own_group_exists=facts.own_group_exists,
         user_updates=tuple(updates),
@@ -384,13 +842,57 @@ def _plan_account(
         restorable=restorable,
         notes=tuple(notes),
         linger_baseline=linger_baseline,
+        expected_uid=expected_uid,
         incomplete=incomplete,
+        remove_private_dirs=private_dirs,
+        refusals=tuple(refusals),
+        identity=identity,
+        claims=tuple(claims),
     )
+
+
+def _directory_state(directory: str) -> tuple[str, tuple[str, ...]]:
+    """What a directory is, and what it holds.
+
+    (state, names): ABSENT with no names, EMPTY with none, OCCUPIED with
+    the names it holds, UNREADABLE with none.
+
+    A directory that cannot be READ is UNREADABLE, not empty: "I could not
+    look" is not "it is empty", and an empty-looking directory is exactly
+    what a removal would take.
+    """
+    try:
+        with os.scandir(directory) as entries:
+            names = tuple(sorted(entry.name for entry in entries))
+    except FileNotFoundError:
+        return PRIVATE_DIR_ABSENT, ()
+    except NotADirectoryError:
+        return PRIVATE_DIR_OCCUPIED, ()
+    except OSError:
+        return PRIVATE_DIR_UNREADABLE, ()
+    return (PRIVATE_DIR_EMPTY if not names else PRIVATE_DIR_OCCUPIED), names
+
+
+def _private_dir_state(directory: str) -> str:
+    """What a private state directory is, from the undo's point of view.
+
+    ABSENT: nothing is there — the phase never got to it, and there is
+    nothing to take back. EMPTY: it holds nothing, and an rmdir can take it.
+    OCCUPIED: it holds something, or it is not a directory any more — and the
+    undo does not delete what it cannot prove is its own.
+    """
+    return _directory_state(directory)[0]
 
 
 class Rollback:
     """`rollback`. The record decides what goes; the account database only says
-    whether it is still there."""
+    whether it is still there.
+
+    The object carries NO operation state. The state an operation decides
+    from is an ARGUMENT of every method — the JOURNAL for a rollback, the
+    INTENT of the failed phase for a compensation — so one instance never
+    answers for another, and there is no hidden mode to switch.
+    """
 
     def __init__(
         self,
@@ -405,19 +907,24 @@ class Rollback:
         self.accounts = accounts
         self.ansible = ansible
         self.store = store
-        self.state = store.load()
         #: The admission lock the rollback takes while the playbook removes the
         #: pool. It is taken BEFORE anything else is changed, so it is also the
         #: preflight: a refusal here happens before the first mutation.
         self._retirement: Retirement | None = None
 
-    def collect_facts(self) -> RollbackFacts:
+    def collect_facts(self, state: State, undo: UndoRequest | None = None) -> RollbackFacts:
         """Collect host facts at the infrastructure boundary.
 
         The pure planner decides from these facts and the persisted state; it
         does not read the host itself.
+
+        `state` is the state this operation decides from — the JOURNAL for a
+        rollback, the INTENT of the failed phase for a compensation — and
+        `undo` is the request of that compensation, when there is one. Both
+        are ARGUMENTS: the object does not remember which operation ran
+        before it, so one instance cannot answer for another.
         """
-        cfg, state = self.cfg, self.state
+        cfg = self.cfg
         existing = self.accounts.passwd(cfg.agent_user)
         has_record = self.store.exists()
         agent_home_dir = agent_home(cfg, self.accounts)
@@ -452,10 +959,25 @@ class Rollback:
                 sudoers_content = entry[0]
 
         pool_paths = tuple(str(p) for p in slot_files(cfg)) if state.owns("heavy-pool") else ()
+        # What every private state directory the failed phase created is: the
+        # undo removes the empty ones and keeps the rest.
+        private_dir_state = {
+            directory: _private_dir_state(directory)
+            for directory in (undo.created_private_dirs if undo is not None else ())
+        }
+        # What the agent's HOME is, and what it holds. The compensation needs
+        # both to decide whether the home THIS APPLY created may be taken
+        # back on its own: the emptiness is what makes an rmdir possible, and
+        # the names say whether the home holds anything but the private
+        # directories this compensation removes.
+        home_state, home_entries = PRIVATE_DIR_ABSENT, ()
+        if undo is not None and undo.created_home:
+            home_state, home_entries = _directory_state(agent_home_dir)
 
         return RollbackFacts(
             has_record=has_record,
             agent_exists=existing is not None,
+            agent_uid=existing.uid if existing is not None else None,
             agent_home=agent_home_dir,
             group_exists=self.accounts.group(cfg.agent_group) is not None,
             own_group_exists=self.accounts.group(cfg.agent_user) is not None,
@@ -468,19 +990,33 @@ class Rollback:
             sudoers_path_exists=sudoers_path_exists,
             sudoers_content=sudoers_content,
             pool_paths=pool_paths,
+            private_dir_state=private_dir_state,
+            home_state=home_state,
+            home_entries=home_entries,
         )
 
-    def build_plan(self, facts: RollbackFacts | None = None) -> RollbackPlan:
+    def build_plan(
+        self,
+        state: State,
+        facts: RollbackFacts | None = None,
+        *,
+        undo: UndoRequest | None = None,
+    ) -> RollbackPlan:
         """Decide what rollback must do, from persisted state and observed facts.
 
         The plan is a value: it can be inspected and tested without changing the
         host. Execution follows it; missing facts produce explicit notes/refusal,
         never guessed actions.
+
+        `state` is the state this operation decides from, and `undo` is the
+        REQUEST of an undo of a failed phase — None for a plain rollback: the
+        account this script adopted is put back the way it was, not closed off,
+        and only what the request can prove is removed.
         """
-        facts = self.collect_facts() if facts is None else facts
+        facts = self.collect_facts(state, undo) if facts is None else facts
         cfg = self.cfg
         return plan_rollback(
-            self.state,
+            state,
             facts,
             agent=cfg.agent_user,
             group=cfg.agent_group,
@@ -490,6 +1026,7 @@ class Rollback:
             heavy_base=str(base_dir(cfg)),
             heavy_pool=str(pool_dir(cfg)),
             dry_run=cfg.dry_run,
+            undo=undo,
         )
 
     def run(self) -> bool:
@@ -500,8 +1037,9 @@ class Rollback:
         survives for a later attempt instead of being destroyed by a partial rollback.
         """
         cfg = self.cfg
-        facts = self.collect_facts()
-        plan = self.build_plan(facts)
+        state = self.store.load()
+        facts = self.collect_facts(state)
+        plan = self.build_plan(state, facts)
         # Without a record there is nothing that says what is this script's.
         if not plan.has_record:
             print(f"nothing to roll back: no record of an apply for {cfg.agent_user}")
@@ -562,6 +1100,11 @@ class Rollback:
 
             self._execute_sudoers(plan.sudoers)
             complete = self._execute_account(plan.account)
+            # THE CLAIMS THE HOST'S OWN NAMES ANSWERED. The journal is written
+            # BEFORE it is destroyed, so a claim that is not true does not
+            # survive the rollback that found it, and a claim nobody could
+            # confirm survives it as a trail.
+            self._reconcile_the_claims(state, plan.account)
             # The record is removed LAST: a failed step above (`userdel` refuses an
             # account with running processes) must leave the snapshots in place, or the
             # next rollback falls back to REMOVING entries instead of restoring them.
@@ -576,6 +1119,298 @@ class Rollback:
             return complete
         finally:
             self._release_pool()
+
+    def _reconcile_the_claims(self, state: State, action: AccountAction) -> None:
+        """The journal learns what the host's own names said.
+
+        Two transitions, and they are the SAME two the compensation makes: a
+        resource that belongs to somebody else loses the claim — a claim that
+        is not true is worse than no claim — and a resource nobody could
+        confirm keeps it as UNRESOLVED, which is a trail and not a
+        permission.
+
+        The journal is written BEFORE it is destroyed, so a claim that is
+        still true survives the rollback that kept its resource, and a claim
+        that is not true does not survive it at all.
+        """
+        if not action.claims:
+            return
+        journal = Journal(self.store, state)
+        for key, outcome in action.claims:
+            if outcome is ResourceOutcome.RETAINED_UNOWNED:
+                journal.unowned(key, None)
+            else:
+                journal.unresolved(key)
+
+    def compensate(self, request: UndoRequest) -> CompensationReport:
+        """Take back what a failed phase 1 may have left behind, and REPORT it.
+
+        The state this rollback reads is the INTENT of the failed apply: the
+        resources the preflight read as ABSENT are the ones the phase may have
+        CREATED, and the resources it read as PRESENT are the ones the phase
+        may have CHANGED. The baseline the apply recorded before the phase is
+        what puts the second kind back — and it is in the journal already.
+
+        It removes only what the REQUEST lets it prove: the account, the two
+        groups and the private state directories go while they still carry the
+        identity the phase was told to give them, and a resource whose identity
+        does not match is KEPT and named.
+
+        The compensation is the ACCOUNT scope only. The ACL snapshots keep
+        their claims in the journal, and the rollback that follows takes them
+        back with the checks it already makes; the journal is NOT destroyed
+        here, because the failed apply left the snapshots behind and they are
+        what that rollback needs.
+
+        The SUDOERS RULE is not among them: it is installed after the phase,
+        so a failed phase left no rule and no claim — there is nothing here to
+        take back, and no rule that could start to work for whoever takes the
+        account's name next.
+
+        The pool is taken away only when nobody is inside it: the same proof
+        the rollback asks before it removes one. A pool that cannot be proven
+        free is kept, and said so.
+
+        And the pool is not taken away under a running agent session: the
+        session counts against the pool it started with. The same precondition
+        the provisioning side enforces — one predicate, one message, both sides
+        refuse.
+
+        THE REPORT is the answer to "what is the host now?". Three answers:
+        COMPLETED when everything in scope was taken back, PARTIAL when some of
+        it was taken back or was kept on purpose, and FAILED when nothing in
+        scope could be taken back. A compensation that cannot say which one it
+        was would have to claim the first one.
+        """
+        # The COMPENSATION decides from the INTENT of the failed phase, and
+        # not from the journal: the journal holds the baseline of the FIRST
+        # apply, and this phase has to put the host back the way THIS phase
+        # found it.
+        state = request.intent
+        try:
+            systemd.require_no_running_agent(self.cfg, self.accounts)
+        except AgentAccountError as error:
+            # A session that started while the phase was failing keeps running
+            # against the pool it started with, so nothing is taken away under
+            # it — and the operator is told the compensation did not run.
+            return CompensationReport(
+                CompensationStatus.FAILED,
+                f"the compensation did not run: {error}",
+            )
+        facts = self.collect_facts(state, request)
+        plan = self.build_plan(state, facts, undo=request)
+        action = plan.account
+        problems: list[str] = []
+        if action.remove_heavy_pool or action.remove_heavy_base:
+            try:
+                self._retirement = Retirement(slot_files(self.cfg), action="be removed")
+                self._retirement.close()
+            except AgentAccountError as error:
+                eprint(f"kept the shared pool: {error}")
+                problems.append(f"the shared pool was kept: {error}")
+                self._retirement = None
+                action = replace(action, remove_heavy_pool=False, remove_heavy_base=False)
+        taken_back = 0
+        kept: list[str] = []
+        outcomes: dict[str, ResourceOutcome] = {}
+        # The resources this phase meant to CREATE: they are the ones the
+        # journal holds a claim about, and the ones the outcomes speak about.
+        resources = tuple(key for key, how in state.owned.items() if how == "created")
+        try:
+            taken_back, failures, kept, outcomes = self._execute_the_undo_scope(action, resources)
+            problems.extend(failures)
+            # What was KEPT ON PURPOSE is part of the report: the operator
+            # acts on the report, and a resource that is still there has to
+            # be in it — a report that says "everything is the way it was"
+            # while a group is still there is a lie.
+            problems.extend(kept)
+        finally:
+            # The admission lock is released on EVERY path out of here — a
+            # failed compensation must not leave the pool closed to the
+            # participants that are still using it.
+            self._release_pool()
+        problems.extend(action.refusals)
+        if not action.restorable:
+            problems.append("the account scope is not fully restored: the password state could not be put back")
+        if not problems:
+            return CompensationReport(
+                CompensationStatus.COMPLETED,
+                "the account, the groups, the memberships, the password state and the private "
+                "state directories the failed phase created are the way they were",
+                tuple(outcomes.items()),
+            )
+        # PARTIAL when SOMETHING was taken back OR something was kept on
+        # purpose, FAILED when nothing was taken back and nothing was kept on
+        # purpose: the operator has to know whether the host is half-provisioned
+        # or still exactly as the failed phase left it.
+        kept_on_purpose = bool(action.refusals) or bool(kept)
+        status = (
+            CompensationStatus.PARTIAL
+            if taken_back or kept_on_purpose
+            else CompensationStatus.FAILED
+        )
+        return CompensationReport(status, "; ".join(problems), tuple(outcomes.items()))
+
+    def _announce(self, action: AccountAction) -> None:
+        """Say what the plan decided, ONCE.
+
+        The notes and the refusals belong to the DECISION, not to a run of it:
+        the compensation takes the scope back one resource at a time, and a
+        refusal printed once per resource would be the same sentence five
+        times — which is a message nobody reads.
+        """
+        for note in action.notes:
+            if (
+                note.startswith("note:")
+                or note.startswith("[dry-run] note:")
+                or note.startswith("      ")
+                or note.startswith("kept the ")
+            ):
+                eprint(note)
+            else:
+                print(note)
+        for refusal in action.refusals:
+            eprint(refusal)
+
+    def _execute_the_undo_scope(
+        self, action: AccountAction, resources: Sequence[str]
+    ) -> tuple[int, list[str], list[str], dict[str, ResourceOutcome]]:
+        """The compensation's account scope, one resource at a time.
+
+        A resource that cannot be taken back must NOT take the resources
+        after it with it: a compensation that stops at the first failure
+        leaves MORE behind than it has to, and the operator then has to work
+        out what is left by hand. So every resource is its own run, and a
+        failure is reported and the next resource is tried.
+
+        Returns how many resources were taken back, what could not be taken
+        back, what was KEPT ON PURPOSE — in the operator's words, because
+        the report is what they act on — and WHAT BECAME OF EACH RESOURCE.
+
+        That last one is the answer the journal needs. The journal reconciles
+        its claims from it and not from a second look at the host: the
+        compensation has already looked, and it knows which of its resources
+        are still this tool's. A resource that is still there is not proof of
+        anything, and a claim the journal keeps for a resource somebody else
+        owns is a claim that makes a later rollback delete somebody else's
+        account.
+        """
+        self._announce(action)
+        taken_back = 0
+        failures: list[str] = []
+        kept: list[str] = []
+        step_outcomes: dict[str, ResourceOutcome] = {}
+        for step in self._undo_steps(action):
+            if step == "private-group" and not self._the_private_group_is_free(action):
+                # The private group is the ACCOUNT's group. An account that
+                # survived — because the planner refused to remove it, or
+                # because the removal failed, or because its primary group
+                # could not be put back — still needs it, and taking it away
+                # would leave the account with a primary group that is not
+                # there: a broken account instead of a whole one.
+                kept.append(
+                    "the private group was kept: the account it belongs to still depends on it, "
+                    "and a group that is not there leaves the account broken"
+                )
+                # It is STILL this tool's group: it was created by this phase
+                # and it stays because the account needs it.
+                step_outcomes[step] = ResourceOutcome.RETAINED_OWNED
+                continue
+            try:
+                self._execute_account_step(action, step=step)
+            except AccountKept as error:
+                # A resource that was KEPT ON PURPOSE: the identity it must
+                # carry is not the one this apply gave it, so it is not this
+                # tool's to remove. It is a decision, and it is named.
+                kept.append(f"{UNDO_SCOPE_NAMES[step]} was kept: {error}")
+                step_outcomes[step] = ResourceOutcome.RETAINED_UNOWNED
+                continue
+            except Exception as error:
+                failures.append(f"{UNDO_SCOPE_NAMES[step]} could not be taken back: {error}")
+                # The identity was CONFIRMED when the plan was built — a step
+                # only runs for a resource that is still this tool's — so the
+                # resource is ours, and the claim and the identity stay with
+                # it: a later rollback may act on it safely.
+                step_outcomes[step] = ResourceOutcome.RETAINED_OWNED
+                continue
+            taken_back += 1
+            step_outcomes[step] = ResourceOutcome.REMOVED
+        outcomes = {key: self._the_outcome_of(key, action, step_outcomes) for key in resources}
+        return taken_back, failures, kept, outcomes
+
+    def _the_outcome_of(
+        self, key: str, action: AccountAction, step_outcomes: Mapping[str, ResourceOutcome]
+    ) -> ResourceOutcome:
+        """What became of ONE resource of the scope.
+
+        A resource that is not on the host any more is GONE — there is
+        nothing left to own. A resource whose identity did not confirm it is
+        somebody else's, and no ownership claim survives it. A resource whose
+        identity could not be read is not proven either way: the claim is
+        kept as unresolved, and no destructive rollback may act on it.
+        """
+        if key == "user" and not action.agent_exists:
+            return ResourceOutcome.REMOVED
+        if key == "own-group" and not action.own_group_exists:
+            return ResourceOutcome.REMOVED
+        if key == "group" and not action.group_exists:
+            return ResourceOutcome.REMOVED
+        step = UNDO_RESOURCE_STEPS.get(key)
+        if step is not None and step in step_outcomes:
+            return step_outcomes[step]
+        verdict = action.identity.get(key, IDENTITY_UNKNOWN)
+        if verdict == IDENTITY_FOREIGN:
+            return ResourceOutcome.RETAINED_UNOWNED
+        if verdict == IDENTITY_UNKNOWN:
+            return ResourceOutcome.FAILED_UNKNOWN
+        return ResourceOutcome.RETAINED_OWNED
+
+    def _the_private_group_is_free(self, action: AccountAction) -> bool:
+        """May the private group go? Only when no account depends on it.
+
+        The account's state is read NOW, and not remembered: the planner may
+        have refused to remove the account, the removal may have failed, or
+        the primary group may not have been put back — and in every one of
+        those cases the group the account points at has to stay.
+
+        A state that cannot be READ is not a free group either: the check
+        that fails keeps the group.
+        """
+        try:
+            group = self.accounts.group(action.agent)
+            account = self.accounts.passwd(action.agent)
+            if group is None or account is None:
+                return True
+            if account.gid == group.gid:
+                # It is the account's PRIMARY group: the account points at it.
+                return False
+            return action.agent not in self.accounts.supplementary_groups(action.agent)
+        except OSError as error:
+            eprint(f"kept the {action.agent} group: the account's state could not be read ({error})")
+            return False
+
+    def _undo_steps(self, action: AccountAction) -> list[str]:
+        """The steps that have something to do, in the order they happen.
+
+        The order is UNDO_STEP_ORDER — one place, in Python — and Ansible is
+        only the executor of the concrete operations: it says what a step
+        does, and this says when it happens.
+        """
+        wanted = {
+            "memberships": any(_is_a_membership(update) for update in action.user_updates),
+            "password": any(update.password_unlock_to_empty for update in action.user_updates),
+            # The lingering of an account that STAYS: the account that goes
+            # takes its manager with it, and the account step turns the
+            # lingering off there.
+            "linger": action.linger_baseline == "no" and not action.remove_user,
+            "private-state": bool(action.remove_private_dirs),
+            "home": action.remove_home_dir,
+            "account": action.remove_user,
+            "private-group": action.remove_own_group,
+            "collaboration-group": action.remove_group,
+            "shared-pool": action.remove_heavy_pool or action.remove_heavy_base,
+        }
+        return [step for step in UNDO_STEP_ORDER if wanted[step]]
 
     def _take_the_pool(self) -> None:
         """Close the shared pool to new participants and prove it is empty.
@@ -734,21 +1569,48 @@ class Rollback:
         self.runner.do(f"rm --force {path}", remove)
 
     def _execute_account(self, action: AccountAction) -> bool:
-        """Execute the account rollback plan via Ansible."""
-        for note in action.notes:
-            if (
-                note.startswith("note:")
-                or note.startswith("[dry-run] note:")
-                or note.startswith("      ")
-                or note.startswith("kept the ")
-            ):
-                eprint(note)
-            else:
-                print(note)
+        """Execute the account rollback plan via Ansible.
+
+        The WHOLE scope in ONE declaration: the rollback is a deliberate act
+        and its steps belong together — one run, and a failure is a failure
+        of the rollback.
+        """
+        self._announce(action)
+        try:
+            self._execute_account_step(action, step="all")
+        except AccountKept as error:
+            # The identity was confirmed when the plan was built and did not
+            # confirm itself now: the account was replaced in between. It is
+            # KEPT — and the journal stays, because the host is not the way
+            # this tool left it.
+            eprint(f"kept the account: {error}")
+            return False
+        return action.restorable
+
+    def _execute_account_step(self, action: AccountAction, step: str) -> None:
+        """One playbook run of the account scope, limited to `step`.
+
+        The DECLARATION is the same one every run carries — the whole scope,
+        decided by the same planner. Only the STEP differs: a run may touch
+        one resource, so a resource that cannot be taken back does not take
+        the resources after it with it.
+        """
         # The uid of the account that is still there: the manager's unit
         # is named after it, and the manager has to be stopped before the
         # account can go.
         account = self.accounts.passwd(action.agent)
+        # THE IDENTITY, CHECKED AGAIN. The uid was checked when the plan was
+        # built, and the plan may be a moment older than the removal. The
+        # window between the check and the change cannot be closed — a uid is
+        # an identity check AT THE MOMENT it is observed — but it can be
+        # made as small as possible, and an account that was replaced in
+        # between is KEPT instead of removed.
+        if step in ("account", "all") and action.expected_uid is not None and account is not None:
+            if account.uid != action.expected_uid:
+                raise AccountKept(
+                    f"the {action.agent} account is not the one this apply created: its uid is "
+                    f"{account.uid}, not the {action.expected_uid} — it was replaced, so it is kept"
+                )
         variables = {
             "agent_account_state": "absent",
             "agent_account_uid": account.uid if account is not None else "",
@@ -757,6 +1619,13 @@ class Rollback:
             "agent_home": action.agent_home,
             "agent_group_exists": action.group_exists,
             "agent_remove_user": action.remove_user,
+            # The HOME goes with the account only when this apply created it:
+            # `userdel --remove` takes both, and a home that was already
+            # there is not this tool's to take away.
+            "agent_remove_home": action.remove_home,
+            # The HOME as a resource of its own: it goes without the account,
+            # with an rmdir, and only while it is empty.
+            "agent_remove_home_dir": action.remove_home_dir,
             "agent_remove_group": action.remove_group,
             "agent_remove_own_group": action.remove_own_group,
             "agent_user_updates": [u.as_dict() for u in action.user_updates],
@@ -771,19 +1640,26 @@ class Rollback:
             # state was and nothing is pretended.
             "agent_linger_baseline": action.linger_baseline,
             "agent_linger_marker_path": str(systemd.LINGER_DIR / action.agent),
+            # The private state directories the failed phase CREATED. Only
+            # those: a directory that was there before the phase belongs to
+            # the account, and it stays.
+            "agent_remove_private_dirs": list(action.remove_private_dirs),
+            # WHICH resource this run may touch. "all" is the whole scope.
+            "agent_step": step,
         }
         self.ansible.run(variables, check=self.cfg.dry_run)
-        return action.restorable
 
     # Compatibility wrappers used by existing tests/callers.
     def _sudoers(self) -> None:
-        facts = self.collect_facts()
-        plan = self.build_plan(facts)
+        state = self.store.load()
+        facts = self.collect_facts(state)
+        plan = self.build_plan(state, facts)
         self._execute_sudoers(plan.sudoers)
 
     def _account_and_groups(self, existing: PasswdEntry | None) -> bool:
-        facts = self.collect_facts()
-        plan = self.build_plan(facts)
+        state = self.store.load()
+        facts = self.collect_facts(state)
+        plan = self.build_plan(state, facts)
         return self._execute_account(plan.account)
 
     def _password_state(self) -> str:
