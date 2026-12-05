@@ -195,6 +195,12 @@ and run the suite there with `AGENT_ISOLATION_BASELINE_COMMIT=<baseline sha>`.
 The run writes both commits into its log, and the gate checks them against
 git.
 
+When the branch merges main before the release, the candidate is the commit
+the suites ran on - the merge commit, with the tree both sides agreed on.
+The baseline checkout is then a commit that holds the SAME tests as the
+harness, because the baseline is reproduced by the same cases, and the same
+product as the baseline commit.
+
 ## The record
 
 ```yaml
