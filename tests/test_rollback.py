@@ -15,7 +15,7 @@ from agent_isolation import bootstrap, heavy, systemd
 from agent_isolation.accounts import GroupEntry
 from agent_isolation.bootstrap import BuiltConfig, Deps
 from agent_isolation.cli import cli
-from agent_isolation.errors import AgentAccountError
+from agent_isolation.errors import AgentAccountError, CompensationStatus
 from agent_isolation.heavy import base_dir, pool_dir
 from agent_isolation.rollback import Rollback, RollbackFacts, plan_rollback
 from agent_isolation.runner import Result
@@ -24,6 +24,7 @@ from agent_isolation.state import (
     StateStore,
     SudoersRecord,
     TargetRecord,
+    UndoRequest,
     record_linger,
     record_removed_group,
     record_target,
@@ -31,6 +32,13 @@ from agent_isolation.state import (
 from support.builders import AGENT, DEV, SEAM, build_provisioner, build_rollback
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+#: The IDENTITY the journal records for the resources this tool creates: the
+#: uid of the account and the gid of the collaboration group the fake host
+#: really has. A record that carries no identity is a record from before the
+#: identity was written — and a rollback that cannot confirm a resource KEEPS
+#: it, because a name is not a proof.
+THE_IDENTITIES = {'user': 2001, 'group': 2002}
 
 #: A participant that has OPENED a slot file and is waiting for the lock.
 #: MEASURED on the real `heavy`: it opens the slot file to take the `flock`, so
@@ -151,16 +159,20 @@ class TestAnUnknownLingeringKeepsTheAccount:
     where it would be a condition nobody can read.
     """
 
-    def _saved(self, tree, owned=None, version=3):
+    def _saved(self, tree, owned=None, version=4):
         """A host with a journal that says nothing about the lingering."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(version=version, owned=owned or {'user': 'created', 'group': 'created'}))
+        owned = owned or {'user': 'created', 'group': 'created'}
+        # The identity is recorded by the CURRENT journal; a record from
+        # before it carries none, and the account it claims is kept.
+        identities = THE_IDENTITIES if 'created' in owned.values() else {}
+        store.save(State(version=version, owned=owned, identities=identities))
         return ctx, store
 
     def test_the_plan_refuses_to_remove_the_account(self, tree, capsys):
         ctx, store = self._saved(tree)
-        plan = build_rollback(ctx, store).build_plan()
+        plan = build_rollback(ctx, store).build_plan(store.load())
         assert plan.account.remove_user is False
         assert plan.account.restorable is False
         assert plan.destroy_journal is False
@@ -216,7 +228,7 @@ class TestAnUnknownLingeringKeepsTheAccount:
         unknown baseline is just as much of an unknown there: the journal is
         kept, because nothing can confirm that the account is back."""
         ctx, store = self._saved(tree, owned={'user': 'adopted', 'group': 'adopted'})
-        plan = build_rollback(ctx, store).build_plan()
+        plan = build_rollback(ctx, store).build_plan(store.load())
         assert plan.account.restorable is False
         assert plan.destroy_journal is False
 
@@ -225,7 +237,7 @@ class TestAnUnknownLingeringKeepsTheAccount:
         "unknown" — and the account it created is kept, exactly as it is for
         any other unknown."""
         ctx, store = self._saved(tree, version=2)
-        plan = build_rollback(ctx, store).build_plan()
+        plan = build_rollback(ctx, store).build_plan(store.load())
         assert plan.account.remove_user is False
         assert plan.destroy_journal is False
 
@@ -234,7 +246,7 @@ class TestAnUnknownLingeringKeepsTheAccount:
         behaves as it always did."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'no'))
+        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}, identities=THE_IDENTITIES), 'no'))
         rollback = build_rollback(ctx, store)
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         capsys.readouterr()
@@ -246,7 +258,7 @@ class TestAnUnknownLingeringKeepsTheAccount:
         only the account is this tool's to remove."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'yes'))
+        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}, identities=THE_IDENTITIES), 'yes'))
         rollback = build_rollback(ctx, store)
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         capsys.readouterr()
@@ -276,7 +288,7 @@ class TestRollback:
     def test_a_created_account_is_removed_through_the_playbook(self, tree, capsys):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'no'))
+        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}, identities=THE_IDENTITIES), 'no'))
         rollback = build_rollback(ctx, store)
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         assert ctx.ansible.variables['agent_remove_user']
@@ -288,7 +300,7 @@ class TestRollback:
         tells the playbook which uid it is talking about."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'user': 'created', 'group': 'created'}))
+        store.save(State(owned={'user': 'created', 'group': 'created'}, identities=THE_IDENTITIES))
         rollback = build_rollback(ctx, store)
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         capsys.readouterr()
@@ -457,7 +469,7 @@ class TestRollback:
         ctx = tree.context()
         ctx.runner.responses = ((('passwd', '--status'), Result(0, 'agent L 01/01/2026\n', '')),)
         store = StateStore(tree.tmp / 'state')
-        state = State(owned={'user': 'adopted', 'group': 'created'}, passwd='P')
+        state = State(owned={'user': 'adopted', 'group': 'created'}, identities={'group': 2002}, passwd='P')
         state = record_removed_group(state, 'docker', 969, True)   # was the PRIMARY gid
         state = record_removed_group(state, 'wheel', 10, False)    # was supplementary
         store.save(state)
@@ -984,8 +996,8 @@ class TestPasswordRollback:
         store.save(State(owned={'user': 'adopted', 'group': 'adopted', 'sudoers': 'created'}))
         rollback = build_rollback(ctx, store)
 
-        facts = rollback.collect_facts()
-        plan = rollback.build_plan(facts)
+        facts = rollback.collect_facts(store.load())
+        plan = rollback.build_plan(store.load(), facts)
         sudoers.write_text('agent ALL=(ALL) ALL\n', encoding='utf-8')  # drift after collection
 
         rollback._execute_sudoers(plan.sudoers)
@@ -1006,8 +1018,8 @@ class TestPasswordRollback:
         store.save(State(owned={'user': 'adopted', 'group': 'adopted', 'sudoers': 'created'}))
         rollback = build_rollback(ctx, store)
 
-        facts = rollback.collect_facts()
-        plan = rollback.build_plan(facts)
+        facts = rollback.collect_facts(store.load())
+        plan = rollback.build_plan(store.load(), facts)
 
         # The file becomes unreadable AFTER the facts were collected: the
         # execution reads it again, and it cannot.
@@ -1111,12 +1123,13 @@ class TestRollbackPlanning:
         facts = RollbackFacts(
             has_record=True,
             agent_exists=True,
+            agent_uid=2001,
             agent_home='/home/agent',
             group_exists=True,
             own_group_exists=True,
             supplementary_groups=('agent-dev',),
             dev_supplementary_groups=('agent-dev',),
-            group_gid={'agent-dev': 2002, 'docker': 969},
+            group_gid={'agent': 2001, 'agent-dev': 2002, 'docker': 969},
             passwd_status='L',
             target_exists={'/a': True},
             dump_present={'/a': True},
@@ -1159,6 +1172,7 @@ class TestRollbackPlanning:
     def test_plan_rollback_plans_created_resources_for_removal(self):
         state = record_linger(State(
             owned={'user': 'created', 'group': 'created', 'own-group': 'created', 'heavy-pool': 'created', 'heavy-base': 'created'},
+            identities={'user': 2001, 'group': 2002, 'own-group': 2001},
             passwd='L',
         ), 'no')
         plan = plan_rollback(
@@ -1268,8 +1282,8 @@ class TestTheSudoersFileIsRemovedOnlyWhenItIsOurs:
     def _rolled_back(self, ctx, store, capsys):
         """The rollback's own decision about the rule, and what it said."""
         rollback = build_rollback(ctx, store)
-        facts = rollback.collect_facts()
-        plan = rollback.build_plan(facts)
+        facts = rollback.collect_facts(store.load())
+        plan = rollback.build_plan(store.load(), facts)
         _result = rollback._execute_sudoers(plan.sudoers)
         return capsys.readouterr().err
 
@@ -1342,3 +1356,486 @@ class TestTheSudoersFileIsRemovedOnlyWhenItIsOurs:
         err = self._rolled_back(ctx, store, capsys)
         assert path.exists(), 'a file that could not be confirmed was removed'
         assert 'cannot confirm which file it created' in err, err
+
+
+class TestTheCompensationUnderFailure:
+    """The compensation takes the scope back ONE RESOURCE AT A TIME.
+
+    A resource that cannot be taken back must not take the others with it:
+    a compensation that stops at the first failure leaves MORE behind than
+    it has to, and the operator then has to work out what is left by hand.
+    So every resource is its own run, and a failure is reported and the next
+    resource is tried.
+
+    And the report is the answer to "what is the host now?" — the operator
+    acts on it, so it names what is still there.
+    """
+
+    def _the_undo(self, tree, *, owned=None, observed=None, passwd=None, removed=None,
+                  created_private_dirs=(), agent_uid=2001, own_group_gid=2001, group_gid=2002,
+                  created_home=False):
+        """A rollback that undoes a failed phase, and the host it undoes on.
+
+        The identities are the ones the fake host really has: the account is
+        uid 2001, its own group gid 2001 and the collaboration group gid 2002.
+        """
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        intent = State(
+            owned=owned or {'user': 'created', 'group': 'created', 'own-group': 'created'},
+            observed_members=observed or {},
+            passwd=passwd,
+            removed_groups=list(removed or []),
+        )
+        request = UndoRequest(
+            intent=intent,
+            account_uid=agent_uid,
+            own_group_gid=own_group_gid,
+            group_gid=group_gid,
+            created_home=created_home,
+            created_private_dirs=tuple(created_private_dirs),
+        )
+        return ctx, build_rollback(ctx, store), request
+
+    def _a_playbook_that_fails_on(self, ctx, step, message='the step failed'):
+        """A playbook that refuses ONE step and plays the rest.
+
+        The call is recorded first: the report has to name the resource that
+        could not be taken back, and the run has to show that the resources
+        after it were tried anyway. And the failed step changed NOTHING on
+        the host — a step that failed took nothing away.
+        """
+        ctx.ansible.fails_on[step] = message
+
+    def _the_steps_that_ran(self, ctx):
+        return [call['variables'].get('agent_step') for call in ctx.ansible.calls]
+
+    def _a_pool_with_one_slot(self, ctx):
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        slot = pool / 'slot-0'
+        slot.touch()
+        slot.chmod(0o660)
+        return slot
+
+    # -- the refusals ----------------------------------------------------
+
+    def test_a_running_agent_stops_the_compensation_entirely(self, tree):
+        """A session that started while the phase was failing keeps running
+        against the pool it started with, so nothing is taken away under it.
+
+        And the compensation is not PARTLY done: it did not run at all.
+        """
+        ctx, rollback, request = self._the_undo(tree)
+        ctx.accounts.running[2001] = [4321]
+
+        report = rollback.compensate(request)
+
+        assert report.status is CompensationStatus.FAILED, report.detail
+        assert 'running processes' in report.detail, report.detail
+        assert not ctx.ansible.calls, 'the compensation ran under a running agent'
+
+    def test_a_pool_that_is_in_use_is_kept_and_named(self, tree, the_kernel_sees_every_process):
+        """The pool cannot be taken away while a participant holds it, and the
+        refusal names it — the operator has to know what is still there.
+        """
+        ctx, rollback, request = self._the_undo(tree, owned={'heavy-pool': 'created', 'heavy-base': 'created'})
+        slot = self._a_pool_with_one_slot(ctx)
+        handle = open(slot, 'r+')  # noqa: SIM115
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            report = rollback.compensate(request)
+        finally:
+            handle.close()
+
+        assert report.status is CompensationStatus.PARTIAL, report.detail
+        assert 'the shared pool was kept' in report.detail, report.detail
+        assert 'in use' in report.detail, report.detail
+        assert slot.exists(), 'the pool must still be there'
+
+    # -- one resource at a time ------------------------------------------
+
+    def test_an_account_that_cannot_be_removed_does_not_stop_the_other_resources(self, tree):
+        """The account fails, and the collaboration group is taken back anyway.
+
+        The account is the one resource the failure is NAMED after, and the
+        report says the host is half-provisioned.
+        """
+        ctx, rollback, request = self._the_undo(tree)
+        self._a_playbook_that_fails_on(ctx, 'account', 'the account is busy')
+
+        report = rollback.compensate(request)
+
+        assert report.status is CompensationStatus.PARTIAL, report.detail
+        assert 'the account could not be taken back' in report.detail, report.detail
+        assert 'the account is busy' in report.detail, report.detail
+        assert 'collaboration-group' in self._the_steps_that_ran(ctx), self._the_steps_that_ran(ctx)
+
+    def test_the_private_group_is_kept_when_the_account_survives(self, tree):
+        """The private group is the account's PRIMARY group.
+
+        An account that survived the removal still needs it: taking it away
+        would leave the account pointing at a group that is not there — a
+        broken account instead of a whole one.
+        """
+        ctx, rollback, request = self._the_undo(tree)
+        self._a_playbook_that_fails_on(ctx, 'account', 'the account is busy')
+
+        report = rollback.compensate(request)
+
+        assert 'private-group' not in self._the_steps_that_ran(ctx), self._the_steps_that_ran(ctx)
+        assert 'the private group was kept' in report.detail, report.detail
+
+    def test_a_private_group_that_cannot_be_removed_does_not_stop_the_account(self, tree):
+        """The private group fails, and the account is taken back anyway."""
+        ctx, rollback, request = self._the_undo(tree)
+        self._a_playbook_that_fails_on(ctx, 'private-group', 'the group is in use')
+
+        report = rollback.compensate(request)
+
+        assert report.status is CompensationStatus.PARTIAL, report.detail
+        assert 'the private group could not be taken back' in report.detail, report.detail
+        assert 'account' in self._the_steps_that_ran(ctx), self._the_steps_that_ran(ctx)
+
+    def test_a_collaboration_group_that_cannot_be_removed_is_named(self, tree):
+        """The last resource fails, and the report says so."""
+        ctx, rollback, request = self._the_undo(tree)
+        self._a_playbook_that_fails_on(ctx, 'collaboration-group', 'the group is in use')
+
+        report = rollback.compensate(request)
+
+        assert report.status is CompensationStatus.PARTIAL, report.detail
+        assert 'the collaboration group could not be taken back' in report.detail, report.detail
+
+    def test_a_membership_that_cannot_be_restored_is_named(self, tree):
+        """The memberships of an ADOPTED account are put back, and a failure
+        there is named like any other.
+        """
+        ctx, rollback, request = self._the_undo(
+            tree,
+            owned={'user': 'adopted', 'group': 'adopted'},
+            observed={'agent:agent-dev': False},
+        )
+        self._a_playbook_that_fails_on(ctx, 'memberships', 'the account is in use')
+
+        report = rollback.compensate(request)
+
+        # Nothing was taken back: the memberships are the first resource of
+        # the scope. But two things were KEPT ON PURPOSE — the lingering,
+        # whose state nobody could read, and the password, whose state could
+        # not be put back — so the report is PARTIAL: the operator has to know
+        # that something is still there.
+        assert report.status is CompensationStatus.PARTIAL, report.detail
+        assert 'the memberships could not be taken back' in report.detail, report.detail
+
+    def test_a_password_state_that_cannot_be_restored_is_named(self, tree):
+        """The password state is a facet of its own, and a failure there is
+        named too.
+        """
+        ctx, rollback, request = self._the_undo(
+            tree,
+            owned={'user': 'adopted', 'group': 'adopted'},
+            observed={'agent:agent-dev': False},
+            passwd='NP',
+        )
+        ctx.runner.responses = ((('passwd', '--status'), Result(0, 'agent L 01/01/2026\n', '')),)
+        self._a_playbook_that_fails_on(ctx, 'password', 'the password is locked')
+
+        report = rollback.compensate(request)
+
+        assert report.status is CompensationStatus.PARTIAL, report.detail
+        assert 'the password state could not be taken back' in report.detail, report.detail
+
+    def test_a_shared_pool_that_cannot_be_removed_is_named(self, tree, the_kernel_sees_every_process):
+        """The pool is the last step, and its failure is named like any other."""
+        ctx, rollback, request = self._the_undo(tree, owned={'heavy-pool': 'created', 'heavy-base': 'created'})
+        self._a_pool_with_one_slot(ctx)
+        self._a_playbook_that_fails_on(ctx, 'shared-pool', 'the pool is busy')
+
+        report = rollback.compensate(request)
+
+        assert report.status is CompensationStatus.PARTIAL, report.detail
+        assert 'the shared pool could not be taken back' in report.detail, report.detail
+
+    def test_a_private_state_directory_that_cannot_be_removed_is_named(self, tree):
+        """The private state directories are the scope's own, and a failure
+        there is named like any other.
+        """
+        directory = tree.tmp / 'agent' / '.gradle'
+        directory.mkdir(parents=True)
+        ctx, rollback, request = self._the_undo(tree, created_private_dirs=(str(directory),))
+        self._a_playbook_that_fails_on(ctx, 'private-state', 'the directory is busy')
+
+        report = rollback.compensate(request)
+
+        assert report.status is CompensationStatus.PARTIAL, report.detail
+        assert 'the private state directories could not be taken back' in report.detail, report.detail
+
+    def test_a_private_state_directory_with_data_in_it_is_kept_and_named(self, tree):
+        """The phase creates these directories EMPTY, and the removal is an
+        RMDIR.
+
+        A directory that holds data is not this tool's to delete, so it is
+        KEPT and the operator is told that it is still there. Nothing is
+        handed to the playbook for removal.
+        """
+        directory = tree.tmp / 'agent' / '.gradle'
+        directory.mkdir(parents=True)
+        (directory / 'caches').write_text('work' + chr(10), encoding='utf-8')
+        ctx, rollback, request = self._the_undo(tree, created_private_dirs=(str(directory),))
+
+        report = rollback.compensate(request)
+
+        assert report.status is CompensationStatus.PARTIAL, report.detail
+        assert 'kept the private state directory' in report.detail, report.detail
+        assert (directory / 'caches').read_text(encoding='utf-8') == 'work' + chr(10), 'the data was deleted'
+        assert 'private-state' not in self._the_steps_that_ran(ctx), self._the_steps_that_ran(ctx)
+
+    def test_the_home_goes_with_the_account_only_when_this_apply_created_it(self, tree):
+        """`userdel --remove` takes the home with the account.
+
+        A home that was already there belongs to somebody else, so the
+        account goes and the home stays — unless this apply created the home.
+        """
+        ctx, rollback, request = self._the_undo(tree, created_home=False)
+        rollback.compensate(request)
+
+        variables = ctx.ansible.calls[-1]['variables']
+        assert variables['agent_remove_user'] is True
+        assert variables['agent_remove_home'] is False, 'a home this apply did not create was removed'
+
+        ctx, rollback, request = self._the_undo(tree, created_home=True)
+        rollback.compensate(request)
+
+        variables = ctx.ansible.calls[-1]['variables']
+        assert variables['agent_remove_home'] is True, 'the home this apply created was left behind'
+
+    # -- the lock --------------------------------------------------------
+
+    def test_the_admission_lock_is_released_even_when_a_step_fails(self, tree, the_kernel_sees_every_process):
+        """A failed compensation must not leave the pool closed to the
+        participants that are still using it: the slot files go back to the
+        mode they had.
+        """
+        ctx, rollback, request = self._the_undo(tree, owned={'heavy-pool': 'created', 'heavy-base': 'created'})
+        slot = self._a_pool_with_one_slot(ctx)
+        self._a_playbook_that_fails_on(ctx, 'account', 'the account is busy')
+
+        rollback.compensate(request)
+
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the pool was left closed to its participants'
+        assert rollback._retirement is None, 'the admission lock was not released'
+
+    def test_the_plain_rollback_releases_the_pool_when_the_account_step_raises(self, tree, the_kernel_sees_every_process):
+        """The plain rollback holds the same lock, and its account step can
+        raise too — the lock is released on that path as well.
+        """
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        slot = self._a_pool_with_one_slot(ctx)
+        self._a_playbook_that_fails_on(ctx, 'all', 'the playbook failed')
+
+        with pytest.raises(AgentAccountError):
+            build_rollback(ctx, store).run()
+
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the pool was left closed to its participants'
+
+    # -- the report ------------------------------------------------------
+
+    def test_a_report_that_is_not_completed_says_what_is_still_there(self, tree):
+        """The report is what the operator acts on, so it names the
+        resources that are still there.
+        """
+        ctx, rollback, request = self._the_undo(tree)
+        self._a_playbook_that_fails_on(ctx, 'account', 'the account is busy')
+
+        report = rollback.compensate(request)
+
+        assert report.completed is False
+        assert 'the account could not be taken back' in report.detail, report.detail
+
+    def test_a_refusal_on_purpose_is_a_partial_recovery_and_not_a_failure(self, tree):
+        """A resource that was KEPT because it could not be proven is not a
+        failure: nothing was broken, something was left alone on purpose.
+        """
+        _ctx, rollback, request = self._the_undo(tree, agent_uid=9999)
+
+        report = rollback.compensate(request)
+
+        assert report.status is CompensationStatus.PARTIAL, report.detail
+        assert 'kept the agent account' in report.detail, report.detail
+
+
+
+class TestTheRollbackAndTheCompensationAreTwoOperations:
+    """The rollback and the compensation are two OPERATIONS, not two modes.
+
+    The rollback decides from the JOURNAL; the compensation decides from the
+    INTENT of the failed phase, and it hands that intent over itself. So
+    there is no flag that says which one this is — and no third mode waiting
+    behind the next boolean.
+    """
+
+    def test_the_rollback_holds_no_state_of_its_own(self, tree):
+        """The object does not REMEMBER what it is undoing.
+
+        The state is an ARGUMENT, so one instance cannot answer for another
+        operation: a rollback that ran before a compensation cannot answer for
+        the compensation, and it does not have to be told to forget.
+        """
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'user': 'created'}))
+
+        rollback = build_rollback(ctx, store)
+
+        assert not hasattr(rollback, 'request'), 'a rollback carries a request it was not given'
+        assert not hasattr(rollback, 'state'), 'the rollback holds the state as an attribute'
+
+    def test_the_rollback_decides_from_the_journal(self, tree):
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        # The journal holds the baseline of the FIRST apply — the lingering it
+        # found, among the rest.
+        store.save(State(owned={'user': 'created'}, identities={'user': 2001}, linger='no'))
+
+        rollback = build_rollback(ctx, store)
+        plan = rollback.build_plan(store.load())
+
+        assert plan.account.remove_user is True, 'the rollback does not decide from the journal'
+
+    def test_the_compensation_decides_from_the_intent(self, tree):
+        """The compensation decides from the INTENT of the failed phase, and
+        not from the journal: the journal holds the baseline of the FIRST
+        apply, and this phase has to put the host back the way THIS phase
+        found it.
+        """
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'user': 'adopted'}))
+        intent = State(owned={'user': 'created'})
+
+        rollback = build_rollback(ctx, store)
+        request = UndoRequest(intent=intent, account_uid=2001, own_group_gid=2001, group_gid=2002)
+        plan = rollback.build_plan(intent, undo=request)
+
+        assert plan.account.remove_user is True, 'the compensation decides from the journal, not from the intent'
+
+
+class TestTheUndoChecksTheIdentity:
+    """The undo removes a resource only while it still carries the identity the
+    failed phase was told to give it.
+
+    A name is not a proof: an administrator who created the same account in
+    the seconds between the failure and the undo owns it now. So the uid and
+    the gids are compared, and a mismatch KEEPS the resource and NAMES it.
+    """
+
+    def _facts(self, **overrides):
+        facts = RollbackFacts(
+            has_record=True,
+            agent_exists=True,
+            agent_uid=2001,
+            agent_home='/home/agent',
+            group_exists=True,
+            own_group_exists=True,
+            supplementary_groups=('agent-dev',),
+            dev_supplementary_groups=('agent-dev',),
+            group_gid={'agent': 2001, 'agent-dev': 2002, 'docker': 969},
+            passwd_status='L',
+            target_exists={'/a': True},
+            dump_present={'/a': True},
+            sudoers_path_exists=True,
+            sudoers_content='agent ALL=(devel) NOPASSWD: /usr/bin/true',
+            pool_paths=(),
+        )
+        return facts.__class__(**{**facts.__dict__, **overrides})
+
+    def _the_state(self):
+        return State(
+            owned={'user': 'created', 'group': 'created', 'own-group': 'created'},
+            passwd='L',
+        )
+
+    def _the_request(self, **overrides):
+        request = UndoRequest(
+            intent=self._the_state(),
+            account_uid=2001,
+            own_group_gid=2001,
+            group_gid=2002,
+        )
+        return request.__class__(**{**request.__dict__, **overrides})
+
+    def _the_plan(self, facts=None, request=None):
+        return plan_rollback(
+            self._the_state(),
+            facts or self._facts(),
+            agent=AGENT,
+            group=SEAM,
+            dev_name=DEV,
+            sudoers_path='/etc/sudoers.d/50-agent-account',
+            sudoers_rule='rule',
+            heavy_base='/var/lib/agent-account/heavy',
+            heavy_pool='/var/lib/agent-account/heavy/pool',
+            dry_run=False,
+            undo=request or self._the_request(),
+        )
+
+    def test_an_account_with_another_uid_is_kept_and_named(self):
+        """The account is somebody else's now."""
+        plan = self._the_plan(facts=self._facts(agent_uid=9999))
+
+        assert plan.account.remove_user is False, 'the account was removed without a proof'
+        assert any('kept the agent account' in r for r in plan.account.refusals), plan.account.refusals
+
+    def test_a_private_group_with_another_gid_is_kept_and_named(self):
+        """The private group is somebody else's now."""
+        facts = self._facts(group_gid={'agent': 4321, 'agent-dev': 2002})
+        plan = self._the_plan(facts=facts)
+
+        assert plan.account.remove_own_group is False, 'the private group was removed without a proof'
+        assert any('kept the agent group' in r for r in plan.account.refusals), plan.account.refusals
+
+    def test_a_collaboration_group_with_another_gid_is_kept_and_named(self):
+        """The seam group is somebody else's now."""
+        facts = self._facts(group_gid={'agent': 2001, 'agent-dev': 4321})
+        plan = self._the_plan(facts=facts)
+
+        assert plan.account.remove_group is False, 'the collaboration group was removed without a proof'
+        assert any('kept the agent-dev group' in r for r in plan.account.refusals), plan.account.refusals
+
+    def test_an_identity_that_is_not_recorded_keeps_the_resource(self):
+        """No recorded identity, no removal: the undo cannot prove anything."""
+        plan = self._the_plan(request=self._the_request(account_uid=None, own_group_gid=None, group_gid=None))
+
+        assert plan.account.remove_user is False
+        assert plan.account.remove_own_group is False
+        assert plan.account.remove_group is False
+        assert len(plan.account.refusals) == 3, plan.account.refusals
+
+    def test_the_resources_that_match_are_still_removed(self):
+        """The check refuses only what it cannot prove."""
+        plan = self._the_plan()
+
+        assert plan.account.remove_user is True
+        assert plan.account.remove_own_group is True
+        assert plan.account.remove_group is True
+        assert plan.account.refusals == ()
+
+    def test_the_home_is_removed_only_when_this_apply_created_it(self):
+        """The home is not proved by a name.
+
+        The account goes — it is this apply's. The home goes with it only
+        when this apply created it: a home that was already there belongs to
+        somebody else, and nothing anywhere records what was in it.
+        """
+        plan = self._the_plan(request=self._the_request(created_home=False))
+
+        assert plan.account.remove_user is True
+        assert plan.account.remove_home is False, 'a home this apply did not create was removed'
+
+        plan = self._the_plan(request=self._the_request(created_home=True))
+
+        assert plan.account.remove_home is True, 'the home this apply created was left behind'
+

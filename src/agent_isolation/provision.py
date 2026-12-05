@@ -50,7 +50,14 @@ from .acl import (
 )
 from .ansible import Ansible
 from .config import SUDO_COMMAND, Config, is_absent, is_inside_home, require_storable
-from .errors import SELF_NAME, AgentAccountError, eprint
+from .errors import (
+    SELF_NAME,
+    AgentAccountError,
+    CompensationReport,
+    CompensationStatus,
+    ResourceOutcome,
+    eprint,
+)
 from .git import Git
 from .heavy import (
     Retirement,
@@ -64,7 +71,7 @@ from .heavy import (
     surplus_slots,
 )
 from .runner import Runner
-from .state import GrantRecord, Journal, RemovedGroup, State, StateStore
+from .state import GrantRecord, Journal, RemovedGroup, State, StateStore, UndoRequest
 from .sudoers import SudoersCheck, SudoersPromoter
 
 #: The first uid a NEW agent account may take. The uid is RESERVED here — the
@@ -82,6 +89,22 @@ FIRST_FREE_GID = 1000
 #: is what makes the reservation trustworthy, so a scope it cannot finish
 #: reading is a REFUSAL, not a guess.
 OWNERSHIP_SCAN_LIMIT = 200_000
+
+#: The agent's PRIVATE state directories, inside its own home: the agent's own
+#: Gradle home, its Android home and its cache. They are the agent's alone —
+#: the developer's build must not read what the agent wrote.
+PRIVATE_DIR_NAMES = (".gradle", ".android", ".cache")
+
+
+def private_state_dirs(agent_home: str) -> tuple[str, ...]:
+    """The agent's private state directories, inside its home.
+
+    Pure: the home names them. The names live here because the apply and the
+    undo of a failed phase must agree on WHICH directories the phase creates —
+    a directory the apply does not create and the undo removes is a directory
+    the tool takes away from somebody else.
+    """
+    return tuple(f"{agent_home}/{name}" for name in PRIVATE_DIR_NAMES)
 
 
 class AccountPlan(NamedTuple):
@@ -150,6 +173,25 @@ class Preflight(NamedTuple):
     #: be recorded. A dry run records nothing, and says so — its ownership
     #: is None, which is not one of the three statuses of a host fact.
     sudoers: SudoersCheck
+    #: The uid the phase is about to create the account WITH, and the gid it is
+    #: about to create the private group with. They are the identity the phase
+    #: was TOLD to create, and the undo of a failed phase checks the resource
+    #: against them before it removes it.
+    planned_uid: int | None
+    planned_gid: int | None
+    #: The gid the collaboration group is created WITH, when this apply creates
+    #: it. It is reserved BEFORE the phase runs, for the same reason the uid is:
+    #: a gid read after the failure is the gid of whatever holds the name by
+    #: then, and that is not a proof. None when the group was already there —
+    #: an adopted group is not removed at all.
+    planned_group_gid: int | None
+    #: The home did NOT exist before this apply: the phase creates it, and the
+    #: compensation removes it with the account. A home that was already there
+    #: is REFUSED by the preflight — it is not this tool's to take away.
+    home_created: bool
+    #: The private state directories that did NOT exist before the phase: the
+    #: ones the phase creates, and the only ones the undo removes.
+    created_private_dirs: tuple[str, ...]
 
 
 def account_ownership(
@@ -173,6 +215,71 @@ def account_ownership(
     )
 
 
+def the_intent_of_the_phase(preflight: Preflight) -> State:
+    """The state the host WOULD have had if this phase had never run.
+
+    Pure: the facts the preflight read are the whole input, and the answer is a
+    value. The undo reads it, so the "what did this phase MEAN to do" decision
+    exists in one place — here — and the rollback's own planner decides what to
+    do about each resource.
+
+    It is NOT the journal. The journal holds the baseline of the FIRST apply,
+    and a later apply runs against a host the first one already changed: the
+    undo has to put the host back the way THIS phase found it. So it is built
+    from the facts THIS preflight read:
+
+    * the OWNERSHIP is what this phase meant to create and what it found
+      already there;
+    * the PASSWORD BASELINE, the privileged groups taken back and the
+      memberships are the facts of THIS phase. A second apply must not unlock
+      an account the first apply locked, and must not hand back a privileged
+      group the first apply already took away.
+    """
+    owned = dict(preflight.plan.ownership)
+    for key, status in (
+        ("heavy-base", preflight.heavy_status[0]),
+        ("heavy-pool", preflight.heavy_status[1]),
+    ):
+        owned[key] = "created" if status == "absent" else "adopted"
+    return State(
+        owned=owned,
+        observed_members={f"{subject}:{group}": is_member for subject, group, is_member in preflight.members},
+        passwd=preflight.plan.passwd_code,
+        removed_groups=list(preflight.plan.removed),
+    )
+
+
+def the_undo_request(preflight: Preflight) -> UndoRequest:
+    """What the undo of a failed phase is given: the INTENT of that phase, and
+    the identity the phase was TOLD to create.
+
+    Pure: the preflight read the host and RESERVED the identities, and the
+    answer is a value, so the decision "what does the undo have to prove
+    before it removes anything" exists in one place — here.
+
+    The identity is what makes the undo SAFE: the account is removed only when
+    it still carries the uid the phase was told to give it, the private group
+    only when it still carries the gid it was told to be created with, and the
+    collaboration group only when it still carries the gid it was told to be
+    created with. A number that does not match is a resource somebody else may
+    own now, and it is kept.
+
+    Every number here comes from the PREFLIGHT, and none of them from a reading
+    of the host after the failure: a group that somebody else created in the
+    seconds between the failure and the undo would otherwise be read as this
+    apply's own and removed with it.
+    """
+    return UndoRequest(
+        intent=the_intent_of_the_phase(preflight),
+        account_uid=preflight.planned_uid,
+        own_group_gid=preflight.planned_gid,
+        group_gid=preflight.planned_group_gid,
+        created_home=preflight.home_created,
+        linger=preflight.linger,
+        created_private_dirs=preflight.created_private_dirs,
+    )
+
+
 def needs_own_group(
     own_group_status: Status, created: bool, updates: tuple[AccountUpdate, ...]
 ) -> bool:
@@ -188,6 +295,28 @@ def needs_own_group(
     if own_group_status != "absent":
         return False
     return created or any(update.primary_group is not None for update in updates)
+
+
+def foreign_home_refusal(account_exists: bool, user: str, home: str, home_exists: bool) -> str | None:
+    """The refusal for a home that is on the disk without its account — or None.
+
+    Pure: the facts are whether the account is there, who it would be, which
+    home it would get, and whether that home is on the disk.
+
+    An account this apply CREATES gets a home this apply creates, and the
+    compensation may take both away. A home that was ALREADY there belongs to
+    somebody else: `userdel --remove` would take its files with it, and nothing
+    anywhere records what was in it. So the host is refused BEFORE the first
+    write — a refusal is a cheap answer, and a directory of somebody else's
+    data that this tool deleted is not an answer at all.
+    """
+    if account_exists or not home_exists:
+        return None
+    return (
+        f"the home {home} is already there, but the account {user} is not — refusing to take "
+        "over a directory this script did not create: move it aside, or remove it, and run "
+        "this again"
+    )
 
 
 def missing_toolchain_refusal(missing: Sequence[Path], shared_root: Path) -> str | None:
@@ -254,6 +383,22 @@ class SnapshotTarget(NamedTuple):
     kind: str
 
 
+#: The undo of a failed phase 1. It is given the REQUEST of that phase — the
+#: intent of that phase, the state the host would have had if it had never run,
+#: and the identity the phase was told to create — and it takes back what the
+#: phase may have left behind.
+#:
+#: It REPORTS what it did: a completed compensation, one that was partial on
+#: purpose, and one that failed are three different facts about the host, and
+#: the caller has to be able to tell them apart.
+#:
+#: It is a collaborator and not a call into the rollback, because `provision`
+#: and `rollback` are SIBLINGS: one may not import the other. The composition
+#: root wires the two together, and the decision about what to put back stays
+#: where it already lives — in the rollback's own planner.
+Undo = Callable[[UndoRequest], CompensationReport]
+
+
 class Provisioner:
     """`apply`. Gets exactly what it uses: the configuration, the two infrastructure
     seams it has to run and read, the declarative half, git, and its journal."""
@@ -266,8 +411,10 @@ class Provisioner:
         git: Git,
         ansible: Ansible,
         store: StateStore,
+        *,
         wait_for_manager: Callable[[int], bool] | None = None,
         linger_state: Callable[[str], str] | None = None,
+        undo: Undo,
     ):
         self.cfg = cfg
         self.runner = runner
@@ -286,6 +433,8 @@ class Provisioner:
         #: because a session of the agent's happens to be open stops with it.
         self.linger_state = linger_state or systemd.linger_state
         self.journal = Journal(store, store.load())
+        #: The undo of a failed phase 1. See `Undo`.
+        self.undo = undo
         #: The sudoers rule and the protocol that promotes it. The coordinator
         #: keeps the ORDER — check before the record, install after it — and the
         #: protocol keeps the guarantees: see `agent_isolation.sudoers`.
@@ -311,6 +460,9 @@ class Provisioner:
         # The gid the agent's OWN group will have AFTER this apply. See
         # `_planned_agent_gid`.
         self._planned_gid: int | None = None
+        # The gid the COLLABORATION group will have AFTER this apply — and
+        # only when this apply creates it. See `_planned_group_gid`.
+        self._planned_group_gid: int | None = None
         # The uids and gids that own files in the audited scope but are in no
         # database: the numbers a DELETED account left behind. See
         # `_stale_owner_ids`.
@@ -345,9 +497,9 @@ class Provisioner:
         """The ORDER of the run, and nothing else.
 
         The preflight decides and refuses → the snapshots and the baseline are
-        written → the sudoers rule is installed → the claims about what this
-        apply is about to create are written → the playbook runs its two
-        phases → the claims about what it found are recorded → the grants are
+        written → the claims about what this apply is about to create are
+        written → the playbook runs its two phases → the claims about what it
+        found are recorded → the sudoers rule is installed → the grants are
         recorded → the host is verified.
         """
         cfg = self.cfg
@@ -383,7 +535,12 @@ class Provisioner:
         # about a resource that does not exist yet is a claim `rollback`
         # believes, and it would delete an account this script never made.
         self._persist_plan(preflight.plan, preflight.members, preflight.linger)
-        self.sudoers.install(preflight.sudoers)
+        if cfg.dry_run:
+            # A dry run PLANS the rule and writes nothing: the plan says what
+            # the rule would be and what was checked. It is planned HERE, in
+            # the place the real installation happens, so the plan says the
+            # same thing the run does.
+            self.sudoers.install(preflight.sudoers)
         if cfg.dry_run and preflight.group_status == "absent":
             # Ansible cannot declare this in check mode (it validates the group on
             # an existing account, and the group task above only "would create" it),
@@ -423,7 +580,6 @@ class Provisioner:
             print("=== plan only; re-run without --dry-run as root to apply ===")
             return
 
-        # Phase 1: identity/group/home/private dirs/memberships, no worktree ACL grants.
         # The SECOND check of the same precondition: the preflight above ran
         # before the journal was written, and this is the last moment before
         # the host is changed. A session that started in between is stopped
@@ -435,31 +591,44 @@ class Provisioner:
         # the journal would know nothing about it, and the rollback that
         # follows would have nothing to undo.
         intents = self._record_intents(preflight.plan, preflight.heavy_status)
-        try:
-            self.ansible.run(
-                self._variables(agent_home_dir, account, updates, include_acl_grants=False),
-                check=False,
-            )
-        except BaseException:
-            # The playbook failed: an intent it did not carry out is not a
-            # claim, and a claim about an account this script never created
-            # is a claim `rollback` believes.
-            self._take_back_the_intents(intents)
-            raise
-        # The claims about the resources this apply FOUND are written HERE —
-        # after the playbook. A resource that was there BEFORE this apply
-        # cannot be ours, and a claim about it cannot be wrong.
+        # PHASE 1 — the identity: the account, the groups, the home, the
+        # private state, the memberships. It is COMPENSATED ON FAILURE: when it
+        # fails, the apply takes back what it created — completely, partly, or
+        # not at all, and the report says which. See `_apply_identity_phase`.
+        #
+        # TWO TAKE-BACKS, AND THEY ARE FOR DIFFERENT DEATHS. The intents are
+        # for the CRASH: a kill leaves this process nothing to run, and the
+        # claims it wrote are what a later rollback works from. The
+        # compensation is for the FAILURE: the playbook reported an error and
+        # the apply takes its own resources back. The intents are settled
+        # after that — and by the compensation's ANSWER, not by a second look
+        # at the host: a resource that is still there is not proof of
+        # anything.
+        self._apply_identity_phase(preflight, intents)
+        # The OWNERSHIP claims are written HERE — after the playbook that
+        # creates the resources has run. A claim written before the resource
+        # exists is a claim `rollback` believes, and it would delete an
+        # account this script never created. A playbook that FAILED leaves no
+        # claim at all: the apply takes its own resources back, and a rollback
+        # that finds no claim keeps what it finds — which is the safe side of
+        # a claim that is not there.
         self._record_ownership(preflight.plan)
+        # The SUDOERS RULE is installed HERE — after the identity exists, and
+        # before the grants are written. It was installed before the phase
+        # once, and a failed phase left the rule behind: a rule that names a
+        # USER rather than a uid starts to work for whoever takes that name
+        # next, and it outlived an account that was never finished. The rule
+        # and its claim are ONE operation — the claim is written when the file
+        # is, and both are taken back together when the claim cannot be.
+        self.sudoers.install(preflight.sudoers)
         self._record_heavy_pool(preflight.heavy_status)
         if account is None:
             # Newly created account: verify effective sudo permissions after
             # identity/group setup and before granting worktree access.
             self.audit_sudo(preflight=True, account_expected=True)
-        # Phase 2: grant worktree/SDK/toolchain ACLs after sudo preflight.
-        self.ansible.run(
-            self._variables(agent_home_dir, self.accounts.passwd(cfg.agent_user), updates, include_acl_grants=True),
-            check=False,
-        )
+        # PHASE 2 — the grants. See `_apply_acl_phase`.
+        self._apply_acl_phase(agent_home_dir, updates)
+
         # The journal remembers what was granted — AFTER the playbook ran, so a
         # failed apply leaves the previous record in place and the next apply
         # reconciles against it. A record written before the run would claim
@@ -475,6 +644,109 @@ class Provisioner:
         self._require_the_agent_manager()
         roots = " ".join(shlex.quote(str(r)) for r in cfg.roots)
         print(f"=== done; verify with: {SELF_NAME} check {roots} ===")
+
+    def _apply_identity_phase(
+        self, preflight: Preflight, intents: Sequence[tuple[str, str | None]]
+    ) -> None:
+        """PHASE 1: the identity, the groups, the home, the private state.
+
+        The phase is COMPENSATED ON FAILURE. Ansible applies its tasks until one
+        of them fails, so a failure here leaves the account, the groups and the
+        pool half-made — and the apply takes them back itself. The take-back can
+        COMPLETE, be PARTIAL, or FAIL, and the report says which: on a partial
+        or failed take-back the operator gets the exact list of what is left,
+        and has to remove it by hand. There is no atomicity here, and the
+        operator is told so.
+
+        A CANCELLATION IS NOT A FAILURE, and that is why this catches
+        `Exception` and not `BaseException`: a Ctrl+C is the operator saying
+        STOP, and a rollback under them would be the tool deciding what their
+        interrupt meant. `SystemExit` is the same shape. The failure that IS
+        compensated is the one the playbook reported.
+        """
+        try:
+            self.ansible.run(
+                self._variables(preflight.agent_home, preflight.account, preflight.updates, include_acl_grants=False),
+                check=False,
+            )
+        except Exception as error:
+            report = self._compensate_the_failed_phase(preflight)
+            # The claims the intents wrote are settled BY THE COMPENSATION'S
+            # ANSWER: it took the resources back, it kept them because they
+            # are this tool's, it kept them because they are somebody else's,
+            # or it could not tell. See `_take_back_the_intents`.
+            self._take_back_the_intents(intents, report)
+            if not report.completed:
+                # The compensation's own outcome rides along with the failure
+                # the operator sees: the note is printed with the traceback,
+                # and the report is already on stderr.
+                error.add_note(f"the failed phase was NOT fully taken back: {report.detail}")
+            # A bare `raise`: the original failure, with its own traceback.
+            # Re-raising the caught exception as a NEW one would lose it.
+            raise
+        except BaseException:
+            # A KILL: the compensation never runs, and the claims the intents
+            # wrote are what a later rollback works from. They are settled by
+            # the IDENTITY: a resource that is gone loses its claim, one that
+            # still carries the identity this apply gave it keeps it, one that
+            # carries another one loses it, and one that cannot be read keeps
+            # it as unresolved.
+            self._take_back_the_intents(intents)
+            raise
+
+    def _compensate_the_failed_phase(self, preflight: Preflight) -> CompensationReport:
+        """Take back what the failed phase may have left behind, and REPORT it.
+
+        The original failure is never replaced by the compensation's own: the
+        phase failed, and that is what the operator has to see. The report says
+        what was taken back — and, when it was not everything, what was left
+        behind and why.
+
+        The compensation is given the INTENT of the phase and the identity the
+        phase was told to create, so it removes the very resources the phase
+        made and keeps the ones it cannot prove it made.
+        """
+        # The scope of the compensation is the ACCOUNT scope. The sudoers rule
+        # is installed AFTER the phase — so a failed phase leaves no rule at
+        # all, and there is nothing of it here to take back.
+        #
+        # ONE BOUNDARY: the preparation of the request AND the compensation
+        # itself are inside it. A failure while the request is being prepared
+        # — a host read that raises, a value that cannot be built — is a
+        # failure of the compensation and NOT of the phase: it becomes a FAILED
+        # report, and the phase's own exception is what leaves this method.
+        # The promise "the compensation never replaces the original failure"
+        # only holds if the boundary covers the preparation as well.
+        try:
+            request = the_undo_request(preflight)
+            report = self.undo(request)
+        except Exception as undo_error:
+            report = CompensationReport(
+                CompensationStatus.FAILED,
+                f"the compensation could not be completed: {undo_error}",
+            )
+        if report.completed:
+            eprint(f"the failed phase was taken back: {report.detail}")
+        else:
+            eprint(
+                f"the failed phase was NOT fully taken back: {report.detail}\n"
+                "the host is half-provisioned; a resource that is still there is not proof of "
+                "anything: the claims that could not be confirmed are kept as UNRESOLVED, and no "
+                "rollback may remove them — look at the account, the groups and the pool by hand"
+            )
+        return report
+
+    def _apply_acl_phase(self, agent_home_dir: str, updates: list[dict[str, object]]) -> None:
+        """PHASE 2: the grants, and nothing else.
+
+        The phase is CONVERGENT: the snapshots are in the journal, so the next
+        apply reconciles the grants and a rollback restores them. A failure
+        here does not undo the identity — that is this phase's own boundary.
+        """
+        self.ansible.run(
+            self._variables(agent_home_dir, self.accounts.passwd(self.cfg.agent_user), updates, include_acl_grants=True),
+            check=False,
+        )
 
     def _preflight(self) -> Preflight:
         """Everything this apply DECIDES before it changes anything.
@@ -493,6 +765,13 @@ class Provisioner:
         print(f"=== agent account: {cfg.agent_user} (group {cfg.agent_group}) for {cfg.dev_name} ===")
 
         account = self.accounts.passwd(cfg.agent_user)
+        # The HOME is asked HERE, before the first write: a home that is on the
+        # disk without its account is not this tool's, and `userdel --remove`
+        # would take its files with the account the phase creates.
+        home_exists = not is_absent(Path(agent_home_dir))
+        refusal = foreign_home_refusal(account is not None, cfg.agent_user, agent_home_dir, home_exists)
+        if refusal:
+            raise AgentAccountError(refusal)
         # A REQUIRED shared resource that is not there is a refusal, and it happens
         # BEFORE the first write: the host asked for a toolchain the agent needs,
         # and skipping it silently left a provisioned-looking host whose agent
@@ -536,7 +815,22 @@ class Provisioner:
         self._planned_gid = (
             self._planned_agent_gid() if needs_own_group(own_group_status, account is None, updates) else None
         )
+        # The COLLABORATION group's gid is reserved for the same reason, and
+        # ONLY when this apply creates the group: an adopted group is never
+        # removed, so it needs no identity of our own. The two reservations
+        # must not pick the same number — the private group takes its gid
+        # first, and the collaboration group skips it.
+        self._planned_group_gid = (
+            None if group_status != "absent" else self._free_gid(avoid={self._planned_gid})
+        )
         self._planned_groups = self._planned_agent_groups(account, updates)
+        # The private state directories the phase is about to create: the ones
+        # that are NOT there yet. They are the agent's own, and the undo of a
+        # failed phase removes exactly these — a directory that was already
+        # there belongs to the account, not to this run, and it stays.
+        created_private_dirs = tuple(
+            directory for directory in private_state_dirs(agent_home_dir) if is_absent(Path(directory))
+        )
         # The shared toolchain belongs to the HOST: the agent reads it and runs it,
         # and never writes it. A shared path the agent can write is a path it can
         # replace the toolchain in — and the read-only ACL on the toolchain does
@@ -629,6 +923,11 @@ class Provisioner:
             members=members,
             linger=self._linger_baseline(account),
             sudoers=sudoers,
+            planned_uid=self._planned_uid,
+            planned_gid=self._planned_gid,
+            planned_group_gid=self._planned_group_gid,
+            home_created=not home_exists,
+            created_private_dirs=created_private_dirs,
         )
 
     def _linger_baseline(self, account: PasswdEntry | None) -> str:
@@ -713,7 +1012,20 @@ class Provisioner:
         existing = self.accounts.group(self.cfg.agent_user)
         if existing is not None:
             return existing.gid
+        return self._free_gid()
+
+    def _free_gid(self, avoid: set[int | None] | None = None) -> int:
+        """The first gid nobody owns, skipping the ones reserved here already.
+
+        A gid is TAKEN when the group database names it, when it is the PRIMARY
+        gid of an account, when root's group carries it, or when the files in
+        the audited scope say so — the four answers `_planned_agent_gid` gives.
+        The numbers THIS apply has already reserved are skipped as well: two
+        groups cannot share a gid, and the one that is free is the one the
+        host would hand to the group it creates on its own.
+        """
         used = self._taken_gids()
+        used |= {gid for gid in (avoid or set()) if gid is not None}
         _, stale_gids = self._stale_owner_ids()
         candidate = FIRST_FREE_GID
         while candidate in used or candidate in stale_gids:
@@ -1651,7 +1963,7 @@ class Provisioner:
         self._retirement.release()
         self._retirement = None
 
-    def _record_intents(self, plan: AccountPlan, status_before: tuple[Status, Status]) -> list[tuple[str, str | None]]:
+    def _record_intents(self, plan: AccountPlan, status_before: tuple[Status, Status]) -> list[str]:
         """The claims about the resources this apply is about to CREATE.
 
         They are written BEFORE the playbook, because a claim written after
@@ -1667,53 +1979,126 @@ class Provisioner:
         Each intent remembers what the claim was BEFORE this apply, so the
         take-back puts the journal back the way it found it.
         """
-        intents: list[tuple[str, str | None]] = []
+        intents: list[str] = []
         for key, how in plan.ownership:
             if how != "created":
                 continue
-            intents.append((key, self.journal.previous_ownership(key)))
+            intents.append(key)
             self.journal.owned(key, how)
+            # The IDENTITY of what this apply is about to create, written with
+            # the claim: the uid and the gids are RESERVED already, and a
+            # record that says "created" without saying WHICH is a record that
+            # makes a later rollback remove whatever holds the name by then.
+            identity = self._the_reserved_identities().get(key)
+            if identity is not None:
+                self.journal.identity(key, identity)
         for key, status in (("heavy-base", status_before[0]), ("heavy-pool", status_before[1])):
             if status != "absent":
                 continue
-            intents.append((key, self.journal.previous_ownership(key)))
+            intents.append(key)
             self.journal.owned(key, "created")
         return intents
 
-    def _take_back_the_intents(self, intents: Sequence[tuple[str, str | None]]) -> None:
-        """The intents the playbook did not carry out.
+    def _the_reserved_identities(self) -> Mapping[str, int]:
+        """The uid and the gids this apply RESERVED, by journal key.
+
+        The numbers are decided before the playbook runs, so they are the
+        identity of the resources this apply is about to create — and they
+        are written to the journal with the claim, not looked up afterwards.
+        A number that was not reserved is not written: an absent identity is
+        the honest answer, and it is not a wildcard.
+        """
+        reserved = {
+            "user": self._planned_uid,
+            "own-group": self._planned_gid,
+            "group": self._planned_group_gid,
+        }
+        return {key: value for key, value in reserved.items() if value is not None}
+
+    def _take_back_the_intents(
+        self,
+        intents: Sequence[str],
+        report: CompensationReport | None = None,
+    ) -> None:
+        """The claims about the resources the failed phase did not carry out.
 
         An intent that was not carried out is not a claim: `rollback` believes
         the journal, and a claim of "created" for an account this script never
-        made makes a later rollback delete somebody else's account. So the
-        claim goes back to what it was before this apply said it was going to
-        do — and a resource that IS there keeps its claim, because the
-        playbook did make it.
+        made makes a later rollback delete somebody else's account.
+
+        THE OUTCOME DECIDES — and not a second look at the host. The
+        compensation looked, and it knows which of its resources are still
+        this tool's:
+
+        * it took the resource back: the claim goes with it;
+        * it kept the resource and the resource IS this tool's: the claim AND
+          the identity stay, so a later rollback can act on it safely;
+        * it kept the resource because the identity did not match: NO
+          ownership claim survives it — the resource belongs to somebody else
+        now, and a claim about it is a claim that deletes their account;
+        * it could not tell: the claim is kept as UNRESOLVED. It is not a
+        proven claim, and no destructive rollback may act on it until
+        somebody has looked at the host by hand.
+
+        A RESOURCE THAT IS STILL THERE IS NOT A PROOF OF ANYTHING: a second
+        administrator may have created the same name in the seconds between
+        the failure and the compensation.
         """
-        for key, previous in intents:
-            if self._claimed_resource_exists(key):
+        for key in intents:
+            outcome = report.outcome_for(key) if report is not None else self._the_outcome_of_a_kill(key)
+            if outcome is ResourceOutcome.REMOVED:
+                # It is gone: there is nothing left to own, and no identity
+                # that says it is this tool's.
+                self.journal.unowned(key, None)
+            elif outcome is ResourceOutcome.RETAINED_OWNED:
+                # It is still this tool's: the claim and the identity stay.
                 continue
-            self.journal.unowned(key, previous)
+            elif outcome is ResourceOutcome.RETAINED_UNOWNED:
+                # Not this tool's any more: no ownership claim survives it,
+                # and the identity goes with the claim.
+                self.journal.unowned(key, None)
+            else:
+                # Nobody could tell. The claim stays as a trail, but it is
+                # NOT a proven claim, and no destructive rollback may act on
+                # it.
+                self.journal.unresolved(key)
 
-    def _claimed_resource_exists(self, key: str) -> bool:
-        """Whether the resource a claim is about is on the host.
+    def _the_outcome_of_a_kill(self, key: str) -> ResourceOutcome:
+        """What became of a resource when the phase was KILLED.
 
-        The question is asked about the RESOURCE, not about the run: a claim
-        that is taken back while the account is there would tell a rollback
-        to keep an account this tool made.
+        There was no compensation, so the journal has to answer for itself —
+        and it answers by the IDENTITY, not by the name. A resource that is
+        gone is gone. A resource that still carries the identity this apply
+        gave it is this tool's, and its claim stays. A resource that carries
+        another one belongs to somebody else now, and no claim survives it. A
+        resource whose identity cannot be read is not proven either way: the
+        claim stays as UNRESOLVED, and no destructive rollback may act on it.
+
+        The two directories of the shared pool carry no number, and their PATH
+        is the identity: the tool creates them under its own state
+        directory, and nobody else puts anything there.
         """
         cfg = self.cfg
         if key == "user":
-            return self.accounts.passwd(cfg.agent_user) is not None
-        if key == "group":
-            return self.accounts.group(cfg.agent_group) is not None
-        if key == "own-group":
-            return self.accounts.group(cfg.agent_user) is not None
-        if key == "heavy-base":
-            return base_dir(cfg).exists()
-        if key == "heavy-pool":
-            return pool_dir(cfg).exists()
-        return True
+            entry = self.accounts.passwd(cfg.agent_user)
+            expected = self.journal.identity_of(key)
+            actual = entry.uid if entry is not None else None
+        elif key == "group":
+            entry = self.accounts.group(cfg.agent_group)
+            expected = self.journal.identity_of(key)
+            actual = entry.gid if entry is not None else None
+        elif key == "own-group":
+            entry = self.accounts.group(cfg.agent_user)
+            expected = self.journal.identity_of(key)
+            actual = entry.gid if entry is not None else None
+        else:
+            path = base_dir(cfg) if key == "heavy-base" else pool_dir(cfg)
+            return ResourceOutcome.RETAINED_OWNED if path.exists() else ResourceOutcome.REMOVED
+        if entry is None:
+            return ResourceOutcome.REMOVED
+        if expected is None:
+            return ResourceOutcome.FAILED_UNKNOWN
+        return ResourceOutcome.RETAINED_OWNED if expected == actual else ResourceOutcome.RETAINED_UNOWNED
 
     def _require_the_agent_manager(self) -> None:
         """Insist on a manager that works, and on the lingering that keeps it.
@@ -1997,11 +2382,7 @@ class Provisioner:
             "agent_home": agent_home_dir,
             "agent_create_user": created,
             "agent_create_group": self.accounts.group(cfg.agent_group) is None,
-            "agent_private_dirs": [
-                f"{agent_home_dir}/.gradle",
-                f"{agent_home_dir}/.android",
-                f"{agent_home_dir}/.cache",
-            ],
+            "agent_private_dirs": list(private_state_dirs(agent_home_dir)),
             "agent_group_exists": self.accounts.group(cfg.agent_group) is not None,
             "agent_user_exists": account is not None,
             "agent_user_updates": [update.as_dict() for update in updates],
@@ -2041,6 +2422,12 @@ class Provisioner:
             # still own a directory, and the group that owns a directory opens
             # it for every member — the agent included.
             variables["agent_gid"] = self._planned_gid
+        if variables["agent_create_group"]:
+            # The gid the COLLABORATION group is CREATED with. Reserved before
+            # the phase runs, so the undo of a failed phase can check the group
+            # against the identity it was told to create — and not against
+            # whatever holds the name by the time the undo looks.
+            variables["agent_group_gid"] = self._planned_group_gid
         if created:
             # The uid a NEW account is created with. It is RESERVED before the
             # grants are calculated, so the calculation and the account are the

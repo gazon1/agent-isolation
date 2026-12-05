@@ -213,6 +213,16 @@ class Config(BaseModel):
 
     agent_user: SystemName = "agent"
     agent_group: SystemName = "agent-dev"
+    #: The home the agent gets when THIS run creates the account. Unset means the
+    #: default layout, /home/<agent_user>; set, and the account is created there.
+    #:
+    #: It is here because the preflight has to know WHICH home belongs to the
+    #: account it is about to create — the refusal for a directory this script
+    #: did not create is only possible if the expected home is known BEFORE the
+    #: account exists. The passwd database cannot answer that: an account that
+    #: is not there has no entry, and the default guess is not good enough to
+    #: delete somebody else's data over.
+    agent_home: AbsolutePath | None = None
     # Nothing host-specific is assumed. A consumer that has a vendored SDK or
     # toolchain names it (`--sdk-dir Android/Sdk --toolchain mise`); an unset one is
     # skipped, not guessed.

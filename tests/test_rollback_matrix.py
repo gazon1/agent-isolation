@@ -61,6 +61,13 @@ class Scenario:
     check: Callable[[Setup, str], None] = field(default=lambda setup, output: None)
 
 
+#: The identity the journal records for the resources this tool creates: the
+#: uid of the account and the gid of the collaboration group the fake host
+#: really has. A journal that carries no identity cannot confirm a resource,
+#: and a rollback that cannot confirm one keeps it.
+THE_IDENTITIES = {"user": 2001, "group": 2002}
+
+
 def _a_journal_that_may_be_undone(state: State) -> State:
     """A journal an `apply` really wrote.
 
@@ -113,7 +120,7 @@ def _after_the_journal(tree: Tree) -> Setup:
     """`apply` died right after the journal: the group is ours, the account never was."""
     ctx = tree.context(agent_exists=False)
     store = StateStore(tree.tmp / "state")
-    store.save(State(owned={"group": "created"}))
+    store.save(State(owned={"group": "created"}, identities={"group": 2002}))
     return Setup(ctx, store, _foreign_file(tree))
 
 
@@ -128,7 +135,11 @@ def _after_the_account(tree: Tree) -> Setup:
     """`apply` died after the account was created."""
     ctx = tree.context()
     store = StateStore(tree.tmp / "state")
-    store.save(_a_journal_that_may_be_undone(State(owned={"user": "created", "group": "created"}, passwd="P")))
+    store.save(
+        _a_journal_that_may_be_undone(
+            State(owned={"user": "created", "group": "created"}, identities=THE_IDENTITIES, passwd="P")
+        )
+    )
     return Setup(ctx, store, _foreign_file(tree))
 
 
@@ -142,7 +153,9 @@ def _after_the_acl(tree: Tree) -> Setup:
     """`apply` died after the ACL was granted: the entry is ours to take back."""
     ctx = tree.context()
     store = StateStore(tree.tmp / "state")
-    state = _a_journal_that_may_be_undone(State(owned={"user": "created", "group": "created"}, passwd="P"))
+    state = _a_journal_that_may_be_undone(
+        State(owned={"user": "created", "group": "created"}, identities=THE_IDENTITIES, passwd="P")
+    )
     state = record_target(state, str(tree.wt), "tree", None)
     store.save(state)
     return Setup(ctx, store, _foreign_file(tree))
@@ -164,6 +177,7 @@ def _with_the_rule_installed(tree: Tree) -> Setup:
         _a_journal_that_may_be_undone(
             State(
                 owned={"user": "created", "group": "created"},
+                identities=THE_IDENTITIES,
                 passwd="P",
                 sudoers=SudoersRecord(
                     ownership="created",
@@ -207,7 +221,9 @@ def _a_partial_restore(tree: Tree) -> Setup:
     broken.mkdir()
     good = store.write_dump(str(restored), f"# file: {restored}\n")
     bad = store.write_dump(str(broken), f"# file: {broken}\n")
-    state = _a_journal_that_may_be_undone(State(owned={"user": "created", "group": "created"}, passwd="P"))
+    state = _a_journal_that_may_be_undone(
+        State(owned={"user": "created", "group": "created"}, identities=THE_IDENTITIES, passwd="P")
+    )
     state = record_target(state, str(restored), "tree", good)
     state = record_target(state, str(broken), "tree", bad)
     store.save(state)

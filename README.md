@@ -2054,7 +2054,10 @@ $ sudo agent-account rollback
 
 Rollback removes only what `apply` **created**, from the journal it left in
 `/var/lib/agent-account`. An `agent` account or group that predated this tool is
-**adopted**, not deleted. ACLs are restored from the `getfacl` dump taken before each
+**adopted**, not deleted. A resource this tool created is removed only while it still carries
+the **identity** the journal recorded — the uid and the gids this tool reserved when it wrote
+the claim; a resource that was replaced by somebody else in the meantime is kept and named.
+ACLs are restored from the `getfacl` dump taken before each
 write, so a hand-edited entry comes back byte for byte. The shared `heavy` pool follows the
 same rule: it is removed only when the journal says this tool created it — a pool that
 predated `apply` is somebody else's and is left exactly as it is.
@@ -2067,7 +2070,184 @@ rollback that can undo an interrupted `apply` and one that cannot. A resource th
 after it is a claim a `kill -9` can take with it, and the account would then be on the
 host with nothing in the journal to undo it. An intent the playbook did not carry out is
 **taken back**: the journal goes back to what it was before this apply, so a failed `apply`
-still leaves no claim about a resource that is not there.
+still leaves no claim about a resource that is not there. And the claim says **which** resource
+it is about — the uid and the gids are **reserved before** the playbook runs and are written
+with the claim, so a later `rollback` knows what it is looking at.
+A failed `apply` takes its own phase back — but not always completely: phase 1 is
+**compensated on failure**, and the take-back can be **completed**, **partial** or **failed**.
+A partial or failed take-back leaves the operator an exact list of what is still there. See
+[The boundaries of an `apply`](#the-boundaries-of-an-apply).
+
+## The boundaries of an `apply`
+
+An `apply` is a **converging** run, not an all-or-nothing one: it reconciles the host
+towards the declared state, and a later `apply` finishes what an earlier one left
+unfinished. The boundaries inside it are explicit.
+
+| Boundary | What is inside it | What a failure leaves |
+|---|---|---|
+| the preflight | every knowable refusal — the home directory, the toolchains, the pool, the account and the groups, the sudoers path | **nothing**: the host is untouched, and nothing in the preflight changes it |
+| the slot retirement (the first write) | the slot files the budget no longer covers | a **refusal**, and a refused retirement leaves the host untouched. It is inside the boundary because every refusal that could be known was asked before it, and it is *not* undone: a surplus slot file that came back would be a slot the budget does not cover, and the next `apply` retires it again |
+| phase 1 — the identity playbook | the account, the two groups, the memberships, the private state, the shared pool | **compensated on failure**: the apply takes its own phase back, and the journal follows the compensation's **answer about each resource** — a resource that is gone loses its claim, a resource that could not be confirmed keeps its claim as **unresolved**. The take-back can be **completed**, **partial** or **failed** — phase 1 is not atomic |
+| the sudoers rule | the rule file and its claim | **one operation**: the file lands first, the claim is written right after, and a claim that cannot be persisted takes the installation back. The rule is installed **after phase 1** and **before phase 2**, so a failed phase leaves no rule at all |
+| phase 2 — the ACL grants | the worktree, SDK and toolchain grants | **convergent**: the snapshots taken before the write stay, the grants are reconciled by the next `apply`, and `rollback` restores the ACLs byte for byte |
+
+The journal only ever holds claims about resources that **exist**. The sudoers rule names a
+**user** rather than a uid, so a rule that outlives its account starts to work for whoever
+takes that name next: it is installed only after phase 1 has succeeded, and it is taken back
+together with its claim when the claim cannot be written.
+
+A failed phase 1 is the one case where the apply undoes itself — **and it is not atomic**.
+The playbook applies its tasks until one fails, so the account, the groups and the pool may
+be there already — and the resources it created are resources nobody asked for. The apply
+therefore takes back what its own phase may have left behind: the account it created, the
+groups it created, the memberships it added, the privileged groups it took away, the password
+state it changed, the private state directories it created (exactly those — a directory the
+account already had is the account's own and stays), and the shared pool (only when the pool
+was absent before the phase and nobody is inside it — otherwise it is kept and reported).
+
+The take-back is **compensated on failure**, and it says what it did: it is **completed**,
+**partial** or **failed**. A **partial** or **failed** take-back is not a clean host and not
+a vague message: the operator gets the **exact list of the resources that are left**, and
+removes them by hand. A failed apply sometimes requires manual intervention — that is the
+price of the take-back, and it is stated here rather than found out later.
+
+The private state directories are taken back with an `rmdir`, so only an **empty** one goes:
+the phase creates them empty, and a directory that holds data may not be this tool's to
+delete — it is **kept** and **named** in the report. The ACL snapshots keep their claims in
+the journal; a later `rollback` takes them back with the checks it already makes.
+
+**A name is not a proof.** The take-back removes a resource only while it still carries the
+identity the phase was told to give it: the account while its uid is still the uid this apply
+reserved, the private group while its gid is still the gid this apply created, and the
+collaboration group while its gid is still the gid this apply **reserved before the phase**. A
+gid read *after* the failure is the gid of whatever holds the name by then, so it proves
+nothing — the gid the phase was told to create does. A mismatch means the resource may belong
+to somebody else by now — an administrator who created the same name in the seconds between
+the failure and the take-back — so it is **kept** and **named** in the report instead of
+removed. A group that was already there is never removed at all.
+
+The same rule governs the later `rollback`, and it reads the identity out of the **journal**:
+the uid and the gids this tool reserved when it wrote the claim. A resource whose identity was
+never recorded — a journal written before this tool kept identities — is a resource it cannot
+confirm, so it is **kept**: inventing a number for a host nobody looked at would be a lie about
+it.
+
+The rollback learns from the host the same two words the compensation learns from the
+phase: a resource that turned out to belong to somebody else **loses its claim** — a claim
+that says "created" for an account this script never made makes a later rollback delete
+somebody else's account — and a resource nobody could confirm keeps its claim as
+**unresolved**: a trail, not a permission. The journal is written **before** it is destroyed,
+so a rollback that kept a resource it could not confirm **keeps the journal** and reports
+itself as **not finished** — the operator looks at the host by hand.
+
+**The identity check is a check AT THE MOMENT IT IS OBSERVED — not a proof of ownership.**
+The take-back compares the uid and the gid it was told to create with the ones the host holds,
+and then removes the resource by name. The two are not one atomic step, and a uid is a name a
+person with root can change between them. So the tool does three things and promises nothing
+more: it **minimises the window** (the uid is read again immediately before the removal, and a
+mismatch keeps the resource and names it), it **serialises its own operations** (the apply, the
+rollback and the compensation hold one lock on the journal, so two runs of this tool cannot
+take the same host apart at the same time), and it **does not promise protection against a
+concurrent administrator** who does not use that lock — an administrator who replaces an
+account between the check and the removal can still lose it. This is a stated limit, not an
+oversight, and no lock manager for `/etc/passwd` and `/etc/group` is written to hide it.
+
+The take-back restores the **lingering** the way this run found it. The phase enables the
+lingering of the account it touched, so the take-back turns it off again — unless the account
+was **already** lingering before the phase: a manager that pre-existed is not this tool's to
+stop, and it is left alone. A lingering state that could not be **read** is not a state to
+guess at: the take-back changes nothing and says so, because turning it off would take away a
+manager this tool did not start, and leaving it on may leave a manager running that it did. An
+account the phase **created** had no manager before it, so its baseline is `no` whatever was
+recorded.
+
+The **private group** is the account's own group, so it goes only while no account depends on
+it — and the dependence is read at the moment of the removal, not remembered from the step
+before it: the account may have survived the take-back, its primary group may not have been
+put back, and the removal itself may have failed. An account that is still there, an account
+that still points at the group, and a state that could not be read at all **keep the group**:
+taking it away would leave the account with a primary group that is not there — a broken
+account instead of a whole one.
+
+The **home** is a resource of its own when the account stays. The account of an adopted
+account is not this tool's to remove, and the home the phase created for it is not that
+account's to keep: it is an empty directory this tool made, and it goes — with an `rmdir`,
+so only while it holds nothing. A home that was there before the phase is **never** removed,
+a home that holds data is **kept** and **named**, and the home of an account the phase
+**created** still goes with the account (`userdel --remove` takes both).
+
+A home belongs to whoever **uses** it, and the account that uses it says who that is. So the
+home of an account that was **replaced** — an account that carries another uid than the one
+this apply reserved — is **kept**, empty or not: it is the home of somebody else's account
+now, and an empty directory is still somebody else's home. The home that this apply created
+and that the account it created still uses goes with an `rmdir`; the home of an account whose
+identity could not be confirmed is kept as well.
+
+The home itself is checked by **what it holds**, at the moment of the removal: a directory
+has no identity this tool wrote down, and the `rmdir` that takes it takes it only while it is
+empty. So a home that was replaced by a directory with data in it is kept and named. One
+limit, said here rather than found out later: an **empty** directory that replaced ours is
+taken away as well. The account that **uses** the home is checked by its **identity** — see
+above.
+
+The **order** of the take-back is written down in **one** place: Python names the steps and the
+dependencies between them — the memberships come first, so an account that gets its primary
+group back is not left pointing at a group that is about to go; the private state
+directories come before the home, because they live inside it and the home is only
+removable while it is empty; the account comes before the private group, because that group
+is the account's own. The playbook is only the **executor** of the concrete operations: it
+says what a step does, and Python says when it happens. One limit, said here rather than
+found out later: the playbook still lists its tasks in an order of its own, so the two can
+drift apart; the unit suite checks that every step Python names is a step the playbook knows,
+and the order inside the playbook's task list is the part that is left duplicated.
+
+There are **two** take-backs, and they are for different deaths. The **intents** are for the
+**crash**: a kill leaves the run nothing to execute, so the claims written before the
+playbook are what a later `rollback` works from. The **compensation** is for the
+**failure**: the playbook reported an error, and the apply takes its own resources back.
+
+The withdrawal of an intent follows the **compensation's answer**, and not a second look at
+the host: a resource that is still there is not proof of anything — a second administrator may
+have created the same name in the seconds between the failure and the take-back. The
+compensation says what became of **each** resource it had to decide about, and the journal
+follows that:
+
+| what became of the resource | what the journal says |
+|---|---|
+| it is **gone** | the claim and the identity go with it |
+| it is still there and it is **ours** — the removal failed | the claim **and** the identity stay: a later `rollback` may act on it safely, and it knows which resource it is |
+| it is still there and it is **not ours** — the identity did not match | **no claim survives it**: the resource belongs to somebody else now |
+| nobody could tell — the host could not be read, or the compensation did not run at all | the claim is kept as **unresolved**: it is a trail, not a permission, and no destructive `rollback` may act on it until somebody has looked at the host by hand |
+
+What was kept is **named in the report** of the failed apply.
+
+The take-back restores the host **the way this run found it**, not the way the first apply
+found it: a second `apply` must not unlock an account the first one locked, and must not
+hand back a privileged group the first one already took away. That is why the undo is
+computed from the facts of the run that failed, not from the journal.
+
+Two things the take-back does **not** do, said here rather than found out later:
+
+- the **home** goes with the account (`userdel --remove` takes both) only when **this apply
+  created it**. A home that is on the disk **without** its account is **refused in the
+  preflight**, before the first write: `userdel --remove` would take the files in it with
+  the account the phase creates, and nothing anywhere records what was in it;
+- a shared pool **this phase created** cannot be reached by a real phase-1 failure: the pool
+  is made at the **end** of phase 1, so no task boundary fails after it exists. The unit suite
+  covers that row; the container suite covers the pool that was there before.
+
+The take-back of a failed phase 1 is proven by the **unit** suite
+(`tests/test_provision.py::TestTheFailedPhaseIsUndone`,
+`tests/test_rollback.py::TestTheCompensationUnderFailure`,
+`tests/test_compensation_resources.py` — the lingering, the home and the private
+group, one at a time) and by the **container** suite
+(`tests/test_container_undo.py`), which runs the **real** playbook against a real host in a
+container and breaks the host's own `useradd`/`usermod` to fail the phase at a task
+boundary. The recorded **host** run of 2026-12-04 did **not** confirm it: that run injects
+its fault at the ACL phase, not at the identity phase. It is a claim of the unit and container
+layers and it is marked as such here, in [docs/verification.md](docs/verification.md) §4 — not
+a claim quietly made.
 
 ## Supported interface
 
@@ -2368,6 +2548,33 @@ finish and keeps its journal, and a verdict that could not be taken — is verif
 same guest, in `tests/test_vm_install.py::TestVMHostLifecycle`. The procedure those cases
 follow, the evidence labels and the phase matrix are in
 **[docs/verification.md](docs/verification.md)**.
+
+### The take-back of a failed phase, against the real playbook
+
+The unit suite proves that the decisions are RIGHT. It cannot prove that the boundaries
+are where the decisions think they are: a unit test hands the playbook a plan, and a plan
+that is wrong about a task boundary looks exactly like a plan that is right. So a third
+suite runs the **real** identity playbook against a **real** host in a container, and
+breaks the host's own binaries to make the phase fail at a task boundary — a broken
+`usermod` is not a mock: the playbook discovers it, asks it for `--help`, gets an answer,
+and the call that matters refuses.
+
+```console
+$ AGENT_ISOLATION_CONTAINER_TEST=1 pytest tests/test_container_undo.py -v   # ~2 min
+```
+
+Every fact is read by the HOST's own tools inside the container — `getent passwd`,
+`getent group`, `id -Gn`, `passwd --status`, what is on disk — so the assertions do not
+depend on the tool's own opinion of the host, which is the thing under test. The
+container image is the one the install suite uses, and the driver lives in
+`tests/support/container_undo_driver.py`.
+
+What the suite cannot show is written down in it: a shared pool **this phase created** is
+not reachable, because the pool is made at the END of phase 1 and no task boundary fails
+after it exists (the unit layer covers that row), and a container is not a host. The
+recorded run is [the record](docs/verification-records/2026-12-05-container-undo.md); the earlier one
+[of 2026-12-04](docs/verification-records/2026-12-04-container-undo.md) is kept, but it describes the
+behaviour before the compensation was bounded.
 
 ## Layout
 

@@ -6,6 +6,8 @@ production modules, not here.
 """
 
 import os
+import pathlib
+import shutil
 import stat
 
 from agent_isolation.acl import AclEntry, ObjectFacts, parse_getfacl
@@ -123,15 +125,72 @@ class FakeRunner(Runner):
         return [' '.join(a) for a in self.executed]
 
 
-class RecordingAnsible(Ansible):
-    """The declarative half, recorded instead of played."""
+def _the_home_is_taken_away(home: str) -> None:
+    """The home goes — but only what is there, and only when it is empty.
 
-    def __init__(self, cfg, runner):
+    The removal of a home that this apply created is an rmdir, and the
+    account's own removal takes the whole directory with it. Both are done
+    here so that a test can ask the fake host what is left.
+    """
+    path = pathlib.Path(home)
+    if not path.is_dir():
+        return
+    try:
+        path.rmdir()
+    except OSError:
+        for child in path.iterdir():
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                child.unlink(missing_ok=True)
+        path.rmdir()
+
+
+class RecordingAnsible(Ansible):
+    """The declarative half, recorded instead of played.
+
+    And the removals it DECLARES happen on the fake host: the account is gone
+    after the playbook removed it. A decision that reads the host AFTER a step
+    — the private group: does an account still depend on it? — then sees what
+    a real host would show, instead of a host that never changes.
+    """
+
+    def __init__(self, cfg, runner, accounts=None):
         super().__init__(cfg, runner)
         self.calls = []
+        self.accounts = accounts
+        #: The step that FAILS, and the message it fails with. A step that
+        #: failed changed NOTHING on the host — that is what a failure means.
+        self.fails_on: dict[str, str] = {}
 
     def run(self, variables, check=False):
         self.calls.append({'variables': variables, 'check': check})
+        step = variables.get('agent_step')
+        if step in self.fails_on:
+            raise AgentAccountError(self.fails_on[step])
+        self._the_host_changes(variables)
+
+    def _the_host_changes(self, variables):
+        """What the playbook took away, as the fake host sees it."""
+        if self.accounts is None:
+            return
+        step = variables.get('agent_step')
+        agent = variables.get('agent_user')
+        if step in ('all', 'account') and variables.get('agent_remove_user'):
+            entry = self.accounts.users.pop(agent, None)
+            # `userdel --remove` takes the home with the account: the home
+            # this apply created goes when the account goes, and a home that
+            # was already there stays.
+            if entry is not None and variables.get('agent_remove_home'):
+                _the_home_is_taken_away(entry.home)
+        if step in ('all', 'private-group') and variables.get('agent_remove_own_group'):
+            self.accounts.groups.pop(agent, None)
+        if step == 'home' and variables.get('agent_remove_home_dir'):
+            # The home as a resource of its own: an rmdir, and only while it
+            # is empty.
+            home = variables.get('agent_home')
+            if home:
+                _the_home_is_taken_away(home)
 
     @property
     def variables(self):

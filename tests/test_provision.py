@@ -11,11 +11,10 @@ import pytest
 from agent_isolation import heavy, sudoers, systemd
 from agent_isolation.accounts import GroupEntry, PasswdEntry, parse_sudo_rules
 from agent_isolation.check import Report
-from agent_isolation.errors import AgentAccountError
+from agent_isolation.errors import AgentAccountError, CompensationReport, CompensationStatus
 from agent_isolation.heavy import base_dir, budget_path, pool_dir
-from agent_isolation.provision import Provisioner
 from agent_isolation.runner import Result
-from agent_isolation.state import State, StateStore
+from agent_isolation.state import State, StateStore, UndoRequest
 from support.builders import (
     AGENT,
     DEV,
@@ -1257,11 +1256,14 @@ class TestInterruptedApply:
         nothing — and INSTALLED after it. So the mutations are the file that
         lands, the playbook and the commands that change the host; the
         validation is not one of them.
+
+        The failure is in the ACL phase, so the rule HAS landed by then: the
+        ordering is measured against a mutation that really happened.
         """
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
         store = StateStore(tree.tmp / 'state')
-        self._failing_playbook(ctx, 1)
+        self._failing_playbook(ctx, 2)
 
         landed = []
         real_link = sudoers.link_onto_a_free_name
@@ -1292,13 +1294,16 @@ class TestInterruptedApply:
         # The claim about an account this apply CREATES is an INTENT: it is
         # written BEFORE the playbook, because a kill cannot be survived
         # otherwise — the account would be on the host and the journal would
-        # know nothing about it. It is taken back when the playbook fails,
-        # which is the next test.
+        # know nothing about it. It is taken back when the phase that was
+        # meant to carry it out FAILS, which is the next test.
         intents = [state for _index, state in observed if state.owned.get('user') == 'created']
         assert intents, 'no intent about the account was written before the playbook'
+        # The failure here is in the ACL phase: the identity phase SUCCEEDED,
+        # so the claim about the account is a real ownership claim and it
+        # stays — the account is on the host and it is this tool's.
         saved = State.from_json(store.path.read_text())
-        assert saved.owned.get('user') is None, (
-            'the intent about the account outlived the failed playbook'
+        assert saved.owned.get('user') == 'created', (
+            'the claim about the account the phase created is gone'
         )
 
     def test_a_failure_in_the_identity_phase_leaves_no_claim_about_the_account(self, tree, capsys):
@@ -1319,7 +1324,8 @@ class TestInterruptedApply:
 
         saved = State.from_json(store.path.read_text())
         assert saved.owned.get('user') is None, 'a claim was written for an account the playbook never created'
-        assert saved.sudoers is not None and saved.sudoers.ownership == 'created', saved.sudoers
+        assert saved.sudoers is None, saved.sudoers
+        assert not ctx.cfg.sudoers_path.exists(), 'the rule outlived the failed phase'
         assert saved.targets, 'the snapshots were recorded before the write'
 
     def test_a_failure_in_the_acl_phase_still_leaves_the_snapshots(self, tree, capsys):
@@ -1381,8 +1387,7 @@ class TestInterruptedApply:
         self._failing_playbook(ctx, 1)
         with pytest.raises(AgentAccountError):
             build_provisioner(ctx, store).apply()
-            capsys.readouterr()
-        written = os.stat(ctx.cfg.sudoers_path).st_ino
+        assert not ctx.cfg.sudoers_path.exists(), 'the failed phase left the rule behind'
 
         again = tree.context(roots=(tree.wt,))
         again.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
@@ -1392,8 +1397,418 @@ class TestInterruptedApply:
 
         saved = State.from_json(store.path.read_text())
         assert saved.sudoers is not None and saved.sudoers.ownership == 'created', saved.sudoers
-        assert os.stat(again.cfg.sudoers_path).st_ino == written, 'the rule was written a second time'
+        written = os.stat(again.cfg.sudoers_path).st_ino
         assert again.cfg.sudoers_path.read_text(encoding='utf-8').strip() == again.cfg.sudoers_rule
+
+        # And the apply after that does not write the rule a second time.
+        third = tree.context(roots=(tree.wt,))
+        third.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        build_provisioner(third, store).apply()
+        assert os.stat(third.cfg.sudoers_path).st_ino == written, 'the rule was written a second time'
+
+
+class TestTheFailedPhaseIsUndone:
+    """A failed phase 1 leaves no resource behind.
+
+    Ansible applies its tasks until one of them fails: the account, the groups,
+    the memberships and the pool may be there already — and none of them is
+    CLAIMED, because a claim is written only after the playbook that creates
+    the resource has run. A claim about a resource that does not exist yet is
+    a claim `rollback` believes.
+
+    So the apply takes the phase's own resources back itself: the failed phase
+    is undone, and the host is the way it was before the phase.
+    """
+
+    def _a_phase_that_failed(self, ctx, left_behind=()):
+        """A phase 1 that failed, and what it left behind.
+
+        The fake host does not run a playbook, so the test says what the phase
+        did before it failed: `left_behind` is a list of changes to the fake
+        host. Only the FIRST call fails — the undo that follows it must run.
+
+        Each change is handed the DECLARATION the phase was given: the identity
+        it was told to create is in there, and a fake phase that invents its
+        own uid would be a phase that created something else.
+        """
+        real = ctx.ansible.run
+        failed = {'done': False}
+
+        def run(variables, check=False):
+            real(variables, check=check)
+            if failed['done']:
+                return
+            failed['done'] = True
+            for change in left_behind:
+                change(ctx, variables)
+            raise AgentAccountError('the phase failed')
+
+        ctx.ansible.run = run
+
+    def _the_undo(self, ctx):
+        """The variables the undo handed to the playbook."""
+        return ctx.ansible.calls[-1]['variables']
+
+    def test_a_failed_phase_that_created_the_account_takes_it_back(self, tree):
+        """Everything the failed phase created is gone again.
+
+        The host had no agent account and no collaboration group, so the phase
+        was about to create both — and the playbook creates them before it
+        fails. Nothing is claimed about them, so the apply itself has to take
+        them back: a resource the operator did not ask for must not stay
+        behind with no way to get rid of it.
+        """
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False, seam_exists=False)
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+
+        def the_phase_created_them(host, variables):
+            uid = variables['agent_uid']
+            host.accounts.users[AGENT] = PasswdEntry(AGENT, uid, uid, str(tree.agent_home), '/bin/bash')
+            host.accounts.groups[AGENT] = GroupEntry(AGENT, variables.get('agent_gid') or 2001, ())
+            # The group is created with the gid the phase was TOLD to use: that
+            # number is the proof the compensation checks the group against.
+            host.accounts.groups[SEAM] = GroupEntry(SEAM, variables['agent_group_gid'], ())
+
+        self._a_phase_that_failed(ctx, [the_phase_created_them])
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        undo = self._the_undo(ctx)
+        assert undo['agent_account_state'] == 'absent', undo
+        assert undo['agent_remove_user'], 'the account the failed phase created is still there'
+        assert undo['agent_remove_own_group'], 'the private group the failed phase created is still there'
+        assert undo['agent_remove_group'], 'the collaboration group the failed phase created is still there'
+        assert undo['agent_heavy_remove_pool'], 'the pool the failed phase created is still there'
+
+    def test_the_failed_phase_leaves_no_claim_about_what_it_created(self, tree):
+        """The undo is not a claim.
+
+        The journal is what `rollback` believes. A claim about a resource the
+        failed phase created would make a later rollback delete it — and the
+        phase did not finish, so nobody can say the resource is ours. The undo
+        takes the resource back; the journal says nothing about it.
+        """
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+        self._a_phase_that_failed(ctx)
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        saved = State.from_json(store.path.read_text())
+        assert not saved.owned, saved.owned
+        assert saved.sudoers is None, saved.sudoers
+        assert not ctx.cfg.sudoers_path.exists(), 'the rule outlived the failed phase'
+
+    def test_an_adopted_account_is_kept_and_the_seam_it_held_stays(self, tree):
+        """The account the phase FOUND is put back, not closed off.
+
+        The rollback closes the collaboration seam for good. The undo does the
+        opposite: it puts the account back the way the phase found it, so the
+        seam it held before the phase stays.
+        """
+        ctx = tree.context(roots=(tree.wt,), seam_members=(DEV, AGENT))
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+        self._a_phase_that_failed(ctx)
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        undo = self._the_undo(ctx)
+        assert not undo['agent_remove_user'], 'the undo deleted an account it did not create'
+        assert not [u for u in undo['agent_user_updates'] if u.get('groups') is not None], \
+            'the seam the account held before the phase was taken away'
+
+    def test_the_privileged_group_the_failed_phase_took_away_comes_back(self, tree):
+        """The groups the phase took back are given back.
+
+        The phase reconciles the agent to exactly the seam, and the privileged
+        groups it held are the boundary this tool exists to remove. The undo
+        puts them back: the account is as it was before the phase.
+        """
+        ctx = tree.context(roots=(tree.wt,), agent_groups=('docker',))
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+
+        def the_phase_took_the_group(host, variables):
+            host.accounts.groups['docker'] = GroupEntry('docker', 969, (DEV,))
+
+        self._a_phase_that_failed(ctx, [the_phase_took_the_group])
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        undo = self._the_undo(ctx)
+        updates = [u for u in undo['agent_user_updates'] if u.get('groups') is not None]
+        assert any('docker' in (u.get('groups') or []) for u in updates), \
+            'the privileged group did not come back'
+
+    def test_the_password_the_failed_phase_locked_is_unlocked(self, tree):
+        """The password the phase locked goes back to what it was.
+
+        The account had a usable password before the phase and the phase
+        locked it. The undo puts it back, exactly as the rollback does for an
+        account this script adopted.
+        """
+        ctx = tree.context(roots=(tree.wt,))
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+
+        def the_phase_locked_the_password(host, variables):
+            host.runner.responses = (
+                (('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),
+                (('passwd', '--status'), Result(0, 'agent L 01/01/2026\n', '')),
+            )
+
+        self._a_phase_that_failed(ctx, [the_phase_locked_the_password])
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        undo = self._the_undo(ctx)
+        assert any(u.get('password_lock') is False for u in undo['agent_user_updates']), \
+            'the password the phase locked is still locked'
+
+    def test_a_password_locked_by_an_earlier_apply_is_not_unlocked(self, tree):
+        """The undo restores THIS phase's baseline, not the first apply's.
+
+        The journal holds the password state from before the FIRST apply: the
+        account was usable then, and the first apply locked it. A later apply
+        that fails must not hand that password back — the account was locked
+        before the failed phase, and the undo puts the host back the way the
+        failed phase found it.
+        """
+        ctx = tree.context(roots=(tree.wt,))
+        ctx.runner.responses = (
+            (('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),
+            (('passwd', '--status'), Result(0, 'agent L 01/01/2026\n', '')),
+        )
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'user': 'adopted'}, passwd='P'))
+        self._a_phase_that_failed(ctx)
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        undo = self._the_undo(ctx)
+        assert not any(u.get('password_lock') is False for u in undo['agent_user_updates']), \
+            'the undo unlocked an account an earlier apply had locked'
+
+    def test_the_membership_the_failed_phase_added_is_taken_back(self, tree):
+        """The seam membership the phase added is taken back.
+
+        The phase puts the developer in the collaboration group. The undo puts
+        the account and the group back the way they were: the developer is
+        out of the group again.
+        """
+        ctx = tree.context(roots=(tree.wt,), seam_members=())
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+
+        def the_phase_added_the_developer(host, variables):
+            host.accounts.groups[SEAM] = GroupEntry(SEAM, 2002, (DEV,))
+
+        self._a_phase_that_failed(ctx, [the_phase_added_the_developer])
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        undo = self._the_undo(ctx)
+        updates = [u for u in undo['agent_user_updates'] if u.get('groups') is not None]
+        assert any(u['name'] == DEV and SEAM not in (u.get('groups') or []) for u in updates), \
+            'the developer is still in the collaboration group the phase added'
+
+
+class TestTheCompensationIsReported:
+    """The failure the operator sees is the PHASE's failure.
+
+    The compensation is told BESIDE it, never instead of it: a compensation
+    that fails must not become the error, because then the operator does not
+    know WHICH phase failed — and the phase is what they have to fix.
+
+    And a CANCELLATION is not a failure: a Ctrl+C is the operator saying STOP,
+    and a rollback under them would be the tool deciding what their interrupt
+    meant.
+    """
+
+    def _a_phase_that_raised(self, ctx, error):
+        """A phase 1 that failed with `error` — the error the operator sees."""
+        real = ctx.ansible.run
+        failed = {'done': False}
+
+        def run(variables, check=False):
+            real(variables, check=check)
+            if failed['done']:
+                return
+            failed['done'] = True
+            raise error
+
+        ctx.ansible.run = run
+
+    def _an_undo_that(self, calls, report=None, error=None):
+        """An undo collaborator that records its request and answers."""
+
+        def undo(request):
+            calls.append(request)
+            if error is not None:
+                raise error
+            return report
+
+        return undo
+
+    def _the_host(self, tree):
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False, seam_exists=False)
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        return ctx
+
+    def test_a_phase_that_failed_is_compensated_and_the_original_failure_is_raised(self, tree, capsys):
+        """The phase failed, the compensation ran, and the operator still sees
+        the phase's failure."""
+        ctx = self._the_host(tree)
+        store = StateStore(tree.tmp / 'state')
+        calls = []
+        undo = self._an_undo_that(
+            calls,
+            report=CompensationReport(CompensationStatus.COMPLETED, 'the account and the groups are gone'),
+        )
+        self._a_phase_that_raised(ctx, AgentAccountError('the phase failed'))
+
+        with pytest.raises(AgentAccountError) as excinfo:
+            build_provisioner(ctx, store, undo=undo).apply()
+
+        assert str(excinfo.value) == 'the phase failed', 'the compensation replaced the failure'
+        assert len(calls) == 1, 'the compensation did not run'
+        assert isinstance(calls[0], UndoRequest), calls[0]
+        captured = capsys.readouterr()
+        assert 'the failed phase was taken back' in captured.err, captured.err
+
+    def test_a_compensation_that_fails_does_not_replace_the_original_failure(self, tree, capsys):
+        """The compensation's own failure is reported NEXT to the phase's."""
+        ctx = self._the_host(tree)
+        store = StateStore(tree.tmp / 'state')
+        calls = []
+        undo = self._an_undo_that(calls, error=RuntimeError('the compensation broke'))
+        self._a_phase_that_raised(ctx, AgentAccountError('the phase failed'))
+
+        with pytest.raises(AgentAccountError) as excinfo:
+            build_provisioner(ctx, store, undo=undo).apply()
+
+        assert str(excinfo.value) == 'the phase failed', 'the compensation replaced the failure'
+        captured = capsys.readouterr()
+        assert 'NOT fully taken back' in captured.err, captured.err
+        assert 'the compensation broke' in captured.err, captured.err
+        notes = getattr(excinfo.value, '__notes__', [])
+        assert any('the compensation broke' in note for note in notes), notes
+
+    def test_a_cancellation_is_not_compensated(self, tree, capsys):
+        """A Ctrl+C is not a failed phase.
+
+        The operator said STOP. A compensation under them would take away
+        resources the operator may be using — and the tool would be deciding
+        what their interrupt meant.
+        """
+        ctx = self._the_host(tree)
+        store = StateStore(tree.tmp / 'state')
+        calls = []
+        undo = self._an_undo_that(calls, report=CompensationReport(CompensationStatus.COMPLETED, 'gone'))
+        self._a_phase_that_raised(ctx, KeyboardInterrupt())
+
+        with pytest.raises(KeyboardInterrupt):
+            build_provisioner(ctx, store, undo=undo).apply()
+
+        assert not calls, 'a cancellation was compensated'
+
+    def test_a_system_exit_is_not_compensated(self, tree, capsys):
+        """`SystemExit` is the same shape as a cancellation."""
+        ctx = self._the_host(tree)
+        store = StateStore(tree.tmp / 'state')
+        calls = []
+        undo = self._an_undo_that(calls, report=CompensationReport(CompensationStatus.COMPLETED, 'gone'))
+        self._a_phase_that_raised(ctx, SystemExit(2))
+
+        with pytest.raises(SystemExit):
+            build_provisioner(ctx, store, undo=undo).apply()
+
+        assert not calls, 'a cancellation was compensated'
+
+
+class TestTheUndoRemovesOnlyWhatItCanProve:
+    """The undo removes what the failed phase MADE — and only that.
+
+    The phase was told what identity to create. An account that carries
+    another uid by now may be somebody else's, and a name is not a proof: the
+    undo keeps it and says so.
+    """
+
+    def _the_host(self, tree):
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False, seam_exists=False)
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        return ctx
+
+    def _a_phase_that_failed(self, ctx, left_behind):
+        real = ctx.ansible.run
+        failed = {'done': False}
+
+        def run(variables, check=False):
+            real(variables, check=check)
+            if failed['done']:
+                return
+            failed['done'] = True
+            for change in left_behind:
+                change(ctx, variables)
+            raise AgentAccountError('the phase failed')
+
+        ctx.ansible.run = run
+
+    def test_an_account_with_another_uid_is_kept_and_named(self, tree, capsys):
+        """Somebody else's account must survive the undo of a failed phase."""
+        ctx = self._the_host(tree)
+        store = StateStore(tree.tmp / 'state')
+
+        def the_phase_created_an_account_with_another_uid(host, variables):
+            host.accounts.users[AGENT] = PasswdEntry(AGENT, 9999, 9999, str(tree.agent_home), '/bin/bash')
+            host.accounts.groups[AGENT] = GroupEntry(AGENT, variables.get('agent_gid') or 2001, ())
+            # The group is created with the gid the phase was TOLD to use: that
+            # number is the proof the compensation checks the group against.
+            host.accounts.groups[SEAM] = GroupEntry(SEAM, variables['agent_group_gid'], ())
+
+        self._a_phase_that_failed(ctx, [the_phase_created_an_account_with_another_uid])
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        undo = ctx.ansible.calls[-1]['variables']
+        assert undo['agent_remove_user'] is False, 'the undo deleted an account it could not prove was its own'
+        captured = capsys.readouterr()
+        assert 'kept the agent account' in captured.err, captured.err
+
+    def test_the_private_state_directories_the_phase_created_are_the_only_ones_removed(self, tree, capsys):
+        """A directory that was there before the phase belongs to the account.
+
+        The phase creates the agent's private state; the undo removes the ones
+        it CREATED. A directory that was already there — the account's own
+        from an earlier run — is not this run's to take away.
+
+        The account is ADOPTED here, and that is the hard case: the private
+        state lives in the account's own home, which is somebody's home and not
+        a directory this tool made.
+        """
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        # `.gradle` was there before the phase; `.android` and `.cache` were not.
+        (tree.agent_home / '.gradle').mkdir()
+
+        def the_phase_created_the_private_state(host, variables):
+            # The phase creates the private state directories, and it creates
+            # them EMPTY: that is what makes an rmdir the right removal.
+            for directory in variables['agent_private_dirs']:
+                pathlib.Path(directory).mkdir(parents=True, exist_ok=True)
+
+        self._a_phase_that_failed(ctx, [the_phase_created_the_private_state])
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        undo = ctx.ansible.calls[-1]['variables']
+        assert undo['agent_remove_private_dirs'] == [
+            f'{tree.agent_home}/.android',
+            f'{tree.agent_home}/.cache',
+        ], undo['agent_remove_private_dirs']
 
 
 class TestTheClaimsFollowTheResources:
@@ -1540,7 +1955,7 @@ class TestTheClaimsFollowTheResources:
         # Somebody else made an account with that name in the meantime.
         rollback_ctx = tree.context(roots=(tree.wt,), agent_exists=True)
         rollback = build_rollback(rollback_ctx, store)
-        plan = rollback.build_plan(rollback.collect_facts())
+        plan = rollback.build_plan(store.load(), rollback.collect_facts(store.load()))
         assert plan.account.remove_user is False, 'the rollback would delete an account it never created'
         capsys.readouterr()
         rollback.run()
@@ -1562,7 +1977,7 @@ class TestTheClaimsFollowTheResources:
         # Somebody else made the group in the meantime.
         rollback_ctx = tree.context(roots=(tree.wt,), seam_exists=True)
         rollback = build_rollback(rollback_ctx, store)
-        plan = rollback.build_plan(rollback.collect_facts())
+        plan = rollback.build_plan(store.load(), rollback.collect_facts(store.load()))
         assert plan.account.remove_group is False, 'the rollback would delete a group it never created'
 
 
@@ -2470,7 +2885,7 @@ class TestTheReservedUid:
         """
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
-        provisioner = Provisioner(ctx.cfg, ctx.runner, ctx.accounts, ctx.git, ctx.ansible, store)
+        provisioner = build_provisioner(ctx, store, fake_acls=False)
         expected = the_reserved_uid(ctx.cfg, ctx.accounts)
         reserved = provisioner._planned_agent_uid(None)
         assert reserved == expected, reserved
@@ -2668,7 +3083,7 @@ class TestTheReservedNumbers:
         """
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
-        provisioner = Provisioner(ctx.cfg, ctx.runner, ctx.accounts, ctx.git, ctx.ansible, store)
+        provisioner = build_provisioner(ctx, store, fake_acls=False)
         expected = the_reserved_gid(ctx.cfg, ctx.accounts)
         reserved = provisioner._planned_agent_gid()
         # `apply` reserves it BEFORE the calculation; this is the same step.
@@ -3071,11 +3486,7 @@ class TestTheGidIsReservedOnlyWhenTheGroupIsCreated:
     def test_the_acl_reader_maps_no_speculative_gid(self, tree, capsys):
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
-        # The manager answers: `apply` refuses a host whose agent has no
-        # manager, and this host has no systemd to ask.
-        provisioner = Provisioner(ctx.cfg, ctx.runner, ctx.accounts, ctx.git, ctx.ansible, store,
-                                  wait_for_manager=lambda uid: True,
-                                  linger_state=lambda user: 'yes')
+        provisioner = build_provisioner(ctx, store, fake_acls=False)
         provisioner.apply()
         assert provisioner._planned_gid is None
         assert provisioner.acls.group_name(1001) != AGENT
@@ -3121,7 +3532,8 @@ class TestTheSudoersIsRecordedAfterItIsInstalled:
             build_provisioner(ctx, store).apply()
         saved = State.from_json(store.path.read_text()) if store.path.exists() else State()
         assert saved.sudoers is None, saved.sudoers
-        assert saved.owned.get('user') is None, 'a claim was written for an account the playbook never created'
+        assert saved.owned.get('user') != 'created', 'a claim was written for an account the playbook never created'
+        assert not ctx.cfg.sudoers_path.exists(), 'a file that could not be installed is there'
 
     def test_the_rule_is_validated_once(self, tree, capsys):
         """The bytes that are installed are the bytes that were validated."""
@@ -3455,3 +3867,301 @@ class TestTheManagerIsPartOfTheApply:
         build_provisioner(ctx, store).apply()
         out = capsys.readouterr().out
         assert '=== done' in out, out
+
+def a_phase_that_failed(ctx, left_behind=()):
+    """A phase 1 that failed, and what it left behind.
+
+    The fake host does not run a playbook, so the test says what the phase
+    did before it failed: `left_behind` is a list of changes to the fake host.
+    Only the FIRST call fails — the compensation that follows must run.
+
+    Each change is handed the DECLARATION the phase was given: the identity
+    it was told to create is in there, and a fake phase that invents its own
+    uid would be a phase that created something else.
+    """
+    real = ctx.ansible.run
+    failed = {'done': False}
+
+    def run(variables, check=False):
+        real(variables, check=check)
+        if failed['done']:
+            return
+        failed['done'] = True
+        for change in left_behind:
+            change(ctx, variables)
+        raise AgentAccountError('the phase failed')
+
+    ctx.ansible.run = run
+
+
+class TestTheHomeIsNotTakenOver:
+    """A home that was already there is NOT this tool's.
+
+    `userdel --remove` takes the home with the account, and the account of a
+    failed phase is one this apply created. So the compensation removes the
+    home too — unless the home was there before the phase. A directory that
+    was already on the disk belongs to somebody else, and nothing anywhere
+    records what was in it.
+
+    So the preflight REFUSES such a host before the first write, and the
+    compensation removes the home only when this apply created it.
+    """
+
+    def test_a_home_without_its_account_is_refused_before_any_write(self, tree):
+        """The refusal happens while the host is untouched.
+
+        The directory is somebody else's: its inode, its contents and its
+        permissions are all still there afterwards.
+        """
+        home = tree.tmp / 'somebody-elses-home'
+        home.mkdir(mode=0o700)
+        (home / 'their-data').write_text('not ours\n', encoding='utf-8')
+        before = os.stat(home)
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False, seam_exists=False, agent_home=str(home))
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store).apply()
+
+        assert 'already there' in str(caught.value), str(caught.value)
+        assert not ctx.ansible.calls, 'the host was changed before the refusal'
+        after = os.stat(home)
+        assert after.st_ino == before.st_ino, 'the directory was replaced'
+        assert after.st_mode == before.st_mode, 'the permissions changed'
+        assert (home / 'their-data').read_text(encoding='utf-8') == 'not ours\n', 'a file was deleted'
+
+    def test_the_compensation_removes_the_home_it_created(self, tree):
+        """The home the phase created goes with the account."""
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False, seam_exists=False)
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+
+        def the_phase_created_the_account(host, variables):
+            pathlib.Path(variables['agent_home']).mkdir(parents=True, exist_ok=True)
+            host.accounts.users[AGENT] = PasswdEntry(
+                AGENT, variables['agent_uid'], variables['agent_uid'], variables['agent_home'], '/bin/bash'
+            )
+
+        a_phase_that_failed(ctx, [the_phase_created_the_account])
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        undo = ctx.ansible.calls[-1]['variables']
+        assert undo['agent_remove_user'] is True
+        assert undo['agent_remove_home'] is True, 'the home this apply created was left behind'
+
+
+class TestTheRuleIsInstalledAfterTheIdentity:
+    """The rule is installed AFTER the identity exists — or not at all.
+
+    The rule names a USER, not a uid: `devel ALL=(agent) NOPASSWD: ...` works
+    for whoever holds the name `agent` next. Installed before the phase, it
+    outlived a phase that failed — and it gave the name away.
+    """
+
+    def test_a_failed_phase_leaves_no_rule(self, tree):
+        """The phase failed, so there is no rule."""
+        ctx = tree.context(roots=(tree.wt,))
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+        a_phase_that_failed(ctx)
+
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        assert not ctx.cfg.sudoers_path.exists(), 'the rule outlived the failed phase'
+        saved = State.from_json(store.path.read_text())
+        assert saved.sudoers is None, saved.sudoers
+
+    def test_a_rule_that_was_there_before_is_not_touched(self, tree):
+        """A rule this tool wrote before is not taken away by a failed apply."""
+        path = tree.tmp / 'sudoers'
+        ctx = tree.context(roots=(tree.wt,), sudoers_path=str(path))
+        path.write_text(ctx.cfg.sudoers_rule + '\n', encoding='utf-8')
+        before = os.stat(path)
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+        a_phase_that_failed(ctx)
+
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        after = os.stat(path)
+        assert after.st_ino == before.st_ino, 'the file was replaced'
+        assert path.read_text(encoding='utf-8') == ctx.cfg.sudoers_rule + '\n', 'the file was changed'
+
+    def test_the_rule_is_installed_after_the_identity_phase(self, tree):
+        """The install comes after the phase: the account exists when the rule does."""
+        ctx = tree.context(roots=(tree.wt,))
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        seen = []
+        original = provisioner.sudoers.install
+
+        def spy(ownership):
+            seen.append(len(ctx.ansible.calls))
+            return original(ownership)
+
+        provisioner.sudoers.install = spy
+        provisioner.apply()
+
+        assert seen, 'the rule was never installed'
+        assert all(calls >= 1 for calls in seen), seen
+
+    def test_the_name_taken_after_a_failed_apply_is_adopted_and_not_deleted(self, tree):
+        """The next apply meets somebody else's account under the same name.
+
+        The failed apply took its own account back. An administrator creates
+        an account with the same name — a different uid, a different home —
+        and the next apply ADOPTS it: it is not this tool's to delete.
+        """
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False, seam_exists=False)
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+        a_phase_that_failed(ctx)
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        their_home = tree.tmp / 'their-home'
+        their_home.mkdir(mode=0o700)
+        ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 4242, 4242, str(their_home), '/bin/bash')
+        ctx.accounts.groups[AGENT] = GroupEntry(AGENT, 4242, ())
+
+        build_provisioner(ctx, store).apply()
+
+        removals = [call for call in ctx.ansible.calls if call['variables'].get('agent_remove_user')]
+        assert not removals, 'the account of somebody else was removed'
+        assert ctx.accounts.passwd(AGENT).uid == 4242
+
+
+class TestTheCollaborationGroupIsOursOnlyWhenWeSaidSo:
+    """The gid the group is CREATED with is reserved BEFORE the phase.
+
+    A gid read after the failure is the gid of whatever holds the name by
+    then — and the undo would delete it, because it looks like the group the
+    phase made. So the group is created WITH a gid this apply reserved, and
+    the undo checks the group against THAT number.
+
+    And a group that was already there is never removed at all: it belongs to
+    the host, not to this apply.
+    """
+
+    def test_the_phase_is_told_which_gid_to_create_the_group_with(self, tree):
+        ctx = tree.context(roots=(tree.wt,), seam_exists=False)
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+        build_provisioner(ctx, store).apply()
+
+        variables = ctx.ansible.calls[0]['variables']
+        assert variables['agent_create_group'] is True
+        assert variables['agent_group_gid'] is not None, 'the group was created with whatever the host picks'
+
+    def test_a_group_that_was_there_before_is_never_removed(self, tree):
+        """An adopted group is not this tool's to delete."""
+        ctx = tree.context(roots=(tree.wt,))
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+        a_phase_that_failed(ctx)
+
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        undo = ctx.ansible.calls[-1]['variables']
+        assert undo['agent_remove_group'] is False, 'a group this apply adopted was removed'
+
+    def test_a_group_with_another_gid_is_kept_and_named(self, tree, capsys):
+        """The group was created with a gid this apply did NOT reserve."""
+        ctx = tree.context(roots=(tree.wt,), seam_exists=False)
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+
+        def the_phase_created_the_group_with_another_gid(host, variables):
+            host.accounts.groups[SEAM] = GroupEntry(SEAM, 4321, ())
+
+        a_phase_that_failed(ctx, [the_phase_created_the_group_with_another_gid])
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        undo = ctx.ansible.calls[-1]['variables']
+        assert undo['agent_remove_group'] is False, 'a group with another gid was removed'
+        captured = capsys.readouterr()
+        assert 'kept the agent-dev group' in captured.err, captured.err
+
+
+class TestTheCompensationBoundary:
+    """The compensation never replaces the original failure.
+
+    Everything the compensation needs is prepared INSIDE one boundary: the
+    request, and the take-back itself. A failure while the request is being
+    prepared — a host read that raises — is a failure of the COMPENSATION,
+    and it becomes a FAILED report; the phase's own exception is what leaves
+    the apply.
+    """
+
+    def test_a_failure_while_the_request_is_prepared_is_a_failed_compensation(self, tree, capsys, monkeypatch):
+        """The preparation is inside the boundary."""
+
+        def broken(preflight):
+            raise OSError('the host could not be read')
+
+        monkeypatch.setattr('agent_isolation.provision.the_undo_request', broken)
+        ctx = tree.context(roots=(tree.wt,))
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+        a_phase_that_failed(ctx)
+
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store).apply()
+
+        assert 'the phase failed' in str(caught.value), str(caught.value)
+        captured = capsys.readouterr()
+        assert 'the compensation could not be completed' in captured.err, captured.err
+        assert 'the host could not be read' in captured.err, captured.err
+
+    def test_a_host_read_that_fails_inside_the_compensation_is_a_failed_compensation(self, tree, capsys):
+        """A host read that raises is a failure of the compensation.
+
+        The group database can refuse to answer in the middle of the
+        take-back. That is not the phase's failure — the phase failed for its
+        own reason — so the original exception is what leaves the apply, and
+        the report says the compensation could not be completed.
+        """
+        ctx = tree.context(roots=(tree.wt,))
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+
+        def the_group_database_stopped_answering(host, variables):
+            def refusing(name):
+                raise OSError('the group database is not answering')
+
+            host.accounts.group = refusing
+
+        a_phase_that_failed(ctx, [the_group_database_stopped_answering])
+
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store).apply()
+
+        assert 'the phase failed' in str(caught.value), str(caught.value)
+        captured = capsys.readouterr()
+        assert 'the compensation could not be completed' in captured.err, captured.err
+        assert 'the group database is not answering' in captured.err, captured.err
+
+    def test_a_failure_in_the_take_back_is_a_failed_compensation(self, tree, capsys):
+        """The take-back itself is inside the boundary too."""
+
+        def broken(request):
+            raise RuntimeError('the take-back failed')
+
+        ctx = tree.context(roots=(tree.wt,))
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        store = StateStore(tree.tmp / 'state')
+        a_phase_that_failed(ctx)
+
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store, undo=broken).apply()
+
+        assert 'the phase failed' in str(caught.value), str(caught.value)
+        captured = capsys.readouterr()
+        assert 'the compensation could not be completed' in captured.err, captured.err
+        assert 'the take-back failed' in captured.err, captured.err

@@ -138,13 +138,19 @@ class GrantRecord(_Model):
 
 
 class State(_Model):
-    version: Literal[1, 2, 3] = 3
+    version: Literal[1, 2, 3, 4] = 4
     # user | group | own-group | heavy-pool | heavy-base -> created | adopted
     # "sudoers" was here before version 2: it is MIGRATED into its own field,
     # and the key is only read to do that.
+    #
+    # "unresolved" is a claim this tool CANNOT PROVE: the resource is still
+    # there and nobody could tell whether it is the one this tool made. It is
+    # not ownership — `owns` says no — and it is not the absence of a claim
+    # either: the record keeps the trail, and a destructive rollback may not
+    # act on it until somebody looks at the host by hand.
     owned: dict[
         Literal["user", "group", "own-group", "sudoers", "heavy-pool", "heavy-base"],
-        Literal["created", "adopted"],
+        Literal["created", "adopted", "unresolved"],
     ] = {}
     # "subject:group" -> was the subject a member BEFORE the first apply
     observed_members: dict[str, bool] = {}
@@ -169,6 +175,22 @@ class State(_Model):
     # host as it was, and a rollback that turns off a manager it did not start
     # destroys state this tool never created.
     linger: Literal["yes", "no", "unknown"] | None = None
+    # The IDENTITY of the resources this tool claims it CREATED: the uid of
+    # the account, the gid of the private group, the gid of the collaboration
+    # group. The word "created" says WHO made a resource; the number says
+    # WHICH one, and a rollback that removes a resource by NAME alone will
+    # remove whatever holds the name by then.
+    #
+    # The numbers are RESERVED before the resource is created, so they are
+    # written before the playbook runs — a kill between the reservation and
+    # the creation still leaves a record that says which account this tool
+    # was making.
+    #
+    # A record that carries NO identity is a record from before this field
+    # existed, and it is MIGRATED without one: inventing a number would be a
+    # lie about a host nobody looked at. A rollback that finds no identity
+    # keeps the resource — it cannot confirm the resource is this tool's.
+    identities: dict[Literal["user", "group", "own-group"], int] = {}
 
     @model_validator(mode="before")
     @classmethod
@@ -201,6 +223,14 @@ class State(_Model):
         if version in (1, 2):
             migrated["version"] = 3
             migrated["linger"] = "unknown"
+        if version in (1, 2, 3):
+            # The identity of the created resources arrived with version 4.
+            # A record from before carries none, and none is invented here.
+            # shortcut: a migrated record has no identity, so a rollback keeps
+            # the resource it cannot confirm — upgrade when the host is applied
+            # again, and the apply writes the identity it reserved.
+            migrated["version"] = 4
+            migrated["identities"] = {}
         return migrated
 
     @field_validator("targets")
@@ -214,6 +244,16 @@ class State(_Model):
         if key == "sudoers":
             return self.sudoers is not None and self.sudoers.ownership == "created"
         return self.owned.get(key) == "created"
+
+    def identity_of(self, key: str) -> int | None:
+        """The uid or gid this tool gave the resource — or None when it was
+        never recorded.
+
+        None is not a wildcard: a resource whose identity is not recorded
+        cannot be confirmed as this tool's, and a rollback that cannot
+        confirm it keeps it.
+        """
+        return self.identities.get(key)  # type: ignore[arg-type]
 
     @property
     def linger_baseline(self) -> Literal["yes", "no", "unknown"]:
@@ -242,6 +282,58 @@ class State(_Model):
             ) from None
 
 
+class UndoRequest(_Model):
+    """What the undo of a FAILED phase is given.
+
+    The INTENT is the state the host WOULD have had if the phase had never run:
+    what the phase meant to create, and the baseline it found. It is NOT the
+    journal — the journal holds the baseline of the FIRST apply, and a later
+    apply runs against a host the first one already changed.
+
+    The identities are what the phase was TOLD to create, and they are the
+    answer to "is this really the thing the phase made?": the uid of the
+    account, the gid of its private group, and the gid of the collaboration
+    group. They are RESERVED before the phase runs and the playbook creates
+    the resources WITH them, so they are an intent and not a reading of
+    whatever the host holds after the failure. A resource whose identity is
+    not the one the phase was told to create is NOT removed — it may belong
+    to somebody else by now, and the undo says so instead of guessing.
+
+    The private state directories are the ones that did NOT exist before the
+    phase: those are the ones the phase created, and the only ones the undo
+    removes. A directory that was there before is the host's, or the account's
+    own from an earlier run, and it stays.
+    """
+
+    intent: State
+    #: The uid the phase was told to give the account it creates.
+    account_uid: int | None = None
+    #: The gid the phase was told to give the private group it creates.
+    own_group_gid: int | None = None
+    #: The gid the phase was told to give the collaboration group it creates.
+    #: It is RESERVED before the phase runs, and the playbook creates the group
+    #: WITH it: a gid read AFTER the failure is the gid of whatever holds the
+    #: name by then, and that is not a proof of anything.
+    group_gid: int | None = None
+    #: The home did not exist before the phase: the phase creates it, and the
+    #: compensation may remove it. A home that was already there belongs to
+    #: somebody else — the apply refuses such a host — so the compensation
+    #: never takes one away.
+    created_home: bool = False
+    #: The LINGERING the account had BEFORE this phase: "yes", "no", or
+    #: "unknown" — a state that could not be read.
+    #:
+    #: It is the baseline the compensation restores, and it is the reason the
+    #: baseline is carried at all: an account that was ALREADY lingering must
+    #: keep lingering, and one that was not must get its lingering turned off
+    #: again. "unknown" is NOT "no" — a state nobody could read is not a state
+    #: this tool may change — so a request that does not say leaves the
+    #: lingering alone.
+    linger: Literal["yes", "no", "unknown"] = "unknown"
+    #: The private state directories the phase created, inside the agent's home.
+    created_private_dirs: tuple[str, ...] = ()
+
+
 # ---------------------------------------------------------------------------
 # pure transitions — the next state, never the same one changed in place
 # ---------------------------------------------------------------------------
@@ -251,7 +343,7 @@ def _copy_owned(
     owned: dict[str, str],
 ) -> dict[
     Literal["user", "group", "own-group", "sudoers", "heavy-pool", "heavy-base"],
-    Literal["created", "adopted"],
+    Literal["created", "adopted", "unresolved"],
 ]:
     return dict(owned)
 
@@ -272,6 +364,7 @@ def _next_state(
     state: State,
     *,
     owned: dict[str, str] | None = None,
+    identities: dict[str, int] | None = None,
     observed_members: dict[str, bool] | None = None,
     passwd: str | None = ...,  # type: ignore[assignment]
     removed_groups: list[RemovedGroup] | None = None,
@@ -283,6 +376,7 @@ def _next_state(
     return State(
         version=state.version,
         owned=_copy_owned(state.owned) if owned is None else _copy_owned(owned),
+        identities=dict(state.identities) if identities is None else dict(identities),
         observed_members=dict(state.observed_members) if observed_members is None else dict(observed_members),
         passwd=state.passwd if passwd is ... else passwd,  # type: ignore[arg-type]
         removed_groups=_copy_removed_groups(state.removed_groups) if removed_groups is None else _copy_removed_groups(removed_groups),
@@ -299,13 +393,37 @@ def record_owned(state: State, key: str, how: str) -> State:
     "created" is sticky and everything else is first-write-wins: a second apply
     over an account this script made sees it as "already there", and recording
     that would make rollback keep what it created.
+
+    "unresolved" is the one that OVERWRITES: it is the doubt, and a doubt
+    about a claim replaces the claim — a resource nobody could confirm is
+    this tool's may not be left with a claim that says it is.
     """
     owned = _copy_owned(state.owned)
     if how == "created":
         owned[key] = "created"
+    elif how == "unresolved":
+        owned[key] = "unresolved"
     else:
         owned.setdefault(key, how)
     return _next_state(state, owned=owned)
+
+
+def record_identity(state: State, key: str, value: int | None) -> State:
+    """The uid or gid this tool gave the resource it claims to have created.
+
+    The number is RESERVED before the resource is created, so it is written
+    before the playbook runs: it is the answer to "which account is this?" for
+    every later operation, and a later operation that finds no answer keeps
+    the resource instead of removing whatever holds the name by then.
+
+    A number nobody reserved is not written: an absent identity is the honest
+    answer, and it is not a wildcard.
+    """
+    if value is None:
+        return _next_state(state)
+    identities = dict(state.identities)
+    identities[key] = value  # type: ignore[assignment]
+    return _next_state(state, identities=identities)
 
 
 def unown(state: State, key: str, previous: str | None = None) -> State:
@@ -314,13 +432,20 @@ def unown(state: State, key: str, previous: str | None = None) -> State:
     A claim that is not true is WORSE than no claim: `rollback` believes it and
     acts on it. The entry is removed — or put back the way it was before this
     claim, so a sticky record of an earlier apply survives.
+
+    The IDENTITY goes with the claim it belongs to: a number that says "this
+    is the account this tool made" is meaningless without the claim, and a
+    claim that is not there must not leave a number behind that a later
+    operation could mistake for a proof.
     """
     owned = _copy_owned(state.owned)
+    identities = dict(state.identities)
     if previous is None:
         owned.pop(key, None)
+        identities.pop(key, None)
     else:
         owned[key] = previous
-    return _next_state(state, owned=owned)
+    return _next_state(state, owned=owned, identities=identities)
 
 
 def record_sudoers(state: State, ownership: str, identity: FileIdentity | None) -> State:
@@ -631,13 +756,27 @@ class Journal:
     def unowned(self, key: str, previous: str | None = None) -> None:
         self._commit(unown(self.state, key, previous))
 
-    def previous_ownership(self, key: str) -> str | None:
-        """What was recorded for this key BEFORE this apply.
+    def identity_of(self, key: str) -> int | None:
+        """The uid or gid this tool gave the resource it claims to own.
 
-        A claim that has to be taken back needs the value that was there
-        before it: the record goes back to what it was, not to nothing.
+        None when no number was reserved for it: an absent identity is the
+        honest answer, and it is not a wildcard — a resource whose identity
+        is not recorded cannot be confirmed as this tool's.
         """
-        return self.state.owned.get(key)
+        return self.state.identity_of(key)
+
+    def identity(self, key: str, value: int) -> None:
+        """The uid or gid this tool gave the resource it claims to own."""
+        self._commit(record_identity(self.state, key, value))
+
+    def unresolved(self, key: str) -> None:
+        """The claim is kept, but it is NOT a proven claim.
+
+        It is what a compensation that could not read the host leaves
+        behind: the resource may well be this tool's, and nobody may remove
+        it until somebody has looked at the host by hand.
+        """
+        self._commit(record_owned(self.state, key, "unresolved"))
 
     def previous_sudoers(self) -> tuple[str, FileIdentity | None] | None:
         """What was recorded for the sudoers file BEFORE this apply.

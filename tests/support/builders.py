@@ -25,11 +25,13 @@ from agent_isolation.accounts import (
 from agent_isolation.acl import PathFacts, calculate_grants
 from agent_isolation.check import Checker
 from agent_isolation.config import Config
+from agent_isolation.errors import CompensationReport
 from agent_isolation.git import Git
 from agent_isolation.launcher import Launcher
 from agent_isolation.provision import FIRST_FREE_GID, FIRST_FREE_UID, Provisioner
 from agent_isolation.rollback import Rollback
 from agent_isolation.runner import Result
+from agent_isolation.state import UndoRequest
 from support.fakes import AGENT, DEV, SEAM, FakeAccounts, FakeAclReader, FakeRunner, RecordingAnsible
 
 
@@ -107,6 +109,7 @@ def make_context(
         shared_root=pathlib.Path(shared_root) if shared_root else pathlib.Path('/opt/agent-toolchains'),
         agent_user=AGENT,
         agent_group=SEAM,
+        agent_home=pathlib.Path(agent_home) if agent_home else None,
         roots=tuple(roots),
         project=project,
         dry_run=dry_run,
@@ -123,7 +126,7 @@ def make_context(
         runner,
         accounts,
         Git(runner, accounts=accounts, agent_user=AGENT),
-        RecordingAnsible(cfg, runner),
+        RecordingAnsible(cfg, runner, accounts),
     )
 
 
@@ -218,8 +221,15 @@ class Tree:
     def context(self, **kwargs):
         kwargs.setdefault('dev_home', self.home)
         kwargs.setdefault('shared_root', self.shared)
-        kwargs.setdefault('agent_home', str(self.agent_home))
         kwargs.setdefault('agent_exists', True)
+        if kwargs['agent_exists']:
+            kwargs.setdefault('agent_home', str(self.agent_home))
+        else:
+            # A fresh account has NO home yet. The tree's agent directory exists
+            # for the tests that need one, and pointing a fresh account at it
+            # would look like a directory this script did not create — which the
+            # preflight refuses on purpose.
+            kwargs.setdefault('agent_home', str(self.tmp / 'agent-not-created-yet'))
         kwargs.setdefault('common_dir', self.common)
         # Neither the real state directory nor the real sudoers file: a test that
         # writes /etc needs root, and one that CAN write it mutates the machine.
@@ -232,19 +242,42 @@ class Tree:
 # name the workflow, not the argument list, so a constructor change is one edit.
 
 
-def build_provisioner(host, store, wait_for_manager=None, linger_state=None):
-    """The `apply` workflow, on the host a test built.
+def build_provisioner(host, store, *, fake_acls: bool = True, undo=None,
+                      wait_for_manager=None, linger_state=None):
+    """The apply, wired the way `bootstrap` wires it — the undo of a failed
+    phase included.
 
     The fake host has a manager that ANSWERS and an account that LINGERS:
     `apply` asks both questions — the account lingers, and the agent's own user
     manager really accepts a scope — and refuses when either answer is no. A host
     built by a test has no systemd to ask, so the answers live here. A test that
     wants a refusal hands in a `wait_for_manager` or a `linger_state` of its own.
+
+    The undo is the ROLLBACK's decision, so the test host builds the same
+    object graph the composition root builds: the apply says what the failed
+    phase meant to create, and the rollback decides what to do about it.
+
+    `undo` replaces that collaborator with one of the test's own — a test that
+    is about WHAT the apply does with the compensation, and not about the
+    compensation itself, hands in its own.
     """
-    provisioner = Provisioner(host.cfg, host.runner, host.accounts, host.git, host.ansible, store,
-                              wait_for_manager or (lambda uid: True),
-                              linger_state or (lambda user: "yes"))
-    provisioner.acls = FakeAclReader(host.runner)
+    if undo is None:
+        def undo(request: UndoRequest) -> CompensationReport:
+            return Rollback(host.cfg, host.runner, host.accounts, host.ansible, store).compensate(request)
+
+    provisioner = Provisioner(
+        host.cfg,
+        host.runner,
+        host.accounts,
+        host.git,
+        host.ansible,
+        store,
+        undo=undo,
+        wait_for_manager=wait_for_manager or (lambda uid: True),
+        linger_state=linger_state or (lambda user: "yes"),
+    )
+    if fake_acls:
+        provisioner.acls = FakeAclReader(host.runner)
     return provisioner
 
 
@@ -255,6 +288,12 @@ def build_checker(host, plan=None):
 
 
 def build_rollback(host, store):
+    """The rollback, wired the way `bootstrap` wires it.
+
+    The compensation of a failed phase is a METHOD of this same object —
+    `compensate(request)` — and not a second kind of rollback: the two
+    operations are told apart by the call, not by a flag.
+    """
     return Rollback(host.cfg, host.runner, host.accounts, host.ansible, store)
 
 

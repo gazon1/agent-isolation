@@ -130,6 +130,7 @@ def rollback_facts(draw):
     return RollbackFacts(
         has_record=has_record,
         agent_exists=agent_exists,
+        agent_uid=draw(st.one_of(st.none(), st.integers(min_value=1, max_value=65535))),
         agent_home="/home/agent",
         group_exists=group_exists,
         own_group_exists=own_group_exists,
