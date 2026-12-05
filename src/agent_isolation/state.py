@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, mo
 
 from .claims import CLAIM_KEYS, ClaimKey
 from .config import _absolute_utf8, require_storable
-from .durability import sync_the_directory
+from .durability import make_a_durable_directory, sync_the_directory
 from .errors import AgentAccountError, describe_validation_error
 from .sudoers_fs import FileIdentity
 
@@ -681,7 +681,9 @@ def atomic_write(path: Path, text: str, mode: int = 0o644) -> None:
     directory, and a directory that was not synced does not know about a file
     that was put into it.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
+    # The directory the file goes into is created FIRST, and its name is made
+    # durable: a file in a directory the machine forgot is a file that is gone.
+    make_a_durable_directory(path.parent)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as handle:
@@ -731,7 +733,7 @@ class StateStore:
     def save(self, state: State) -> None:
         if self.dry_run:
             return
-        self.directory.mkdir(parents=True, exist_ok=True)
+        make_a_durable_directory(self.directory)
         os.chmod(self.directory, 0o755)
         atomic_write(self.path, state.to_json())
 
@@ -741,7 +743,10 @@ class StateStore:
 
     def write_dump(self, target: str, text: str) -> str:
         name = self.dump_name(target)
-        self.acl_dir.mkdir(parents=True, exist_ok=True)
+        # The ACL directory is an ENTRY in the state directory, and the journal
+        # names the snapshots inside it: an entry that was not synced is a
+        # journal that points at a directory the machine forgot.
+        make_a_durable_directory(self.acl_dir)
         # 0755 on the directory, 0600 on the dumps: `rollback --dry-run` runs
         # unprivileged and has to `stat` them to know whether a target has one.
         os.chmod(self.acl_dir, 0o755)
@@ -761,21 +766,16 @@ class StateStore:
         if self.dry_run:
             yield
             return
-        try:
-            self.directory.mkdir(parents=True)
-            created = True
-        except FileExistsError:
-            created = False
+        # The state directory is an ENTRY in its parent, and an entry that was
+        # not synced does not survive a power loss: the journal inside it would
+        # sit in a directory the machine forgot. The creation is therefore
+        # durable — and a directory that is already there costs nothing.
+        make_a_durable_directory(self.directory)
         # 0755, and not the umask's idea of it: the state directory holds the
         # SHARED POOL, and both identities read the pool's budget inside it —
         # so it has to be traversable by the developer, and it is not writable
         # by anybody but root.
         os.chmod(self.directory, 0o755)
-        if created:
-            # The state directory is an ENTRY in its parent, and an entry that
-            # was not synced does not survive a power loss: the journal inside
-            # it would sit in a directory the machine forgot.
-            sync_the_directory(self.directory.parent)
         descriptor = os.open(lock_path(self.directory), os.O_WRONLY | os.O_CREAT, 0o600)
         try:
             try:

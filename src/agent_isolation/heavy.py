@@ -73,7 +73,7 @@ from typing import IO
 
 from . import renameat2
 from .config import Config
-from .durability import sync_the_directory
+from .durability import make_a_durable_directory, sync_the_directory
 from .errors import AgentAccountError, eprint
 
 #: The pool's name. `heavy` keeps one directory per pool under `HEAVY_DIR`, so
@@ -1201,7 +1201,10 @@ def publish_directory(
     same inode before and after the rename, because a rename does not
     change what the object IS.
     """
-    staging_parent.mkdir(parents=True, exist_ok=True)
+    # The staging parent is the tool's own state directory, and it may not be
+    # there yet: a directory that was created without its name being synced is
+    # a directory the machine may forget — with the journal inside it.
+    make_a_durable_directory(staging_parent)
     staging = staging_parent / f"{PUBLISH_PREFIX}{secrets.token_hex(8)}"
     try:
         os.mkdir(staging, 0o700)
@@ -1209,13 +1212,15 @@ def publish_directory(
         raise AgentAccountError(
             f"cannot prepare the shared pool's directory {target} ({error.strerror or error})"
         ) from error
-    # The prepared directory is an ENTRY in the staging parent, and an entry
-    # that was not synced does not survive a power loss: the directory this
-    # tool prepared could be gone while the tool was still preparing it.
-    sync_the_directory(staging_parent)
     descriptor: int | None = None
     published = False
     try:
+        # The prepared directory is an ENTRY in the staging parent, and an
+        # entry that was not synced does not survive a power loss: the
+        # directory this tool prepared could be gone while the tool was
+        # still preparing it. A sync that fails takes the prepared
+        # directory away again — it was never published, so it is debris.
+        sync_the_directory(staging_parent)
         descriptor = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         os.fchmod(descriptor, mode)
         info = os.fstat(descriptor)

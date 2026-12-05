@@ -299,8 +299,11 @@ This tool promises the second one, and the promise has three parts:
   then does it take the name it was asked for — so a reader sees the old
   file or the new one and never a mix, and the file that survives a power
   loss is the file this tool meant to write, bytes and mode together;
-* the directory that holds the journal is synced after that rename, and the
-  state directory is synced into ITS parent when it is created;
+* the directory that holds the journal is synced after that rename, and
+  every directory this tool CREATES is created with its NAME made durable:
+  the parent is synced right after the creation, and a chain of directories
+  is synced link by link, from the top. A directory that is already there
+  costs nothing — no mkdir and no sync;
 * a publish syncs the directory that holds the prepared name AND the
   directory that holds the published name — the rename changed both of
   them. The sudoers rule is written by the sudoers protocol, which has the
@@ -315,7 +318,12 @@ What is NOT promised:
   directory is synced into its parent, and its parent is not synced into
   ITS parent;
 * the contents of a pool directory are not synced file by file. The publish
-  syncs the NAMES, and what a pool directory holds is the playbook's business.
+  syncs the NAMES, and what a pool directory holds is the playbook's business;
+* a sync that fails does not always fail the run. A directory that was
+  ALREADY published stays published, and the failure is REPORTED — the
+  operator is told that the host may lose it if the power goes. A directory
+  that is being CREATED is a different case: the creation fails, because a
+  directory that might not be there is not the one that was asked for.
 
 ## What the battery does not prove
 
