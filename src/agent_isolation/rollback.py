@@ -1,12 +1,20 @@
 """`rollback`: the account and its grants go. Nothing the developer owns is touched.
 
-What is removed is what the JOURNAL says this tool created. An account that predated
-`apply` survives, and so does a membership `apply` never added.
+What is removed is what the JOURNAL says this tool created — and what the HOST
+confirms about a PENDING claim. A pending claim says what an apply was ABOUT to
+create; it is not a fact, and it is acted on only when the host agrees that the
+resource is the one this tool made. An account that predated `apply` survives,
+and so does a membership `apply` never added.
+
+And `rollback` is not a universal undo: it undoes what the journal records,
+and only that. A resource the host cannot confirm as this tool's is KEPT, and
+the operator is told where it is.
 """
 
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,9 +33,9 @@ from .acl import dump_paths, walk_below
 from .ansible import Ansible
 from .config import Config
 from .errors import AgentAccountError, eprint
-from .heavy import Retirement, base_dir, pool_dir, prove_the_pool_is_free, slot_files
+from .heavy import RETIRED_MODE, Retirement, base_dir, pool_dir, prove_the_pool_is_free, slot_files
 from .runner import Runner
-from .state import State, StateStore, TargetRecord
+from .state import State, StateStore, TargetRecord, unretired
 from .sudoers_fs import FileIdentity, read_the_file_at, remove_the_file_at
 
 
@@ -126,6 +134,16 @@ class RollbackFacts:
     sudoers_path_exists: bool
     sudoers_content: str | None  # None when unreadable/not needed
     pool_paths: tuple[str, ...]
+    #: The uid the account has NOW — the number a pending claim is confirmed
+    #: against: the account this apply created is the one with the uid this
+    #: apply reserved. None when the account is not there, or when it could
+    #: not be read.
+    agent_uid: int | None = None
+    #: Whether the shared pool's BASE and its POOL are on the host. They have
+    #: no number to check, so their existence is the whole of the
+    #: confirmation.
+    heavy_base_exists: bool = False
+    heavy_pool_exists: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "group_gid", _freeze_mapping(self.group_gid))
@@ -155,6 +173,9 @@ class RollbackPlan:
     sudoers: SudoersAction | None
     account: AccountAction
     destroy_journal: bool
+    #: The pending claims the HOST confirmed: the resources this apply made
+    #: and the rollback may undo.
+    confirmed_pending: frozenset[str] = frozenset()
 
 
 def plan_rollback(
@@ -186,9 +207,12 @@ def plan_rollback(
         for key, record in state.targets.items()
     )
     sudoers = _plan_sudoers(state, facts, sudoers_path=sudoers_path, sudoers_rule=sudoers_rule)
+    verdicts = pending_claims(state, facts, agent=agent)
+    confirmed = frozenset(key for key, verdict in verdicts.items() if verdict == PENDING_CONFIRMED)
     account = _plan_account(
         state,
         facts,
+        verdicts=verdicts,
         agent=agent,
         group=group,
         dev_name=dev_name,
@@ -205,13 +229,109 @@ def plan_rollback(
         owns_group=state.owns("group"),
         owns_heavy_pool=state.owns("heavy-pool"),
         owns_heavy_base=state.owns("heavy-base"),
-        take_pool=state.owns("heavy-pool"),
-        pool_paths=facts.pool_paths if state.owns("heavy-pool") else (),
+        # The pool is taken away when the journal says this tool made it, or
+        # when the host CONFIRMS a pending claim about it. A pending claim on
+        # its own does not: a pool that cannot be shown to be ours is not
+        # ours to take away.
+        take_pool=state.owns("heavy-pool") or "heavy-pool" in confirmed,
+        pool_paths=facts.pool_paths if (state.owns("heavy-pool") or "heavy-pool" in confirmed) else (),
         targets=targets,
         sudoers=sudoers,
         account=account,
         destroy_journal=account.restorable,
+        confirmed_pending=confirmed,
     )
+
+
+def _pending_resource_exists(facts: RollbackFacts, key: str) -> bool:
+    """Whether the resource a pending claim is about is on the host."""
+    if key == "user":
+        return facts.agent_exists
+    if key == "group":
+        return facts.group_exists
+    if key == "own-group":
+        return facts.own_group_exists
+    if key == "heavy-base":
+        return facts.heavy_base_exists
+    if key == "heavy-pool":
+        return facts.heavy_pool_exists
+    return False
+
+
+def _what_a_pending_claim_is_about(key: str, agent: str, group: str) -> str:
+    """The resource a pending claim names, in the words the operator reads."""
+    if key == "user":
+        return f"{agent} account"
+    if key == "group":
+        return f"{group} group"
+    if key == "own-group":
+        return f"{agent} private group"
+    if key == "heavy-base":
+        return "shared pool's base directory"
+    if key == "heavy-pool":
+        return "shared pool"
+    return key
+
+
+#: The verdicts the host can give about a pending claim.
+PENDING_CONFIRMED = "confirmed"
+PENDING_ABSENT = "absent"
+PENDING_FOREIGN = "foreign"
+PENDING_UNKNOWN = "unknown"
+
+
+def pending_claims(state: State, facts: RollbackFacts, *, agent: str) -> dict[str, str]:
+    """What the host says about every pending claim this apply left behind.
+
+    A pending claim says what this apply was ABOUT to create. It is not a
+    fact, and the rollback acts on it only when the host agrees. There are
+    four answers:
+
+    * CONFIRMED — the resource is there AND it is the one this apply made:
+      the account carries the uid this apply reserved, the private group the
+      gid it reserved. The rollback acts on it;
+    * ABSENT — the resource is not on the host: there is nothing to undo;
+    * FOREIGN — the resource is there and it is provably NOT the one this
+      apply made (another uid, another gid). It is kept: it is not ours;
+    * UNKNOWN — the resource is there and it cannot be told apart from the
+      one this apply made. It is kept, and the rollback says that it is not
+      finished.
+
+    The collaboration group and the two directories have no number to check:
+    the name of the group is this tool's own and the group was not there
+    before the apply, and the directories were not there either. For them
+    the existence IS the confirmation.
+    """
+    verdicts: dict[str, str] = {}
+    for key, claim in state.pending.items():
+        if key == "user":
+            if not facts.agent_exists:
+                verdicts[key] = PENDING_ABSENT
+            elif not claim.fact or facts.agent_uid is None:
+                verdicts[key] = PENDING_UNKNOWN
+            elif str(facts.agent_uid) == claim.fact:
+                verdicts[key] = PENDING_CONFIRMED
+            else:
+                verdicts[key] = PENDING_FOREIGN
+        elif key == "own-group":
+            gid = facts.group_gid.get(agent)
+            if not facts.own_group_exists:
+                verdicts[key] = PENDING_ABSENT
+            elif not claim.fact or gid is None:
+                verdicts[key] = PENDING_UNKNOWN
+            elif str(gid) == claim.fact:
+                verdicts[key] = PENDING_CONFIRMED
+            else:
+                verdicts[key] = PENDING_FOREIGN
+        elif key == "group":
+            verdicts[key] = PENDING_CONFIRMED if facts.group_exists else PENDING_ABSENT
+        elif key in ("heavy-base", "heavy-pool"):
+            verdicts[key] = (
+                PENDING_CONFIRMED if _pending_resource_exists(facts, key) else PENDING_ABSENT
+            )
+        else:
+            verdicts[key] = PENDING_ABSENT
+    return verdicts
 
 
 def _plan_sudoers(
@@ -234,6 +354,7 @@ def _plan_account(
     state: State,
     facts: RollbackFacts,
     *,
+    verdicts: Mapping[str, str],
     agent: str,
     group: str,
     dev_name: str,
@@ -245,9 +366,18 @@ def _plan_account(
     updates: list[dict[str, object]] = []
     notes: list[str] = []
     restorable = True
-    incomplete: str | None = None
+    reasons: list[str] = []
+    confirmed = {key for key, verdict in verdicts.items() if verdict == PENDING_CONFIRMED}
+    # A resource is OURS when the journal says this tool made it, or when the
+    # host CONFIRMS a pending claim about it. The second is a fact only
+    # because the host agreed to it: a pending claim on its own is nothing.
+    ours_user = state.owns("user") or "user" in confirmed
+    ours_group = state.owns("group") or "group" in confirmed
+    ours_own_group = state.owns("own-group") or "own-group" in confirmed
+    ours_heavy_base = state.owns("heavy-base") or "heavy-base" in confirmed
+    ours_heavy_pool = state.owns("heavy-pool") or "heavy-pool" in confirmed
 
-    if not state.owns("user"):
+    if not ours_user:
         notes.append(f"kept the {agent} account: this script adopted it rather than created it")
         current = list(facts.supplementary_groups)
         desired = [g for g in current if g != group]
@@ -312,7 +442,7 @@ def _plan_account(
                 f"the recorded baseline ({baseline}); the rollback is incomplete"
             )
 
-    if not state.owns("group"):
+    if not ours_group:
         notes.append(f"kept the {group} group: this script adopted it rather than created it")
         current = list(facts.dev_supplementary_groups)
         if group in current and not state.was_member(dev_name, group):
@@ -347,7 +477,7 @@ def _plan_account(
         # to remove it and says so: the account stays, the journal stays, and the
         # operator restores the lingering by hand.
         if facts.agent_exists:
-            if state.owns("user"):
+            if ours_user:
                 notes.append(
                     f"kept the {agent} account: the pre-apply lingering state was never "
                     "recorded, so the rollback cannot confirm that the account would be "
@@ -358,33 +488,54 @@ def _plan_account(
                 "restore them by hand, then run the rollback again"
             )
             restorable = False
-            incomplete = (
+            reasons.append(
                 f"the pre-apply lingering state of {agent} was never recorded, so the "
                 "rollback cannot confirm that the account is back the way it was"
             )
+
+    # The PENDING claims the host did not confirm: the resources this apply
+    # was about to create and the rollback cannot show to be its own. They are
+    # KEPT — a resource that cannot be shown to be ours is not ours to remove
+    # — and the operator is told, because a resource nobody removes is a
+    # resource the operator has to remove by hand.
+    for key, verdict in verdicts.items():
+        if verdict in (PENDING_CONFIRMED, PENDING_ABSENT):
+            continue
+        about = _what_a_pending_claim_is_about(key, agent, group)
+        if verdict == PENDING_FOREIGN:
+            notes.append(f"kept the {about}: it is not the one this apply created, so it was not removed")
+            continue
+        notes.append(
+            f"kept the {about}: the host cannot confirm that it is the one this apply created, "
+            "so it was not removed; look at it by hand"
+        )
+        restorable = False
+        reasons.append(
+            f"the {about} is on the host and could not be confirmed as the one this apply created"
+        )
 
     return AccountAction(
         agent=agent,
         group=group,
         agent_home=facts.agent_home,
         agent_exists=facts.agent_exists,
-        remove_user=state.owns("user") and facts.agent_exists and not lingering_unknown,
-        remove_group=state.owns("group") and facts.group_exists,
+        remove_user=ours_user and facts.agent_exists and not lingering_unknown,
+        remove_group=ours_group and facts.group_exists,
         # The account's OWN group belongs to the account: an account that stays
         # keeps the private group it was given, or it is left without the group
         # its files are owned by.
-        remove_own_group=state.owns("own-group") and facts.own_group_exists and not lingering_unknown,
+        remove_own_group=ours_own_group and facts.own_group_exists and not lingering_unknown,
         group_exists=facts.group_exists,
         own_group_exists=facts.own_group_exists,
         user_updates=tuple(updates),
         heavy_base=heavy_base,
         heavy_pool=heavy_pool,
-        remove_heavy_base=state.owns("heavy-base"),
-        remove_heavy_pool=state.owns("heavy-pool"),
+        remove_heavy_base=ours_heavy_base,
+        remove_heavy_pool=ours_heavy_pool,
         restorable=restorable,
         notes=tuple(notes),
         linger_baseline=linger_baseline,
-        incomplete=incomplete,
+        incomplete=reasons[0] if reasons else None,
     )
 
 
@@ -451,11 +602,16 @@ class Rollback:
             if entry is not None:
                 sudoers_content = entry[0]
 
-        pool_paths = tuple(str(p) for p in slot_files(cfg)) if state.owns("heavy-pool") else ()
+        # The pool's slot files are a FACT about the pool; whether the pool
+        # is OURS is the plan's decision. So they are read whenever the
+        # journal says the pool is ours, or claims it is about to be.
+        pool_claimed = state.owns("heavy-pool") or "heavy-pool" in state.pending
+        pool_paths = tuple(str(p) for p in slot_files(cfg)) if pool_claimed else ()
 
         return RollbackFacts(
             has_record=has_record,
             agent_exists=existing is not None,
+            agent_uid=existing.uid if existing is not None else None,
             agent_home=agent_home_dir,
             group_exists=self.accounts.group(cfg.agent_group) is not None,
             own_group_exists=self.accounts.group(cfg.agent_user) is not None,
@@ -468,6 +624,8 @@ class Rollback:
             sudoers_path_exists=sudoers_path_exists,
             sudoers_content=sudoers_content,
             pool_paths=pool_paths,
+            heavy_base_exists=base_dir(cfg).exists(),
+            heavy_pool_exists=pool_dir(cfg).exists(),
         )
 
     def build_plan(self, facts: RollbackFacts | None = None) -> RollbackPlan:
@@ -515,6 +673,9 @@ class Rollback:
             and not plan.owns_group
             and not plan.owns_heavy_pool
             and not plan.owns_heavy_base
+            # A pending claim the host CONFIRMED is a resource of ours that is
+            # still there: there is something to roll back.
+            and not plan.confirmed_pending
         ):
             print(f"nothing to roll back: no {cfg.agent_user}")
             return True
@@ -533,6 +694,10 @@ class Rollback:
         # exists. The same precondition the provisioning side enforces — one
         # predicate, one message, both sides refuse.
         systemd.require_no_running_agent(cfg, self.accounts)
+        # The slots a failed apply closed are put back BEFORE the pool is
+        # touched: a slot that is closed to new participants is a slot the
+        # pool lost, and the pool belongs to the host.
+        self._restore_the_retired_slots()
         if plan.take_pool:
             self._take_the_pool()
         try:
@@ -619,6 +784,47 @@ class Rollback:
             return
         self._retirement.release()
         self._retirement = None
+
+    def _restore_the_retired_slots(self) -> None:
+        """Put the mode back on the slot files a failed apply closed.
+
+        The journal names the slots this tool closed and the mode each had
+        before it closed them. A slot that is still there and still carries
+        the retired mode gets its own mode back — through a descriptor opened
+        with `O_NOFOLLOW`, because `chmod` follows a symlink and a slot file
+        that became a link is not a slot file to touch.
+
+        A slot that is gone, or that carries another mode, is not closed any
+        more: the record of it is taken back, because a record that says a
+        slot is closed is a record about something that is not.
+        """
+        for slot in list(self.state.retired):
+            path = Path(slot.path)
+            try:
+                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except FileNotFoundError:
+                self._forget_the_retired_slot(slot.path)
+                continue
+            except OSError as error:
+                eprint(
+                    f"note: the slot {path} could not be reopened ({error.strerror or error}); "
+                    "its mode was not put back"
+                )
+                continue
+            try:
+                info = os.fstat(descriptor)
+                if stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == RETIRED_MODE:
+                    os.fchmod(descriptor, slot.mode)
+            except OSError as error:
+                eprint(f"note: the mode of the slot {path} was not put back ({error.strerror or error})")
+            finally:
+                os.close(descriptor)
+            self._forget_the_retired_slot(slot.path)
+
+    def _forget_the_retired_slot(self, path: str) -> None:
+        """Take the record of a retired slot back: it is not closed any more."""
+        self.state = unretired(self.state, path)
+        self.store.save(self.state)
 
     def _restore(self, key: str, record: TargetRecord) -> bool:
         """Put a snapshot back. A path named in the dump may be gone by now — a file

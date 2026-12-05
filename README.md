@@ -2063,11 +2063,22 @@ The journal holds two kinds of claim, and the ORDER is the difference between a
 rollback that can undo an interrupted `apply` and one that cannot. A resource this apply
 **found** is claimed **after** the playbook that confirmed it: a resource that predated
 `apply` cannot be ours, so the claim about it cannot be wrong. A resource this apply
-**creates** is claimed **before** the playbook, as an **intent** — because a claim written
-after it is a claim a `kill -9` can take with it, and the account would then be on the
-host with nothing in the journal to undo it. An intent the playbook did not carry out is
-**taken back**: the journal goes back to what it was before this apply, so a failed `apply`
-still leaves no claim about a resource that is not there.
+**creates** is claimed **before** the playbook, as a **pending claim** — because a claim
+written after it is a claim a `kill -9` can take with it, and the account would then be on
+the host with nothing in the journal to undo it.
+
+A pending claim is an INTENT and not a fact, so the rollback does not believe it: it
+confirms it against the host first, using the uid the account was reserved with and the
+gid of the private group. The account this apply created is removed; an account
+somebody else made is kept, and so is one the host cannot tell apart from ours — the
+rollback then says that it is not finished. A pending claim about a resource that is not
+on the host is **taken back**: there is nothing to undo, and a claim about a resource that
+does not exist is a claim nobody should believe.
+
+An apply is not atomic — it is nine mutating stages, and a failure after any of them
+leaves the earlier ones applied. What each stage leaves behind, what a retry does with
+it, and what `rollback` cannot undo are written down in
+[**docs/recovery.md**](docs/recovery.md).
 
 ## Supported interface
 
@@ -2405,6 +2416,8 @@ tests/test_provision.py       apply
 tests/test_runner.py          Result and Runner
 tests/test_rollback.py        rollback
 tests/test_rollback_matrix.py  the failure boundaries of a rollback, and what each must leave
+tests/test_recovery.py         the recovery contract: the failure injection after every
+                              mutating stage, and what a retry does with what it leaves
 tests/test_state.py           State, the atomic store, its lock, and the Journal
 tests/test_proc.py             the contract of the one subprocess helper
 tests/test_kernel_acl.py      the boundary, answered by the kernel in a user namespace
@@ -2419,6 +2432,9 @@ tests/test_release_evidence.py  the release records in docs/releases, checked
 tests/support/release_evidence.py  the release record model, the three checks, and the one entry point
 docs/verification.md          how the claims are proven on a host: the evidence labels, the
                               procedure, the phase matrix and the recorded evidence
+docs/recovery.md              the recovery contract of a partly executed apply: the nine
+                              stages, the pending claims, the retry, and what rollback
+                              cannot undo
 docs/verification-records/    the dated record of a run: the environment, the observed verdicts
                               and what the run did not prove
 install.sh                    the root-owned install

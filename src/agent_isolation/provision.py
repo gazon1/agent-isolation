@@ -4,6 +4,27 @@ Every refusal and every journal write happens BEFORE the playbook runs, so a
 refused host is untouched and a rollback has a record to work from. The playbook
 owns the declared system state; this owns the decisions Ansible cannot make —
 which resources may be removed, what the ACLs were, and who wrote the sudoers file.
+
+THE RECOVERY CONTRACT. An apply is NOT atomic: it is nine mutating stages, and
+a failure after any of them leaves the earlier ones applied. What every stage
+leaves behind is written down here, and in `docs/recovery.md`:
+
+| Stage | What it changes | What the journal says after it | What a failure leaves | What a retry does |
+|---|---|---|---|---|
+| the retirement of the surplus slots | the mode of the slot files the budget no longer covers | the retired slots and the mode each had | the slots closed, and the journal names them | the retirement is repeated, and the FIRST mode is kept |
+| the snapshots | nothing on the host — the ACLs are READ | one snapshot per target | the snapshots taken so far | the first snapshot of a target wins, and the retry finishes the rest |
+| the sudoers rule | the file the rule is installed into | the claim, with the identity of the file | no rule and no claim: the install is taken back | the install is repeated |
+| phase 1 | the account, the groups, the home, the memberships | PENDING claims, not facts | the resources it managed to create, named by the pending claims | the playbook is repeated, and the pending claims become facts |
+| the ownership record | nothing on the host | the claims, now as facts | the pending claims stay pending | the claims are written |
+| the audit | nothing on the host | nothing | the host is provisioned, and the audit says it is not clean | the audit is repeated |
+| phase 2 | the ACLs of the targets | nothing yet | the ACLs that were written; the snapshots restore them | phase 2 is repeated |
+| the grants record | nothing on the host | the grants this apply wrote | the PREVIOUS grants stay in the journal | the record is written |
+| the final audit | nothing on the host | nothing | the grants are recorded, and the audit says the host is not clean | the audit is repeated |
+
+A PENDING claim is not a claim: `rollback` confirms it against the host before
+it acts on it, so a resource this apply made is undone and a resource somebody
+else made is kept. And `rollback` is NOT a universal undo: it undoes what the
+journal records, and only that.
 """
 
 from __future__ import annotations
@@ -286,6 +307,10 @@ class Provisioner:
         #: because a session of the agent's happens to be open stops with it.
         self.linger_state = linger_state or systemd.linger_state
         self.journal = Journal(store, store.load())
+        #: Whether the journal was there BEFORE this run. A run that records
+        #: nothing must not leave a journal behind — a refused host is
+        #: untouched, and an empty state file is a change of the host.
+        self._journal_existed = store.exists()
         #: The sudoers rule and the protocol that promotes it. The coordinator
         #: keeps the ORDER — check before the record, install after it — and the
         #: protocol keeps the guarantees: see `agent_isolation.sudoers`.
@@ -340,6 +365,7 @@ class Provisioner:
             self._apply()
         finally:
             self._release_surplus_slots()
+            self._forget_the_empty_journal()
 
     def _apply(self) -> None:
         """The ORDER of the run, and nothing else.
@@ -434,23 +460,32 @@ class Provisioner:
         # a kill cannot take with it: the account would be on the host and
         # the journal would know nothing about it, and the rollback that
         # follows would have nothing to undo.
-        intents = self._record_intents(preflight.plan, preflight.heavy_status)
+        self._record_pending_claims(preflight.plan, preflight.heavy_status)
         try:
             self.ansible.run(
                 self._variables(agent_home_dir, account, updates, include_acl_grants=False),
                 check=False,
             )
         except BaseException:
-            # The playbook failed: an intent it did not carry out is not a
-            # claim, and a claim about an account this script never created
-            # is a claim `rollback` believes.
-            self._take_back_the_intents(intents)
+            # The playbook failed. A pending claim about a resource that is not
+            # on the host is taken back — there is nothing to undo, and a claim
+            # about a resource that does not exist is a claim `rollback` would
+            # believe. A pending claim about a resource that IS there stays:
+            # the playbook made it, and the rollback has to know.
+            self._settle_the_pending_claims()
             raise
         # The claims about the resources this apply FOUND are written HERE —
         # after the playbook. A resource that was there BEFORE this apply
-        # cannot be ours, and a claim about it cannot be wrong.
+        # cannot be ours, and a claim about it cannot be wrong. The claims
+        # about the resources the playbook CREATED are written here too: they
+        # are facts now, and the pending claims they came from are dropped.
         self._record_ownership(preflight.plan)
         self._record_heavy_pool(preflight.heavy_status)
+        self._drop_the_pending_claims()
+        # The surplus slots the playbook removed are gone: there is nothing to
+        # put the mode back on, and a record that names a file that is not
+        # there is a record about nothing.
+        self._forget_the_removed_slots()
         if account is None:
             # Newly created account: verify effective sudo permissions after
             # identity/group setup and before granting worktree access.
@@ -1641,59 +1676,175 @@ class Provisioner:
             for path in paths:
                 print(f"rm {path} (the budget no longer covers it)")
             return
+        # The retirement is the FIRST write of the run, so the journal has to
+        # name it BEFORE the files are closed: a crash in between leaves closed
+        # slot files, and a journal that does not name them cannot explain a
+        # closed slot file it did not close.
+        recorded = self._record_the_retirement(paths)
         self._retirement = Retirement(paths)
-        self._retirement.close()
+        try:
+            self._retirement.close()
+        except BaseException:
+            # The retirement puts the modes back when it gives up, so nothing
+            # was changed — and the record is taken back with it.
+            for path in recorded:
+                self.journal.unretired(path)
+            raise
+
+    def _record_the_retirement(self, paths: Sequence[Path]) -> list[str]:
+        """The slot files this run is about to close, and the mode each had.
+
+        The mode is the one the slot had BEFORE this tool closed it, and the
+        FIRST one wins: a later apply that finds the file already closed must
+        not record the closed mode as the original one.
+
+        A path that is not a plain file is not recorded: `chmod` and `open`
+        follow a symlink, so the retirement refuses such a path — and a
+        refusal changes nothing.
+        """
+        recorded: list[str] = []
+        for path in paths:
+            try:
+                status = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(status.st_mode):
+                continue
+            self.journal.retired(str(path), stat.S_IMODE(status.st_mode))
+            recorded.append(str(path))
+        return recorded
+
+    def _forget_the_removed_slots(self) -> None:
+        """The retired slots the playbook removed: there is nothing to put back."""
+        for slot in list(self.journal.state.retired):
+            if not os.path.exists(slot.path):
+                self.journal.unretired(slot.path)
 
     def _release_surplus_slots(self) -> None:
-        """Let go of the slot files this run retired."""
+        """Let go of the slot files this run retired.
+
+        The modes go back with them: a run that ends without the playbook
+        removing the files leaves the pool as it was found. And the journal
+        takes the record of the retirement back with it — the slots are not
+        closed any more, and a record that says they are is a record about
+        something that is not there.
+        """
         if self._retirement is None:
             return
         self._retirement.release()
         self._retirement = None
+        for slot in list(self.journal.state.retired):
+            if os.path.exists(slot.path):
+                self.journal.unretired(slot.path)
 
-    def _record_intents(self, plan: AccountPlan, status_before: tuple[Status, Status]) -> list[tuple[str, str | None]]:
-        """The claims about the resources this apply is about to CREATE.
+    def _forget_the_empty_journal(self) -> None:
+        """A journal that records nothing is not a journal.
 
-        They are written BEFORE the playbook, because a claim written after
-        it is a claim a KILL can take with it: the account would be on the
-        host and the journal would know nothing about it, and the rollback
-        that follows would have nothing to undo.
-
-        They are INTENTS, and an intent is not a claim until the playbook
-        has run: an intent the playbook did not carry out is taken back (see
-        `_take_back_the_intents`), so a failed apply still leaves no claim
-        about a resource that is not there.
-
-        Each intent remembers what the claim was BEFORE this apply, so the
-        take-back puts the journal back the way it found it.
+        A run that was refused before it recorded anything leaves a state file
+        that says nothing at all: the host is untouched, and the file is not
+        part of the host's state either. A journal that DOES record something —
+        a baseline, a snapshot, a claim — is kept: it is the record a rollback
+        works from.
         """
-        intents: list[tuple[str, str | None]] = []
+        if self._journal_existed:
+            return
+        if not self.journal.state.empty:
+            return
+        self.store.path.unlink(missing_ok=True)
+
+    def _record_pending_claims(self, plan: AccountPlan, status_before: tuple[Status, Status]) -> None:
+        """What this apply is ABOUT to create, written BEFORE the playbook runs.
+
+        A pending claim is not a claim: `rollback` does not believe it until
+        the host confirms it. It is written before the playbook because a
+        claim written after it is a claim a KILL can take with it: the account
+        would be on the host and the journal would know nothing about it, and
+        the rollback that follows would have nothing to undo.
+
+        Each claim carries the FACT that tells our resource from somebody
+        else's: the uid the account is reserved with, the gid of the private
+        group. The collaboration group has no reserved number — the host picks
+        its gid — so its claim is confirmed by its existence and by nothing
+        else; the name is this tool's own, and the group was not there before
+        this apply.
+        """
         for key, how in plan.ownership:
             if how != "created":
                 continue
-            intents.append((key, self.journal.previous_ownership(key)))
-            self.journal.owned(key, how)
+            self.journal.pending(key, self._the_fact_of(key))
         for key, status in (("heavy-base", status_before[0]), ("heavy-pool", status_before[1])):
             if status != "absent":
                 continue
-            intents.append((key, self.journal.previous_ownership(key)))
-            self.journal.owned(key, "created")
-        return intents
+            self.journal.pending(key, str(base_dir(self.cfg) if key == "heavy-base" else pool_dir(self.cfg)))
 
-    def _take_back_the_intents(self, intents: Sequence[tuple[str, str | None]]) -> None:
-        """The intents the playbook did not carry out.
+    def _the_fact_of(self, key: str) -> str:
+        """The number that proves a resource is OURS — the uid, the gid, or none."""
+        if key == "user":
+            return str(self._agent_uid())
+        if key == "own-group":
+            return str(self._planned_gid)
+        return ""
 
-        An intent that was not carried out is not a claim: `rollback` believes
-        the journal, and a claim of "created" for an account this script never
-        made makes a later rollback delete somebody else's account. So the
-        claim goes back to what it was before this apply said it was going to
-        do — and a resource that IS there keeps its claim, because the
-        playbook did make it.
+    def _settle_the_pending_claims(self) -> None:
+        """The pending claims, after the playbook failed.
+
+        A pending claim about a resource that is NOT on the host is taken back:
+        there is nothing to undo, and a claim about a resource that does not
+        exist is a claim `rollback` would believe.
+
+        A pending claim about a resource that IS on the host stays: the
+        playbook made it, and the rollback has to know that it is ours. It
+        stays PENDING — the rollback confirms it against the host before it
+        removes anything — so a resource somebody else made in the meantime is
+        kept, and the operator is told it is there.
         """
-        for key, previous in intents:
+        for key in list(self.journal.state.pending):
             if self._claimed_resource_exists(key):
                 continue
-            self.journal.unowned(key, previous)
+            self.journal.unpending(key)
+
+    def _drop_the_pending_claims(self) -> None:
+        """The pending claims that became facts.
+
+        The facts are written BEFORE the pending claims are dropped: a journal
+        that dropped them first and died before the claims were written would
+        leave a resource on the host that nothing claims.
+        """
+        for key in list(self.journal.state.pending):
+            self.journal.unpending(key)
+
+    def _the_pending_claim_is_ours(self, key: str) -> bool:
+        """Is the resource on the host the one a PENDING claim is about?
+
+        A pending claim carries the fact that tells our resource from
+        somebody else's: the uid the account was reserved with, the gid of
+        the private group. So a claim that is still pending when a LATER
+        apply finds the resource is about the resource this tool made — and
+        the claim has to keep saying so.
+
+        Without this, a retry demotes what the failed run created: the
+        account is there, the plan calls it "adopted", and the journal
+        forgets that it was ours. The rollback then keeps an account this
+        tool made, and the leak the pending claim was written to close comes
+        back through the front door.
+
+        A resource the host cannot confirm is NOT ours: the claim is about
+        a number this apply reserved, and a resource with another number is
+        somebody else's.
+        """
+        claim = self.journal.state.pending.get(key)
+        if claim is None:
+            return False
+        if key == "user":
+            account = self.accounts.passwd(self.cfg.agent_user)
+            return account is not None and bool(claim.fact) and str(account.uid) == claim.fact
+        if key == "own-group":
+            group = self.accounts.group(self.cfg.agent_user)
+            return group is not None and bool(claim.fact) and str(group.gid) == claim.fact
+        # The collaboration group and the two directories carry no number to
+        # check: the name is this tool's own and the path was not there
+        # before, so their existence is the whole of the confirmation.
+        return self._claimed_resource_exists(key)
 
     def _claimed_resource_exists(self, key: str) -> bool:
         """Whether the resource a claim is about is on the host.
@@ -1776,12 +1927,19 @@ class Provisioner:
         The claim says whether this script CREATED the resource or only found
         it there, and `rollback` believes it. A resource that was there
         BEFORE this apply cannot be ours, so its claim follows the playbook
-        that confirmed it; the claims about the resources this apply CREATES
-        are intents, written before (see `_record_intents`).
+        that confirmed it; the claims about the resources this apply CREATED
+        were pending before the playbook ran (see `_record_pending_claims`),
+        and they are facts now.
+
+        A resource that a PENDING claim is still about is a resource THIS
+        TOOL made: the retry of a failed apply finds the account the failed
+        run created. So the claim stays "created" — the retry must not
+        demote what the failed run made, or the rollback keeps an account
+        this tool made.
         """
         for key, how in plan.ownership:
-            if how == "created":
-                continue
+            if how == "adopted" and self._the_pending_claim_is_ours(key):
+                how = "created"
             self.journal.owned(key, how)
 
     def _record_heavy_pool(self, status_before: tuple[Status, Status]) -> None:
@@ -1797,12 +1955,13 @@ class Provisioner:
         "Created" and "adopted" are asked about the moment BEFORE the
         playbook ran: a path that was not there AT ALL is the only thing this
         tool may claim it made; everything else is adopted. The "created" ones
-        are intents, written before the playbook; the "adopted" ones follow it.
+        were pending claims before the playbook; they are facts now.
         """
         for key, status in (("heavy-base", status_before[0]), ("heavy-pool", status_before[1])):
-            if status == "absent":
-                continue
-            self.journal.owned(key, "adopted")
+            how = "created" if status == "absent" else "adopted"
+            if how == "adopted" and self._the_pending_claim_is_ours(key):
+                how = "created"
+            self.journal.owned(key, how)
 
     def _refuse_foreign_members(self) -> None:
         """The seam group is the developer's and the agent's — nobody else.
