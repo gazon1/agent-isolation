@@ -2078,7 +2078,13 @@ so it is kept), and **unknown** (present, but not provable — it is kept, the j
 kept, and the operator is told). Existence is not ownership: a retry never turns an
 unknown claim into ours just because a path with that name is there.
 
-An apply is not atomic — it is nine mutating stages, and a failure after any of them
+The pool directories are PUBLISHED, not created in place: the directory is prepared
+under a name of its own inside the tool's own state directory, the claim about it — its
+(device, inode) — is written to the journal BEFORE it is published, and the publish never
+replaces a name. So a directory that somebody else made while the apply was running is
+refused, not adopted and not chmodded.
+
+An apply is not atomic — it is ten mutating stages, and a failure after any of them
 leaves the earlier ones applied. What each stage leaves behind, what a retry does with
 it, and what `rollback` cannot undo are written down in
 [**docs/recovery.md**](docs/recovery.md).
@@ -2399,6 +2405,7 @@ src/agent_isolation/
   state.py          State, the atomic store, its lock, and the Journal
   claims.py         the one place that decides whether a resource is ours: the proof
                     of each resource, and the confirmed/absent/foreign/unknown verdicts
+  renameat2.py      the rename that publishes a directory without ever replacing a name
   artifact.py       the wheel preparation the installer runs as the invoking user
   provision.py      apply
   check.py          check, and the three-outcome Report
@@ -2437,7 +2444,7 @@ tests/test_release_evidence.py  the release records in docs/releases, checked
 tests/support/release_evidence.py  the release record model, the three checks, and the one entry point
 docs/verification.md          how the claims are proven on a host: the evidence labels, the
                               procedure, the phase matrix and the recorded evidence
-docs/recovery.md              the recovery contract of a partly executed apply: the nine
+docs/recovery.md              the recovery contract of a partly executed apply: the ten
                               stages, the pending claims and their proofs, the retry,
                               and what rollback cannot undo
 docs/verification-records/    the dated record of a run: the environment, the observed verdicts

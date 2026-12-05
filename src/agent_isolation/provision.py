@@ -5,15 +5,16 @@ refused host is untouched and a rollback has a record to work from. The playbook
 owns the declared system state; this owns the decisions Ansible cannot make —
 which resources may be removed, what the ACLs were, and who wrote the sudoers file.
 
-THE RECOVERY CONTRACT. An apply is NOT atomic: it is nine mutating stages, and
+THE RECOVERY CONTRACT. An apply is NOT atomic: it is ten mutating stages, and
 a failure after any of them leaves the earlier ones applied. What every stage
 leaves behind is written down here, and in `docs/recovery.md`:
 
 | Stage | What it changes | What the journal says after it | What a failure leaves | What a retry does |
 |---|---|---|---|---|
-| the retirement of the surplus slots | the mode of the slot files the budget no longer covers | the retired slots and the mode each had | the slots closed, and the journal names them | the retirement is repeated, and the FIRST mode is kept |
+| the retirement of the surplus slots | the mode of the slot files the budget no longer covers | the closed slots, with the mode each had and the identity of the file it closed | the slots closed, and the journal names them | the retirement is repeated, and the FIRST mode and identity are kept |
 | the snapshots | nothing on the host — the ACLs are READ | one snapshot per target | the snapshots taken so far | the first snapshot of a target wins, and the retry finishes the rest |
 | the sudoers rule | the file the rule is installed into | the claim, with the identity of the file | no rule and no claim: the install is taken back | the install is repeated |
+| the pool directories | the base and the pool are PUBLISHED | the pending claim about each, with the (device, inode) it was created with | the base that was published, named by the journal | the publish is repeated, and a directory that is already there is adopted |
 | phase 1 | the account, the groups, the home, the memberships | PENDING claims, not facts | the resources it managed to create, named by the pending claims | the playbook is repeated, and the pending claims become facts |
 | the ownership record | nothing on the host | the claims, now as facts | the pending claims stay pending | the claims are written |
 | the audit | nothing on the host | nothing | the host is provisioned, and the audit says it is not clean | the audit is repeated |
@@ -84,7 +85,9 @@ from .heavy import (
     effective_slots,
     entries_that_are_not_slots,
     pool_dir,
+    publish_directory,
     surplus_slots,
+    sweep_unpublished,
 )
 from .runner import Runner
 from .state import GrantRecord, Journal, RemovedGroup, State, StateStore
@@ -375,9 +378,27 @@ class Provisioner:
         """
         try:
             self._apply()
-        finally:
-            self._release_surplus_slots()
+        except BaseException as error:
+            failures = self._release_surplus_slots()
+            if failures:
+                # The cleanup did not finish, and the run that failed says
+                # so — with the failure that caused it still as the CAUSE,
+                # so nothing is lost by saying it twice.
+                raise AgentAccountError(
+                    "the apply failed, and the cleanup did not finish: "
+                    + "; ".join(f"{path} {reason}" for path, reason in failures)
+                    + " — the journal was kept, so the mode can still be put back"
+                ) from error
             self._forget_the_empty_journal()
+            raise
+        failures = self._release_surplus_slots()
+        if failures:
+            raise AgentAccountError(
+                "the cleanup did not finish: "
+                + "; ".join(f"{path} {reason}" for path, reason in failures)
+                + " — the journal was kept, so the mode can still be put back"
+            )
+        self._forget_the_empty_journal()
 
     def _apply(self) -> None:
         """The ORDER of the run, and nothing else.
@@ -477,7 +498,7 @@ class Provisioner:
         # a kill cannot take with it: the account would be on the host and
         # the journal would know nothing about it, and the rollback that
         # follows would have nothing to undo.
-        self._record_pending_claims(preflight.plan, preflight.heavy_status)
+        self._record_pending_claims(preflight.plan)
         try:
             self.ansible.run(
                 self._variables(agent_home_dir, account, updates, include_acl_grants=False),
@@ -1735,11 +1756,11 @@ class Provisioner:
         except BaseException:
             # The retirement puts the modes back when it gives up, so nothing
             # was changed — and the record is taken back with it. Only the
-            # record THIS run wrote: the record of an earlier apply is that
-            # apply's recovery record, and dropping it would leave a closed
-            # slot file that nobody may open and nobody explains.
-            for path in self._retired:
-                self.journal.unretired(path)
+            # record THIS run wrote, and only the one whose mode really went
+            # back: a slot whose mode could NOT be put back keeps its record,
+            # because the file is still closed to new participants and the
+            # journal is what explains that.
+            self._forget_the_restored_slots(self._retirement.failures)
             raise
 
     def _record_the_retirement(self, path: Path, mode: int, identity: tuple[int, int]) -> None:
@@ -1765,7 +1786,7 @@ class Provisioner:
             if not os.path.exists(slot.path):
                 self.journal.unretired(slot.path)
 
-    def _release_surplus_slots(self) -> None:
+    def _release_surplus_slots(self) -> list[tuple[Path, str]]:
         """Let go of the slot files this run retired.
 
         The modes go back with them: a run that ends without the playbook
@@ -1773,18 +1794,37 @@ class Provisioner:
         takes the record of the retirement back with it — the slots are not
         closed any more, and a record that says they are is a record about
         something that is not there.
+
+        BUT NOT THE RECORD OF A SLOT WHOSE MODE COULD NOT BE PUT BACK. The
+        file is still closed to new participants, and a journal that does
+        not name it cannot explain that — so the record stays, and the
+        answer says which file it is about.
         """
         if self._retirement is None:
-            return
-        self._retirement.release()
+            return []
+        failures = self._retirement.release()
         self._retirement = None
-        # Only the records THIS run wrote: the record of an earlier apply is
-        # that apply's recovery record, and a run that ends without closing
-        # anything must not take it back.
-        for path in self._retired:
-            if os.path.exists(path):
-                self.journal.unretired(path)
+        self._forget_the_restored_slots(failures)
         self._retired = []
+        return failures
+
+    def _forget_the_restored_slots(self, failures: list[tuple[Path, str]]) -> None:
+        """Take back the records of the slots whose mode was put back.
+
+        A record goes back only when there is nothing left to restore: the
+        mode is back, or the file is gone. A slot whose mode could NOT be
+        put back KEEPS its record — the file is still closed to new
+        participants, and the journal is what explains that.
+
+        Only the records THIS run wrote: the record of an earlier apply is
+        that apply's recovery record, and a run that ends without closing
+        anything must not take it back.
+        """
+        unrestored = {str(path) for path, _reason in failures}
+        for path in self._retired:
+            if path in unrestored and os.path.exists(path):
+                continue
+            self.journal.unretired(path)
 
     def _forget_the_empty_journal(self) -> None:
         """A journal that records nothing is not a journal.
@@ -1812,29 +1852,57 @@ class Provisioner:
 
         A directory that was ALREADY there is not created, and its identity
         is not recorded: this tool did not make it, and the journal says so.
+
+        AND THE CREATION IS A PUBLISH, NOT A MKDIR. "mkdir" with
+        "exist_ok" says "the directory is there" — and a directory somebody
+        else made between the preflight and this moment would be claimed as
+        ours, chmodded and taken away by a later rollback. So the directory
+        is PREPARED under a name of its own, the claim about it is written
+        BEFORE it is published, and the publish never replaces a name: a
+        directory that appeared in the meantime stays theirs, unchanged and
+        unclaimed.
         """
         cfg = self.cfg
+        # The debris of a killed publish: a prepared directory that was
+        # never published. It is this tool's, and it goes before the next
+        # one is prepared.
+        sweep_unpublished(cfg.state_dir)
         for key, path, mode, status in (
             ("heavy-base", base_dir(cfg), BASE_MODE, status_before[0]),
             ("heavy-pool", pool_dir(cfg), POOL_MODE, status_before[1]),
         ):
             if status != "absent":
                 continue
-            try:
-                path.mkdir(mode=mode, parents=True, exist_ok=True)
-                os.chmod(path, mode)
-            except OSError as error:
-                raise AgentAccountError(
-                    f"cannot create the shared pool's {key} ({path}): {error.strerror or error}"
-                ) from error
-            identity, _unreadable = claims.read_identity(path)
-            if identity is None:
-                raise AgentAccountError(
-                    f"cannot look at {path}: the shared pool's identity could not be read"
-                )
+            identity = self._publish_the_directory(key, path, mode)
             self._heavy_identity[key] = claims.encode_identity(*identity)
 
-    def _record_pending_claims(self, plan: AccountPlan, status_before: tuple[Status, Status]) -> None:
+    def _publish_the_directory(self, key: str, path: Path, mode: int) -> tuple[int, int]:
+        """Create this pool directory, and record the claim BEFORE it exists.
+
+        The claim carries the identity of the object this process created —
+        the (device, inode) it made — and a rename does not change what the
+        object IS. So the journal knows the pool's inode before the pool is
+        visible under its own name, and a kill between the two leaves a
+        directory that was never published and a journal that says the
+        publish was in flight.
+
+        A publish that finds the name taken is a REFUSAL: the directory at
+        that path is not this tool's, it is not changed, and the claim about
+        it is taken back.
+        """
+
+        def the_intent_is_recorded(staging: Path, identity: tuple[int, int]) -> None:
+            self.journal.pending(key, claims.encode_identity(*identity))
+
+        try:
+            return publish_directory(
+                self.cfg.state_dir, path, mode, on_prepared=the_intent_is_recorded
+            )
+        except BaseException:
+            self.journal.unpending(key)
+            raise
+
+    def _record_pending_claims(self, plan: AccountPlan) -> None:
         """What this apply is ABOUT to create, written BEFORE the playbook runs.
 
         A pending claim is not a claim: `rollback` does not believe it until
@@ -1845,18 +1913,18 @@ class Provisioner:
 
         Each claim carries the PROOF that tells our resource from somebody
         else's: the uid the account is reserved with, the gid of the private
-        group, the gid of the collaboration group, and the identity of the
-        heavy directory this tool created. A resource the host cannot confirm
-        is NOT ours: the rollback keeps it, and it says so.
+        group, and the gid of the collaboration group. A resource the host
+        cannot confirm is NOT ours: the rollback keeps it, and it says so.
+
+        THE HEAVY DIRECTORIES ARE NOT CLAIMED HERE. They are claimed by the
+        PUBLISH that creates them — before they are visible under their own
+        names. A claim has to be written before the object it is about
+        exists, and these objects exist before this stage.
         """
         for key, how in plan.ownership:
             if how != "created":
                 continue
             self.journal.pending(key, self._the_fact_of(key))
-        for key, status in (("heavy-base", status_before[0]), ("heavy-pool", status_before[1])):
-            if status != "absent":
-                continue
-            self.journal.pending(key, self._heavy_identity.get(key, ""))
 
     def _the_fact_of(self, key: str) -> str:
         """The PROOF that a resource is OURS — the number this apply reserved.

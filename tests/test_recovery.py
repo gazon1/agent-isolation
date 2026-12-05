@@ -1,6 +1,6 @@
 """The recovery contract: what a partly executed apply leaves behind.
 
-An apply is nine mutating stages, and a failure after any of them leaves the
+An apply is ten mutating stages, and a failure after any of them leaves the
 earlier ones applied. This file is the battery that pins down what each stage
 leaves behind — on the host, in the journal, and on the next attempt:
 
@@ -23,9 +23,22 @@ import pytest
 from agent_isolation.accounts import GroupEntry, PasswdEntry
 from agent_isolation.claims import encode_identity
 from agent_isolation.errors import AgentAccountError
-from agent_isolation.heavy import base_dir, pool_dir
+from agent_isolation.heavy import (
+    PUBLISH_PREFIX,
+    RETIRED_MODE,
+    base_dir,
+    pool_dir,
+    publish_directory,
+)
 from agent_isolation.runner import Result
-from agent_isolation.state import PendingClaim, RetiredSlot, State, StateStore, record_pending
+from agent_isolation.state import (
+    Journal,
+    PendingClaim,
+    RetiredSlot,
+    State,
+    StateStore,
+    record_pending,
+)
 from support.builders import (
     AGENT,
     SEAM,
@@ -369,7 +382,7 @@ class TestThePhases:
         assert saved.grants, 'the grants were recorded before the final audit'
 
 
-#: The nine mutating stages, and the failure that stops each one. Every one of
+#: The ten mutating stages, and the failure that stops each one. Every one of
 #: them is a stage the run can die in, and every one of them has to leave a
 #: journal that agrees with the host.
 STAGES = {
@@ -385,6 +398,12 @@ STAGES = {
         provisioner.journal, 'record_sudoers',
         lambda ownership, identity: (_ for _ in ()).throw(
             AgentAccountError('the claim for the rule could not be written')
+        ),
+    ),
+    'the heavy directories': lambda ctx, provisioner, tree, monkeypatch: monkeypatch.setattr(
+        provisioner, '_create_the_heavy_dirs',
+        lambda status: (_ for _ in ()).throw(
+            AgentAccountError('the shared pool directories could not be created')
         ),
     ),
     'phase 1': lambda ctx, provisioner, tree, monkeypatch: _failing_playbook(ctx, 1),
@@ -700,6 +719,61 @@ class TestTheClosedSlotIsRestored:
         assert store.exists(), 'the journal must survive a slot that was replaced'
 
 
+    def test_a_record_without_an_identity_is_not_acted_on(self, tree, capsys):
+        """An older journal named the slot, but not WHICH file.
+
+        A path says WHERE, not WHICH: the file at that path cannot be told
+        apart from the one this apply closed. So the verdict is UNKNOWN —
+        the mode is not changed, the record is kept, and the operator is
+        told.
+        """
+        store = StateStore(tree.tmp / 'state')
+        pool = tree.tmp / 'state' / 'heavy' / 'default'
+        pool.mkdir(parents=True)
+        slot = pool / 'slot-0'
+        slot.touch()
+        slot.chmod(0o600)
+        store.save(
+            State(
+                version=4,
+                owned={'group': 'created'},
+                retired=[RetiredSlot(path=str(slot), mode=0o644)],
+            )
+        )
+
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert complete is False, 'the rollback said it was finished while a slot was still closed'
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o600, 'the mode of an unproven file was changed'
+        assert 'names no identity' in err, err
+        assert store.exists(), 'the journal must survive a record that names no identity'
+        saved = State.from_json(store.path.read_text())
+        assert [record.path for record in saved.retired] == [str(slot)], saved.retired
+
+    def test_a_mode_that_neither_the_original_nor_the_retired_one_is_not_overwritten(self, tree, capsys):
+        """Somebody else changed the mode of the slot this apply closed.
+
+        The mode belongs to this apply, and this apply knows exactly two
+        modes: the one the file had, and the one it set. A third mode is
+        somebody else's change — so it is not overwritten, the record is
+        kept, and the rollback says it is not finished.
+        """
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+        slot.chmod(0o640)
+
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert complete is False, 'the rollback said it was finished while a slot was still closed'
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o640, 'the mode of somebody else was overwritten'
+        assert '0640' in err, err
+        assert store.exists(), 'the journal must survive a slot that changed its mode'
+        saved = State.from_json(store.path.read_text())
+        assert [record.path for record in saved.retired] == [str(slot)], saved.retired
+
+
 class TestTheRetirementRecord:
     """The record of a closed slot belongs to the apply that closed it.
 
@@ -937,7 +1011,7 @@ class TestTheAclObligation:
 
     #: The stages that fail BEFORE the ACLs are written: the snapshot is
     #: there, and the ACLs were never ours to put back.
-    BEFORE = ('the sudoers rule', 'phase 1', 'the audit')
+    BEFORE = ('the sudoers rule', 'the heavy directories', 'phase 1', 'the audit')
     #: The stages that fail AFTER: the ACLs were written, and they are ours
     #: to put back — even when the phase failed half way.
     AFTER = ('phase 2', 'the final audit')
@@ -1037,3 +1111,250 @@ def test_a_pending_claim_with_an_unknown_key_is_refused():
         State.from_json('{"version": 5, "pending": {"nonsense": {"key": "nonsense", "fact": "1"}}}')
     with pytest.raises(AgentAccountError):
         record_pending(State(), 'nonsense', '1')
+
+
+# ---------------------------------------------------------------------------
+# the publish: a pool directory is PUBLISHED, and the publish never replaces
+# ---------------------------------------------------------------------------
+
+
+def _the_prepared_leftovers(ctx):
+    """The directories a killed publish left behind, if there are any."""
+    try:
+        entries = list(ctx.cfg.state_dir.iterdir())
+    except OSError:
+        return []
+    return [entry for entry in entries if entry.name.startswith(PUBLISH_PREFIX)]
+
+
+class TestThePublishProtocol:
+    """A pool directory is PUBLISHED, and the publish never replaces a name.
+
+    "mkdir" with "exist_ok" says "the directory is there" — and a directory
+    somebody else made between the preflight and the creation would be
+    claimed as ours, chmodded, and taken away by a later rollback. So the
+    directory is PREPARED under a name of its own, the claim about it is
+    written BEFORE it is published, and the publish never replaces a name.
+    """
+
+    def test_a_directory_that_appeared_while_the_apply_was_running_is_not_ours(
+        self, tree, capsys, monkeypatch
+    ):
+        """Somebody else's directory is at the path when the publish happens.
+
+        It is not chmodded, not claimed, and not removed — and the
+        directory this run prepared goes away with the refusal.
+        """
+        ctx = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        real_publish = publish_directory
+
+        def publishing(staging_parent, target, mode, on_prepared=None):
+            target.mkdir(parents=True)
+            target.chmod(0o755)
+            return real_publish(staging_parent, target, mode, on_prepared=on_prepared)
+
+        monkeypatch.setattr('agent_isolation.provision.publish_directory', publishing)
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store).apply()
+
+        assert 'did not create it' in str(caught.value), str(caught.value)
+        base = base_dir(ctx.cfg)
+        assert stat.S_IMODE(base.stat().st_mode) == 0o755, 'a foreign directory was chmodded'
+        saved = State.from_json(store.path.read_text())
+        assert 'heavy-base' not in saved.pending, saved.pending
+        assert 'heavy-base' not in saved.owned, saved.owned
+        assert not _the_prepared_leftovers(ctx), 'the prepared directory was left behind'
+
+    def test_the_pool_is_not_published_when_the_claim_cannot_be_recorded(self, tree, monkeypatch):
+        """The intent could not be recorded: nothing is published.
+
+        A publish whose intent was not written down is a directory nobody
+        can prove — so it does not happen at all, and the directory that
+        was prepared goes away with it.
+        """
+        ctx = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        real_pending = Journal.pending
+
+        def failing(self, key, fact=''):
+            if key == 'heavy-base':
+                raise OSError(errno.EIO, 'Input/output error')
+            return real_pending(self, key, fact)
+
+        monkeypatch.setattr('agent_isolation.state.Journal.pending', failing)
+        with pytest.raises(OSError):
+            build_provisioner(ctx, store).apply()
+
+        assert not base_dir(ctx.cfg).exists(), 'the directory was published without a claim'
+        assert not _the_prepared_leftovers(ctx), 'the prepared directory was left behind'
+
+    def test_a_failure_between_the_base_and_the_pool_leaves_the_base_journaled(self, tree, monkeypatch):
+        """The base was published and the pool was not — and the base is named.
+
+        The claim about the base was written BEFORE it was published, so a
+        directory that is on the host is a directory the journal names, with
+        the identity of the object that is really there.
+        """
+        ctx = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        real_publish = publish_directory
+
+        def publishing(staging_parent, target, mode, on_prepared=None):
+            if target.name == 'default':
+                raise AgentAccountError('the pool could not be published')
+            return real_publish(staging_parent, target, mode, on_prepared=on_prepared)
+
+        monkeypatch.setattr('agent_isolation.provision.publish_directory', publishing)
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        base = base_dir(ctx.cfg)
+        assert base.is_dir(), 'the base that was published is not there'
+        assert not pool_dir(ctx.cfg).exists(), 'the pool was published after it failed'
+        saved = State.from_json(store.path.read_text())
+        claim = saved.pending.get('heavy-base')
+        assert claim is not None, saved.pending
+        status = os.lstat(base)
+        assert claim.fact == encode_identity(status.st_dev, status.st_ino), claim
+        assert 'heavy-pool' not in saved.pending, saved.pending
+
+    def test_the_prepared_directory_of_a_killed_publish_is_swept(self, tree, capsys):
+        """A publish that was killed left a prepared directory behind.
+
+        It is this tool's — the name carries a random token and it sits in
+        the tool's own state directory — so the next run takes it away.
+        """
+        ctx = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        uid = the_reserved_uid(ctx.cfg, ctx.accounts)
+        gid = the_reserved_gid(ctx.cfg, ctx.accounts)
+        _the_playbook_makes_the_account(ctx, uid, gid, str(tree.agent_home))
+        store = StateStore(tree.tmp / 'state')
+        leftover = ctx.cfg.state_dir / f'{PUBLISH_PREFIX}killed'
+        leftover.mkdir(parents=True)
+        (leftover / 'half-a-directory').write_text('not a directory\n', encoding='utf-8')
+
+        build_provisioner(ctx, store).apply()
+
+        assert not leftover.exists(), 'the debris of a killed publish was left behind'
+
+
+# ---------------------------------------------------------------------------
+# the cleanup that did not finish
+# ---------------------------------------------------------------------------
+
+
+def _the_descriptors_of(monkeypatch, paths):
+    """The descriptors of these files, as they are opened.
+
+    The retirement holds the slot files open until the run ends, so a
+    descriptor is the way to tell "this file" from "some other file" — the
+    slot files are the ones this tool closed, and nothing else is.
+    """
+    real_open = os.open
+    watched = set()
+
+    def watching_open(path, flags, *args, **kwargs):
+        descriptor = real_open(path, flags, *args, **kwargs)
+        if str(path) in paths:
+            watched.add(descriptor)
+        return descriptor
+
+    monkeypatch.setattr(os, 'open', watching_open)
+    return watched
+
+
+class TestTheCleanupThatDidNotFinish:
+    """A retirement that could not put a mode back says so, and keeps its record.
+
+    The mode of a slot file goes back when the run ends. A run that could
+    not put it back leaves a pool with a slot nobody may open — and a
+    journal that does not name it cannot explain that. So the record is
+    KEPT, the run says the cleanup did not finish, and the failure that
+    caused the run is not lost by being said twice.
+    """
+
+    def test_a_mode_that_cannot_be_put_back_keeps_the_record(
+        self, tree, capsys, monkeypatch, the_kernel_sees_every_process
+    ):
+        """The mode could not be put back: the slot stays closed, the record
+        stays, and the run says the cleanup did not finish."""
+        pool = _the_pool_of_four_with_a_budget_of_two(tree)
+        ctx = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        _failing_playbook(ctx, 1)
+        watched = _the_descriptors_of(
+            monkeypatch, {str(pool / 'slot-2'), str(pool / 'slot-3')}
+        )
+        real_fchmod = os.fchmod
+
+        def failing(descriptor, mode):
+            # The CLOSE of a slot uses the retired mode; the RESTORE uses
+            # the mode the file had. Only the restore fails here.
+            if descriptor in watched and stat.S_IMODE(mode) != RETIRED_MODE:
+                raise OSError(errno.EIO, 'Input/output error')
+            return real_fchmod(descriptor, mode)
+
+        monkeypatch.setattr(os, 'fchmod', failing)
+        with pytest.raises(AgentAccountError) as caught:
+            provisioner.apply()
+
+        message = str(caught.value)
+        assert 'the apply failed, and the cleanup did not finish' in message, message
+        assert 'could not be put back' in message, message
+        assert 'the playbook failed' in str(caught.value.__cause__), caught.value.__cause__
+        saved = State.from_json(store.path.read_text())
+        assert {record.path for record in saved.retired} == {
+            str(pool / 'slot-2'),
+            str(pool / 'slot-3'),
+        }, saved.retired
+        assert stat.S_IMODE((pool / 'slot-2').stat().st_mode) == RETIRED_MODE, 'the slot was opened again'
+
+    def test_a_slot_that_cannot_be_looked_at_keeps_the_record(
+        self, tree, capsys, monkeypatch, the_kernel_sees_every_process
+    ):
+        """The file could not be stat'ed while the mode was being put back.
+
+        Nothing was changed, and the record of the closed slot still
+        stands: the slot is closed to new participants, and the journal is
+        what explains that.
+        """
+        pool = _the_pool_of_four_with_a_budget_of_two(tree)
+        ctx = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        _failing_playbook(ctx, 1)
+        watched = _the_descriptors_of(
+            monkeypatch, {str(pool / 'slot-2'), str(pool / 'slot-3')}
+        )
+        held = set()
+        real_fdopen = os.fdopen
+        real_fstat = os.fstat
+
+        def marking_fdopen(descriptor, *args, **kwargs):
+            handle = real_fdopen(descriptor, *args, **kwargs)
+            if descriptor in watched:
+                held.add(descriptor)
+            return handle
+
+        def failing_fstat(descriptor):
+            # The file is looked at TWICE: once when it is closed, and once
+            # when the mode is put back. Only the second one fails here.
+            if descriptor in held:
+                raise OSError(errno.EIO, 'Input/output error')
+            return real_fstat(descriptor)
+
+        monkeypatch.setattr(os, 'fdopen', marking_fdopen)
+        monkeypatch.setattr(os, 'fstat', failing_fstat)
+        with pytest.raises(AgentAccountError) as caught:
+            provisioner.apply()
+
+        message = str(caught.value)
+        assert 'the apply failed, and the cleanup did not finish' in message, message
+        assert 'could not be looked at' in message, message
+        saved = State.from_json(store.path.read_text())
+        assert {record.path for record in saved.retired} == {
+            str(pool / 'slot-2'),
+            str(pool / 'slot-3'),
+        }, saved.retired

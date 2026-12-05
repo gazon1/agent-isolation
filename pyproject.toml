@@ -158,8 +158,10 @@ layers = [
     "agent_isolation.config | agent_isolation.runner",
     "agent_isolation.errors",
     # The syscall adapter the executable check asks: below the leaves, because
-    # it makes one syscall and knows nothing but the errno it answered.
-    "agent_isolation.openat2",
+    # it makes one syscall and knows nothing but the errno it answered. The
+    # publisher of a directory is the same kind of adapter: one call, and
+    # nothing but the errno it answered.
+    "agent_isolation.openat2 | agent_isolation.renameat2",
     # The bottom row, and it stays there on purpose: `artifact` runs under the
     # SYSTEM python, from the checkout, before anything of the project is
     # installed. It may not import the package (or Click) at all.
@@ -188,6 +190,7 @@ source_modules = [
     "agent_isolation.policy",
     "agent_isolation.pool",
     "agent_isolation.provision",
+    "agent_isolation.renameat2",
     "agent_isolation.rollback",
     "agent_isolation.runner",
     "agent_isolation.session",
@@ -218,6 +221,7 @@ source_modules = [
     "agent_isolation.policy",
     "agent_isolation.pool",
     "agent_isolation.provision",
+    "agent_isolation.renameat2",
     "agent_isolation.rollback",
     "agent_isolation.runner",
     "agent_isolation.session",
@@ -244,6 +248,7 @@ source_modules = [
     "agent_isolation.namespace",
     "agent_isolation.openat2",
     "agent_isolation.policy",
+    "agent_isolation.renameat2",
     "agent_isolation.runner",
     "agent_isolation.state",
     "agent_isolation.sudoers",
@@ -315,6 +320,7 @@ source_modules = [
     "agent_isolation.namespace",
     "agent_isolation.openat2",
     "agent_isolation.policy",
+    "agent_isolation.renameat2",
     "agent_isolation.runner",
     "agent_isolation.state",
     "agent_isolation.sudoers",

@@ -33,7 +33,15 @@ from .acl import dump_paths, walk_below
 from .ansible import Ansible
 from .config import Config
 from .errors import AgentAccountError, eprint
-from .heavy import RETIRED_MODE, Retirement, base_dir, pool_dir, prove_the_pool_is_free, slot_files
+from .heavy import (
+    RETIRED_MODE,
+    Retirement,
+    base_dir,
+    pool_dir,
+    prove_the_pool_is_free,
+    slot_files,
+    sweep_unpublished,
+)
 from .runner import Runner
 from .state import State, StateStore, TargetRecord, unretired
 from .sudoers_fs import FileIdentity, read_the_file_at, remove_the_file_at
@@ -707,6 +715,14 @@ class Rollback:
         survives for a later attempt instead of being destroyed by a partial rollback.
         """
         cfg = self.cfg
+        # The debris of a KILLED publish: a directory that was prepared and
+        # never published. It is this tool's — the name carries a random
+        # token and it sits in the tool's own state directory — and it goes
+        # before anything else, so the host is not left with the leftovers
+        # of a run that died half way through publishing.
+        if not cfg.dry_run:
+            for leftover in sweep_unpublished(cfg.state_dir):
+                eprint(f"note: removed {leftover}, a directory a killed publish had prepared")
         facts = self.collect_facts()
         plan = self.build_plan(facts)
         # Without a record there is nothing that says what is this script's.
@@ -861,9 +877,23 @@ class Rollback:
         because `chmod` follows a symlink and a slot file that became a link
         is not a slot file to touch.
 
-        A slot that is gone, or that carries another mode, is not closed any
-        more: the record of it is taken back, because a record that says a
-        slot is closed is a record about something that is not.
+        A slot that is gone is not closed any more: the record of it is taken
+        back, because a record that says a slot is closed is a record about
+        something that is not.
+
+        A slot that is still there is judged by its MODE, and there are
+        THREE answers: it already carries the mode it had (there is nothing
+        to put back, and the record goes); it carries the retired mode
+        (this apply set it, so this apply may put it back); and it carries
+        a mode that is neither (somebody else changed it — that mode is NOT
+        overwritten, the record is KEPT, and the rollback says it is not
+        finished).
+
+        AND A RECORD WITHOUT AN IDENTITY IS NOT ACTED ON. An older journal
+        wrote the retired slots without the device and the inode, and a
+        path says WHERE, not WHICH: the file at that path cannot be told
+        apart from the one this apply closed. So the verdict is UNKNOWN —
+        the file is left alone, and the record is kept.
 
         A slot whose mode could NOT be put back KEEPS its record, and the
         rollback says it is not finished: the file stays closed to new
@@ -878,6 +908,18 @@ class Rollback:
         failures: list[str] = []
         for slot in list(self.state.retired):
             path = Path(slot.path)
+            if slot.device is None or slot.inode is None:
+                # A record without an identity cannot be matched to a file:
+                # the path says WHERE, not WHICH. So the verdict is UNKNOWN
+                # — the file is left alone, and the record is kept, because
+                # a journal that forgets it cannot explain a closed slot.
+                failures.append(
+                    f"the record of the slot {path} names no identity — an older journal wrote it "
+                    "without one, and the file at that path cannot be told apart from the one this "
+                    "apply closed, so its mode was not changed"
+                )
+                eprint(f"note: {failures[-1]}")
+                continue
             try:
                 descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
             except FileNotFoundError:
@@ -887,6 +929,7 @@ class Rollback:
                 failures.append(f"the slot {path} could not be reopened ({error.strerror or error})")
                 eprint(f"note: {failures[-1]}; its mode was not put back")
                 continue
+            restored = False
             try:
                 try:
                     info = os.fstat(descriptor)
@@ -897,18 +940,25 @@ class Rollback:
                     )
                     eprint(f"note: {failures[-1]}")
                     continue
-                if (
-                    slot.device is not None
-                    and slot.inode is not None
-                    and (info.st_dev, info.st_ino) != (slot.device, slot.inode)
-                ):
+                if (info.st_dev, info.st_ino) != (slot.device, slot.inode):
                     failures.append(
                         f"the slot {path} is not the file this apply closed — it was replaced; "
                         "its mode was not changed"
                     )
                     eprint(f"note: {failures[-1]}")
                     continue
-                if stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == RETIRED_MODE:
+                if not stat.S_ISREG(info.st_mode):
+                    failures.append(
+                        f"the slot {path} is not a regular file any more, and its mode was not changed"
+                    )
+                    eprint(f"note: {failures[-1]}")
+                    continue
+                current = stat.S_IMODE(info.st_mode)
+                if current == slot.mode:
+                    # It already carries the mode it had: there is nothing to
+                    # put back, and the record has nothing left to explain.
+                    restored = True
+                elif current == RETIRED_MODE:
                     try:
                         os.fchmod(descriptor, slot.mode)
                     except OSError as error:
@@ -917,9 +967,22 @@ class Rollback:
                         )
                         eprint(f"note: {failures[-1]}")
                         continue
+                    restored = True
+                else:
+                    # It carries a mode that is neither the one it had nor the
+                    # one this apply set: somebody else changed it, and
+                    # overwriting that would take their change away.
+                    failures.append(
+                        f"the slot {path} carries mode {current:04o} — neither the mode it had nor "
+                        "the one this apply set, so somebody else changed it and its mode was not "
+                        "changed"
+                    )
+                    eprint(f"note: {failures[-1]}")
+                    continue
             finally:
                 os.close(descriptor)
-            self._forget_the_retired_slot(slot.path)
+            if restored:
+                self._forget_the_retired_slot(slot.path)
         return failures
 
     def _forget_the_retired_slot(self, path: str) -> None:
