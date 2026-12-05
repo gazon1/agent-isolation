@@ -65,7 +65,7 @@ import errno
 import fcntl
 import os
 import stat
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import IO
 
@@ -1122,8 +1122,18 @@ class Retirement:
     `O_NOFOLLOW` and everything is done through that descriptor.
     """
 
-    def __init__(self, paths: Sequence[Path], action: str = "shrink"):
+    def __init__(
+        self,
+        paths: Sequence[Path],
+        action: str = "shrink",
+        on_closed: Callable[[Path, int, tuple[int, int]], None] | None = None,
+    ):
         self.paths = list(paths)
+        #: What is told about a file RIGHT AFTER it was closed: the path, the
+        #: mode it had before, and the identity it carried. It is called while
+        #: the file is still open and locked, so the journal names the file
+        #: that was closed and not whatever the path may point at later.
+        self._on_closed = on_closed
         #: What the maintenance is doing, in the words of the refusal: the pool
         #: cannot "shrink", and it cannot "be removed". The same three facts,
         #: said about the two operations that need them.
@@ -1273,6 +1283,18 @@ class Retirement:
                     "has to be closed before it can be taken away, or a participant may open it in the "
                     "gap and wait for a lock nobody will ever give it"
                 ) from error
+            if self._on_closed is not None:
+                # The journal names the file that was closed — and it names it
+                # by its IDENTITY, because the mode goes back onto that file
+                # and not onto whatever the path may point at by then.
+                try:
+                    self._on_closed(path, original, (info.st_dev, info.st_ino))
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.fchmod(descriptor, original)
+                    os.close(descriptor)
+                    self.release()
+                    raise
             try:
                 # Not a context manager: the file has to stay open (and
                 # locked) until the playbook has removed it.

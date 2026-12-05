@@ -25,6 +25,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
 
+from .claims import CLAIM_KEYS, ClaimKey
 from .config import _absolute_utf8, require_storable
 from .errors import AgentAccountError, describe_validation_error
 from .sudoers_fs import FileIdentity
@@ -75,6 +76,13 @@ class RemovedGroup(_Model):
 class TargetRecord(_Model):
     kind: Literal["node", "tree"]  # "node": the path alone | "tree": everything under it
     dump: str | None  # file name under acl/, the `getfacl` output from BEFORE apply
+    # Whether the ACLs of this path are OURS to put back. A snapshot is taken
+    # before ANY write, so it exists even for an apply that never reached the
+    # phase that writes the ACLs — and a rollback that restored it would put
+    # back the state of a tree an administrator changed in the meantime. So
+    # the OBLIGATION is a thing of its own, and it is recorded BEFORE the
+    # phase that writes the ACLs starts.
+    restore_required: bool = False
 
 
 # `FileIdentity` is the identity of a file: device, inode, change time (ns),
@@ -126,11 +134,11 @@ class PendingClaim(_Model):
     gid of the private group — so a rollback removes only what this tool made.
     """
 
-    #: What is about to be created: "user", "group", "own-group", "heavy-base",
-    #: "heavy-pool".
-    key: str
-    #: How the host is asked whether the resource is ours: the uid, the gid, or
-    #: an empty string for a resource that has no number to check.
+    #: What is about to be created. The keys are the ones this tool knows how
+    #: to PROVE: a key outside them is not a claim about anything.
+    key: ClaimKey
+    #: How the host is asked whether the resource is ours: the uid or the gid
+    #: this apply reserved, or the identity of the object it created.
     fact: str = ""
 
 
@@ -145,6 +153,11 @@ class RetiredSlot(_Model):
 
     path: str
     mode: int
+    #: The identity of the file that was closed: the device and the inode it
+    #: carried. The mode goes back onto THAT file, and not onto whatever a
+    #: path may point at by then.
+    device: int | None = None
+    inode: int | None = None
 
 
 class GrantRecord(_Model):
@@ -173,7 +186,7 @@ class GrantRecord(_Model):
 
 
 class State(_Model):
-    version: Literal[1, 2, 3, 4] = 4
+    version: Literal[1, 2, 3, 4, 5] = 5
     # user | group | own-group | heavy-pool | heavy-base -> created | adopted
     # "sudoers" was here before version 2: it is MIGRATED into its own field,
     # and the key is only read to do that.
@@ -213,6 +226,14 @@ class State(_Model):
     # retirement is a change of the host, and a journal that does not name it
     # cannot explain a closed slot file.
     retired: list[RetiredSlot] = []
+    # The PROOF that a resource this apply CREATED is ours: the uid, the gid
+    # or the identity it was created with. It is what the rollback checks the
+    # host against before it removes anything — a name can be taken over by
+    # somebody else, and a number this apply reserved cannot.
+    #
+    # A record written before the proofs comes forward WITHOUT one, and the
+    # journal's own word is the proof it always was.
+    proofs: dict[str, str] = {}
 
     @model_validator(mode="before")
     @classmethod
@@ -252,6 +273,18 @@ class State(_Model):
             migrated["version"] = 4
             migrated["pending"] = {}
             migrated["retired"] = []
+        if version in (1, 2, 3, 4):
+            # A record written before the RESTORE OBLIGATION comes forward with
+            # the obligation it always had: every rollback restored the
+            # snapshot of every target, and a rollback that stopped doing
+            # that would leave the ACLs of an earlier apply behind.
+            migrated["version"] = 5
+            targets = migrated.get("targets")
+            if isinstance(targets, dict):
+                migrated["targets"] = {
+                    path: {**record, "restore_required": True} if isinstance(record, dict) else record
+                    for path, record in targets.items()
+                }
         return migrated
 
     @field_validator("targets")
@@ -347,6 +380,10 @@ def _copy_retired(retired: list[RetiredSlot]) -> list[RetiredSlot]:
     return [r.model_copy(deep=True) for r in retired]
 
 
+def _copy_proofs(proofs: dict[str, str]) -> dict[str, str]:
+    return dict(proofs)
+
+
 def _next_state(
     state: State,
     *,
@@ -360,6 +397,7 @@ def _next_state(
     linger: Literal["yes", "no", "unknown"] | None = ...,  # type: ignore[assignment]
     pending: dict[str, PendingClaim] | None = None,
     retired: list[RetiredSlot] | None = None,
+    proofs: dict[str, str] | None = None,
 ) -> State:
     return State(
         version=state.version,
@@ -373,6 +411,7 @@ def _next_state(
         linger=state.linger if linger is ... else linger,  # type: ignore[arg-type]
         pending=_copy_pending(state.pending) if pending is None else _copy_pending(pending),
         retired=_copy_retired(state.retired) if retired is None else _copy_retired(retired),
+        proofs=_copy_proofs(state.proofs) if proofs is None else _copy_proofs(proofs),
     )
 
 
@@ -518,9 +557,26 @@ def record_pending(state: State, key: str, fact: str) -> State:
     the account and never returned leaves the account on the host, and a
     journal that knows nothing about it is a journal a rollback cannot act on.
     """
+    if key not in CLAIM_KEYS:
+        raise AgentAccountError(f"unknown pending claim: {key}")
     pending = _copy_pending(state.pending)
     pending[key] = PendingClaim(key=key, fact=fact)
     return _next_state(state, pending=pending)
+
+
+def record_proof(state: State, key: str, fact: str) -> State:
+    """Record the PROOF that a resource this apply created is ours.
+
+    FIRST-WRITE-WINS, like every other fact here: the proof is what the FIRST
+    apply reserved, and a later apply must not overwrite it with what it
+    finds. A proof that changes is a proof that says something else, and the
+    rollback would then remove a resource it cannot show to be ours.
+    """
+    if not fact or key in state.proofs:
+        return _next_state(state)
+    proofs = _copy_proofs(state.proofs)
+    proofs[key] = fact
+    return _next_state(state, proofs=proofs)
 
 
 def unpending(state: State, key: str) -> State:
@@ -532,18 +588,44 @@ def unpending(state: State, key: str) -> State:
     return _next_state(state, pending=pending)
 
 
-def record_retired(state: State, path: str, mode: int) -> State:
+def record_retired(
+    state: State, path: str, mode: int, device: int | None = None, inode: int | None = None
+) -> tuple[State, bool]:
     """Record a slot file this apply closed, and the mode it had before.
 
     FIRST-WRITE-WINS: the first mode recorded for a path is the mode the slot
     had before this tool ever closed it, and a later apply that finds the file
     already closed must not overwrite it with the mode it closed it with.
+
+    The answer says whether the record was NEW. A compensation that takes a
+    record back takes back only what THIS run wrote: a record of an earlier
+    apply is the recovery record of that apply, and dropping it would leave a
+    closed slot file that nobody may open and nobody explains.
     """
     if any(slot.path == path for slot in state.retired):
-        return _next_state(state)
+        return _next_state(state), False
     retired = _copy_retired(state.retired)
-    retired.append(RetiredSlot(path=path, mode=mode))
-    return _next_state(state, retired=retired)
+    retired.append(RetiredSlot(path=path, mode=mode, device=device, inode=inode))
+    return _next_state(state, retired=retired), True
+
+
+def require_restore(state: State, paths: Sequence[str]) -> State:
+    """Record that the ACLs of these paths are OURS to put back.
+
+    The OBLIGATION and the SNAPSHOT are two things: the snapshot is taken
+    before any write, and the obligation is recorded before the phase that
+    writes the ACLs starts. A rollback restores a snapshot only where the
+    obligation says so — a snapshot without an obligation is the state of a
+    tree an administrator changed in the meantime, and putting it back would
+    take their change away.
+    """
+    targets = _copy_targets(state.targets)
+    for path in paths:
+        record = targets.get(path)
+        if record is None:
+            continue
+        targets[path] = record.model_copy(update={"restore_required": True})
+    return _next_state(state, targets=targets)
 
 
 def unretired(state: State, path: str) -> State:
@@ -810,9 +892,23 @@ class Journal:
         """Take back a pending claim: the resource is not on the host."""
         self._commit(unpending(self.state, key))
 
-    def retired(self, path: str, mode: int) -> None:
-        """Record a slot file this apply closed, and the mode it had before."""
-        self._commit(record_retired(self.state, path, mode))
+    def retired(self, path: str, mode: int, device: int | None = None, inode: int | None = None) -> bool:
+        """Record a slot file this apply closed, and the mode it had before.
+
+        Returns whether the record was NEW, so a compensation takes back only
+        what this run wrote.
+        """
+        next_state, is_new = record_retired(self.state, path, mode, device, inode)
+        self._commit(next_state)
+        return is_new
+
+    def proof(self, key: str, fact: str) -> None:
+        """Record the proof that a resource this apply created is ours."""
+        self._commit(record_proof(self.state, key, fact))
+
+    def require_restore(self, paths: Sequence[str]) -> None:
+        """Record that the ACLs of these paths are ours to put back."""
+        self._commit(require_restore(self.state, paths))
 
     def unretired(self, path: str) -> None:
         """Forget a slot file the playbook removed."""

@@ -36,7 +36,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from . import systemd
+from . import claims, systemd
 from .accounts import (
     LOCKABLE_PASSWORD_STATES,
     PRIVILEGED_GROUPS,
@@ -74,6 +74,8 @@ from .config import SUDO_COMMAND, Config, is_absent, is_inside_home, require_sto
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
 from .heavy import (
+    BASE_MODE,
+    POOL_MODE,
     Retirement,
     base_dir,
     declared_budget,
@@ -320,6 +322,13 @@ class Provisioner:
         #: The admission lock the pool's own maintenance takes while the
         #: playbook retires the slot files the budget no longer covers.
         self._retirement: Retirement | None = None
+        #: The slot files THIS run closed — and only those. A record of an
+        #: earlier apply is that apply's recovery record, and a run must not
+        #: take it back.
+        self._retired: list[str] = []
+        #: The identity of the heavy directories THIS run created: the proof
+        #: that tells our pool from a pool somebody else made at the same path.
+        self._heavy_identity: dict[str, str] = {}
         # The grants are computed once and kept: the removals are the difference
         # between what the last apply wrote and what this one writes, and the
         # journal is updated with the result.
@@ -336,6 +345,9 @@ class Provisioner:
         # The gid the agent's OWN group will have AFTER this apply. See
         # `_planned_agent_gid`.
         self._planned_gid: int | None = None
+        # The gid the COLLABORATION group will have AFTER this apply. See
+        # `_reserved_group_gid`.
+        self._planned_group_gid: int | None = None
         # The uids and gids that own files in the audited scope but are in no
         # database: the numbers a DELETED account left behind. See
         # `_stale_owner_ids`.
@@ -455,6 +467,11 @@ class Provisioner:
         # the host is changed. A session that started in between is stopped
         # here, not after the pool appeared under it.
         systemd.require_no_running_agent(cfg, self.accounts)
+        # The heavy directories are created HERE, and not by the playbook: the
+        # IDENTITY of what this tool created is the proof that tells our pool
+        # from a pool somebody else made at the same path — and a playbook
+        # cannot say WHICH object it made.
+        self._create_the_heavy_dirs(preflight.heavy_status)
         # The claims about the resources this apply is about to CREATE are
         # written BEFORE the playbook — they are INTENTS, and they are what
         # a kill cannot take with it: the account would be on the host and
@@ -490,6 +507,13 @@ class Provisioner:
             # Newly created account: verify effective sudo permissions after
             # identity/group setup and before granting worktree access.
             self.audit_sudo(preflight=True, account_expected=True)
+        # The ACLs are OURS to put back from HERE on: the phase below writes
+        # them, and a phase that fails half way leaves them changed. The
+        # OBLIGATION is recorded BEFORE the phase starts — a snapshot on its
+        # own is not one, and a rollback that restored the snapshot of an
+        # apply that never wrote an ACL would take an administrator's change
+        # away.
+        self.journal.require_restore(list(self.journal.state.targets))
         # Phase 2: grant worktree/SDK/toolchain ACLs after sudo preflight.
         self.ansible.run(
             self._variables(agent_home_dir, self.accounts.passwd(cfg.agent_user), updates, include_acl_grants=True),
@@ -571,6 +595,12 @@ class Provisioner:
         self._planned_gid = (
             self._planned_agent_gid() if needs_own_group(own_group_status, account is None, updates) else None
         )
+        # The COLLABORATION group gets a reserved gid for the same reason:
+        # it is a group that owns directories, and a group that owns a
+        # directory opens it for every member — the agent included. Without
+        # a number of its own, its ownership could not be PROVED, and a
+        # claim that cannot be proven is a claim nobody may act on.
+        self._planned_group_gid = self._reserved_group_gid() if group_status == "absent" else None
         self._planned_groups = self._planned_agent_groups(account, updates)
         # The shared toolchain belongs to the HOST: the agent reads it and runs it,
         # and never writes it. A shared path the agent can write is a path it can
@@ -749,6 +779,24 @@ class Provisioner:
         if existing is not None:
             return existing.gid
         used = self._taken_gids()
+        _, stale_gids = self._stale_owner_ids()
+        candidate = FIRST_FREE_GID
+        while candidate in used or candidate in stale_gids:
+            candidate += 1
+        return candidate
+
+    def _reserved_group_gid(self) -> int:
+        """The gid the COLLABORATION group will be created with.
+
+        The same reservation the private group gets, and the same reason: a
+        gid that is in no group database may still own a directory. The
+        private group's own reservation is not free either — the two groups
+        are created in the same run, and two groups with one gid are one
+        gid.
+        """
+        used = self._taken_gids()
+        if self._planned_gid is not None:
+            used.add(self._planned_gid)
         _, stale_gids = self._stale_owner_ids()
         candidate = FIRST_FREE_GID
         while candidate in used or candidate in stale_gids:
@@ -1676,43 +1724,40 @@ class Provisioner:
             for path in paths:
                 print(f"rm {path} (the budget no longer covers it)")
             return
-        # The retirement is the FIRST write of the run, so the journal has to
-        # name it BEFORE the files are closed: a crash in between leaves closed
-        # slot files, and a journal that does not name them cannot explain a
-        # closed slot file it did not close.
-        recorded = self._record_the_retirement(paths)
-        self._retirement = Retirement(paths)
+        # The retirement names the files it closed WHILE they are closed: the
+        # journal is written from inside the retirement, through a descriptor
+        # that is open and locked, so it names the file that was closed — and
+        # the identity that file carried — and not whatever the path may
+        # point at by then.
+        self._retirement = Retirement(paths, on_closed=self._record_the_retirement)
         try:
             self._retirement.close()
         except BaseException:
             # The retirement puts the modes back when it gives up, so nothing
-            # was changed — and the record is taken back with it.
-            for path in recorded:
+            # was changed — and the record is taken back with it. Only the
+            # record THIS run wrote: the record of an earlier apply is that
+            # apply's recovery record, and dropping it would leave a closed
+            # slot file that nobody may open and nobody explains.
+            for path in self._retired:
                 self.journal.unretired(path)
             raise
 
-    def _record_the_retirement(self, paths: Sequence[Path]) -> list[str]:
-        """The slot files this run is about to close, and the mode each had.
+    def _record_the_retirement(self, path: Path, mode: int, identity: tuple[int, int]) -> None:
+        """The slot file this run closed, and the mode it had before.
+
+        It is called while the file is still open and locked, so the journal
+        names the file that was closed — and it names it by its IDENTITY: the
+        mode goes back onto that file, and not onto whatever the path may
+        point at by then.
 
         The mode is the one the slot had BEFORE this tool closed it, and the
         FIRST one wins: a later apply that finds the file already closed must
-        not record the closed mode as the original one.
-
-        A path that is not a plain file is not recorded: `chmod` and `open`
-        follow a symlink, so the retirement refuses such a path — and a
-        refusal changes nothing.
+        not record the closed mode as the original one. So the answer says
+        whether the record was NEW, and only a NEW record is one this run
+        wrote — and one this run may take back.
         """
-        recorded: list[str] = []
-        for path in paths:
-            try:
-                status = os.lstat(path)
-            except OSError:
-                continue
-            if not stat.S_ISREG(status.st_mode):
-                continue
-            self.journal.retired(str(path), stat.S_IMODE(status.st_mode))
-            recorded.append(str(path))
-        return recorded
+        if self.journal.retired(str(path), mode, identity[0], identity[1]):
+            self._retired.append(str(path))
 
     def _forget_the_removed_slots(self) -> None:
         """The retired slots the playbook removed: there is nothing to put back."""
@@ -1733,9 +1778,13 @@ class Provisioner:
             return
         self._retirement.release()
         self._retirement = None
-        for slot in list(self.journal.state.retired):
-            if os.path.exists(slot.path):
-                self.journal.unretired(slot.path)
+        # Only the records THIS run wrote: the record of an earlier apply is
+        # that apply's recovery record, and a run that ends without closing
+        # anything must not take it back.
+        for path in self._retired:
+            if os.path.exists(path):
+                self.journal.unretired(path)
+        self._retired = []
 
     def _forget_the_empty_journal(self) -> None:
         """A journal that records nothing is not a journal.
@@ -1752,6 +1801,39 @@ class Provisioner:
             return
         self.store.path.unlink(missing_ok=True)
 
+    def _create_the_heavy_dirs(self, status_before: tuple[Status, Status]) -> None:
+        """Create the shared pool's directories — so their IDENTITY is ours.
+
+        The playbook creates them too, but a playbook cannot say WHICH object
+        it made: it says "the directory is there", and a path can be taken
+        over by somebody else. So the directories are created HERE, and the
+        identity of what was created is recorded — and that identity is what
+        the rollback checks before it takes the pool away.
+
+        A directory that was ALREADY there is not created, and its identity
+        is not recorded: this tool did not make it, and the journal says so.
+        """
+        cfg = self.cfg
+        for key, path, mode, status in (
+            ("heavy-base", base_dir(cfg), BASE_MODE, status_before[0]),
+            ("heavy-pool", pool_dir(cfg), POOL_MODE, status_before[1]),
+        ):
+            if status != "absent":
+                continue
+            try:
+                path.mkdir(mode=mode, parents=True, exist_ok=True)
+                os.chmod(path, mode)
+            except OSError as error:
+                raise AgentAccountError(
+                    f"cannot create the shared pool's {key} ({path}): {error.strerror or error}"
+                ) from error
+            identity, _unreadable = claims.read_identity(path)
+            if identity is None:
+                raise AgentAccountError(
+                    f"cannot look at {path}: the shared pool's identity could not be read"
+                )
+            self._heavy_identity[key] = claims.encode_identity(*identity)
+
     def _record_pending_claims(self, plan: AccountPlan, status_before: tuple[Status, Status]) -> None:
         """What this apply is ABOUT to create, written BEFORE the playbook runs.
 
@@ -1761,12 +1843,11 @@ class Provisioner:
         would be on the host and the journal would know nothing about it, and
         the rollback that follows would have nothing to undo.
 
-        Each claim carries the FACT that tells our resource from somebody
+        Each claim carries the PROOF that tells our resource from somebody
         else's: the uid the account is reserved with, the gid of the private
-        group. The collaboration group has no reserved number — the host picks
-        its gid — so its claim is confirmed by its existence and by nothing
-        else; the name is this tool's own, and the group was not there before
-        this apply.
+        group, the gid of the collaboration group, and the identity of the
+        heavy directory this tool created. A resource the host cannot confirm
+        is NOT ours: the rollback keeps it, and it says so.
         """
         for key, how in plan.ownership:
             if how != "created":
@@ -1775,14 +1856,25 @@ class Provisioner:
         for key, status in (("heavy-base", status_before[0]), ("heavy-pool", status_before[1])):
             if status != "absent":
                 continue
-            self.journal.pending(key, str(base_dir(self.cfg) if key == "heavy-base" else pool_dir(self.cfg)))
+            self.journal.pending(key, self._heavy_identity.get(key, ""))
 
     def _the_fact_of(self, key: str) -> str:
-        """The number that proves a resource is OURS — the uid, the gid, or none."""
+        """The PROOF that a resource is OURS — the number this apply reserved.
+
+        It is what the claim carries, and what the rollback checks the host
+        against: the uid, the gid, or the identity of the object this apply
+        created. A claim without one cannot be proven, and a claim that
+        cannot be proven is a claim nobody may act on.
+        """
         if key == "user":
-            return str(self._agent_uid())
+            uid = self._agent_uid()
+            return str(uid) if uid is not None else ""
         if key == "own-group":
-            return str(self._planned_gid)
+            return str(self._planned_gid) if self._planned_gid is not None else ""
+        if key == "group":
+            return str(self._planned_group_gid) if self._planned_group_gid is not None else ""
+        if key in ("heavy-base", "heavy-pool"):
+            return self._heavy_identity.get(key, "")
         return ""
 
     def _settle_the_pending_claims(self) -> None:
@@ -1798,8 +1890,10 @@ class Provisioner:
         removes anything — so a resource somebody else made in the meantime is
         kept, and the operator is told it is there.
         """
-        for key in list(self.journal.state.pending):
-            if self._claimed_resource_exists(key):
+        host = self._claim_host()
+        for key, claim in list(self.journal.state.pending.items()):
+            verdict = claims.check(key, claim.fact, host, agent=self.cfg.agent_user, group=self.cfg.agent_group)
+            if verdict != claims.ABSENT:
                 continue
             self.journal.unpending(key)
 
@@ -1816,11 +1910,10 @@ class Provisioner:
     def _the_pending_claim_is_ours(self, key: str) -> bool:
         """Is the resource on the host the one a PENDING claim is about?
 
-        A pending claim carries the fact that tells our resource from
-        somebody else's: the uid the account was reserved with, the gid of
-        the private group. So a claim that is still pending when a LATER
-        apply finds the resource is about the resource this tool made — and
-        the claim has to keep saying so.
+        A pending claim carries the PROOF that tells our resource from
+        somebody else's: the uid, the gid, the identity. So a claim that is
+        still pending when a LATER apply finds the resource is about the
+        resource this tool made — and the claim has to keep saying so.
 
         Without this, a retry demotes what the failed run created: the
         account is there, the plan calls it "adopted", and the journal
@@ -1828,43 +1921,46 @@ class Provisioner:
         tool made, and the leak the pending claim was written to close comes
         back through the front door.
 
-        A resource the host cannot confirm is NOT ours: the claim is about
-        a number this apply reserved, and a resource with another number is
-        somebody else's.
+        A resource the host cannot CONFIRM is not ours: the claim is about a
+        number this apply reserved, and a resource with another number is
+        somebody else's. "There is a path with that name" is not a proof — so
+        an UNKNOWN claim never becomes "created" on a retry.
         """
         claim = self.journal.state.pending.get(key)
         if claim is None:
             return False
-        if key == "user":
-            account = self.accounts.passwd(self.cfg.agent_user)
-            return account is not None and bool(claim.fact) and str(account.uid) == claim.fact
-        if key == "own-group":
-            group = self.accounts.group(self.cfg.agent_user)
-            return group is not None and bool(claim.fact) and str(group.gid) == claim.fact
-        # The collaboration group and the two directories carry no number to
-        # check: the name is this tool's own and the path was not there
-        # before, so their existence is the whole of the confirmation.
-        return self._claimed_resource_exists(key)
+        host = self._claim_host()
+        verdict = claims.check(key, claim.fact, host, agent=self.cfg.agent_user, group=self.cfg.agent_group)
+        return verdict == claims.CONFIRMED
 
-    def _claimed_resource_exists(self, key: str) -> bool:
-        """Whether the resource a claim is about is on the host.
+    def _claim_host(self) -> claims.ClaimHost:
+        """What the host says about the resources a claim could be about.
 
-        The question is asked about the RESOURCE, not about the run: a claim
-        that is taken back while the account is there would tell a rollback
-        to keep an account this tool made.
+        Asked ONCE, here, so the answer is a value: the check that reads it
+        is the same one the rollback reads, and the two cannot drift apart.
         """
         cfg = self.cfg
-        if key == "user":
-            return self.accounts.passwd(cfg.agent_user) is not None
-        if key == "group":
-            return self.accounts.group(cfg.agent_group) is not None
-        if key == "own-group":
-            return self.accounts.group(cfg.agent_user) is not None
-        if key == "heavy-base":
-            return base_dir(cfg).exists()
-        if key == "heavy-pool":
-            return pool_dir(cfg).exists()
-        return True
+        account = self.accounts.passwd(cfg.agent_user)
+        seam = self.accounts.group(cfg.agent_group)
+        own = self.accounts.group(cfg.agent_user)
+        identity: dict[str, tuple[int, int] | None] = {}
+        unreadable: set[str] = set()
+        for key, path in (("heavy-base", base_dir(cfg)), ("heavy-pool", pool_dir(cfg))):
+            found, could_not_read = claims.read_identity(path)
+            identity[key] = found
+            if could_not_read:
+                unreadable.add(key)
+        return claims.ClaimHost(
+            user_exists=account is not None,
+            user_uid=account.uid if account is not None else None,
+            group_exists={cfg.agent_group: seam is not None, cfg.agent_user: own is not None},
+            group_gid={
+                cfg.agent_group: seam.gid if seam is not None else None,
+                cfg.agent_user: own.gid if own is not None else None,
+            },
+            identity=identity,
+            unreadable=frozenset(unreadable),
+        )
 
     def _require_the_agent_manager(self) -> None:
         """Insist on a manager that works, and on the lingering that keeps it.
@@ -1940,6 +2036,8 @@ class Provisioner:
         for key, how in plan.ownership:
             if how == "adopted" and self._the_pending_claim_is_ours(key):
                 how = "created"
+            if how == "created":
+                self._record_the_proof(key)
             self.journal.owned(key, how)
 
     def _record_heavy_pool(self, status_before: tuple[Status, Status]) -> None:
@@ -1961,7 +2059,24 @@ class Provisioner:
             how = "created" if status == "absent" else "adopted"
             if how == "adopted" and self._the_pending_claim_is_ours(key):
                 how = "created"
+            if how == "created":
+                self._record_the_proof(key)
             self.journal.owned(key, how)
+
+    def _record_the_proof(self, key: str) -> None:
+        """The PROOF that a resource this apply CREATED is ours.
+
+        It is the fact the pending claim carried: the number this apply
+        reserved, or the identity of the object it made. A later apply must
+        not overwrite it — the proof is what the FIRST apply reserved, and a
+        proof that changes is a proof that says something else.
+        """
+        if self.journal.state.proofs.get(key):
+            return
+        claim = self.journal.state.pending.get(key)
+        fact = claim.fact if claim is not None and claim.fact else self._the_fact_of(key)
+        if fact:
+            self.journal.proof(key, fact)
 
     def _refuse_foreign_members(self) -> None:
         """The seam group is the developer's and the agent's — nobody else.
@@ -2200,6 +2315,12 @@ class Provisioner:
             # still own a directory, and the group that owns a directory opens
             # it for every member — the agent included.
             variables["agent_gid"] = self._planned_gid
+        if variables["agent_create_group"]:
+            # The gid the COLLABORATION group is CREATED with. Reserved for
+            # the same reason — and it is what lets the rollback PROVE that
+            # the group on the host is the one this apply created, instead of
+            # trusting a name anybody may have taken over.
+            variables["agent_group_gid"] = self._planned_group_gid
         if created:
             # The uid a NEW account is created with. It is RESERVED before the
             # grants are calculated, so the calculation and the account are the

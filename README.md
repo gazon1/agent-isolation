@@ -2068,12 +2068,15 @@ written after it is a claim a `kill -9` can take with it, and the account would 
 the host with nothing in the journal to undo it.
 
 A pending claim is an INTENT and not a fact, so the rollback does not believe it: it
-confirms it against the host first, using the uid the account was reserved with and the
-gid of the private group. The account this apply created is removed; an account
-somebody else made is kept, and so is one the host cannot tell apart from ours — the
-rollback then says that it is not finished. A pending claim about a resource that is not
-on the host is **taken back**: there is nothing to undo, and a claim about a resource that
-does not exist is a claim nobody should believe.
+confirms it against the host first, and each resource carries its own **proof** — the
+account answers to the uid this apply reserved, the private group to the gid it
+reserved, the collaboration group to the gid the playbook was told to use, and the
+heavy directories to the identity (device and inode) of the object this tool created.
+The proof decides one of four verdicts: **confirmed** (ours, so it may be undone),
+**absent** (nothing to undo, so the claim is taken back), **foreign** (somebody else's,
+so it is kept), and **unknown** (present, but not provable — it is kept, the journal is
+kept, and the operator is told). Existence is not ownership: a retry never turns an
+unknown claim into ours just because a path with that name is there.
 
 An apply is not atomic — it is nine mutating stages, and a failure after any of them
 leaves the earlier ones applied. What each stage leaves behind, what a retry does with
@@ -2394,6 +2397,8 @@ src/agent_isolation/
   ansible.py        playbook invocation and the trusted temp/config environment
   acl.py            ACL reading (from the kernel's xattr), mask policy and the grant calculation
   state.py          State, the atomic store, its lock, and the Journal
+  claims.py         the one place that decides whether a resource is ours: the proof
+                    of each resource, and the confirmed/absent/foreign/unknown verdicts
   artifact.py       the wheel preparation the installer runs as the invoking user
   provision.py      apply
   check.py          check, and the three-outcome Report
@@ -2433,8 +2438,8 @@ tests/support/release_evidence.py  the release record model, the three checks, a
 docs/verification.md          how the claims are proven on a host: the evidence labels, the
                               procedure, the phase matrix and the recorded evidence
 docs/recovery.md              the recovery contract of a partly executed apply: the nine
-                              stages, the pending claims, the retry, and what rollback
-                              cannot undo
+                              stages, the pending claims and their proofs, the retry,
+                              and what rollback cannot undo
 docs/verification-records/    the dated record of a run: the environment, the observed verdicts
                               and what the run did not prove
 install.sh                    the root-owned install

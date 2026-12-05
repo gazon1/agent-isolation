@@ -14,17 +14,21 @@ leaves behind — on the host, in the journal, and on the next attempt:
 * `rollback` undoes what the journal records, and only that.
 """
 
+import errno
+import os
 import stat
 
 import pytest
 
 from agent_isolation.accounts import GroupEntry, PasswdEntry
+from agent_isolation.claims import encode_identity
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.heavy import base_dir, pool_dir
 from agent_isolation.runner import Result
-from agent_isolation.state import State, StateStore
+from agent_isolation.state import PendingClaim, RetiredSlot, State, StateStore, record_pending
 from support.builders import (
     AGENT,
+    SEAM,
     build_provisioner,
     build_rollback,
     the_reserved_gid,
@@ -527,7 +531,9 @@ class TestTheRollbackConfirmsAPendingClaim:
         rollback = build_rollback(rollback_ctx, store)
         plan = rollback.build_plan(rollback.collect_facts())
 
-        assert plan.confirmed_pending == {'user', 'own-group'}, plan.confirmed_pending
+        # The heavy directories are OURS too: this apply created them, and
+        # the identity it created them with is what says so.
+        assert plan.confirmed_pending == {'user', 'own-group', 'heavy-base', 'heavy-pool'}, plan.confirmed_pending
         assert plan.account.remove_user is True, 'the account this apply created was kept'
         rollback.run()
         assert rollback_ctx.ansible.variables['agent_remove_user'] is True
@@ -546,3 +552,488 @@ class TestTheRollbackConfirmsAPendingClaim:
         assert 'user' not in plan.confirmed_pending, plan.confirmed_pending
         assert plan.account.remove_user is False, 'the rollback would delete an account it never created'
         assert any('not the one this apply created' in note for note in plan.account.notes), plan.account.notes
+
+
+# ---------------------------------------------------------------------------
+# the closed slots: the journal stays until the mode is back
+# ---------------------------------------------------------------------------
+
+
+def _a_closed_slot(tree, store):
+    """A slot file this apply closed, and the journal that names it.
+
+    The journal names the file by its IDENTITY: the mode goes back onto THAT
+    file, and not onto whatever the path may point at by then.
+    """
+    pool = tree.tmp / 'state' / 'heavy' / 'default'
+    pool.mkdir(parents=True, exist_ok=True)
+    slot = pool / 'slot-0'
+    slot.touch()
+    slot.chmod(0o600)
+    status = slot.stat()
+    store.save(
+        State(
+            owned={'group': 'created'},
+            retired=[
+                RetiredSlot(
+                    path=str(slot),
+                    mode=0o644,
+                    device=status.st_dev,
+                    inode=status.st_ino,
+                )
+            ],
+        )
+    )
+    return slot
+
+
+def _the_fchmod_fails_on_the_second_call(monkeypatch):
+    """The retirement closes the slot files one after the other, and the second
+    one fails: the first one WAS closed, and the operation failed half way."""
+    real = os.fchmod
+    calls = {'n': 0}
+
+    def failing(descriptor, mode):
+        calls['n'] += 1
+        if calls['n'] == 2:
+            raise OSError(errno.EIO, 'Input/output error')
+        return real(descriptor, mode)
+
+    monkeypatch.setattr(os, 'fchmod', failing)
+
+
+class TestTheClosedSlotIsRestored:
+    """A slot file this tool closed is a slot the pool lost.
+
+    The rollback puts the mode back — and it says so when it cannot: a slot
+    that is still closed, and a journal that does not name it, is a pool that
+    lost a slot nobody can explain. So a restoration that fails KEEPS the
+    record and the journal, and the operator is told what is still closed.
+    """
+
+    def test_a_mode_that_cannot_be_put_back_keeps_the_journal(self, tree, capsys, monkeypatch):
+        """The mode could not be put back: the slot stays closed, the record
+        stays, and the journal stays."""
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+
+        def failing(descriptor, mode):
+            raise OSError(errno.EIO, 'Input/output error')
+
+        monkeypatch.setattr(os, 'fchmod', failing)
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert complete is False, 'the rollback said it was finished while a slot was still closed'
+        assert str(slot) in err, err
+        assert 'was not put back' in err, err
+        assert store.exists(), 'the journal must survive a slot that could not be restored'
+        saved = State.from_json(store.path.read_text())
+        assert [record.path for record in saved.retired] == [str(slot)], saved.retired
+
+    def test_a_slot_that_cannot_be_looked_at_keeps_the_journal(self, tree, capsys, monkeypatch):
+        """The file could not be stat'ed: nothing was changed, and the record
+        of the closed slot still stands."""
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+        real_open = os.open
+        real_fstat = os.fstat
+        opened = {}
+
+        def watching_open(path, flags, *args, **kwargs):
+            descriptor = real_open(path, flags, *args, **kwargs)
+            if str(path) == str(slot):
+                opened['descriptor'] = descriptor
+            return descriptor
+
+        def failing_fstat(descriptor):
+            if descriptor == opened.get('descriptor'):
+                raise OSError(errno.EIO, 'Input/output error')
+            return real_fstat(descriptor)
+
+        monkeypatch.setattr(os, 'open', watching_open)
+        monkeypatch.setattr(os, 'fstat', failing_fstat)
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert complete is False, 'the rollback said it was finished while a slot was still closed'
+        assert 'could not be looked at' in err, err
+        assert store.exists(), 'the journal must survive a slot that could not be restored'
+
+    def test_the_next_rollback_puts_the_mode_back_once_the_cause_is_gone(self, tree, capsys, monkeypatch):
+        """The cause is fixed, and the next rollback finishes the job: the mode
+        is back, the record is taken back, and the journal goes."""
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+
+        with monkeypatch.context() as broken:
+
+            def failing(descriptor, mode):
+                raise OSError(errno.EIO, 'Input/output error')
+
+            broken.setattr(os, 'fchmod', failing)
+            assert build_rollback(_a_host(tree, agent_exists=False), store).run() is False
+        assert store.exists(), 'the failed rollback kept the journal'
+
+        assert build_rollback(_a_host(tree, agent_exists=False), store).run() is True
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o644, 'the slot was not opened again'
+        assert not store.exists(), 'a complete rollback keeps no journal'
+
+    def test_a_slot_that_was_replaced_is_not_changed(self, tree, capsys):
+        """The file at the path is not the file this apply closed.
+
+        The mode belongs to THAT file, and it does not go onto somebody
+        else's file — so the file is left as it is, and the rollback says it
+        could not finish.
+        """
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+        slot.unlink()
+        slot.touch()
+        slot.chmod(0o600)
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert complete is False, 'the rollback said it was finished while a slot was still closed'
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o600, 'the mode of another file was changed'
+        assert 'replaced' in err, err
+        assert store.exists(), 'the journal must survive a slot that was replaced'
+
+
+class TestTheRetirementRecord:
+    """The record of a closed slot belongs to the apply that closed it.
+
+    A later apply that fails must not take it back: the slot is still closed,
+    and the journal that explains it is the recovery record of the apply that
+    closed it.
+    """
+
+    def test_a_second_apply_does_not_take_the_first_apply_record_back(
+        self, tree, capsys, the_kernel_sees_every_process, monkeypatch
+    ):
+        """The apply before this one closed the slot and left the record.
+
+        This apply closes it again and fails half way: the record of the
+        first apply is still the recovery record of a closed slot, and it
+        stays — with the mode the FIRST apply saw.
+        """
+        pool = _the_pool_of_four_with_a_budget_of_two(tree)
+        ctx = _a_host(tree)
+        store = StateStore(tree.tmp / 'state')
+        slot = pool / 'slot-2'
+        slot.chmod(0o600)
+        status = slot.stat()
+        store.save(
+            State(
+                retired=[
+                    RetiredSlot(
+                        path=str(slot),
+                        mode=0o644,
+                        device=status.st_dev,
+                        inode=status.st_ino,
+                    )
+                ]
+            )
+        )
+        provisioner = build_provisioner(ctx, store)
+        _the_fchmod_fails_on_the_second_call(monkeypatch)
+        with pytest.raises(AgentAccountError):
+            provisioner.apply()
+
+        saved = State.from_json(store.path.read_text())
+        assert [record.path for record in saved.retired] == [str(slot)], saved.retired
+        assert saved.retired[0].mode == 0o644, 'the mode the first apply recorded was overwritten'
+
+
+# ---------------------------------------------------------------------------
+# the proofs: what makes a resource OURS
+# ---------------------------------------------------------------------------
+
+
+def _another_directory_at(path):
+    """A DIFFERENT directory at this path.
+
+    The original is moved aside and not deleted: its inode stays taken, so
+    the directory that takes its place is provably another object — and a
+    test that depends on the filesystem handing out a fresh inode is a test
+    that fails on a filesystem that reuses one.
+    """
+    path.rename(path.with_name(path.name + '-original'))
+    path.mkdir(parents=True)
+
+
+def _another_file_at(path):
+    """A DIFFERENT file at this path. The original is moved aside, so the file
+    that takes its place is provably another object."""
+    path.rename(path.with_name(path.name + '-original'))
+    path.write_text('not a directory\n', encoding='utf-8')
+
+
+class TestTheProofs:
+    """A name is not a proof, and neither is a path.
+
+    The journal says what this apply created; the PROOF says what it created
+    it AS — a uid, a gid, or the identity of an object. A resource that
+    carries another number is somebody else's, and the rollback keeps it.
+    """
+
+    def test_a_group_with_another_gid_is_kept(self, tree, capsys):
+        """The collaboration group is there, and it carries another gid."""
+        ctx = _a_host(tree, agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        ctx.accounts.groups[SEAM] = GroupEntry(SEAM, 4242, ())
+        store.save(State(owned={'group': 'created'}, proofs={'group': '4243'}))
+
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert ctx.ansible.variables['agent_remove_group'] is False, 'a group somebody else made was removed'
+        assert complete is False, 'the rollback said it was finished while a resource was left'
+        assert store.exists(), 'the journal must survive a resource that is not ours'
+        assert 'not the one this apply created' in err, err
+
+    def test_a_private_group_with_another_gid_is_kept(self, tree, capsys):
+        """The account's own group is there, and it carries another gid."""
+        ctx = _a_host(tree, agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        seam = ctx.accounts.group(SEAM)
+        ctx.accounts.groups[AGENT] = GroupEntry(AGENT, 4242, ())
+        store.save(
+            State(
+                owned={'group': 'created', 'own-group': 'created'},
+                proofs={'group': str(seam.gid), 'own-group': '4243'},
+            )
+        )
+
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert ctx.ansible.variables['agent_remove_own_group'] is False, 'a group somebody else made was removed'
+        assert complete is False, 'the rollback said it was finished while a resource was left'
+        assert store.exists(), 'the journal must survive a resource that is not ours'
+        assert 'not the one this apply created' in err, err
+
+    def test_a_pool_that_was_made_again_is_kept(self, tree, capsys):
+        """The pool at the path is a pool somebody else made.
+
+        The identity this apply created the pool with is not the identity it
+        carries now — so the pool is KEPT, and the journal with it.
+        """
+        ctx = _a_host(tree, agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        status = pool.stat()
+        _another_directory_at(pool)
+        store.save(
+            State(
+                owned={'heavy-pool': 'created'},
+                proofs={'heavy-pool': encode_identity(status.st_dev, status.st_ino)},
+            )
+        )
+
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert ctx.ansible.variables['agent_heavy_remove_pool'] is False, 'a pool somebody else made was removed'
+        assert complete is False, 'the rollback said it was finished while a resource was left'
+        assert store.exists(), 'the journal must survive a resource that is not ours'
+        assert 'not the one this apply created' in err, err
+
+    def test_a_directory_that_was_replaced_by_another_object_is_kept(self, tree, capsys):
+        """The base directory is a FILE now: somebody else put it there."""
+        ctx = _a_host(tree, agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        base = base_dir(ctx.cfg)
+        base.mkdir(parents=True)
+        status = base.stat()
+        _another_file_at(base)
+        store.save(
+            State(
+                owned={'heavy-base': 'created'},
+                proofs={'heavy-base': encode_identity(status.st_dev, status.st_ino)},
+            )
+        )
+
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert ctx.ansible.variables['agent_heavy_remove_base'] is False, 'a file somebody else made was removed'
+        assert complete is False, 'the rollback said it was finished while a resource was left'
+        assert store.exists(), 'the journal must survive a resource that is not ours'
+        assert base.read_text(encoding='utf-8') == 'not a directory\n', 'the file was removed'
+        assert 'not the one this apply created' in err, err
+
+    def test_a_pending_claim_that_carries_a_path_cannot_be_proven(self, tree, capsys):
+        """A claim from before the identities names a PATH.
+
+        A path is a name, and a name can be taken over: the claim cannot be
+        proven, so the resource is KEPT, the journal is KEPT, and the
+        operator is told.
+        """
+        ctx = _a_host(tree, agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        store.save(
+            State(
+                version=4,
+                pending={'heavy-pool': PendingClaim(key='heavy-pool', fact=str(pool))},
+            )
+        )
+
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert complete is False, 'the rollback said it was finished while a resource was left'
+        assert store.exists(), 'the journal must survive a claim that cannot be proven'
+        assert 'cannot confirm' in err, err
+
+    def test_a_retry_does_not_call_a_foreign_pool_ours(self, tree, capsys, the_kernel_sees_every_process):
+        """The pool this apply made was taken over by somebody else.
+
+        The retry finds a pool at that path, and it must NOT call it ours:
+        "there is a path with that name" is not a proof, and a retry that
+        believes it would make a later rollback delete somebody else's pool.
+        """
+        ctx = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        uid = the_reserved_uid(ctx.cfg, ctx.accounts)
+        gid = the_reserved_gid(ctx.cfg, ctx.accounts)
+        _the_playbook_makes_the_account(ctx, uid, gid, str(tree.agent_home))
+        store = StateStore(tree.tmp / 'state')
+        _failing_playbook(ctx, 1)
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        saved = State.from_json(store.path.read_text())
+        assert 'heavy-pool' in saved.pending, saved.pending
+
+        _another_directory_at(pool_dir(ctx.cfg))
+
+        again = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        again.accounts.users.update(ctx.accounts.users)
+        again.accounts.groups.update(ctx.accounts.groups)
+        _the_playbook_makes_the_account(again, uid, gid, str(tree.agent_home))
+        build_provisioner(again, store).apply()
+
+        saved = State.from_json(store.path.read_text())
+        assert saved.owned['heavy-pool'] == 'adopted', saved.owned
+
+
+# ---------------------------------------------------------------------------
+# the ACL obligation
+# ---------------------------------------------------------------------------
+
+
+class TestTheAclObligation:
+    """A snapshot is not an obligation.
+
+    The snapshot is taken before ANY write, so it exists even for an apply
+    that never reached the phase that writes the ACLs — and a rollback that
+    put it back would take an administrator's change away. So the OBLIGATION
+    is recorded before that phase starts, and the rollback restores only
+    where the obligation says so.
+    """
+
+    #: The stages that fail BEFORE the ACLs are written: the snapshot is
+    #: there, and the ACLs were never ours to put back.
+    BEFORE = ('the sudoers rule', 'phase 1', 'the audit')
+    #: The stages that fail AFTER: the ACLs were written, and they are ours
+    #: to put back — even when the phase failed half way.
+    AFTER = ('phase 2', 'the final audit')
+
+    @pytest.mark.parametrize('stage', BEFORE + AFTER)
+    def test_the_acl_is_restored_only_where_the_apply_wrote_it(
+        self, tree, capsys, the_kernel_sees_every_process, monkeypatch, stage
+    ):
+        """The obligation is what says the ACLs are ours to put back.
+
+        A failure BEFORE the phase that writes them leaves a snapshot and no
+        obligation — and the rollback must leave the ACLs alone. A failure
+        INSIDE the phase leaves the obligation, and the rollback restores
+        what was written.
+        """
+        ctx = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        uid = the_reserved_uid(ctx.cfg, ctx.accounts)
+        gid = the_reserved_gid(ctx.cfg, ctx.accounts)
+        _the_playbook_makes_the_account(ctx, uid, gid, str(tree.agent_home))
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        with monkeypatch.context() as broken:
+            STAGES[stage](ctx, provisioner, tree, broken)
+            with pytest.raises(AgentAccountError):
+                provisioner.apply()
+
+        again = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        build_rollback(again, store).run()
+        commands = ' '.join(again.runner.commands())
+        if stage in self.BEFORE:
+            assert 'setfacl' not in commands, commands
+        else:
+            assert '--restore=-' in commands, commands
+
+
+# ---------------------------------------------------------------------------
+# the retry
+# ---------------------------------------------------------------------------
+
+
+class TestTheRetryConverges:
+    """A retry converges — after a failure at ANY stage.
+
+    The recovery is not "the retry does not crash": it is that the retry
+    finishes, and that the journal it leaves agrees with the host. A journal
+    that claims a resource the host does not have makes a later rollback
+    delete somebody else's resource.
+    """
+
+    @pytest.mark.parametrize('stage', sorted(STAGES))
+    def test_the_retry_converges_after_a_failure_at_any_stage(
+        self, tree, capsys, the_kernel_sees_every_process, monkeypatch, stage
+    ):
+        """Every stage the run can die in, and the retry that follows it."""
+        # A pool whose budget no longer covers its slot files: the retirement
+        # is the first stage, and it has something to do.
+        _the_pool_of_four_with_a_budget_of_two(tree)
+        ctx = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        uid = the_reserved_uid(ctx.cfg, ctx.accounts)
+        gid = the_reserved_gid(ctx.cfg, ctx.accounts)
+        _the_playbook_makes_the_account(ctx, uid, gid, str(tree.agent_home))
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        with monkeypatch.context() as broken:
+            STAGES[stage](ctx, provisioner, tree, broken)
+            with pytest.raises(AgentAccountError):
+                provisioner.apply()
+
+        again = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        again.accounts.users.update(ctx.accounts.users)
+        again.accounts.groups.update(ctx.accounts.groups)
+        account = ctx.accounts.passwd(AGENT)
+        own = ctx.accounts.group(AGENT)
+        if account is None:
+            uid = the_reserved_uid(again.cfg, again.accounts)
+            gid = the_reserved_gid(again.cfg, again.accounts)
+        else:
+            uid = account.uid
+            gid = own.gid if own is not None else gid
+        _the_playbook_makes_the_account(again, uid, gid, str(tree.agent_home))
+        build_provisioner(again, store).apply()
+
+        saved = State.from_json(store.path.read_text())
+        _assert_the_journal_agrees_with_the_host(again, saved)
+        assert saved.owned['user'] == 'created', saved.owned
+        assert saved.pending == {}, saved.pending
+
+
+def test_a_pending_claim_with_an_unknown_key_is_refused():
+    """A key this tool cannot prove is not a claim about anything.
+
+    The key is checked in ONE place, so the apply and the rollback cannot
+    disagree about what a claim is — and a journal that carries a key nobody
+    can prove is refused, not read.
+    """
+    with pytest.raises(AgentAccountError):
+        State.from_json('{"version": 5, "pending": {"nonsense": {"key": "nonsense", "fact": "1"}}}')
+    with pytest.raises(AgentAccountError):
+        record_pending(State(), 'nonsense', '1')

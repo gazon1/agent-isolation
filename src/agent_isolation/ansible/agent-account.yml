@@ -93,6 +93,11 @@
     #: same reason: a gid that is in no group database may still own a directory.
     #: Unset when the group already exists.
     agent_gid:
+    #: The gid the COLLABORATION group is created with. Reserved for the same
+    #: reason — and it is what lets the rollback PROVE that the group on the
+    #: host is the one this apply created, instead of trusting a name anybody
+    #: may have taken over. Unset when the group already exists.
+    agent_group_gid:
     #: The ACL tasks name their entity, and `setfacl` resolves that name while it
     #: PLANS. On a fresh host under --check the account does not exist yet, so the
     #: entry cannot be built — same shape as `agent_group_exists` above.
@@ -130,6 +135,7 @@
     - name: Ensure the collaboration group exists
       ansible.builtin.group:
         name: "{{ agent_group }}"
+        gid: "{{ agent_group_gid | default(omit, true) }}"
         system: true
         state: present
       when:

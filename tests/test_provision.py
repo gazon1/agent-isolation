@@ -1512,6 +1512,11 @@ class TestTheClaimsFollowTheResources:
         A claim of "created" for a pool that is not there is a claim `rollback`
         believes — and a rollback that goes looking for a pool of ours that
         does not exist is a rollback that cannot be trusted.
+
+        The heavy directories are the exception, and they are the exception
+        ON PURPOSE: the tool creates them itself, so that their identity is
+        a proof. They are there even though the playbook failed — and the
+        claim about them stays, because they ARE ours.
         """
         ctx = tree.context(roots=(tree.wt,))
         ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
@@ -1523,8 +1528,9 @@ class TestTheClaimsFollowTheResources:
         saved = State.from_json(store.path.read_text())
         assert saved.owned.get('heavy-pool') is None, saved.owned
         assert saved.owned.get('heavy-base') is None, saved.owned
-        assert 'heavy-pool' not in saved.pending, saved.pending
-        assert 'heavy-base' not in saved.pending, saved.pending
+        assert 'user' not in saved.pending, saved.pending
+        assert 'heavy-pool' in saved.pending, saved.pending
+        assert 'heavy-base' in saved.pending, saved.pending
 
     def test_an_account_made_by_somebody_else_is_not_deleted_by_the_rollback(self, tree, capsys):
         """The apply failed before it created anything, so nothing is claimed.
