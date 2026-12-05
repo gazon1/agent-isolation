@@ -187,7 +187,7 @@ class GrantRecord(_Model):
 
 
 class State(_Model):
-    version: Literal[1, 2, 3, 4, 5] = 5
+    version: Literal[1, 2, 3, 4, 5, 6] = 6
     # user | group | own-group | heavy-pool | heavy-base -> created | adopted
     # "sudoers" was here before version 2: it is MIGRATED into its own field,
     # and the key is only read to do that.
@@ -235,6 +235,15 @@ class State(_Model):
     # A record written before the proofs comes forward WITHOUT one, and the
     # journal's own word is the proof it always was.
     proofs: dict[str, str] = {}
+    # The HOME did not exist before this apply: the apply creates it, and the
+    # rollback may take it back ON ITS OWN when the account it belongs to
+    # stays. A home that was already there belongs to somebody else, and a
+    # rollback that takes it away takes away data this tool never made.
+    #
+    # A record written before this fact comes forward WITHOUT it: "this
+    # apply created the home" is not something an old record says, and a
+    # rollback that guessed it would take away a home that was there before.
+    created_home: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -286,6 +295,15 @@ class State(_Model):
                     path: {**record, "restore_required": True} if isinstance(record, dict) else record
                     for path, record in targets.items()
                 }
+        if version in (1, 2, 3, 4, 5):
+            # A record written before the home was tracked comes forward
+            # WITHOUT the fact: "this apply created the home" is not
+            # something an old record says, and the honest answer for it is
+            # "no" — the home was there before, so it is not ours to remove.
+            # shortcut: a migrated record has no fact about the home, so a
+            # rollback keeps a home it cannot prove this apply created.
+            migrated["version"] = 6
+            migrated["created_home"] = False
         return migrated
 
     @field_validator("targets")
@@ -313,6 +331,7 @@ class State(_Model):
             or self.retired
             or self.passwd is not None
             or self.linger is not None
+            or self.created_home
         )
 
     def owns(self, key: str) -> bool:
@@ -399,6 +418,7 @@ def _next_state(
     pending: dict[str, PendingClaim] | None = None,
     retired: list[RetiredSlot] | None = None,
     proofs: dict[str, str] | None = None,
+    created_home: bool | None = None,
 ) -> State:
     return State(
         version=state.version,
@@ -413,6 +433,7 @@ def _next_state(
         pending=_copy_pending(state.pending) if pending is None else _copy_pending(pending),
         retired=_copy_retired(state.retired) if retired is None else _copy_retired(retired),
         proofs=_copy_proofs(state.proofs) if proofs is None else _copy_proofs(proofs),
+        created_home=state.created_home if created_home is None else created_home,
     )
 
 
@@ -429,6 +450,22 @@ def record_owned(state: State, key: str, how: str) -> State:
     else:
         owned.setdefault(key, how)
     return _next_state(state, owned=owned)
+
+
+def record_created_home(state: State, created: bool) -> State:
+    """Record that the home did NOT exist before this apply.
+
+    FIRST-WRITE-WINS, like every other fact here: the home is a fact about
+    the host BEFORE the first apply, and a later apply finds the home this
+    tool made — which is its own doing, not the state the host was in.
+
+    A home that was already there is recorded as NOT created: it belongs to
+    somebody else, and a rollback that took it away would take away data
+    this tool never made.
+    """
+    if state.created_home or not created:
+        return _next_state(state)
+    return _next_state(state, created_home=True)
 
 
 def unown(state: State, key: str, previous: str | None = None) -> State:
@@ -929,6 +966,10 @@ class Journal:
     def proof(self, key: str, fact: str) -> None:
         """Record the proof that a resource this apply created is ours."""
         self._commit(record_proof(self.state, key, fact))
+
+    def created_home(self, created: bool) -> None:
+        """Record that the home did not exist before this apply."""
+        self._commit(record_created_home(self.state, created))
 
     def require_restore(self, paths: Sequence[str]) -> None:
         """Record that the ACLs of these paths are ours to put back."""

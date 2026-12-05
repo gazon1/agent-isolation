@@ -35,6 +35,10 @@ DEFAULT_SHARED_ROOT = Path("/opt/agent-toolchains")
 #: The root-owned host policy. The trust anchor for what a name in a project
 #: manifest means, so it lives outside every checkout and is not an option.
 DEFAULT_HOST_POLICY_PATH = Path("/etc/agent-isolation/policy.yaml")
+#: The private state directories the agent's home holds: the caches the agent
+#: needs and nobody else may read. They are named HERE, so the apply that
+#: creates them and the rollback that takes them back name the SAME ones.
+PRIVATE_DIR_NAMES = (".gradle", ".android", ".cache")
 
 
 def _require_utf8(text: str) -> str:

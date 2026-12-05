@@ -151,6 +151,13 @@ So:
 * a resource the host cannot tell apart from ours is KEPT, and the rollback
   reports that it is not finished.
 
+A pending claim the host PROVES is somebody else's is not our work: the
+resource is kept, and the rollback IS finished — nothing of ours is left on
+the host, so there is nothing of ours left undone. A pending claim the host
+cannot tell apart from ours MAY be ours, so it is kept, the journal is KEPT,
+and the operator is told. The same rule the sudoers contract writes down: a
+resource that is not ours is not an unfinished action of ours.
+
 An intent the playbook did not carry out is taken back: a pending claim about
 a resource that is not on the host is dropped, because there is nothing to
 undo and a claim about a resource that does not exist is a claim nobody should
@@ -265,6 +272,94 @@ is gone. The journal is destroyed LAST — after every step that could run has
 run — so a failed step leaves the recovery state behind instead of destroying
 it.
 
+## Is there anything to roll back at all?
+
+The PLAN says so, and not a list of resources written out in the caller: such a
+list is a second copy of the truth, and it forgets the resources nobody thought
+of — the private group, the home, the sudoers rule.
+
+* there is nothing to undo — the rollback says "nothing to roll back" and
+  changes nothing;
+* there is something to undo — the rollback undoes it;
+* there is a claim the host could not confirm — the rollback does NOT call it
+  a day: the resource is on the host, it is not ours to remove, the journal is
+  KEPT, and the operator is told to look at it by hand.
+
+## The home is a resource of its own
+
+The home of the agent is not a part of the account: it has its own lifetime,
+and the journal says whether THIS apply created it.
+
+* it was there before — it belongs to somebody else, and nothing may take it
+  away. The account is removed without its home;
+* this apply created it — the home goes ON ITS OWN, with an `rmdir`, and only
+  while it is empty. It never goes WITH the account: a recursive removal would
+  take the data of an agent along with it, and that data is not this tool's to
+  delete. The private state directories inside it — `.gradle`, `.android`,
+  `.cache` — are ours, so they go first, and only while they are empty;
+* this apply created it, and it holds data this tool did not create — the home
+  is KEPT, the journal is KEPT, and the operator is told that the rollback is
+  not finished. The same goes for a home that could not be READ: a directory
+  nobody may look into is a directory nobody may touch.
+
+A record written before the home was tracked comes forward WITHOUT the fact:
+"this apply created the home" is not something an old record says, and the
+honest answer for it is "no" — the home was there before, so it is not ours to
+remove.
+
+Because the home is taken back with an `rmdir` and only while it is empty,
+`apply` creates it EMPTY: the skeleton a host's own `useradd` copies into a new
+home — `.bash_profile`, `.bashrc`, `.bash_logout` — is data this tool never wrote,
+and data in the home is data the rollback may not delete. So the home this tool
+creates holds nothing but the private state directories it made, and those go
+back first.
+
+## The identity is read again right before the removal
+
+The plan reads the uid of the account and the gid of each group when it is
+built, and the plan may be a moment older than the removal that follows it.
+So both are read AGAIN, right before the change — each group on its own, and
+the account on its own, because the two groups have different dependencies
+and a check that lumped them together would let one of them hide behind the
+other.
+
+A resource that still carries the number this apply reserved goes. A resource
+that carries another one was REPLACED: it is KEPT, the journal is KEPT, and
+the operator is told. A resource whose number could not be read is not a proof
+in either direction, so it is KEPT too.
+
+The window between the check and the change cannot be closed — a number is an
+identity check AT THE MOMENT it is observed, not a proof of ownership — and
+no protection is promised against changes made outside this tool's own
+admission lock.
+
+## The private group belongs to the account
+
+The group that carries the account's own name is the account's group: an
+account that stays keeps it, or it is left without the group its files are
+owned by. So the group is taken away only when the account goes in the same
+run — and, when the account stays, only when the host says the account does
+not use the group any more: neither as its primary group nor as a member.
+
+The absence of an exception is not a proof that the account is gone: a refusal
+to remove the account — a uid that does not match, or a uid that could not
+be read — keeps the group as well, and the rollback says it is not finished.
+
+## `userdel` must not take a group with it
+
+`userdel` has a side effect of its own. On a host whose `/etc/login.defs` says
+`USERGROUPS_ENAB yes` — the default — it removes the group named after the account
+it removes, when that group is the account's primary group and holds nobody
+else. So removing an account this tool created would take the PRIVATE group with
+it — and when that group was ADOPTED, it was not this tool's to take.
+
+So the account is MOVED onto another group before it goes: the collaboration
+group, which is on the host while the account is, and which is removed last.
+When there is no such group — or the account's primary group cannot be read —
+the account is NOT removed: it stays, the journal stays, and the rollback says
+why. The decision is the PLAN's, and it does not read `/etc/login.defs`: the same
+rollback behaves the same way on a host that keeps its groups and on a host that
+removes them.
 ## A cleanup that did not finish says so
 
 The retirement puts the mode of a closed slot file back when the run ends. A

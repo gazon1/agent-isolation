@@ -16,7 +16,7 @@ hope.
 | Label | What ran | Where | What it proves | What it does NOT prove |
 |---|---|---|---|---|
 | `unit` | pytest, no privileges, the tool's own seams replaced by fakes | `tests/` | the decision logic, the refusals, the journal transitions | anything about the kernel, about root, or about a real `chown` |
-| `container` | `install.sh` end to end in a throwaway container, real root inside it | `tests/test_container_install.py` | the shell logic against a real package manager and a real filesystem | the host: no systemd user session, no real `/dev/kvm`, no cloud image |
+| `container` | `install.sh` end to end in a throwaway container, real root inside it; and the real `apply` and the real `rollback` against the host's own binaries (`userdel`, `groupdel`, `rmdir`) and the real playbook | `tests/test_container_install.py`, `tests/test_container_takeback.py` | the shell logic against a real package manager and a real filesystem; the take-back of the account, the HOME and the private group | the host: no systemd user session, no real `/dev/kvm`, no cloud image |
 | `VM` | a booted Fedora Cloud guest under KVM, the shipped script as root, nothing stubbed in the guest | `tests/test_vm_install.py` | the host behaviour: ownership, ACLs, sudoers, the launcher hand-off, the rollback | anything about a host that is not the image of the record (§5) |
 | `manual-host` | a human ran the procedure of §3 on a disposable host | the record of the run (§5) | that the procedure is followable and produced the recorded results | anything beyond the host it ran on |
 
@@ -444,11 +444,18 @@ same way, and a resource whose state could not be read is never counted as
 gone and never taken away as if this run had made it.
 
 The private group of the agent — the group with the SAME NAME as the account
-— is asked about BY NAME and not on the word of the removal: `userdel
---remove` takes the account's own group away only where the host's
-USERGROUPS_ENAB allows it, and a host that sets it `no` leaves the group
-behind on its own. The contract is checked on the host, not on the side
-effect of a command.
+— is asked about BY NAME and not on the word of the removal. `userdel` takes
+the account's own group away only where the host's USERGROUPS_ENAB allows it,
+and a host that sets it `no` leaves the group behind on its own — so the
+rollback does not rely on that side effect at all: the account is moved off
+the group before it goes, and the group is asked about by name afterwards. The
+contract is checked on the host, not on the side effect of a command.
+
+The HOME of the agent is asked about in the same way, and it is taken back
+with an `rmdir` and not with a recursive removal: a home that was there
+BEFORE the apply must survive the rollback with everything in it, and a home
+this apply created is taken back only while it is empty. So the checks below
+ask what is IN the home, not only whether the directory is there.
 
 The control objects — the ones the tool did NOT write — are compared by
 CONTENT, by ownership and by ACL, not by existence: a rollback that rewrote a
@@ -466,9 +473,11 @@ $ getfacl -p /srv/agent-work/wt/keep-me | diff - /tmp/keep-me.acl
 ```
 
 Verdict: `diff` prints nothing; the account, the seam group, the private
-group, the sudoers drop-in, the journal and the ACL snapshots are gone; and
-the CONTROL OBJECTS are untouched — with the content, the owner, the group, the
-mode and the ACL they had before.
+group, the sudoers drop-in, the journal and the ACL snapshots are gone; the
+HOME of the agent is gone as well — this apply created it, so the rollback
+took it back, with an `rmdir` on an empty directory; and the CONTROL OBJECTS
+are untouched — with the content, the owner, the group, the mode and the ACL
+they had before.
 
 The control objects are exactly these, and not "everything the tool did not
 create":
@@ -477,7 +486,10 @@ create":
 - the agent account, the seam group and the private group of the agent;
 - the sudoers drop-in of step 0, which the tool did not write;
 - the file in the worktree of step 0;
-- and, after the rollback, the ABSENCE of the tool's own resources.
+- and, after the rollback, the ABSENCE of the tool's own resources — the
+  account, the groups, the journal, the snapshots and the HOME the apply
+  created. A home that was there BEFORE the apply is not one of them: it must
+  survive the rollback.
 
 Proves: the rollback restored the captured ACL state AND removed only the
 resources the journal recorded as created. The control objects — a sudoers

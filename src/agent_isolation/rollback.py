@@ -16,7 +16,7 @@ from __future__ import annotations
 import os
 import stat
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 
@@ -31,7 +31,7 @@ from .accounts import (
 )
 from .acl import dump_paths, walk_below
 from .ansible import Ansible
-from .config import Config
+from .config import PRIVATE_DIR_NAMES, Config
 from .errors import AgentAccountError, eprint
 from .heavy import (
     RETIRED_MODE,
@@ -49,6 +49,31 @@ from .heavy import (
 from .runner import Runner
 from .state import State, StateStore, TargetRecord, unretired
 from .sudoers_fs import FileIdentity, read_the_file_at, remove_the_file_at
+
+#: What a directory holds, in the words the plan reads. Four answers,
+#: because "it is not there" and "it could not be looked at" are different
+#: things: the first is nothing to undo, the second is a directory nobody
+#: may touch.
+DIRECTORY_ABSENT = "absent"
+DIRECTORY_EMPTY = "empty"
+DIRECTORY_OCCUPIED = "occupied"
+DIRECTORY_UNREADABLE = "unreadable"
+
+
+def _what_a_directory_holds(path: str) -> tuple[str, tuple[str, ...]]:
+    """What a directory holds, and the names it holds.
+
+    The names matter as much as the answer: the private state directories
+    this apply created are among them, and they are the only things a
+    rollback may take back out of the directory.
+    """
+    try:
+        entries = tuple(sorted(os.listdir(path)))
+    except (FileNotFoundError, NotADirectoryError):
+        return DIRECTORY_ABSENT, ()
+    except OSError:
+        return DIRECTORY_UNREADABLE, ()
+    return (DIRECTORY_EMPTY if not entries else DIRECTORY_OCCUPIED), entries
 
 
 @dataclass(frozen=True)
@@ -128,10 +153,31 @@ class AccountAction:
     #: stops the manager: a manager this script did not start is not this
     #: script's to stop.
     linger_baseline: str = "unknown"
-    #: WHY the rollback could not be completed, in one sentence — or None
+    #: WHY the rollback could not be completed, in one line — or None
     #: when it was. It is the reason the journal is kept, and the reason the
     #: caller is told the host is not back the way it was.
     incomplete: str | None = None
+    #: Whether the HOME goes, on its own: this apply created it, and it is
+    #: EMPTY — or it holds nothing but what this rollback takes back. It goes
+    #: with an rmdir, and only then: what is in it may be data this tool
+    #: never made. The removal of the ACCOUNT never takes it: a
+    #: `userdel --remove` would delete the data of an agent along with it.
+    remove_home_dir: bool = False
+    #: The private state directories this rollback takes back: the ones
+    #: inside a home this apply created, and the ones that are EMPTY. A
+    #: directory that holds data is not this tool's to delete.
+    remove_private_dirs: tuple[str, ...] = ()
+    #: The uid the account must STILL carry for it to be this apply's to
+    #: remove. It is read again right before the removal, so the window
+    #: between the check and the change is as small as it can be: a uid is
+    #: an identity check AT THE MOMENT it is observed, not a proof of
+    #: ownership.
+    expected_uid: int | None = None
+    #: The gids the two groups must STILL carry for them to be this apply's
+    #: to remove. Each group is read again right before its own removal —
+    #: the same rule the uid of the account follows, and the same window.
+    expected_own_gid: int | None = None
+    expected_group_gid: int | None = None
 
 
 @dataclass(frozen=True)
@@ -164,6 +210,16 @@ class RollbackFacts:
     #: The heavy directories whose identity could NOT be read. A claim about
     #: one of them is UNKNOWN, never ABSENT: the resource may well be there.
     heavy_unreadable: frozenset[str] = frozenset()
+    #: What the agent's HOME holds: absent, empty, occupied, or unreadable.
+    home_state: str = DIRECTORY_ABSENT
+    #: The names the home holds. They matter: the private state directories
+    #: this apply created are among them, and they are the only things a
+    #: rollback may take back out of it.
+    home_entries: tuple[str, ...] = ()
+    #: What every private state directory of the home holds — the same four
+    #: answers, by path. A directory that holds data is not this tool's to
+    #: delete, so the answer decides whether it goes.
+    private_dir_state: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "group_gid", _freeze_mapping(self.group_gid))
@@ -190,6 +246,10 @@ class RollbackPlan:
     #: lost a slot, and the journal is what says which one.
     has_retired: bool
     owns_group: bool
+    #: Whether the journal claims the PRIVATE group as created. It has its
+    #: own lifetime from the collaboration group: it belongs to the account,
+    #: and the account may stay while the group goes.
+    owns_own_group: bool
     owns_heavy_pool: bool
     owns_heavy_base: bool
     take_pool: bool
@@ -197,7 +257,6 @@ class RollbackPlan:
     targets: tuple[TargetAction, ...]
     sudoers: SudoersAction | None
     account: AccountAction
-    destroy_journal: bool
     #: The pending claims the HOST confirmed: the resources this apply made
     #: and the rollback may undo.
     confirmed_pending: frozenset[str] = frozenset()
@@ -206,6 +265,44 @@ class RollbackPlan:
     #: and the operator is told, so a rollback that has nothing else to undo
     #: still says that there is something to look at.
     unproven_pending: frozenset[str] = frozenset()
+
+    @property
+    def has_work(self) -> bool:
+        """Is there anything at all for this rollback to do?
+
+        The question is asked of the PLAN — of what the plan says has to be
+        done — and not of a hand-written list of resources in the caller. A
+        list like that is a second copy of the truth, and it forgets the
+        resources nobody thought of: the private group, the home, the
+        sudoers rule.
+
+        The claims the host could not confirm are work too: the resource is
+        on the host, it is not ours to remove, and the operator has to look
+        at it. A rollback that answered "nothing to roll back" there would
+        be answering about the wrong thing.
+        """
+        account = self.account
+        return bool(
+            self.agent_exists
+            or self.has_targets
+            or self.has_retired
+            or self.owns_group
+            or self.owns_own_group
+            or self.owns_heavy_pool
+            or self.owns_heavy_base
+            or self.take_pool
+            or self.confirmed_pending
+            or self.unproven_pending
+            or (self.sudoers is not None and self.sudoers.owned)
+            or account.remove_user
+            or account.remove_group
+            or account.remove_own_group
+            or account.remove_heavy_base
+            or account.remove_heavy_pool
+            or account.remove_home_dir
+            or account.remove_private_dirs
+            or account.user_updates
+        )
 
 
 def plan_rollback(
@@ -259,6 +356,7 @@ def plan_rollback(
         has_targets=bool(state.targets),
         has_retired=bool(state.retired),
         owns_group=state.owns("group"),
+        owns_own_group=state.owns("own-group"),
         owns_heavy_pool=state.owns("heavy-pool"),
         owns_heavy_base=state.owns("heavy-base"),
         # The pool is taken away when the journal says this tool made it, or
@@ -270,7 +368,6 @@ def plan_rollback(
         targets=targets,
         sudoers=sudoers,
         account=account,
-        destroy_journal=account.restorable,
         confirmed_pending=confirmed,
         unproven_pending=frozenset(
             key for key, verdict in verdicts.items() if verdict in (PENDING_FOREIGN, PENDING_UNKNOWN)
@@ -362,6 +459,28 @@ def _plan_sudoers(
         rule=sudoers_rule,
         identity=record.identity if record is not None else None,
     )
+
+
+def _the_number_the_journal_records(fact: str | None) -> int | None:
+    """The number the journal recorded — the uid or the gid — or None."""
+    if not fact:
+        return None
+    return int(fact) if fact.isdigit() else None
+
+
+def _the_gid_to_expect(state: State, facts: RollbackFacts, key: str, name: str) -> int | None:
+    """The gid a group must STILL carry for it to be this apply's to remove.
+
+    The number the journal recorded is the one the apply reserved, and it is
+    the one the group must still carry. A record written before the proofs
+    comes forward without one — and then the gid the host carried when the
+    plan was built is what the group must still carry, so a group that was
+    replaced in between is caught all the same.
+    """
+    recorded = _the_number_the_journal_records(state.proofs.get(key))
+    if recorded is not None:
+        return recorded
+    return facts.group_gid.get(name)
 
 
 def _plan_account(
@@ -467,6 +586,13 @@ def _plan_account(
                 f"note: the journal for {agent} records no password baseline — "
                 f"the password state cannot be restored; it is left as it is"
             )
+            # The reason goes with the note: the rollback is judged by the
+            # reason, and a reason that only exists in a note is a reason the
+            # summary cannot name.
+            reasons.append(
+                f"the journal for {agent} records no password baseline, so the password state "
+                "cannot be restored"
+            )
         elif facts.agent_exists and baseline in LOCKABLE_PASSWORD_STATES and (dry_run or facts.passwd_status == "L"):
             if baseline == "NP":
                 updates.append(AccountUpdate(name=agent, password_unlock_to_empty=True))
@@ -494,6 +620,10 @@ def _plan_account(
             notes.append(
                 f"note: {agent}'s password state ({facts.passwd_status}) does not match "
                 f"the recorded baseline ({baseline}); the rollback is incomplete"
+            )
+            reasons.append(
+                f"{agent}'s password state ({facts.passwd_status}) does not match the recorded "
+                f"baseline ({baseline})"
             )
 
     if not ours_group:
@@ -552,6 +682,23 @@ def _plan_account(
     # KEPT — a resource that cannot be shown to be ours is not ours to remove
     # — and the operator is told, because a resource nobody removes is a
     # resource the operator has to remove by hand.
+    #
+    # A pending claim is an INTENT, and the two ways it can fail are not the
+    # same thing:
+    #
+    # * FOREIGN — the host PROVES the resource is somebody else's. Nothing
+    #   of ours is left there, so this pending claim is not our work and it
+    #   does not keep the rollback unfinished. This is the adopted case the
+    #   sudoers contract writes down: a resource that is not ours is not an
+    #   unfinished action of ours;
+    # * UNKNOWN — the host cannot tell the resource apart from ours. It MAY
+    #   be ours, so it is kept, the journal is kept and the operator is told:
+    #   a resource nobody removes is a resource the operator has to remove by
+    #   hand.
+    #
+    # The claim that says CREATED is judged the other way round: a resource
+    # this apply made and the host cannot confirm is unfinished work of ours,
+    # FOREIGN or not — the very reason the journal was kept.
     for key, verdict in verdicts.items():
         if verdict in (PENDING_CONFIRMED, PENDING_ABSENT):
             continue
@@ -568,12 +715,75 @@ def _plan_account(
             f"the {about} is on the host and could not be confirmed as the one this apply created"
         )
 
+    remove_user = ours_user and facts.agent_exists and not lingering_unknown
+
+    # THE HOME AS A RESOURCE OF ITS OWN.
+    #
+    # The home is OURS only if this apply created it: a home that was
+    # already there belongs to somebody else, and nothing may take it away.
+    #
+    # It goes ON ITS OWN, with an rmdir, and only while it is EMPTY: what
+    # is in it may be data this tool never made. It goes the same way
+    # whether the account goes with it or not — and the removal of the
+    # ACCOUNT never takes it: a `userdel --remove` would delete the data
+    # of an agent along with it.
+    remove_home_dir = False
+    remove_private_dirs: tuple[str, ...] = ()
+    if state.created_home:
+        if facts.home_state == DIRECTORY_UNREADABLE:
+            notes.append(
+                f"kept the home {facts.agent_home}: it could not be read, so what is in it "
+                "may not be this tool's to delete"
+            )
+            restorable = False
+            reasons.append(f"the home {facts.agent_home} could not be read")
+        elif facts.home_state == DIRECTORY_EMPTY:
+            # The home is empty: this apply created it and nothing was put
+            # in it, so it is this tool's to take back — with an rmdir.
+            remove_home_dir = True
+            notes.append(
+                f"removing the home {facts.agent_home}: this apply created it, and it is empty"
+            )
+        elif facts.home_state == DIRECTORY_OCCUPIED:
+            # The private state directories inside a home this apply made
+            # are ours — nothing could have been in them before — and they
+            # go first, and only while they are EMPTY.
+            # shortcut: a private directory that holds data keeps the home
+            # with it — this tool does not remove data it did not write.
+            remove_private_dirs = tuple(
+                path for path, what in facts.private_dir_state.items() if what == DIRECTORY_EMPTY
+            )
+            taken = {os.path.basename(path) for path in remove_private_dirs}
+            left = [name for name in facts.home_entries if name not in taken]
+            if left:
+                notes.append(
+                    f"kept the home {facts.agent_home}: it holds {', '.join(left)}, which is "
+                    "not this tool's to delete"
+                )
+                restorable = False
+                reasons.append(f"the home {facts.agent_home} holds data this tool did not create")
+            else:
+                remove_home_dir = True
+                notes.append(
+                    f"removing the home {facts.agent_home}: this apply created it, and it holds "
+                    "nothing but what this rollback takes back"
+                )
+
+    # THE IDENTITIES, to be read again right before the removal: the uid of
+    # the account and the gid of each group. A number the journal records is
+    # the one the apply reserved; a record written before the proofs comes
+    # forward without one, and then what the host carried when the plan was
+    # built is what the resource must still carry.
+    expected_uid = _the_number_the_journal_records(state.proofs.get("user"))
+    expected_own_gid = _the_gid_to_expect(state, facts, "own-group", agent)
+    expected_group_gid = _the_gid_to_expect(state, facts, "group", group)
+
     return AccountAction(
         agent=agent,
         group=group,
         agent_home=facts.agent_home,
         agent_exists=facts.agent_exists,
-        remove_user=ours_user and facts.agent_exists and not lingering_unknown,
+        remove_user=remove_user,
         remove_group=ours_group and facts.group_exists,
         # The account's OWN group belongs to the account: an account that stays
         # keeps the private group it was given, or it is left without the group
@@ -589,7 +799,14 @@ def _plan_account(
         restorable=restorable,
         notes=tuple(notes),
         linger_baseline=linger_baseline,
-        incomplete=reasons[0] if reasons else None,
+        # EVERY reason, not only the first one: the operator has to know what
+        # is left, and the first reason alone does not say it.
+        incomplete="; ".join(reasons) if reasons else None,
+        remove_home_dir=remove_home_dir,
+        remove_private_dirs=remove_private_dirs,
+        expected_uid=expected_uid,
+        expected_own_gid=expected_own_gid,
+        expected_group_gid=expected_group_gid,
     )
 
 
@@ -674,6 +891,20 @@ class Rollback:
             if could_not_read:
                 heavy_unreadable.add(key)
 
+        # The HOME, as a fact about the host: whether it is there, and what
+        # it holds. The rollback may take it back only if this apply created
+        # it, and only while it is empty — so the plan needs to know what is
+        # in it. And it is read only when the journal says the home may be
+        # this tool's: a home that was there before is not looked at all.
+        home_state = DIRECTORY_ABSENT
+        home_entries: tuple[str, ...] = ()
+        private_dir_state: dict[str, str] = {}
+        if state.created_home:
+            home_state, home_entries = _what_a_directory_holds(agent_home_dir)
+            for name in PRIVATE_DIR_NAMES:
+                path = f"{agent_home_dir}/{name}"
+                private_dir_state[path] = _what_a_directory_holds(path)[0]
+
         return RollbackFacts(
             has_record=has_record,
             agent_exists=existing is not None,
@@ -692,6 +923,9 @@ class Rollback:
             pool_paths=pool_paths,
             heavy_identity=heavy_identity,
             heavy_unreadable=frozenset(heavy_unreadable),
+            home_state=home_state,
+            home_entries=home_entries,
+            private_dir_state=private_dir_state,
         )
 
     def build_plan(self, facts: RollbackFacts | None = None) -> RollbackPlan:
@@ -738,29 +972,19 @@ class Rollback:
         if not plan.has_record:
             print(f"nothing to roll back: no record of an apply for {cfg.agent_user}")
             return True
-        # The ACCOUNT may be gone while this script's own writes are not: a failed
-        # `apply` that created the group and then could not create the account left
-        # both behind. The record decides what is rolled back — not the passwd database.
-        if (
-            not plan.agent_exists
-            and not plan.has_targets
-            and not plan.owns_group
-            # A slot that is closed to new participants is a slot the pool
-            # lost: the mode goes back, and the record goes back with it.
-            # A rollback that answered "nothing to roll back" here would
-            # keep the journal AND leave the slot closed.
-            and not plan.has_retired
-            and not plan.owns_heavy_pool
-            and not plan.owns_heavy_base
-            # A pending claim the host CONFIRMED is a resource of ours that is
-            # still there: there is something to roll back. And a claim the
-            # host could NOT confirm is a resource that is still there too:
-            # it is not ours to undo, and the operator has to be told about
-            # it — so the rollback does not answer that there is nothing to
-            # roll back.
-            and not plan.confirmed_pending
-            and not plan.unproven_pending
-        ):
+        # IS THERE ANYTHING TO DO? The PLAN says so — and not a list of
+        # resources written out here, which is a second copy of the truth and
+        # forgets the resources nobody thought of: the private group, the
+        # home, the sudoers rule.
+        #
+        # The ACCOUNT may be gone while this script's own writes are not: a
+        # failed `apply` that created the group and then could not create the
+        # account left both behind. The record decides what is rolled back —
+        # not the passwd database. And a claim the host could not confirm is
+        # work too: the resource is on the host, it is not ours to remove,
+        # and the operator has to be told about it — so the rollback does
+        # not answer that there is nothing to roll back.
+        if not plan.has_work:
             print(f"nothing to roll back: no {cfg.agent_user}")
             return True
         if not plan.agent_exists:
@@ -818,8 +1042,15 @@ class Rollback:
                     self.runner.run("setfacl", "--recursive", "-x", f"u:{cfg.agent_user}", "-x", f"d:u:{cfg.agent_user}", target.path)
                     self.runner.run("setfacl", "--recursive", "-x", f"g:{cfg.agent_group}", "-x", f"d:g:{cfg.agent_group}", target.path)
 
-            self._execute_sudoers(plan.sudoers)
-            complete = self._execute_account(plan.account) and not slot_failures
+            # THE CRITERION OF COMPLETION, in ONE place: every operation
+            # that was planned says whether it is finished, and the rollback
+            # is finished when all of them are. A step that kept a resource
+            # this tool created says so — and a rollback that called itself
+            # finished would destroy the journal that says the resource is
+            # still there.
+            sudoers_incomplete = self._execute_sudoers(plan.sudoers)
+            account_incomplete = self._execute_account(plan.account)
+            complete = account_incomplete is None and sudoers_incomplete is None and not slot_failures
             # The record is removed LAST: a failed step above (`userdel` refuses an
             # account with running processes) must leave the snapshots in place, or the
             # next rollback falls back to REMOVING entries instead of restoring them.
@@ -829,10 +1060,16 @@ class Rollback:
                 self.store.destroy()
                 print("=== rolled back; the worktrees, their branches and their git data were not touched ===")
             else:
-                reason = (
-                    plan.account.incomplete
-                    or (slot_failures[0] if slot_failures else "its password state could not be restored")
-                )
+                # EVERY reason, not only the first one: the operator has to
+                # know what is left, and the first reason alone does not say
+                # it. The account, the sudoers rule and the slot files are
+                # separate steps, and each of them may have its own reason.
+                reasons = [
+                    part
+                    for part in (account_incomplete, sudoers_incomplete, *slot_failures)
+                    if part
+                ]
+                reason = "; ".join(reasons) or "a step could not be completed"
                 eprint(f"the journal for {cfg.agent_user} was kept: {reason}, so the rollback is incomplete")
             return complete
         finally:
@@ -1059,7 +1296,7 @@ class Rollback:
             # abort the rollback.
             self.runner.run(*argv, path, tolerate=True)
 
-    def _execute_sudoers(self, action: SudoersAction | None) -> None:
+    def _execute_sudoers(self, action: SudoersAction | None) -> str | None:
         """Remove the rule — only when the file at the path is THIS TOOL'S file.
 
         The record says the file was created; the IDENTITY says which file
@@ -1072,13 +1309,23 @@ class Rollback:
         onto a name of this tool's own first, and what moved is looked at. So a
         name that was taken over in the meantime is not removed — the file this
         tool wrote is, and nothing else is.
+
+        IT RETURNS WHY THE RULE IS STILL THERE, or None when there is
+        nothing left to do about it. The reason is what the rollback is
+        judged by: a rule this tool created and could not take back is work
+        that is NOT finished, and a rollback that calls itself finished
+        destroys the journal that says the rule is still there.
+
+        An ADOPTED rule is not this tool's to remove, and it does not make
+        the rollback unfinished: the tool owes the host nothing about a file
+        it did not write.
         """
         if action is None:
-            return
+            return None
         path = Path(action.path)
         if not action.owned:
             eprint(f"kept {path}: this script adopted it rather than created it")
-            return
+            return None
         try:
             entry = read_the_file_at(path)
         except PermissionError:
@@ -1087,30 +1334,34 @@ class Rollback:
                 eprint(
                     f"[dry-run] kept {path}: cannot read the sudoers rule without root, so it could not be verified"
                 )
-                return
+                return None
             eprint(f"kept {path}: cannot verify its current content, so it was not removed")
-            return
+            return "the sudoers rule could not be verified"
         except AgentAccountError as error:
             eprint(f"kept {path}: {error}")
-            return
+            return "the sudoers rule could not be verified"
         if entry is None:
-            return
+            # The file is not there: there is nothing left to remove, and a
+            # resource that is not on the host is not a failure.
+            return None
         current, identity = entry
         if current != action.rule:
             eprint(f"kept {path}: its content is not what this script wrote — inspect it by hand")
-            return
+            return "the sudoers rule is not what this script wrote"
         if action.identity is None:
             eprint(
                 f"kept {path}: this script cannot confirm which file it created — the record "
                 "names no file; inspect it by hand"
             )
-            return
+            return "this script cannot confirm which sudoers file it created"
         if identity != action.identity:
             eprint(
                 f"kept {path}: the file there is not the one this script created — it was "
                 "changed or replaced; inspect it by hand"
             )
-            return
+            return "the sudoers file there is not the one this script created"
+
+        failure: list[str] = []
 
         def remove() -> None:
             # The whole identity is handed on — device, inode, change time,
@@ -1120,11 +1371,264 @@ class Rollback:
             removal = remove_the_file_at(path, action.identity, action.rule)
             if not removal.gone:
                 eprint(f"kept {path}: {removal.detail}")
+                failure.append(removal.detail)
 
         self.runner.do(f"rm --force {path}", remove)
+        if failure:
+            return "the sudoers rule could not be removed"
+        return None
 
-    def _execute_account(self, action: AccountAction) -> bool:
-        """Execute the account rollback plan via Ansible."""
+    def _the_resources_are_still_ours(self, action: AccountAction) -> AccountAction:
+        """The account and the two groups, each checked on its own, right before it goes.
+
+        The identity of a resource was read when the PLAN was built, and the
+        plan may be a moment older than the removal. The window between the
+        check and the change cannot be closed — a gid is an identity check AT
+        THE MOMENT it is observed, not a proof of ownership — but it can be
+        made as small as possible, and a resource that was replaced in
+        between is KEPT instead of removed.
+
+        THE TWO GROUPS ARE CHECKED SEPARATELY: they have different
+        dependencies and different consequences — one is the account's own
+        group, the other is the seam the developer works through — and a
+        check that lumped them together would let one of them hide behind
+        the other.
+
+        A resource that is KEPT because it could not be confirmed leaves the
+        rollback unfinished: the claim stays unresolved, the journal stays,
+        and the operator is told.
+        """
+        notes: list[str] = []
+        restorable = action.restorable
+        incomplete = action.incomplete
+        remove_user = action.remove_user
+        remove_own_group = action.remove_own_group
+        remove_group = action.remove_group
+
+        if remove_user:
+            verdict = self._the_account_verdict(action)
+            if verdict is not None:
+                kind, why = verdict
+                remove_user = False
+                if kind == claims.ABSENT:
+                    notes.append(f"the {action.agent} account is already gone")
+                else:
+                    notes.append(f"kept the {action.agent} account: {why}")
+                    restorable = False
+                    incomplete = incomplete or (
+                        f"the {action.agent} account on the host is not the one this apply created"
+                    )
+
+        if remove_own_group:
+            verdict = self._the_group_verdict(action.agent, action.expected_own_gid)
+            if verdict is not None:
+                kind, why = verdict
+                remove_own_group = False
+                if kind == claims.ABSENT:
+                    notes.append(f"the {action.agent} group is already gone")
+                else:
+                    notes.append(f"kept the {action.agent} group: {why}")
+                    restorable = False
+                    incomplete = incomplete or (
+                        f"the {action.agent} group on the host is not the one this apply created"
+                    )
+            elif not remove_user:
+                # The account stays: the group may still be in use.
+                verdict = self._the_private_group_may_go(action)
+                if verdict is not None:
+                    _kind, why = verdict
+                    remove_own_group = False
+                    notes.append(f"kept the {action.agent} group: {why}")
+                    restorable = False
+                    incomplete = incomplete or (
+                        f"the {action.agent} group is still in use by the account that stays"
+                    )
+
+        if remove_group:
+            verdict = self._the_group_verdict(action.group, action.expected_group_gid)
+            if verdict is not None:
+                kind, why = verdict
+                remove_group = False
+                if kind == claims.ABSENT:
+                    notes.append(f"the {action.group} group is already gone")
+                else:
+                    notes.append(f"kept the {action.group} group: {why}")
+                    restorable = False
+                    incomplete = incomplete or (
+                        f"the {action.group} group on the host is not the one this apply created"
+                    )
+
+        return replace(
+            action,
+            remove_user=remove_user,
+            remove_own_group=remove_own_group,
+            remove_group=remove_group,
+            notes=action.notes + tuple(notes),
+            restorable=restorable,
+            incomplete=incomplete,
+        )
+
+    def _the_account_verdict(self, action: AccountAction) -> tuple[str, str] | None:
+        """May the account go? None when it may — and why it may not.
+
+        The uid is read NOW, right before the removal, and not remembered
+        from the plan: the same window the groups have, and the same rule. A
+        uid that could not be read is a state nobody could confirm — and a
+        state nobody could confirm is not a proof in either direction.
+        """
+        if action.expected_uid is None:
+            return None
+        try:
+            entry = self.accounts.passwd(action.agent)
+        except OSError as error:
+            return claims.UNKNOWN, f"its uid could not be read ({error})"
+        if entry is None:
+            return claims.ABSENT, "it is not on the host any more"
+        if entry.uid != action.expected_uid:
+            return claims.FOREIGN, (
+                f"its uid is {entry.uid}, not the {action.expected_uid} this apply created — it was replaced"
+            )
+        return None
+
+    def _the_group_verdict(self, name: str, expected_gid: int | None) -> tuple[str, str] | None:
+        """May this group be taken back? None when it may — and why it may not.
+
+        The gid is read NOW, right before the removal, and not remembered
+        from the plan: the same rule the uid of the account follows, and the
+        same window. Three answers:
+
+        * it carries the gid this apply gave it — it goes;
+        * it is not on the host any more — there is nothing to remove;
+        * it carries another gid, or its gid could not be read — it is
+          KEPT, the claim stays unresolved, and nothing acts on it.
+        """
+        try:
+            entry = self.accounts.group(name)
+        except OSError as error:
+            return claims.UNKNOWN, f"its gid could not be read ({error})"
+        if entry is None:
+            return claims.ABSENT, "it is not on the host any more"
+        if expected_gid is None:
+            return claims.UNKNOWN, (
+                "the gid this tool created is not recorded, so it cannot be confirmed as this tool's"
+            )
+        if entry.gid != expected_gid:
+            return claims.FOREIGN, (
+                f"its gid is {entry.gid}, not the {expected_gid} this apply created — it was replaced"
+            )
+        return None
+
+    def _the_private_group_may_go(self, action: AccountAction) -> tuple[str, str] | None:
+        """May the private group go while the account that uses it stays?
+
+        The private group is the ACCOUNT's group, and the rollback takes the
+        account and its group in ONE run — the account FIRST, and the group
+        after it. An account that goes in that run frees its group.
+
+        An account that STAYS is a different matter: it may still point at
+        the group as its primary group, and a group that is not there leaves
+        the account broken instead of a whole one. So the state is read NOW,
+        and a state that cannot be read keeps the group.
+        """
+        try:
+            entry = self.accounts.passwd(action.agent)
+        except OSError as error:
+            return claims.UNKNOWN, f"the account that uses it could not be read ({error})"
+        if entry is None:
+            return None
+        try:
+            group = self.accounts.group(action.agent)
+        except OSError as error:
+            return claims.UNKNOWN, f"its gid could not be read ({error})"
+        if group is None:
+            return None
+        if entry.gid == group.gid:
+            return claims.FOREIGN, "the account that stays still uses it as its primary group"
+        if action.agent in group.members:
+            return claims.FOREIGN, "the account that stays is still a member of it"
+        return None
+
+    def _the_account_may_go(self, action: AccountAction) -> tuple[str | None, str | None]:
+        """Where the account may be moved before it goes — and why it may not.
+
+        `userdel` removes the account's PRIMARY group when that group is named
+        after the account and the host allows it (USERGROUPS_ENAB). A group
+        this tool ADOPTED is not the tool's to remove, and the rollback takes
+        a group back only when the journal says it created one. So the
+        account is moved onto another group BEFORE it goes — and when it
+        cannot be moved, the account STAYS: a group that goes away with the
+        account is a price this tool does not pay for an account it removes.
+
+        The first answer is the group to move the account onto; the second is
+        why the account may not go at all.
+        """
+        if not action.remove_user or action.remove_own_group:
+            # The account stays anyway — then there is nothing to move it
+            # off; or the private group is the tool's to remove, and
+            # `userdel` taking it with the account is what the rollback wants.
+            return None, None
+        try:
+            entry = self.accounts.passwd(action.agent)
+        except OSError as error:
+            return None, f"the {action.agent} account could not be read ({error})"
+        if entry is None:
+            return None, None
+        try:
+            group = self.accounts.group(action.agent)
+        except OSError as error:
+            return None, f"the {action.agent} group could not be read ({error})"
+        if group is None or entry.gid != group.gid:
+            # There is no group of that name, or the account's PRIMARY group
+            # is another one: `userdel` takes nothing else with it.
+            return None, None
+        target = self._a_group_the_account_may_go_to(action)
+        if target is None:
+            return None, (
+                f"the {action.agent} account still uses the {action.agent} group as its primary "
+                "group, and that group is not this tool's to remove"
+            )
+        return target, None
+
+    def _a_group_the_account_may_go_to(self, action: AccountAction) -> str | None:
+        """The group the account may be moved onto — the collaboration group.
+
+        It is the seam the account already belongs to, and it is there while
+        the account is: the collaboration group is removed LAST, after the
+        account is gone. A host that does not carry it offers nothing, and
+        then the account stays where it is.
+        """
+        try:
+            group = self.accounts.group(action.group)
+        except OSError:
+            return None
+        if group is None:
+            return None
+        return action.group
+
+    def _execute_account(self, action: AccountAction) -> str | None:
+        """Execute the account rollback plan via Ansible.
+
+        IT RETURNS WHY THE ACCOUNT WORK IS NOT FINISHED, or None when it is
+        finished. The reason comes from the EXECUTION and not from the plan:
+        the plan was built a moment earlier, and the resources that were kept
+        are the ones this call decided about.
+        """
+        # THE IDENTITIES, read again right before the removal: the plan may
+        # be a moment older than the change it describes.
+        action = self._the_resources_are_still_ours(action)
+        # THE ACCOUNT'S OWN GROUP: `userdel` takes the account's PRIMARY
+        # group with it, and a group this tool adopted is not the tool's to
+        # remove. The account is moved onto another group before it goes —
+        # and when it cannot be, the account stays and the rollback says so.
+        move_to, why = self._the_account_may_go(action)
+        if why is not None:
+            action = replace(
+                action,
+                remove_user=False,
+                restorable=False,
+                incomplete=action.incomplete or why,
+                notes=action.notes + (f"kept the {action.agent} account: {why}",),
+            )
         for note in action.notes:
             if (
                 note.startswith("note:")
@@ -1138,7 +1642,14 @@ class Rollback:
         # The uid of the account that is still there: the manager's unit
         # is named after it, and the manager has to be stopped before the
         # account can go.
-        account = self.accounts.passwd(action.agent)
+        try:
+            account = self.accounts.passwd(action.agent)
+        except OSError:
+            # The account could not be read: there is no manager unit to name
+            # and no uid to hand to the playbook. The removal it belonged to
+            # was already refused by the check above — a state nobody could
+            # read is not a state anybody may act on.
+            account = None
         variables = {
             "agent_account_state": "absent",
             "agent_account_uid": account.uid if account is not None else "",
@@ -1149,6 +1660,18 @@ class Rollback:
             "agent_remove_user": action.remove_user,
             "agent_remove_group": action.remove_group,
             "agent_remove_own_group": action.remove_own_group,
+            # The HOME as a resource of its own: it goes with an rmdir, and
+            # only while it is empty. The removal of the ACCOUNT never takes
+            # it — that would delete the data of an agent along with it.
+            "agent_remove_home_dir": action.remove_home_dir,
+            # The private state directories the rollback takes back: the ones
+            # inside a home this apply created, and the ones that are empty.
+            "agent_remove_private_dirs": list(action.remove_private_dirs),
+            # The group the account is moved onto before it goes: `userdel`
+            # takes the account's PRIMARY group with it, and a group this tool
+            # adopted is not the tool's to remove. Empty when the account may
+            # go as it is.
+            "agent_move_account_to": move_to or "",
             "agent_user_updates": [u.as_dict() for u in action.user_updates],
             "agent_acl_grants": [],
             "agent_heavy_base": action.heavy_base,
@@ -1163,7 +1686,7 @@ class Rollback:
             "agent_linger_marker_path": str(systemd.LINGER_DIR / action.agent),
         }
         self.ansible.run(variables, check=self.cfg.dry_run)
-        return action.restorable
+        return action.incomplete
 
     # Compatibility wrappers used by existing tests/callers.
     def _sudoers(self) -> None:
@@ -1174,7 +1697,7 @@ class Rollback:
     def _account_and_groups(self, existing: PasswdEntry | None) -> bool:
         facts = self.collect_facts()
         plan = self.build_plan(facts)
-        return self._execute_account(plan.account)
+        return self._execute_account(plan.account) is None
 
     def _password_state(self) -> str:
         """The CURRENT state, read the same fail-closed way `apply` reads it.

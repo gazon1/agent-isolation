@@ -62,7 +62,7 @@ from .acl import (
     write_grants,
 )
 from .ansible import Ansible
-from .config import SUDO_COMMAND, Config, is_absent, is_inside_home, require_storable
+from .config import PRIVATE_DIR_NAMES, SUDO_COMMAND, Config, is_absent, is_inside_home, require_storable
 from .errors import SELF_NAME, AgentAccountError, eprint
 from .git import Git
 from .heavy import (
@@ -154,6 +154,11 @@ class Preflight(NamedTuple):
     #: apply — the two ownership units have independent lifetimes, and the
     #: claim is about the moment BEFORE the playbook created them.
     heavy_status: tuple[Status, Status]
+    #: The home did NOT exist before this apply: the playbook creates it,
+    #: and the rollback may take it back ON ITS OWN when the account it
+    #: belongs to stays. A home that was already there is not this tool's to
+    #: take away, and this field is how the journal says so.
+    home_created: bool
     #: The account plan and the memberships, as decided in the preflight.
     plan: AccountPlan
     updates: tuple[AccountUpdate, ...]
@@ -432,7 +437,7 @@ class Provisioner:
         # the memberships observed — and no claim about ownership: a claim
         # about a resource that does not exist yet is a claim `rollback`
         # believes, and it would delete an account this script never made.
-        self._persist_plan(preflight.plan, preflight.members, preflight.linger)
+        self._persist_plan(preflight.plan, preflight.members, preflight.linger, preflight.home_created)
         self.sudoers.install(preflight.sudoers)
         if cfg.dry_run and preflight.group_status == "absent":
             # Ansible cannot declare this in check mode (it validates the group on
@@ -495,13 +500,24 @@ class Provisioner:
                 self._variables(agent_home_dir, account, updates, include_acl_grants=False),
                 check=False,
             )
-        except BaseException:
+        except BaseException as error:
             # The playbook failed. A pending claim about a resource that is not
             # on the host is taken back — there is nothing to undo, and a claim
             # about a resource that does not exist is a claim `rollback` would
             # believe. A pending claim about a resource that IS there stays:
             # the playbook made it, and the rollback has to know.
-            self._settle_the_pending_claims()
+            #
+            # The settlement is a WRITE of the journal, and a write can fail:
+            # a full disk, a read-only state directory. That failure must NOT
+            # replace the failure the playbook failed with — the playbook's
+            # error is what the operator has to see, and it carries the
+            # traceback that says where it happened. So the settlement is
+            # ISOLATED, and its failure is told as a NOTE on the error that
+            # goes out.
+            try:
+                self._settle_the_pending_claims()
+            except Exception as settlement_error:
+                self._the_journal_write_failed(error, settlement_error)
             raise
         # The claims about the resources this apply FOUND are written HERE —
         # after the playbook. A resource that was there BEFORE this apply
@@ -561,6 +577,11 @@ class Provisioner:
         # Asked before the first write: `apply` chmods this path and installs the
         # agent's private state in it.
         require_own_home(cfg, self.accounts, agent_home_dir)
+        # The home as a FACT about the host BEFORE this apply: the playbook
+        # creates it, so a home that was not there is this tool's — and a
+        # rollback may take it back on its own. A home that WAS there belongs
+        # to somebody else, and nothing may take it away.
+        home_created = not os.path.exists(agent_home_dir)
         print(f"=== agent account: {cfg.agent_user} (group {cfg.agent_group}) for {cfg.dev_name} ===")
 
         account = self.accounts.passwd(cfg.agent_user)
@@ -704,6 +725,7 @@ class Provisioner:
             plan=plan,
             updates=updates,
             members=members,
+            home_created=home_created,
             linger=self._linger_baseline(account),
             sudoers=sudoers,
         )
@@ -1747,14 +1769,17 @@ class Provisioner:
         )
         try:
             self._retirement.close()
-        except BaseException:
+        except BaseException as error:
             # The retirement puts the modes back when it gives up, so nothing
             # was changed — and the record is taken back with it. Only the
             # record THIS run wrote, and only the one whose mode really went
             # back: a slot whose mode could NOT be put back keeps its record,
             # because the file is still closed to new participants and the
             # journal is what explains that.
-            self._forget_the_restored_slots(self._retirement.failures)
+            try:
+                self._forget_the_restored_slots(self._retirement.failures)
+            except Exception as settlement_error:
+                self._the_journal_write_failed(error, settlement_error)
             raise
 
     def _record_the_intent(self, path: Path, mode: int, identity: tuple[int, int]) -> None:
@@ -1908,8 +1933,11 @@ class Provisioner:
             return publish_directory(
                 self.cfg.state_dir, path, mode, on_prepared=the_intent_is_recorded
             )
-        except BaseException:
-            self.journal.unpending(key)
+        except BaseException as error:
+            try:
+                self.journal.unpending(key)
+            except Exception as settlement_error:
+                self._the_journal_write_failed(error, settlement_error)
             raise
 
     def _record_pending_claims(self, plan: AccountPlan) -> None:
@@ -1954,6 +1982,29 @@ class Provisioner:
         if key in ("heavy-base", "heavy-pool"):
             return self._heavy_identity.get(key, "")
         return ""
+
+    def _the_journal_write_failed(self, error: BaseException, failure: Exception) -> None:
+        """A journal write that failed while another failure was on its way out.
+
+        The failure that is going out is the one the operator has to see: it
+        is the failure of the PHASE, and it carries the traceback that says
+        where it happened. A journal write that failed on the way out does
+        not replace it — the write's failure is told as a NOTE on it, and
+        the operator is told that the journal may hold claims in an
+        intermediate state: claims no rollback may act on until somebody has
+        looked at the host by hand.
+
+        The journal is NOT reconciled in that case: the claims it holds are
+        still pending, and a pending claim is not a claim — the rollback
+        confirms it against the host before it acts on it.
+        """
+        message = (
+            f"the journal could not be written ({failure}); the journal may hold claims in an "
+            "intermediate state, and no rollback may act on them until somebody has looked at "
+            "the host by hand"
+        )
+        error.add_note(message)
+        eprint(f"error: {message}")
 
     def _settle_the_pending_claims(self) -> None:
         """The pending claims, after the playbook failed.
@@ -2243,7 +2294,11 @@ class Provisioner:
         return tuple(updates), members
 
     def _persist_plan(
-        self, plan: AccountPlan, members: tuple[tuple[str, str, bool], ...], linger: str
+        self,
+        plan: AccountPlan,
+        members: tuple[tuple[str, str, bool], ...],
+        linger: str,
+        home_created: bool,
     ) -> None:
         """The baseline, recorded NOW — after every reading, before the first write.
 
@@ -2265,6 +2320,10 @@ class Provisioner:
         for subject, group, is_member in members:
             self.journal.observe_member(subject, group, is_member)
         self.journal.linger(linger)
+        # The home: a fact about the host BEFORE this apply, and the only
+        # thing that says whether the home this apply leaves behind is one
+        # it may take back.
+        self.journal.created_home(home_created)
 
     def _snapshot_targets(self, agent_home_dir: str) -> None:
         """`getfacl`'s own output BEFORE the playbook writes, so rollback can put it back.
@@ -2350,9 +2409,7 @@ class Provisioner:
             "agent_create_user": created,
             "agent_create_group": self.accounts.group(cfg.agent_group) is None,
             "agent_private_dirs": [
-                f"{agent_home_dir}/.gradle",
-                f"{agent_home_dir}/.android",
-                f"{agent_home_dir}/.cache",
+                f"{agent_home_dir}/{name}" for name in PRIVATE_DIR_NAMES
             ],
             "agent_group_exists": self.accounts.group(cfg.agent_group) is not None,
             "agent_user_exists": account is not None,

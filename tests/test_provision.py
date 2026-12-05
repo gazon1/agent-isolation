@@ -3473,3 +3473,37 @@ class TestTheManagerIsPartOfTheApply:
         build_provisioner(ctx, store).apply()
         out = capsys.readouterr().out
         assert '=== done' in out, out
+
+
+class TestASettlementFailureDoesNotReplaceTheFailure:
+    """A journal that cannot be written does not replace the failure that is
+    on its way out.
+
+    The playbook's error is the one the operator has to see: it carries the
+    traceback that says where it happened. The failed journal write is told
+    as a NOTE on it — and the claims stay PENDING, because a pending claim
+    is not a claim: the rollback confirms it against the host before it acts
+    on it.
+    """
+
+    def _failing_playbook(self, ctx):
+        def run(variables, check=False):
+            raise AgentAccountError('the playbook failed')
+
+        ctx.ansible.run = run
+
+    def test_the_playbook_failure_is_the_one_that_goes_out(self, tree):
+        ctx = tree.context(roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        self._failing_playbook(ctx)
+
+        def unpending(key):
+            raise OSError(28, 'No space left on device')
+
+        provisioner.journal.unpending = unpending
+        with pytest.raises(AgentAccountError) as caught:
+            provisioner.apply()
+        assert 'the playbook failed' in str(caught.value), str(caught.value)
+        notes = getattr(caught.value, '__notes__', [])
+        assert any('the journal could not be written' in note for note in notes), notes
