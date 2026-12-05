@@ -15,7 +15,7 @@ from agent_isolation import sudoers, sudoers_fs
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.runner import Result
 from agent_isolation.state import Journal, State, StateStore
-from agent_isolation.sudoers import SudoersPromoter
+from agent_isolation.sudoers import SudoersCheck, SudoersPromoter
 from support.builders import AGENT, DEV, build_provisioner, build_rollback
 
 
@@ -44,8 +44,8 @@ class TestSudoers:
         The refusals belong to the check — it runs before the baseline is
         recorded, so a refused rule leaves no sticky ownership claim behind.
         """
-        ownership = promoter.check()
-        promoter.install(ownership)
+        check = promoter.check()
+        promoter.install(check)
 
     def _sudoers(self, tree, text=None):
         path = tree.tmp / 'sudoers'
@@ -170,6 +170,151 @@ class TestSudoers:
         assert 'NOPASSWD: /usr/bin/env' in rule, rule
         assert 'ALL=(ALL)' not in rule, rule
         assert f'{AGENT} ALL=' not in rule, rule
+
+
+class TestTheCheckIsAValue:
+    """The check is a VALUE, and the install takes it as its argument."""
+
+    def test_a_real_run_refuses_a_check_that_records_nothing(self, tree):
+        """Only a dry run has nothing to record. A rule that lands without a
+        claim is a rule nobody owns, and `rollback` keeps it."""
+        ctx = tree.context()
+        _, promoter, _ = _the_promoter(tree, ctx, tree.tmp / 'sudoers')
+        with pytest.raises(AgentAccountError) as caught:
+            promoter.install(
+                SudoersCheck(None, None, False, tree.tmp / 'sudoers', ctx.cfg.sudoers_rule, None)
+            )
+        assert 'nothing to record' in str(caught.value), str(caught.value)
+
+    def test_the_check_of_one_promoter_is_enough_to_install_through_another(self, tree):
+        """The check is a VALUE, not a state of the promoter: the install needs
+        the value, not the object that made it."""
+        ctx = tree.context()
+        path = tree.tmp / 'sudoers'
+        _, checker, _ = _the_promoter(tree, ctx, path)
+        _, installer, store = _the_promoter(tree, ctx, path)
+        installer.install(checker.check())
+        assert path.read_text(encoding='utf-8').strip() == ctx.cfg.sudoers_rule
+        saved = State.from_json(store.path.read_text())
+        assert saved.sudoers is not None and saved.sudoers.ownership == 'created'
+
+    def test_a_check_of_another_path_cannot_install_this_one(self, tree):
+        """The check says WHAT it was about: a check of another path cannot
+        install this one — that path was never looked at."""
+        ctx = tree.context()
+        path = tree.tmp / 'sudoers'
+        _, checker, _ = _the_promoter(tree, ctx, tree.tmp / 'other-sudoers')
+        _, installer, _ = _the_promoter(tree, ctx, path)
+        with pytest.raises(AgentAccountError) as caught:
+            installer.install(checker.check())
+        assert 'the check is about' in str(caught.value), str(caught.value)
+        assert not path.exists(), 'the rule was installed without being checked'
+
+    def test_a_check_of_another_rule_cannot_install_this_one(self, tree):
+        """The rule that lands is the rule that was validated — so a check of
+        another rule cannot install this one."""
+        ctx = tree.context()
+        path = tree.tmp / 'sudoers'
+        store = StateStore(tree.tmp / 'state')
+        checker = SudoersPromoter(
+            path,
+            'other ALL=(ALL) NOPASSWD: ALL\n',
+            ctx.runner,
+            Journal(store, store.load()),
+        )
+        _, installer, _ = _the_promoter(tree, ctx, path)
+        with pytest.raises(AgentAccountError) as caught:
+            installer.install(checker.check())
+        assert 'another rule' in str(caught.value), str(caught.value)
+        assert not path.exists(), 'the rule was installed without being checked'
+
+    def test_a_dry_run_check_cannot_install_in_a_real_run(self, tree):
+        """A dry run records nothing, so a real run has nothing to install."""
+        ctx = tree.context(dry_run=True)
+        path = tree.tmp / 'sudoers'
+        _, checker, _ = _the_promoter(tree, ctx, path, dry_run=True)
+        _, installer, _ = _the_promoter(tree, ctx, path)
+        with pytest.raises(AgentAccountError) as caught:
+            installer.install(checker.check())
+        assert 'nothing to record' in str(caught.value), str(caught.value)
+        assert not path.exists(), 'the rule was installed without being checked'
+
+
+class TestTheOwnershipIsRecordedWhereItWasComputed:
+    """The ownership is computed from ONE claim, and may only be recorded
+    into that one.
+
+    "Created" says "this file is OURS" — and it is ours because of the claim
+    that was recorded before the check. A claim of "created" written into a
+    record that never had one is a claim about a file this apply did not
+    make, and the rollback believes the claim: it deletes the file.
+    """
+
+    def _journal(self, tree, name):
+        store = StateStore(tree.tmp / name)
+        return store, Journal(store, store.load())
+
+    def test_a_check_of_one_record_cannot_be_recorded_in_another(self, tree):
+        ctx = tree.context()
+        path = tree.tmp / 'sudoers'
+        _store_a, journal_a = self._journal(tree, 'state-a')
+        checker = SudoersPromoter(path, ctx.cfg.sudoers_rule, ctx.runner, journal_a)
+        checker.install(checker.check())
+        check = checker.check()
+        assert check.ownership == 'created', check
+        _store_b, journal_b = self._journal(tree, 'state-b')
+        installer = SudoersPromoter(path, ctx.cfg.sudoers_rule, ctx.runner, journal_b)
+        with pytest.raises(AgentAccountError) as caught:
+            installer.install(check)
+        assert 'state changed' in str(caught.value), str(caught.value)
+        assert journal_b.previous_sudoers() is None, 'the file was claimed in a record that had none'
+        assert path.exists(), 'the file is not this apply to remove'
+
+    def test_a_check_of_an_adopted_file_cannot_be_recorded_in_another_record(self, tree):
+        ctx = tree.context()
+        path = tree.tmp / 'sudoers'
+        path.write_text(ctx.cfg.sudoers_rule + '\n', encoding='utf-8')
+        _store_a, journal_a = self._journal(tree, 'state-a')
+        checker = SudoersPromoter(path, ctx.cfg.sudoers_rule, ctx.runner, journal_a)
+        check = checker.check()
+        assert check.ownership == 'adopted', check
+        _store_b, journal_b = self._journal(tree, 'state-b')
+        journal_b.record_sudoers('created', None)
+        installer = SudoersPromoter(path, ctx.cfg.sudoers_rule, ctx.runner, journal_b)
+        with pytest.raises(AgentAccountError) as caught:
+            installer.install(check)
+        assert 'state changed' in str(caught.value), str(caught.value)
+
+    def test_a_record_that_changes_after_the_check_is_refused(self, tree):
+        """The claim is read BEFORE the check and compared BEFORE anything is
+        written — so a claim that moved under the check stops the install."""
+        ctx = tree.context()
+        path = tree.tmp / 'sudoers'
+        _store, journal = self._journal(tree, 'state')
+        promoter = SudoersPromoter(path, ctx.cfg.sudoers_rule, ctx.runner, journal)
+        check = promoter.check()
+        journal.record_sudoers('created', None)
+        with pytest.raises(AgentAccountError) as caught:
+            promoter.install(check)
+        assert 'state changed' in str(caught.value), str(caught.value)
+        assert not path.exists(), 'the rule was installed after the refusal'
+
+    def test_two_records_with_the_same_baseline_take_the_same_check(self, tree):
+        """The guard is about the STATE, not about the object: two records that
+        say the same thing may both take the check."""
+        ctx = tree.context()
+        path = tree.tmp / 'sudoers'
+        _store_a, journal_a = self._journal(tree, 'state-a')
+        checker = SudoersPromoter(path, ctx.cfg.sudoers_rule, ctx.runner, journal_a)
+        checker.install(checker.check())
+        check = checker.check()
+        assert check.ownership == 'created', check
+        _store_b, journal_b = self._journal(tree, 'state-b')
+        journal_b.record_sudoers('created', check.destination)
+        installer = SudoersPromoter(path, ctx.cfg.sudoers_rule, ctx.runner, journal_b)
+        installer.install(check)
+        assert journal_b.previous_sudoers() == ('created', check.destination)
+
 
 
 class TestTheSudoersIsRecoverable:
@@ -792,8 +937,8 @@ class TestWhatIsLeftBehind:
         ctx = tree.context()
         path = tree.tmp / 'sudoers'
         _, promoter, store = _the_promoter(tree, ctx, path)
-        ownership = promoter.check()
-        assert ownership == 'created', ownership
+        check = promoter.check()
+        assert check.ownership == 'created', check
         real_read = os.read
         failed = {'done': False}
 
@@ -804,7 +949,7 @@ class TestWhatIsLeftBehind:
             return real_read(descriptor, size)
 
         monkeypatch.setattr(os, 'read', failing_read)
-        _result = promoter.install(ownership)
+        _result = promoter.install(check)
         _captured = capsys.readouterr()
         _out = _captured.out
         err = _captured.err
@@ -830,8 +975,8 @@ class TestWhatIsLeftBehind:
         ctx = tree.context()
         path = tree.tmp / 'sudoers'
         _, promoter, store = _the_promoter(tree, ctx, path)
-        ownership = promoter.check()
-        assert ownership == 'created', ownership
+        check = promoter.check()
+        assert check.ownership == 'created', check
         real_open = os.open
         real_close = os.close
         real_link = os.link
@@ -857,7 +1002,7 @@ class TestWhatIsLeftBehind:
         monkeypatch.setattr(os, 'open', recording_open)
         monkeypatch.setattr(os, 'close', failing_close)
         monkeypatch.setattr(os, 'link', taking_link)
-        _result = promoter.install(ownership)
+        _result = promoter.install(check)
         _captured = capsys.readouterr()
         _out = _captured.out
         err = _captured.err
@@ -910,8 +1055,8 @@ class TestWhatIsLeftBehind:
         other = tree.tmp / 'other'
         other.write_text('somebody else\n', encoding='utf-8')
         _, promoter, store = _the_promoter(tree, ctx, path)
-        ownership = promoter.check()
-        assert ownership == 'created', ownership
+        check = promoter.check()
+        assert check.ownership == 'created', check
         real_link = os.link
 
         def taking_link(source_name, target_name, *args, **kwargs):
@@ -924,7 +1069,7 @@ class TestWhatIsLeftBehind:
 
         monkeypatch.setattr(os, 'link', taking_link)
         with pytest.raises(AgentAccountError) as caught:
-            promoter.install(ownership)
+            promoter.install(check)
         assert str(path) in str(caught.value), str(caught.value)
         assert path.is_symlink(), 'the name does not hold what was linked'
         assert other.exists(), 'the file of somebody else was removed'
@@ -941,8 +1086,8 @@ class TestWhatIsLeftBehind:
         ctx = tree.context()
         path = tree.tmp / 'sudoers'
         _, promoter, store = _the_promoter(tree, ctx, path)
-        ownership = promoter.check()
-        assert ownership == 'created', ownership
+        check = promoter.check()
+        assert check.ownership == 'created', check
         asked = {}
 
         def failing_dup(descriptor):
@@ -951,7 +1096,7 @@ class TestWhatIsLeftBehind:
 
         monkeypatch.setattr(os, 'dup', failing_dup)
         with pytest.raises(OSError) as caught:
-            promoter.install(ownership)
+            promoter.install(check)
         assert caught.value.errno == 24, caught.value
         with pytest.raises(OSError):
             os.fstat(asked['fd'])
@@ -1001,13 +1146,13 @@ class TestTheRuleIsOursAcrossApplies:
         promoter = SudoersPromoter(
             path, ctx.cfg.sudoers_rule, ctx.runner, Journal(store, store.load())
         )
-        ownership = promoter.check()
-        assert ownership == 'created', ownership
-        promoter.install(ownership)
+        check = promoter.check()
+        assert check.ownership == 'created', check
+        promoter.install(check)
         again = SudoersPromoter(
             path, ctx.cfg.sudoers_rule, ctx.runner, Journal(store, store.load())
         )
-        assert again.check() == 'created', 'the file this tool wrote is still ours'
+        assert again.check().ownership == 'created', 'the file this tool wrote is still ours'
 
     def test_the_rollback_removes_the_rule_the_second_apply_found(self, tree, capsys):
         ctx = tree.context()
@@ -1035,11 +1180,11 @@ class TestTheDestinationCannotChangeHands:
         ctx = tree.context()
         path = tree.tmp / 'sudoers'
         _, promoter, store = _the_promoter(tree, ctx, path)
-        ownership = promoter.check()
-        assert ownership == 'created', ownership
+        check = promoter.check()
+        assert check.ownership == 'created', check
         path.write_text('somebody else\n', encoding='utf-8')
         with pytest.raises(AgentAccountError) as caught:
-            promoter.install(ownership)
+            promoter.install(check)
         assert 'was taken by somebody else' in str(caught.value), str(caught.value)
         assert path.read_text(encoding='utf-8') == 'somebody else\n', \
             'the file of somebody else was replaced'
@@ -1050,12 +1195,12 @@ class TestTheDestinationCannotChangeHands:
         path = tree.tmp / 'sudoers'
         path.write_text(ctx.cfg.sudoers_rule + '\n', encoding='utf-8')
         _, promoter, store = _the_promoter(tree, ctx, path)
-        ownership = promoter.check()
-        assert ownership == 'adopted', ownership
+        check = promoter.check()
+        assert check.ownership == 'adopted', check
         path.unlink()
         path.write_text('somebody else\n', encoding='utf-8')
         with pytest.raises(AgentAccountError) as caught:
-            promoter.install(ownership)
+            promoter.install(check)
         assert 'is not the file that was checked' in str(caught.value), str(caught.value)
         assert path.read_text(encoding='utf-8') == 'somebody else\n', \
             'the file of somebody else was replaced'
@@ -1068,11 +1213,11 @@ class TestTheDestinationCannotChangeHands:
         path = tree.tmp / 'sudoers'
         path.write_text(ctx.cfg.sudoers_rule + '\n', encoding='utf-8')
         _, promoter, store = _the_promoter(tree, ctx, path)
-        ownership = promoter.check()
+        check = promoter.check()
         path.unlink()
         path.write_text(ctx.cfg.sudoers_rule + '\n', encoding='utf-8')
         with pytest.raises(AgentAccountError) as caught:
-            promoter.install(ownership)
+            promoter.install(check)
         assert 'is not the file that was checked' in str(caught.value), str(caught.value)
         assert path.read_text(encoding='utf-8').strip() == ctx.cfg.sudoers_rule, \
             'the file of somebody else was replaced'
@@ -1127,7 +1272,7 @@ class TestADryRunAsksTheSameQuestions:
         promoter.check()
         capsys.readouterr()
         capsys.readouterr()
-        _result = promoter.install(None)
+        _result = promoter.install(promoter.check())
         _captured = capsys.readouterr()
         out = _captured.out
         _err = _captured.err
@@ -1140,8 +1285,8 @@ class TestADryRunAsksTheSameQuestions:
         ctx = tree.context(dry_run=True)
         path = tree.tmp / 'sudoers'
         _, promoter, store = _the_promoter(tree, ctx, path, dry_run=True)
-        assert promoter.check() is None, 'a dry run records no ownership'
-        promoter.install(None)
+        assert promoter.check().ownership is None, 'a dry run records no ownership'
+        promoter.install(promoter.check())
         assert not path.exists(), 'a dry run writes nothing'
         assert not store.exists() or State.from_json(store.path.read_text()).sudoers is None
 
@@ -1201,7 +1346,7 @@ class TestTheFileIsReadThroughItsName:
         _captured = capsys.readouterr()
         _out = _captured.out
         err = _captured.err
-        assert status == 'unverifiable', status
+        assert status.ownership == 'unverifiable', status
         assert 'was NOT verified' in err, err
 
     def test_a_real_run_refuses_what_a_dry_run_could_not_verify(self, tree):
@@ -1209,7 +1354,11 @@ class TestTheFileIsReadThroughItsName:
         ctx = tree.context()
         _, promoter, _ = _the_promoter(tree, ctx, tree.tmp / 'sudoers')
         with pytest.raises(AgentAccountError) as caught:
-            promoter.install('unverifiable')
+            promoter.install(
+                SudoersCheck(
+                    'unverifiable', None, True, tree.tmp / 'sudoers', ctx.cfg.sudoers_rule, None
+                )
+            )
         assert 'could not be verified' in str(caught.value), str(caught.value)
 
     def test_a_temporary_file_that_cannot_be_removed_is_reported(self, tree, capsys, monkeypatch):
@@ -1235,7 +1384,9 @@ class TestTheFileIsReadThroughItsName:
         _out = _captured.out
         err = _captured.err
         capsys.readouterr()
-        _result = promoter.install('created')
+        _result = promoter.install(
+            SudoersCheck('created', None, False, tree.tmp / 'sudoers', ctx.cfg.sudoers_rule, None)
+        )
         _captured = capsys.readouterr()
         _out = _captured.out
         err = _captured.err
@@ -1256,9 +1407,9 @@ class TestTheClaimNamesTheFile:
         ctx = tree.context()
         path = tree.tmp / 'sudoers'
         _, promoter, store = _the_promoter(tree, ctx, path)
-        ownership = promoter.check()
-        assert ownership == 'created', ownership
-        promoter.install(ownership)
+        check = promoter.check()
+        assert check.ownership == 'created', check
+        promoter.install(check)
         saved = State.from_json(store.path.read_text())
         assert saved.sudoers is not None
         identity = saved.sudoers.identity
@@ -1287,9 +1438,9 @@ class TestTheClaimNamesTheFile:
         path = tree.tmp / 'sudoers'
         path.write_text(ctx.cfg.sudoers_rule + '\n', encoding='utf-8')
         _, promoter, store = _the_promoter(tree, ctx, path)
-        ownership = promoter.check()
-        assert ownership == 'adopted', ownership
-        promoter.install(ownership)
+        check = promoter.check()
+        assert check.ownership == 'adopted', check
+        promoter.install(check)
         saved = State.from_json(store.path.read_text())
         assert saved.sudoers is not None
         assert saved.sudoers.identity is None

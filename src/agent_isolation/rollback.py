@@ -15,6 +15,7 @@ from types import MappingProxyType
 from . import systemd
 from .accounts import (
     LOCKABLE_PASSWORD_STATES,
+    AccountUpdate,
     PasswdEntry,
     SystemAccounts,
     agent_home,
@@ -76,12 +77,6 @@ def _freeze_mapping(mapping: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({k: _freeze_value(v) for k, v in dict(mapping).items()})
 
 
-def _freeze_updates(
-    updates: tuple[Mapping[str, object], ...] | list[dict[str, object]],
-) -> tuple[Mapping[str, object], ...]:
-    return tuple(_freeze_mapping(u) for u in updates)
-
-
 @dataclass(frozen=True)
 class AccountAction:
     """The account/group/password decisions, derived from journal and host facts."""
@@ -95,7 +90,7 @@ class AccountAction:
     remove_own_group: bool
     group_exists: bool
     own_group_exists: bool
-    user_updates: tuple[Mapping[str, object], ...]
+    user_updates: tuple[AccountUpdate, ...]
     heavy_base: str
     heavy_pool: str
     remove_heavy_base: bool
@@ -111,9 +106,6 @@ class AccountAction:
     #: when it was. It is the reason the journal is kept, and the reason the
     #: caller is told the host is not back the way it was.
     incomplete: str | None = None
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "user_updates", _freeze_updates(self.user_updates))
 
 
 @dataclass(frozen=True)
@@ -275,7 +267,7 @@ def _plan_account(
                     desired.append(removed.group)
                 restored.append(removed.group)
         if desired != current:
-            updates.append({"name": agent, "groups": desired, "append": False})
+            updates.append(AccountUpdate(name=agent, groups=tuple(desired), append=False))
         for name in restored:
             notes.append(f"returning {agent} to {name} (it held it before apply)")
         if returned_primary is not None:
@@ -283,7 +275,7 @@ def _plan_account(
                 f"returning {agent}'s primary group to {returned_primary} "
                 f"(gid {next(r.gid for r in state.removed_groups if r.group == returned_primary and r.primary)})"
             )
-            updates.append({"name": agent, "primary_group": returned_primary})
+            updates.append(AccountUpdate(name=agent, primary_group=returned_primary))
         baseline = state.passwd
         if facts.agent_exists and baseline is None:
             restorable = False
@@ -293,7 +285,7 @@ def _plan_account(
             )
         elif facts.agent_exists and baseline in LOCKABLE_PASSWORD_STATES and (dry_run or facts.passwd_status == "L"):
             if baseline == "NP":
-                updates.append({"name": agent, "password_unlock_to_empty": True})
+                updates.append(AccountUpdate(name=agent, password_unlock_to_empty=True))
                 if dry_run:
                     notes.append(f"[dry-run] would remove the lock from {agent}'s password (it had NO password before apply)")
                     notes.append(f"[dry-run] note: {agent} would be back to having no password — it was passwordless before apply,")
@@ -303,7 +295,7 @@ def _plan_account(
                     notes.append(f"note: {agent} is back to having no password — it was passwordless before apply,")
                     notes.append("      which a PAM stack with `nullok` treats as a login")
             else:
-                updates.append({"name": agent, "password_lock": False})
+                updates.append(AccountUpdate(name=agent, password_lock=False))
                 if dry_run:
                     notes.append(f"[dry-run] would unlock {agent}'s password (it was usable before apply)")
                 else:
@@ -324,7 +316,11 @@ def _plan_account(
         notes.append(f"kept the {group} group: this script adopted it rather than created it")
         current = list(facts.dev_supplementary_groups)
         if group in current and not state.was_member(dev_name, group):
-            updates.append({"name": dev_name, "groups": [g for g in current if g != group], "append": False})
+            updates.append(
+                AccountUpdate(
+                    name=dev_name, groups=tuple(g for g in current if g != group), append=False
+                )
+            )
 
     # The LINGERING the account had before the apply decides what the
     # rollback does with the manager. It is a baseline and not a claim about
@@ -763,7 +759,7 @@ class Rollback:
             "agent_remove_user": action.remove_user,
             "agent_remove_group": action.remove_group,
             "agent_remove_own_group": action.remove_own_group,
-            "agent_user_updates": [dict(u) for u in action.user_updates],
+            "agent_user_updates": [u.as_dict() for u in action.user_updates],
             "agent_acl_grants": [],
             "agent_heavy_base": action.heavy_base,
             "agent_heavy_pool": action.heavy_pool,

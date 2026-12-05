@@ -13,12 +13,13 @@ import shlex
 import stat
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from . import systemd
 from .accounts import (
     LOCKABLE_PASSWORD_STATES,
     PRIVILEGED_GROUPS,
+    AccountUpdate,
     PasswdEntry,
     SystemAccounts,
     agent_home,
@@ -64,7 +65,7 @@ from .heavy import (
 )
 from .runner import Runner
 from .state import GrantRecord, Journal, RemovedGroup, State, StateStore
-from .sudoers import SudoersPromoter
+from .sudoers import SudoersCheck, SudoersPromoter
 
 #: The first uid a NEW agent account may take. The uid is RESERVED here — the
 #: account is created WITH it — because a uid that is in no passwd database is
@@ -101,6 +102,12 @@ class AccountPlan(NamedTuple):
     removed: tuple[RemovedGroup, ...]
 
 
+#: The ONE vocabulary the preflight speaks about the host: the entry is not
+#: there ("absent"), it is there and it was read ("verified"), or it is there
+#: and could NOT be read — so nothing about it may be assumed ("unverifiable").
+Status = Literal["absent", "verified", "unverifiable"]
+
+
 class Preflight(NamedTuple):
     """What this apply decided BEFORE it changed anything.
 
@@ -109,32 +116,45 @@ class Preflight(NamedTuple):
     applies, the ownership the journal records and the sudoers rule that is
     about to be installed. Every refusal that could be known is raised BEFORE
     this value exists — a refusal after it would leave the host touched.
+
+    Every field that reports the PRESENCE of a fact about the host speaks
+    the one status vocabulary: "absent" (the entry is not there), "verified"
+    (it is there and it was read) and "unverifiable" (it is there, but it
+    could not be read, so nothing about it may be assumed). The LINGERING is
+    a state, not a presence, and keeps its own "yes"/"no"/"unknown". The
+    SUDOERS rule is the one field that carries more than a status: its check
+    says what is at the path AND how the file is to be recorded, so the dry
+    run's "nothing to record" is a field of a value and not a fourth meaning
+    of a string.
     """
 
     #: The home the agent gets, and the account as it was BEFORE this apply.
     agent_home: str
     account: PasswdEntry | None
     #: Whether the collaboration group is already there.
-    group_exists: bool
+    group_status: Status
     #: Whether the shared pool's BASE and its POOL were absent before this
     #: apply — the two ownership units have independent lifetimes, and the
     #: claim is about the moment BEFORE the playbook created them.
-    heavy_absent: tuple[bool, bool]
+    heavy_status: tuple[Status, Status]
     #: The account plan and the memberships, as decided in the preflight.
     plan: AccountPlan
-    updates: list[dict[str, object]]
+    updates: tuple[AccountUpdate, ...]
     members: tuple[tuple[str, str, bool], ...]
     #: The LINGERING the account had before this apply: "yes", "no", or
     #: "unknown" — a state that could not be read. It is read in the preflight,
     #: because it is a fact about the host as it was, and the journal records
     #: it before the first mutation.
     linger: str
-    #: How the SUDOERS rule is to be recorded: "created", "adopted",
-    #: "unverifiable", or None when there is nothing to record (a dry run).
-    sudoers_ownership: str | None
+    #: The SUDOERS rule: what the check found at the path, and how it is to
+    #: be recorded. A dry run records nothing, and says so — its ownership
+    #: is None, which is not one of the three statuses of a host fact.
+    sudoers: SudoersCheck
 
 
-def account_ownership(created: bool, group_exists: bool, own_group_exists: bool) -> tuple[tuple[str, str], ...]:
+def account_ownership(
+    created: bool, group_status: Status, own_group_status: Status
+) -> tuple[tuple[str, str], ...]:
     """The (key, how) pairs the journal records for the account and its groups.
 
     Pure: the facts are read once, in the preflight, and the answer is the same
@@ -142,27 +162,32 @@ def account_ownership(created: bool, group_exists: bool, own_group_exists: bool)
     account: a host may carry the collaboration group and no `agent`, and
     recording it as created without asking would make rollback delete a group
     this script never made.
+
+    Only an ABSENT group is this tool's to create: a group that is there, or
+    a group nobody could look at, is not a group this script may claim.
     """
     return (
         ("user", "created" if created else "adopted"),
-        ("group", "adopted" if group_exists else "created"),
-        ("own-group", "adopted" if own_group_exists else "created"),
+        ("group", "adopted" if group_status != "absent" else "created"),
+        ("own-group", "adopted" if own_group_status != "absent" else "created"),
     )
 
 
-def needs_own_group(own_group_exists: bool, created: bool, updates: list[dict[str, object]]) -> bool:
+def needs_own_group(
+    own_group_status: Status, created: bool, updates: tuple[AccountUpdate, ...]
+) -> bool:
     """Does the private group have to be CREATED for this apply?
 
     A new account needs it — it is the account's primary group. An adopted
     account needs it only when its primary group is being changed onto it,
     because `usermod` refuses a group that does not exist.
 
-    Pure: the facts are the group's existence, whether the account is new, and
+    Pure: the facts are the group's status, whether the account is new, and
     the membership updates — no host, no account database.
     """
-    if own_group_exists:
+    if own_group_status != "absent":
         return False
-    return created or any("primary_group" in update for update in updates)
+    return created or any(update.primary_group is not None for update in updates)
 
 
 def missing_toolchain_refusal(missing: Sequence[Path], shared_root: Path) -> str | None:
@@ -197,8 +222,8 @@ def optional_toolchain_refusal(directory: Path, is_directory: bool) -> str | Non
     return f"optional shared path is not a directory: {directory} — a toolchain has to be a directory"
 
 
-def _entry_is_absent(path: Path) -> bool:
-    """Is this path ABSENT as an ENTRY?
+def _entry_status(path: Path) -> Status:
+    """What is known about this path AS AN ENTRY.
 
     `lstat`, not `stat` and not `Path.exists()`: a symlink is an entry that
     IS THERE — it is only its target that is somewhere else — and
@@ -206,15 +231,16 @@ def _entry_is_absent(path: Path) -> bool:
     would be reported as absent and then adopted as ours.
 
     An entry that cannot be inspected is NOT absent: it is there, and
-    something about it is not for us to decide.
+    something about it is not for us to decide — so the answer is
+    "unverifiable", and nothing about it may be assumed.
     """
     try:
         os.lstat(path)
     except FileNotFoundError:
-        return True
+        return "absent"
     except OSError:
-        return False
-    return False
+        return "unverifiable"
+    return "verified"
 
 
 class SnapshotTarget(NamedTuple):
@@ -357,17 +383,17 @@ class Provisioner:
         # about a resource that does not exist yet is a claim `rollback`
         # believes, and it would delete an account this script never made.
         self._persist_plan(preflight.plan, preflight.members, preflight.linger)
-        self.sudoers.install(preflight.sudoers_ownership)
-        if cfg.dry_run and not preflight.group_exists:
+        self.sudoers.install(preflight.sudoers)
+        if cfg.dry_run and preflight.group_status == "absent":
             # Ansible cannot declare this in check mode (it validates the group on
             # an existing account, and the group task above only "would create" it),
             # so the plan says it here. Still one code path: the playbook performs
             # exactly these memberships.
             for update in updates:
-                if "groups" not in update:
+                if update.groups is None:
                     continue
-                state = " --append" if update.get("append") else ""
-                print(f"usermod{state} --groups {','.join(update['groups'])} {update['name']}")
+                state = " --append" if update.append else ""
+                print(f"usermod{state} --groups {','.join(update.groups)} {update.name}")
         if cfg.dry_run and account is None:
             # The uid and the primary group the account will have: both are
             # DECIDED here, and the plan says so, because they are what the
@@ -408,7 +434,7 @@ class Provisioner:
         # a kill cannot take with it: the account would be on the host and
         # the journal would know nothing about it, and the rollback that
         # follows would have nothing to undo.
-        intents = self._record_intents(preflight.plan, preflight.heavy_absent)
+        intents = self._record_intents(preflight.plan, preflight.heavy_status)
         try:
             self.ansible.run(
                 self._variables(agent_home_dir, account, updates, include_acl_grants=False),
@@ -424,7 +450,7 @@ class Provisioner:
         # after the playbook. A resource that was there BEFORE this apply
         # cannot be ours, and a claim about it cannot be wrong.
         self._record_ownership(preflight.plan)
-        self._record_heavy_pool(preflight.heavy_absent)
+        self._record_heavy_pool(preflight.heavy_status)
         if account is None:
             # Newly created account: verify effective sudo permissions after
             # identity/group setup and before granting worktree access.
@@ -490,12 +516,12 @@ class Provisioner:
         # The GROUPS are asked ONCE: the ownership the journal records and the
         # decision about the private group are both made from these facts, and
         # a second read could disagree with the first.
-        group_exists, own_group_exists = self._group_facts()
+        group_status, own_group_status = self._group_facts()
         # The PLAN: what this apply INTENDS to do to the account and the groups.
         # It is a reading of the host, and NOTHING is recorded yet: a record
         # written before the observations would claim an account this script may
         # never create — and `rollback` believes such a claim.
-        plan = self._plan_account(account, group_exists, own_group_exists)
+        plan = self._plan_account(account, group_status, own_group_status)
         updates, members = self._plan_memberships(account, plan.passwd_code)
         # The IDENTITY the declaration is calculated for: the uid the account
         # will have and the groups it will be in. Both are decided BEFORE the
@@ -508,7 +534,7 @@ class Provisioner:
         # reserving it would make this apply scan the ownership scope — and
         # refuse the host — over an identity that does not exist.
         self._planned_gid = (
-            self._planned_agent_gid() if needs_own_group(own_group_exists, account is None, updates) else None
+            self._planned_agent_gid() if needs_own_group(own_group_status, account is None, updates) else None
         )
         self._planned_groups = self._planned_agent_groups(account, updates)
         # The shared toolchain belongs to the HOST: the agent reads it and runs it,
@@ -584,25 +610,25 @@ class Provisioner:
         # wrote, a rule that does not parse), and a refusal after the record
         # would leave a sticky "created" for an account this apply never made.
         # The check itself writes nothing but a temporary file, which it removes.
-        sudoers_ownership = self.sudoers.check()
+        sudoers = self.sudoers.check()
         # The POOL's two ownership units are read BEFORE the playbook creates
         # them: the claim is about the moment before, and the pool that is
         # there after the playbook ran would look like a pool somebody else
         # made.
-        heavy_absent = (
-            _entry_is_absent(base_dir(cfg)),
-            _entry_is_absent(pool_dir(cfg)),
+        heavy_status = (
+            _entry_status(base_dir(cfg)),
+            _entry_status(pool_dir(cfg)),
         )
         return Preflight(
             agent_home=agent_home_dir,
             account=account,
-            group_exists=group_exists,
-            heavy_absent=heavy_absent,
+            group_status=group_status,
+            heavy_status=heavy_status,
             plan=plan,
             updates=updates,
             members=members,
             linger=self._linger_baseline(account),
-            sudoers_ownership=sudoers_ownership,
+            sudoers=sudoers,
         )
 
     def _linger_baseline(self, account: PasswdEntry | None) -> str:
@@ -900,7 +926,7 @@ class Provisioner:
         return gids
 
     def _planned_agent_groups(
-        self, account: PasswdEntry | None, updates: list[dict[str, object]]
+        self, account: PasswdEntry | None, updates: tuple[AccountUpdate, ...]
     ) -> list[str]:
         """The groups the agent WILL be in once this apply is done.
 
@@ -922,14 +948,14 @@ class Provisioner:
         primary = self.accounts.primary_group(cfg.agent_user) if account is not None else cfg.agent_user
         supplementary: set[str] = set()
         for update in updates:
-            if update.get("name") != cfg.agent_user:
+            if update.name != cfg.agent_user:
                 continue
-            if "primary_group" in update:
-                primary = str(update["primary_group"])
-            if "groups" in update:
-                groups = {str(group) for group in update["groups"]}
+            if update.primary_group is not None:
+                primary = update.primary_group
+            if update.groups is not None:
+                groups = set(update.groups)
                 # `append: false` REPLACES the list, `append: true` adds to it.
-                supplementary = groups if not update.get("append") else supplementary | groups
+                supplementary = groups if not update.append else supplementary | groups
         return sorted({primary, *supplementary})
 
     def _declared_agent_groups(self) -> list[str]:
@@ -1511,23 +1537,27 @@ class Provisioner:
         )
         return traverses_without_ours(facts, self._agent_uid(), groups)
 
-    def _group_facts(self) -> tuple[bool, bool]:
+    def _group_facts(self) -> tuple[Status, Status]:
         """Whether the collaboration group and the agent's OWN group are there.
 
         Read ONCE, in the preflight: the ownership the journal records and the
         decision about the private group are both made from these facts, and
         two reads of the same question can disagree.
+
+        The group database answers "there is one" or "there is none", and it
+        never guesses: a database it cannot read raises, and the apply stops
+        there instead of claiming a group it did not see.
         """
         return (
-            self.accounts.group(self.cfg.agent_group) is not None,
-            self.accounts.group(self.cfg.agent_user) is not None,
+            "verified" if self.accounts.group(self.cfg.agent_group) is not None else "absent",
+            "verified" if self.accounts.group(self.cfg.agent_user) is not None else "absent",
         )
 
     def _plan_account(
         self,
         account: PasswdEntry | None,
-        group_exists: bool,
-        own_group_exists: bool,
+        group_status: Status,
+        own_group_status: Status,
     ) -> AccountPlan:
         """Everything about the ACCOUNT that must be known before it is written.
 
@@ -1539,7 +1569,7 @@ class Provisioner:
         there or not.
         """
         cfg = self.cfg
-        ownership = account_ownership(account is None, group_exists, own_group_exists)
+        ownership = account_ownership(account is None, group_status, own_group_status)
         if account is None:
             return AccountPlan(ownership, None, ())
 
@@ -1621,7 +1651,7 @@ class Provisioner:
         self._retirement.release()
         self._retirement = None
 
-    def _record_intents(self, plan: AccountPlan, absent_before: tuple[bool, bool]) -> list[tuple[str, str | None]]:
+    def _record_intents(self, plan: AccountPlan, status_before: tuple[Status, Status]) -> list[tuple[str, str | None]]:
         """The claims about the resources this apply is about to CREATE.
 
         They are written BEFORE the playbook, because a claim written after
@@ -1643,8 +1673,8 @@ class Provisioner:
                 continue
             intents.append((key, self.journal.previous_ownership(key)))
             self.journal.owned(key, how)
-        for key, was_absent in (("heavy-base", absent_before[0]), ("heavy-pool", absent_before[1])):
-            if not was_absent:
+        for key, status in (("heavy-base", status_before[0]), ("heavy-pool", status_before[1])):
+            if status != "absent":
                 continue
             intents.append((key, self.journal.previous_ownership(key)))
             self.journal.owned(key, "created")
@@ -1754,7 +1784,7 @@ class Provisioner:
                 continue
             self.journal.owned(key, how)
 
-    def _record_heavy_pool(self, absent_before: tuple[bool, bool]) -> None:
+    def _record_heavy_pool(self, status_before: tuple[Status, Status]) -> None:
         """Whether the shared `heavy` pool, and the base that holds it, are ours.
 
         Recorded SEPARATELY: the two directories have independent lifetimes. A
@@ -1769,8 +1799,8 @@ class Provisioner:
         tool may claim it made; everything else is adopted. The "created" ones
         are intents, written before the playbook; the "adopted" ones follow it.
         """
-        for key, was_absent in (("heavy-base", absent_before[0]), ("heavy-pool", absent_before[1])):
-            if was_absent:
+        for key, status in (("heavy-base", status_before[0]), ("heavy-pool", status_before[1])):
+            if status == "absent":
                 continue
             self.journal.owned(key, "adopted")
 
@@ -1795,7 +1825,7 @@ class Provisioner:
 
     def _plan_memberships(
         self, account: PasswdEntry | None, passwd_code: str | None
-    ) -> tuple[list[dict[str, object]], tuple[tuple[str, str, bool], ...]]:
+    ) -> tuple[tuple[AccountUpdate, ...], tuple[tuple[str, str, bool], ...]]:
         """The `user` facets the playbook applies, computed here because the DECISION
         (which group may stay, what it was before) is the journal's, not Ansible's."""
         cfg = self.cfg
@@ -1814,7 +1844,7 @@ class Provisioner:
             for subject in subjects
         )
 
-        updates: list[dict[str, object]] = []
+        updates: list[AccountUpdate] = []
         # The agent is RECONCILED to exactly {seam} minus the privileged groups: that
         # is the boundary, and a pre-existing `docker`/`wheel`/`kvm` is the thing
         # this whole change exists to remove. `append: false` with the full list, so
@@ -1825,7 +1855,11 @@ class Provisioner:
             for g in self.accounts.supplementary_groups(cfg.agent_user)
             if g not in PRIVILEGED_GROUPS and g != cfg.agent_group
         ]
-        updates.append({"name": cfg.agent_user, "groups": [*agent_groups, cfg.agent_group], "append": False})
+        updates.append(
+            AccountUpdate(
+                name=cfg.agent_user, groups=(*agent_groups, cfg.agent_group), append=False
+            )
+        )
 
         # The DEVELOPER only ever gains the seam. `append: true` is not a convenience
         # here, it is the safety property: an `append: false` with a computed list
@@ -1833,7 +1867,9 @@ class Provisioner:
         # database would drop them from `wheel`/`docker`/`kvm` and lock them out of
         # their own machine.
         if cfg.agent_group not in self.accounts.supplementary_groups(cfg.dev_name):
-            updates.append({"name": cfg.dev_name, "groups": [cfg.agent_group], "append": True})
+            updates.append(
+                AccountUpdate(name=cfg.dev_name, groups=(cfg.agent_group,), append=True)
+            )
 
         if account is not None:
             primary = self.accounts.primary_group(cfg.agent_user)
@@ -1841,7 +1877,7 @@ class Provisioner:
                 # The new primary group has to exist; an account somebody else
                 # created may not have one of its own. The playbook ensures it —
                 # by name, before the account is moved onto it.
-                updates.append({"name": cfg.agent_user, "primary_group": cfg.agent_user})
+                updates.append(AccountUpdate(name=cfg.agent_user, primary_group=cfg.agent_user))
             # BOTH usable states are locked, and `NP` is the one that used to slip
             # through: "no password" is not "locked", it is one `nullok` line in the
             # PAM stack away from a login. `L` is left untouched — re-locking is a
@@ -1851,8 +1887,8 @@ class Provisioner:
             # asked again: two reads of the same question can disagree, and the
             # journal and the plan have to describe the same host.
             if passwd_code in LOCKABLE_PASSWORD_STATES:
-                updates.append({"name": cfg.agent_user, "password_lock": True})
-        return updates, members
+                updates.append(AccountUpdate(name=cfg.agent_user, password_lock=True))
+        return tuple(updates), members
 
     def _persist_plan(
         self, plan: AccountPlan, members: tuple[tuple[str, str, bool], ...], linger: str
@@ -1944,7 +1980,7 @@ class Provisioner:
         self,
         agent_home_dir: str,
         account: PasswdEntry | None,
-        updates: list[dict[str, object]],
+        updates: tuple[AccountUpdate, ...],
         *,
         include_acl_grants: bool = True,
     ) -> dict:
@@ -1968,14 +2004,16 @@ class Provisioner:
             ],
             "agent_group_exists": self.accounts.group(cfg.agent_group) is not None,
             "agent_user_exists": account is not None,
-            "agent_user_updates": updates,
+            "agent_user_updates": [update.as_dict() for update in updates],
             "agent_acl_grants": list(playbook_grants(self._grants())) if include_acl_grants else [],
             # The PRIVATE group — the primary group of a new account, and the
             # group an adopted account is moved onto when its primary group is
             # privileged. It is declared BY NAME, so the primary group does not
             # depend on the host's own account-creation policy.
             "agent_create_own_group": needs_own_group(
-                self.accounts.group(cfg.agent_user) is not None, created, updates
+                "verified" if self.accounts.group(cfg.agent_user) is not None else "absent",
+                created,
+                updates,
             ),
             "agent_own_group_exists": self.accounts.group(cfg.agent_user) is not None,
             # The shared `heavy` pool. The slot budget is the one this host

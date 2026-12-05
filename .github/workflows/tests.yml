@@ -45,6 +45,27 @@ jobs:
           for record in validate_release_records(root):
               print('ok', record.candidate.tag)
           "
+      - name: Syntax-check the shipped Ansible playbook
+        # Ansible's own parser against the playbook that is shipped, with the
+        # collection the repository pins. A source-level assertion cannot see
+        # a module that cannot be resolved.
+        #
+        # The collection goes into a TEMPORARY directory of this step: the
+        # runner's home is not touched, and nothing is left behind. The
+        # collection path is set for BOTH commands, so the check resolves the
+        # collection it just installed — and only that one: the scan of the
+        # Python path is turned off, so "only that one" is literally true.
+        run: |
+          collections=$(mktemp -d)
+          trap 'rm -rf "$collections"' EXIT
+          export ANSIBLE_COLLECTIONS_PATH="$collections"
+          export ANSIBLE_COLLECTIONS_SCAN_SYS_PATH=false
+          export ANSIBLE_LOCAL_TEMP="$collections/tmp"
+          export ANSIBLE_GALAXY_CACHE_DIR="$collections/cache"
+          uv run ansible-galaxy collection install \
+            -r src/agent_isolation/ansible/requirements.yml -p "$collections"
+          uv run ansible-playbook --syntax-check \
+            -i localhost, src/agent_isolation/ansible/agent-account.yml
       - name: Run the linter
         run: uv run ruff check tests/ src/
       - name: Check the architecture contracts

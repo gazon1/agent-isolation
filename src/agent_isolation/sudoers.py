@@ -30,7 +30,7 @@ import contextlib
 import os
 import tempfile
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, NamedTuple, Protocol
 
 from .errors import AgentAccountError, eprint
 from .runner import Runner
@@ -60,15 +60,48 @@ class OwnershipRecorder(Protocol):
     def restore_sudoers(self, previous: tuple[str, FileIdentity | None] | None) -> None: ...
 
 
+class SudoersCheck(NamedTuple):
+    """What the check found: an immutable value, and the only input `install` takes.
+
+    The check is a STATELESS operation that returns an immutable result: it
+    reads the host, returns this, and keeps NOTHING. So the install does not
+    depend on the order in which the two were called, and the state of the
+    check cannot be overwritten in between.
+
+    * `ownership` — how the file at the path is to be recorded: "created"
+      when this tool wrote it, "adopted" when it was already there,
+      "unverifiable" when a dry run cannot read the file that is there, and
+      None when there is nothing to record (a dry run);
+    * `destination` — the identity of the file that is at the path, or None
+      when there is none. It tells a file the install has to CREATE from a
+      file the install has to LEAVE ALONE;
+    * `unverified` — the file is there, but nobody could read it;
+    * `path` and `rule` — WHAT was checked. The rule that lands is the rule
+      that was validated, and it lands at the path that was looked at — so a
+      check of another rule, or of another path, cannot install this one;
+    * `previous` — the claim that was recorded for the file BEFORE the check,
+      the very one the ownership was computed from. The ownership says "this
+      is our file" only because of that record — so a check made against one
+      record cannot be recorded into another.
+    """
+
+    ownership: Literal["created", "adopted", "unverifiable"] | None
+    destination: FileIdentity | None
+    unverified: bool
+    path: Path
+    rule: str
+    previous: tuple[str, FileIdentity | None] | None
+
+
 class SudoersPromoter:
     """The rule, the file it lives in, and the protocol that promotes it.
 
     `check` asks everything that can REFUSE the rule, before the journal holds
-    anything; `install` puts it in place and records who owns it. The two are
-    called by the coordinator, in that order, and the order is the guarantee:
-    a refusal after the baseline was recorded would leave a sticky "created"
-    for an account this apply never created — and `rollback` believes the
-    record.
+    anything, and RETURNS what it found; `install` takes that value and puts
+    the rule in place. The coordinator asks the questions before the journal
+    holds anything, and THAT order is the guarantee: a refusal after the
+    baseline was recorded would leave a sticky "created" for an account this
+    apply never created — and `rollback` believes the record.
     """
 
     def __init__(
@@ -85,16 +118,8 @@ class SudoersPromoter:
         self.runner = runner
         self.journal = journal
         self.dry_run = dry_run
-        # What the check found at the path: the identity of the file that is
-        # there, or None when there is none. The install needs it — it tells a
-        # file it has to create from a file it has to leave alone.
-        self._destination: FileIdentity | None = None
-        # The file is there, but nobody could read it: only a dry run gets that
-        # far, because the rule this tool wrote is root's alone.
-        self._unverified = False
-        self._checked = False
 
-    def check(self) -> str | None:
+    def check(self) -> SudoersCheck:
         """Everything that can REFUSE the sudoers rule, asked BEFORE the record.
 
         The rule is checked here, while the journal still holds nothing: a
@@ -108,16 +133,19 @@ class SudoersPromoter:
         the writing is left out, so the plan is made of the same decisions the
         apply would make.
 
-        It returns how the file is to be recorded: `created` when this tool
-        wrote it, `adopted` when it was already there, `unverifiable` when a
-        dry run cannot read the file that is there, and None when there is
-        nothing to record (a dry run).
+        It RETURNS what it found — a `SudoersCheck` — and keeps nothing:
+        the install takes that value as its argument, so the two cannot be
+        called in the wrong order and the state of the check cannot be
+        overwritten in between.
 
         The record itself is written by `install`, and only once the file is
         in place: a claim on a file that never landed is a claim `rollback`
         would act on.
         """
         path, rule = self.path, self.rule
+        # The claim that is there BEFORE the check: the ownership is computed
+        # from it, and the install may only be recorded into the same one.
+        previous = self.journal.previous_sudoers()
         try:
             entry = read_the_file_at(path)
         except PermissionError as error:
@@ -126,15 +154,14 @@ class SudoersPromoter:
             # A dry run runs without root, and the rule this tool wrote is
             # root's alone: the file is THERE, but nobody can say what is in
             # it. The status says exactly that — it is not an adoption.
-            self._unverified = True
             eprint(
                 f"note: {path} cannot be read without root — its content was NOT verified; "
                 "run this as root to have it checked"
             )
             self._the_rule_has_to_parse(path, rule)
-            self._checked = True
-            return "unverifiable"
+            return SudoersCheck("unverifiable", None, True, path, rule, previous)
         if entry is None:
+            destination = None
             ownership = "created"
         else:
             current, identity = entry
@@ -142,15 +169,17 @@ class SudoersPromoter:
                 raise AgentAccountError(
                     f"{path} holds content this script did not write — inspect it, then remove it by hand"
                 )
-            self._destination = identity
-            ownership = self._how_the_file_that_is_there_is_recorded(identity)
+            destination = identity
+            ownership = self._how_the_file_that_is_there_is_recorded(identity, previous)
         self._the_rule_has_to_parse(path, rule)
-        self._checked = True
         if self.dry_run:
-            return None
-        return ownership
+            # A dry run records nothing, so it owns nothing.
+            return SudoersCheck(None, destination, False, path, rule, previous)
+        return SudoersCheck(ownership, destination, False, path, rule, previous)
 
-    def _how_the_file_that_is_there_is_recorded(self, identity: FileIdentity) -> str:
+    def _how_the_file_that_is_there_is_recorded(
+        self, identity: FileIdentity, previous: tuple[str, FileIdentity | None] | None
+    ) -> str:
         """How the file that is already at the path is to be recorded.
 
         One matching line is not proof: a file that ALSO holds other
@@ -166,7 +195,6 @@ class SudoersPromoter:
         names no file: the claim cannot be confirmed, and a rollback that
         cannot confirm it keeps the file.
         """
-        previous = self.journal.previous_sudoers()
         if previous is None:
             return "adopted"
         ownership, recorded = previous
@@ -235,8 +263,23 @@ class SudoersPromoter:
         elif removal.detail:
             eprint(f"note: {removal.detail}")
 
-    def install(self, ownership: str | None) -> None:
+    def install(self, check: SudoersCheck) -> None:
         """One rule: the DEVELOPER may re-execute /usr/bin/env AS the agent.
+
+        The CHECK is an ARGUMENT, not a state of this object: the value the
+        check returned says what was found at the path, and the install does
+        exactly that — it does not read anything the promoter kept.
+
+        The check says WHAT it was about, and the install refuses a check
+        about another path or another rule: the rule that lands is the rule
+        that was validated, at the path that was looked at.
+
+        The ownership was computed from the claim that was recorded BEFORE
+        the check, and the check carries that claim — so the install may only
+        be recorded into the very record the ownership was computed from. A
+        claim of "created" made against one record cannot be recorded into
+        another: a rollback that believed it would delete a file this apply
+        never made.
 
         The account being sandboxed is the one that must hold no sudo right of its
         own. A file this script does not own is never replaced, and the new one is
@@ -267,25 +310,35 @@ class SudoersPromoter:
         always agree about the file. See `_claim_the_file_at_the_path`.
         """
         path = self.path
-        if ownership is not None and ownership not in ("created", "adopted", "unverifiable"):
+        if check.path != path:
             raise AgentAccountError(
-                f"{path} was given an ownership it does not understand: {ownership!r}"
+                f"the check is about {check.path} — it cannot install the rule for {path}"
             )
+        if check.rule != self.rule:
+            raise AgentAccountError(
+                f"the check is about another rule — it cannot install the rule for {path}"
+            )
+        if self.journal.previous_sudoers() != check.previous:
+            raise AgentAccountError(
+                "the sudoers ownership state changed after it was checked — run this again"
+            )
+        ownership = check.ownership
         if ownership == "unverifiable" and not self.dry_run:
             raise AgentAccountError(f"{path} could not be verified — run this again as root")
         if self.dry_run:
-            self._plan_the_rule()
+            self._plan_the_rule(check)
             return
-        if not self._checked:
-            raise AgentAccountError(
-                f"{path} was not checked before the rule was installed — run this again"
-            )
-        if self._destination is None:
+        if ownership is None:
+            # Only a dry run has nothing to record, and a dry run writes
+            # nothing. A rule that lands without a claim is a rule nobody
+            # owns, and `rollback` keeps it — so it is refused here.
+            raise AgentAccountError(f"{path} has nothing to record — run this again")
+        if check.destination is None:
             self._create_the_rule_file(ownership)
         else:
-            self._keep_the_rule_file(ownership)
+            self._keep_the_rule_file(ownership, check.destination)
 
-    def _plan_the_rule(self) -> None:
+    def _plan_the_rule(self, check: SudoersCheck) -> None:
         """What the rule would do — under a dry run nothing is written.
 
         The plan says what was CHECKED and what was NOT, because a dry run is
@@ -298,12 +351,12 @@ class SudoersPromoter:
         """
         path, rule = self.path, self.rule
         self.runner.plan(f"note: the rule for {path} parses — it was checked with visudo")
-        if self._unverified:
+        if check.unverified:
             self.runner.plan(
                 f"note: {path} is there, but it was NOT read — its content and its ownership "
                 "were NOT verified; a real apply needs root to read it"
             )
-        elif self._destination is None:
+        elif check.destination is None:
             self.runner.plan(
                 f"note: there is no file at {path} — the rule would be created there, onto a name "
                 f"that is free, and it would replace nothing: {rule}"
@@ -313,7 +366,7 @@ class SudoersPromoter:
                 f"note: {path} holds exactly this rule — it would be left exactly as it is"
             )
 
-    def _create_the_rule_file(self, ownership: str | None) -> None:
+    def _create_the_rule_file(self, ownership: str) -> None:
         """Put the rule where sudo reads it — onto a name that is FREE.
 
         The link is the one that cannot replace: it lands on a name that is
@@ -417,8 +470,7 @@ class SudoersPromoter:
             # before the directory is synced: a crash — or a failing fsync —
             # between the two leaves the file and the claim consistent, and no
             # installed file that the journal does not know about.
-            if ownership is not None:
-                self._claim_the_file_at_the_path(path, rule, ownership, written, True, keep)
+            self._claim_the_file_at_the_path(path, rule, ownership, written, True, keep)
             # The link is durable only once the DIRECTORY entry is, too. A
             # failing sync fails the apply: the file is installed and the
             # journal knows it, and the operator has to hear that the change
@@ -464,7 +516,7 @@ class SudoersPromoter:
         elif removal.detail:
             eprint(f"note: {removal.detail}")
 
-    def _keep_the_rule_file(self, ownership: str | None) -> None:
+    def _keep_the_rule_file(self, ownership: str, destination: FileIdentity) -> None:
         """The rule is already there, and it holds exactly this rule.
 
         Nothing is written: the file that was checked is the file that stays.
@@ -473,6 +525,10 @@ class SudoersPromoter:
         and by CONTENT (a file that holds something else is not this
         script's either). A file that is not this script's is refused and left
         alone: it is not this script's to replace.
+
+        The file that was checked is the one the CHECK named: the install
+        compares the identity at the path with it, and it is the argument,
+        not a state of this object.
         """
         path, rule = self.path, self.rule
         entry = read_the_file_at(path)
@@ -481,16 +537,13 @@ class SudoersPromoter:
                 f"{path} is gone — the rule was not installed; look at it before running this again"
             )
         _current, identity = entry
-        if identity != self._destination:
+        if identity != destination:
             raise AgentAccountError(
                 f"{path} is not the file that was checked — it was taken over after the rule "
                 "was checked; the rule was not installed, and the file that is there was not "
                 "touched; look at it before running this again"
             )
-        if ownership is not None:
-            self._claim_the_file_at_the_path(
-                path, rule, ownership, self._destination.which, False, None
-            )
+        self._claim_the_file_at_the_path(path, rule, ownership, destination.which, False, None)
 
     def _the_file_at_the_path_is(self, path: Path, claimed: tuple[int, int]) -> tuple[bool, str]:
         """Whether the file at the path is the one this apply wrote — and why not.
