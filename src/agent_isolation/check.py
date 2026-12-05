@@ -56,10 +56,9 @@ from .runner import Result, Runner
 from .state import StateStore
 from .systemd import (
     CONTROL_FILES,
-    agent_runtime_dir,
     expected_value,
     probe_command,
-    scope_argv,
+    scope_probe_argv,
     scope_reachable,
 )
 
@@ -1721,23 +1720,9 @@ class Checker:
         if agent is None:
             return Result(rc=1, out="", err=f"no {cfg.agent_user} account")
         unit = f"agent-check-{os.getpid()}"
-        scope = scope_argv(unit, properties, probe_command())
-        directory = agent_runtime_dir(agent.uid)
-        if os.geteuid() == agent.uid:
-            # The agent's own session: the manager is right there, and it is
-            # the one the launcher will reach — so it is the only one the
-            # probe may ask. A fallback would certify a manager the launch
-            # will never use.
-            argv = ("/usr/bin/env", f"XDG_RUNTIME_DIR={directory}", *scope)
-        else:
-            # As anybody else — the developer or root: the agent's manager,
-            # reached AS the agent, because systemd's user manager only
-            # answers the user it belongs to. The transition is the one the
-            # launch itself uses, so it needs no rule of its own.
-            argv = (
-                "sudo", "--non-interactive", f"--user={cfg.agent_user}", "--",
-                "/usr/bin/env", "-i", f"XDG_RUNTIME_DIR={directory}", *scope,
-            )
+        # The SAME argv the launcher will use, and the same one `apply` asks
+        # with: one question, one way of asking it.
+        argv = scope_probe_argv(cfg.agent_user, agent.uid, unit, properties, probe_command())
         return self.runner.capture(*argv)
 
     def _resource_limits(self) -> None:

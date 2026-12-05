@@ -452,20 +452,94 @@ def agent_runtime_dir(uid: int) -> Path:
     return Path(f"/run/user/{uid}")
 
 
-def manager_ready(uid: int) -> bool:
-    """Whether the manager for UID is LISTENING.
+#: The command a readiness probe runs inside the scope it creates: it
+#: does nothing, and it succeeds. The SCOPE is the thing that has to work —
+#: a manager that answers is a manager that can hold the agent's tree.
+READY_COMMAND = ("/bin/true",)
 
-    The manager answers on a socket in its own runtime directory, and that
-    socket is the only proof that it is there: the directory itself may be
-    created a moment before the manager is ready to answer, and a host that
-    is "starting" is not a host that can hold a scope.
 
-    It is asked about the socket and not about the unit: the unit of a
-    manager that is not running is `inactive`, and the unit of a manager
-    that failed to start is `failed` — neither of them answers. The socket
-    is the one proof, and it is asked about by `_carries_a_manager_socket`.
+def scope_probe_argv(
+    agent_user: str,
+    uid: int,
+    unit: str,
+    properties: Sequence[tuple[str, str]],
+    command: Sequence[str],
+) -> list[str]:
+    """The argv that creates a scope AS THE AGENT and runs COMMAND inside it.
+
+    ONE WAY TO ASK, FOR EVERYBODY WHO ASKS. `check` asks it to read the
+    kernel's limits back, and `apply` asks it to find out whether the
+    manager answers at all — and the answer has to be about the SAME manager
+    the launcher will reach, so the probe goes through the same transition the
+    launch itself performs.
+
+    The scope is created INSIDE the `sudo` transition, by the identity that
+    owns it, with the agent's own runtime directory in the environment. There
+    is NO fallback to the caller's own manager: a scope created in another
+    manager does not hold the agent's tree at all, so a verdict about it would
+    be about a different host.
+    """
+    scope = scope_argv(unit, properties, command)
+    directory = agent_runtime_dir(uid)
+    if os.geteuid() == uid:
+        # The agent's own session: the manager is right there, and it is the
+        # one the launch will reach — so it is the only one the probe may ask.
+        return ["/usr/bin/env", f"XDG_RUNTIME_DIR={directory}", *scope]
+    # As anybody else — the developer or root: the agent's manager, reached
+    # AS the agent, because systemd's user manager only answers the user it
+    # belongs to.
+    return [
+        "sudo", "--non-interactive", f"--user={agent_user}", "--",
+        "/usr/bin/env", "-i", f"XDG_RUNTIME_DIR={directory}", *scope,
+    ]
+
+
+def scope_can_be_created(
+    agent_user: str, uid: int, runner: Runner, unit: str | None = None
+) -> bool:
+    """Whether the agent's own manager can hold a scope — the REAL proof.
+
+    This is the question the launcher asks by launching: can the agent's
+    manager create the scope that holds the agent's tree? It is asked the
+    same way the launch will ask it, and the answer is the manager's own.
+
+    A socket, a runtime directory or a unit that exists is NOT an answer: a
+    manager that died leaves its socket behind, and a socket nobody listens
+    on is not a manager. So the scope is created, and the answer is whether
+    that worked.
+    """
+    name = unit or f"agent-ready-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    argv = scope_probe_argv(agent_user, uid, name, (), READY_COMMAND)
+    return runner.capture(*argv).rc == 0
+
+
+def manager_socket_present(uid: int) -> bool:
+    """Whether the runtime directory of UID carries the MARK of its manager.
+
+    A MARK IS NOT A PROOF: the socket may be stale — a manager that died may
+    leave its socket behind — and a socket nobody listens on is not a manager
+    at all. So this is the PRELIMINARY sign, and it is what the wait looks
+    for before it asks the real question.
     """
     return _carries_a_manager_socket(agent_runtime_dir(uid), uid)
+
+
+def manager_ready(agent_user: str, uid: int, runner: Runner) -> bool:
+    """Whether the agent's own manager really accepts a scope.
+
+    THE PROOF IS A SCOPE, NOT A SOCKET. The manager that holds the agent's
+    scopes is asked by creating one — the very thing the launcher does, in the
+    very manager the launcher will reach. A manager that is not answering
+    cannot create one, whatever its socket says.
+
+    It is asked about the socket AND about the manager: the socket is where
+    the manager listens, so a manager that is not there has no socket to
+    answer on — and a socket that is there but dead is caught by the scope
+    that cannot be created.
+    """
+    if not manager_socket_present(uid):
+        return False
+    return scope_can_be_created(agent_user, uid, runner)
 
 
 #: Where systemd keeps the marker that says a user's manager must stay alive.
@@ -502,15 +576,27 @@ def linger_state(user: str) -> Literal["yes", "no", "unknown"]:
 MANAGER_WAIT_SECONDS = 15.0
 
 
-def wait_for_manager(uid: int, timeout: float = MANAGER_WAIT_SECONDS) -> bool:
-    """Whether the manager for UID answered within the timeout.
+def wait_for_manager(
+    agent_user: str,
+    uid: int,
+    runner: Runner,
+    timeout: float = MANAGER_WAIT_SECONDS,
+) -> bool:
+    """Whether the manager for UID really accepted a scope within the timeout.
 
-    The wait is the caller's, and the answer is the manager's: this asks
-    the socket, over and over, until it answers or the timeout is spent.
+    The wait is the caller's, and the answer is the manager's: the scope is
+    created, over and over, until the manager accepts one or the timeout is
+    spent.
+
+    THE MARK IS THE GATE, NOT THE ANSWER. The probe is asked only once the
+    manager's own socket is there: `systemd-run --user` starts a manager on
+    demand, and a probe that started one would answer a question nobody
+    asked — "can a manager be started", not "is the manager that should keep
+    the agent's scopes running".
     """
     deadline = time.monotonic() + timeout
     while True:
-        if manager_ready(uid):
+        if manager_ready(agent_user, uid, runner):
             return True
         if time.monotonic() >= deadline:
             return False

@@ -232,16 +232,18 @@ class Tree:
 # name the workflow, not the argument list, so a constructor change is one edit.
 
 
-def build_provisioner(host, store, wait_for_manager=None):
+def build_provisioner(host, store, wait_for_manager=None, linger_state=None):
     """The `apply` workflow, on the host a test built.
 
-    The fake host has a manager that ANSWERS: `apply` waits for the agent's own
-    user manager and refuses when it does not answer, and a host built by a
-    test has no systemd to ask. A test that wants the refusal hands in a
-    `wait_for_manager` of its own.
+    The fake host has a manager that ANSWERS and an account that LINGERS:
+    `apply` asks both questions — the account lingers, and the agent's own user
+    manager really accepts a scope — and refuses when either answer is no. A host
+    built by a test has no systemd to ask, so the answers live here. A test that
+    wants a refusal hands in a `wait_for_manager` or a `linger_state` of its own.
     """
     provisioner = Provisioner(host.cfg, host.runner, host.accounts, host.git, host.ansible, store,
-                              wait_for_manager or (lambda uid: True))
+                              wait_for_manager or (lambda uid: True),
+                              linger_state or (lambda user: "yes"))
     provisioner.acls = FakeAclReader(host.runner)
     return provisioner
 

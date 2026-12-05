@@ -3037,7 +3037,8 @@ class TestTheGidIsReservedOnlyWhenTheGroupIsCreated:
         # The manager answers: `apply` refuses a host whose agent has no
         # manager, and this host has no systemd to ask.
         provisioner = Provisioner(ctx.cfg, ctx.runner, ctx.accounts, ctx.git, ctx.ansible, store,
-                                  wait_for_manager=lambda uid: True)
+                                  wait_for_manager=lambda uid: True,
+                                  linger_state=lambda user: 'yes')
         quiet(provisioner.apply)
         assert provisioner._planned_gid is None
         assert provisioner.acls.group_name(1001) != AGENT
@@ -3339,10 +3340,12 @@ class TestTheVanishedScopeIsSkipped:
 
 
 class TestTheManagerIsPartOfTheApply:
-    """A successful apply MEANS the agent's own manager answers.
+    """A successful apply MEANS the account lingers AND the manager answers.
 
-    The launcher refuses to run without that manager, so an apply that ended
-    without it would report a host that cannot work. The refusal takes
+    TWO QUESTIONS, AND BOTH ARE ASKED. The launcher refuses to run without a
+    manager that can hold the agent's scope, and a manager that stops with the
+    last session of the account is no manager at all — so an apply that ended
+    without either would report a host that cannot work. The refusal takes
     nothing back: the account, the grants and the journal stay, so the state
     can be continued -- the manager may be starting slowly, and a later apply
     waits for it again.
@@ -3355,7 +3358,7 @@ class TestTheManagerIsPartOfTheApply:
             build_provisioner(ctx, store, wait_for_manager=lambda uid: False).apply()
         message = str(caught.value)
         assert 'manager' in message, message
-        assert 'did not answer' in message, message
+        assert 'did not accept a scope' in message, message
 
     def test_the_refusal_says_what_to_run_next(self, tree):
         ctx = tree.context()
@@ -3366,16 +3369,37 @@ class TestTheManagerIsPartOfTheApply:
         assert 'apply again' in message, message
         assert 'rollback' in message, message
 
-    def test_the_refusal_says_the_lingering_was_not_enabled(self, tree, monkeypatch):
+    def test_an_account_that_does_not_linger_is_refused(self, tree):
         """A host whose account does not linger has no manager to wait for,
         and the refusal names the reason instead of guessing at it."""
-        monkeypatch.setattr(systemd, 'linger_state', lambda user: 'no')
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
         with pytest.raises(AgentAccountError) as caught:
-            build_provisioner(ctx, store, wait_for_manager=lambda uid: False).apply()
+            build_provisioner(ctx, store, linger_state=lambda user: 'no').apply()
         message = str(caught.value)
         assert 'linger' in message, message
+        assert 'does not linger' in message, message
+
+    def test_a_manager_that_answers_does_not_excuse_a_missing_lingering(self, tree):
+        """THE TWO QUESTIONS ARE SEPARATE. A manager that is running right now
+        is not a manager that STAYS, and the launcher needs the one that
+        stays: the agent has no login session, so a manager that lives only
+        while a session is open is never there for the agent."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store, wait_for_manager=lambda uid: True,
+                              linger_state=lambda user: 'no').apply()
+        assert 'does not linger' in str(caught.value), str(caught.value)
+
+    def test_a_refused_apply_keeps_the_journal_it_can_continue_from(self, tree):
+        """The lingering that was not enabled leaves nothing to roll back
+        against, so the journal stays and the next apply can try again."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store, linger_state=lambda user: 'no').apply()
+        assert store.path.exists(), 'the journal was taken back'
 
     def test_a_refused_apply_keeps_the_state_it_can_continue_from(self, tree):
         """Nothing is taken back: the journal stays, so the next apply or the

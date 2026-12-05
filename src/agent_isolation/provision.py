@@ -241,6 +241,7 @@ class Provisioner:
         ansible: Ansible,
         store: StateStore,
         wait_for_manager: Callable[[int], bool] | None = None,
+        linger_state: Callable[[str], str] | None = None,
     ):
         self.cfg = cfg
         self.runner = runner
@@ -248,10 +249,16 @@ class Provisioner:
         self.git = git
         self.ansible = ansible
         self.store = store
-        #: Whether the agent's own user manager answers. It is a seam, like
-        #: the runner and the accounts: the answer comes from systemd on a
-        #: host, and from the host a test builds in a test.
-        self.wait_for_manager = wait_for_manager or systemd.wait_for_manager
+        #: Whether the agent's own user manager really accepts a scope. It is
+        #: a seam, like the runner and the accounts: the answer comes from
+        #: systemd on a host, and from the host a test builds in a test.
+        self.wait_for_manager = wait_for_manager or (
+            lambda uid: systemd.wait_for_manager(self.cfg.agent_user, uid, self.runner)
+        )
+        #: Whether the account lingers — the SEPARATE question, and the one
+        #: the manager's answer does not answer: a manager that is running
+        #: because a session of the agent's happens to be open stops with it.
+        self.linger_state = linger_state or systemd.linger_state
         self.journal = Journal(store, store.load())
         #: The sudoers rule and the protocol that promotes it. The coordinator
         #: keeps the ORDER — check before the record, install after it — and the
@@ -1679,16 +1686,30 @@ class Provisioner:
         return True
 
     def _require_the_agent_manager(self) -> None:
-        """Wait for the manager that holds the agent's scopes, and insist on it.
+        """Insist on a manager that works, and on the lingering that keeps it.
 
-        The lingering that starts it is ASYNCHRONOUS: the socket appears a
-        moment after the playbook returned, and a check that asks before
-        then meets a host that cannot hold a scope yet.
+        TWO QUESTIONS, AND BOTH MUST BE ANSWERED.
+
+        The LINGERING is the mark systemd keeps, and it is what says the
+        manager stays alive after the last session of the account ends. A
+        manager that is running because a session happens to be open is a
+        manager that stops with it — and the agent's account is a system
+        account without a login session, so such a manager is never there.
+
+        The MANAGER is asked whether it really accepts a scope — the very
+        thing the launcher does, in the very manager the launcher will
+        reach. A socket is not an answer: a manager that died leaves its
+        socket behind, and a socket nobody listens on is not a manager.
+
+        The lingering that starts the manager is ASYNCHRONOUS: the socket
+        appears a moment after the playbook returned, and a check that asks
+        before then meets a host that cannot hold a scope yet. So the
+        manager is WAITED for, up to the timeout.
 
         A manager that does not answer is a REFUSAL of this apply. The
         launcher refuses to run without that manager, so an apply that ended
         without it would report a host that cannot work -- and a successful
-        apply MEANS the account lingers and its manager answers.
+        apply MEANS the account lingers AND its manager creates scopes.
 
         NOTHING is taken back here. The account, the grants and the journal
         stay as they are, so the state can be continued: the manager may be
@@ -1699,24 +1720,24 @@ class Provisioner:
         account = self.accounts.passwd(self.cfg.agent_user)
         if account is None:
             return
+        state = self.linger_state(self.cfg.agent_user)
+        waited = f"{systemd.MANAGER_WAIT_SECONDS:.0f}s"
+        if state != "yes":
+            raise AgentAccountError(
+                f"the account {self.cfg.agent_user} does not linger (the lingering state is "
+                f"{state}), so its user manager stops with the last session of the account "
+                f"and the agent cannot run. The launcher refuses to run without that "
+                f"manager, so this apply is not finished. Nothing was taken back: run "
+                f"{SELF_NAME} apply again once the host can keep the manager alive, or "
+                f"{SELF_NAME} rollback, to continue from here"
+            )
         if self.wait_for_manager(account.uid):
             return
-        state = systemd.linger_state(self.cfg.agent_user)
-        waited = f"{systemd.MANAGER_WAIT_SECONDS:.0f}s"
-        if state == "yes":
-            raise AgentAccountError(
-                f"the user manager of {self.cfg.agent_user} did not answer within {waited}, "
-                f"although the account lingers. The launcher refuses to run without that "
-                f"manager, so this apply is not finished. Nothing was taken back: run "
-                f"{SELF_NAME} apply again, or {SELF_NAME} rollback, to continue from here"
-            )
         raise AgentAccountError(
-            f"the user manager of {self.cfg.agent_user} did not answer within {waited}, "
-            f"and the account does not linger (the lingering state is {state}): the "
-            f"lingering that starts the manager was not enabled. The launcher refuses to "
-            f"run without that manager, so this apply is not finished. Nothing was taken "
-            f"back: run {SELF_NAME} apply again once the host can keep the manager "
-            f"alive, or {SELF_NAME} rollback, to continue from here"
+            f"the user manager of {self.cfg.agent_user} did not accept a scope within "
+            f"{waited}, although the account lingers. The launcher refuses to run without "
+            f"that manager, so this apply is not finished. Nothing was taken back: run "
+            f"{SELF_NAME} apply again, or {SELF_NAME} rollback, to continue from here"
         )
 
     def _record_ownership(self, plan: AccountPlan) -> None:

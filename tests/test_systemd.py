@@ -31,7 +31,7 @@ from agent_isolation.errors import AgentAccountError
 from agent_isolation.policy import HostLimits
 from agent_isolation.runner import Result
 from support.builders import AGENT, DEV, build_checker, build_launcher
-from support.fakes import FakeAccounts
+from support.fakes import FakeAccounts, FakeRunner
 
 LIMITS = HostLimits(cpu_quota='50%', memory_high='512M', memory_max='1G', tasks_max=64)
 
@@ -709,7 +709,8 @@ class TestTheManager:
         (runtime / 'systemd').mkdir(parents=True)
         (runtime / 'systemd' / 'private').write_text('', encoding='utf-8')
         monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
-        assert not systemd.manager_ready(os.getuid())
+        assert not systemd.manager_socket_present(os.getuid())
+        assert not systemd.manager_ready(AGENT, os.getuid(), FakeRunner())
 
     def test_a_socket_of_another_user_is_not_this_users_manager(self, tmp_path, monkeypatch):
         """The manager's socket belongs to the user it answers for, so a
@@ -719,16 +720,53 @@ class TestTheManager:
         monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(str(runtime / 'systemd' / 'private'))
-            assert not systemd.manager_ready(os.getuid() + 1)
+            assert not systemd.manager_ready(AGENT, os.getuid() + 1, FakeRunner())
 
-    def test_the_socket_of_that_user_is_the_manager(self, tmp_path, monkeypatch):
-        """The socket, and it belongs to the user it answers for."""
+    def test_a_socket_nobody_listens_on_is_not_a_manager(self, tmp_path, monkeypatch):
+        """THE MARK IS NOT THE PROOF. A manager that died leaves its socket
+        behind, and a socket nobody listens on cannot create a scope — so
+        the manager is not ready, however present its socket is."""
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        stale = socket.socket(socket.AF_UNIX)
+        stale.bind(str(runtime / 'systemd' / 'private'))
+        stale.close()
+        monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
+        assert systemd.manager_socket_present(os.getuid())
+        runner = FakeRunner()
+        runner.responses = ((('/usr/bin/env',), Result(1, '', 'no manager here')),)
+        assert not systemd.manager_ready(AGENT, os.getuid(), runner)
+
+    def test_a_manager_that_creates_a_scope_is_ready(self, tmp_path, monkeypatch):
+        """THE PROOF IS A SCOPE. The manager that answers is the one that can
+        hold the agent's tree, and it is asked by creating one — the very
+        thing the launcher does."""
         runtime = tmp_path / 'run'
         (runtime / 'systemd').mkdir(parents=True)
         monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(str(runtime / 'systemd' / 'private'))
-            assert systemd.manager_ready(os.getuid())
+            assert systemd.manager_ready(AGENT, os.getuid(), FakeRunner())
+
+    def test_the_wait_is_spent_on_a_manager_that_does_not_answer(self, tmp_path, monkeypatch):
+        """The wait is for a manager that REALLY works: a socket that is there
+        while the scope cannot be created is not a manager yet, and the wait
+        is spent on it."""
+        runtime = tmp_path / 'run'
+        (runtime / 'systemd').mkdir(parents=True)
+        monkeypatch.setattr(systemd, 'agent_runtime_dir', lambda uid: runtime)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(runtime / 'systemd' / 'private'))
+            runner = FakeRunner()
+            runner.responses = ((('/usr/bin/env',), Result(1, '', 'not yet')),)
+            assert not systemd.wait_for_manager(AGENT, os.getuid(), runner, timeout=0.05)
+
+    def test_everybody_asks_the_manager_the_same_question(self):
+        """ONE argv for check, apply and the launcher: the scope that proves
+        the manager works is created the same way each time."""
+        argv = systemd.scope_probe_argv(AGENT, 2001, 'agent-ready-x', (), systemd.READY_COMMAND)
+        assert '--user' in argv and '--scope' in argv, argv
+        assert argv[-1] == '/bin/true', argv
 
     def test_the_tool_is_the_hosts_own(self):
         """Absolute on purpose: it is the HOST's systemd, never whatever the
