@@ -1,0 +1,693 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.8, pytest-9.2.0, pluggy-1.7.0 -- /home/max/orca/workspaces/agent-isolation/make-docker-kvm-e2e-verification-an-explicit-rel/.venv/bin/python
+cachedir: .pytest_cache
+hypothesis profile 'default'
+rootdir: /home/max/orca/workspaces/agent-isolation/make-docker-kvm-e2e-verification-an-explicit-rel
+configfile: pyproject.toml
+plugins: cov-7.1.0, hypothesis-6.170.27
+collecting ... collected 29 items
+
+tests/test_vm_install.py::TestVMInstall::test_a_fresh_install_creates_a_root_owned_tree PASSED [  3%]
+tests/test_vm_install.py::TestVMInstall::test_installed_code_is_the_installed_copy_not_the_checkout PASSED [  6%]
+tests/test_vm_install.py::TestVMInstall::test_the_collections_are_where_resolve_ansible_looks PASSED [ 10%]
+tests/test_vm_install.py::TestVMInstall::test_the_console_script_works_for_an_unprivileged_caller PASSED [ 13%]
+tests/test_vm_install.py::TestVMInstall::test_the_build_ran_as_the_builder_not_as_root PASSED [ 17%]
+tests/test_vm_install.py::TestVMInstall::test_apply_and_check_work_through_the_installed_tool FAILED [ 20%]
+tests/test_vm_install.py::TestVMInstall::test_an_adopted_account_is_locked_by_apply_and_restored_by_rollback PASSED [ 24%]
+tests/test_vm_install.py::TestVMInstall::test_run_works_for_the_documented_narrow_rule_developer FAILED [ 27%]
+tests/test_vm_install.py::TestVMInstall::test_a_shared_toolchain_is_usable_and_the_home_stays_closed FAILED [ 31%]
+tests/test_vm_install.py::TestVMInstall::test_an_upgrade_replaces_the_tree_and_keeps_it_working PASSED [ 34%]
+tests/test_vm_install.py::TestVMInstall::test_a_failed_install_leaves_the_previous_tree_in_place PASSED [ 37%]
+tests/test_vm_install.py::TestVMInstall::test_a_sigkill_during_apply_leaves_a_journal_rollback_can_use FAILED [ 41%]
+tests/test_vm_install.py::TestVMInstall::test_uninstall_removes_code_and_leaves_the_account PASSED [ 44%]
+tests/test_vm_install.py::TestThePathChecks::test_a_path_that_is_there_is_present PASSED [ 48%]
+tests/test_vm_install.py::TestThePathChecks::test_a_path_that_is_not_there_is_absent PASSED [ 51%]
+tests/test_vm_install.py::TestThePathChecks::test_a_dangling_symlink_is_present PASSED [ 55%]
+tests/test_vm_install.py::TestThePathChecks::test_a_check_that_failed_is_unverified PASSED [ 58%]
+tests/test_vm_install.py::TestThePathChecks::test_a_sudo_that_cannot_run_is_unverified PASSED [ 62%]
+tests/test_vm_install.py::TestThePathChecks::test_a_free_path_passes_the_free_check PASSED [ 65%]
+tests/test_vm_install.py::TestThePathChecks::test_a_taken_path_is_refused PASSED [ 68%]
+tests/test_vm_install.py::TestThePathChecks::test_a_dangling_symlink_is_refused_as_taken PASSED [ 72%]
+tests/test_vm_install.py::TestThePathChecks::test_a_check_that_failed_is_not_a_free_path PASSED [ 75%]
+tests/test_vm_install.py::TestThePathChecks::test_a_link_question_that_failed_is_unverified PASSED [ 79%]
+tests/test_vm_install.py::TestVMHostLifecycle::test_the_lifecycle_from_a_fresh_host_to_a_verified_one PASSED [ 82%]
+tests/test_vm_install.py::TestVMHostLifecycle::test_git_in_the_authorized_worktree_reads_but_does_not_write PASSED [ 86%]
+tests/test_vm_install.py::TestVMHostLifecycle::test_a_rollback_restores_the_acl_state_it_captured PASSED [ 89%]
+tests/test_vm_install.py::TestVMHostLifecycle::test_a_failure_at_the_acl_phase_leaves_a_journal_a_rollback_can_use PASSED [ 93%]
+tests/test_vm_install.py::TestVMHostLifecycle::test_a_rollback_that_cannot_finish_keeps_the_journal PASSED [ 96%]
+tests/test_vm_install.py::TestVMHostLifecycle::test_a_verdict_that_cannot_be_taken_is_not_a_verdict PASSED [100%]
+
+=================================== FAILURES ===================================
+______ TestVMInstall.test_apply_and_check_work_through_the_installed_tool ______
+
+self = <test_vm_install.TestVMInstall object at 0x7fdf17b2dd00>
+provisioned_vm = <vm_harness.VM object at 0x7fdf17b8ef90>
+
+    def test_apply_and_check_work_through_the_installed_tool(self, provisioned_vm):
+        """The install is only useful if the thing it installed provisions a host."""
+        checked = provisioned_vm.ssh(BIN, 'check', '--dev', BUILDER, WORKTREE, check=False)
+>       assert checked.returncode == 0, f'{checked.stdout}\n{checked.stderr}'
+E       AssertionError: PASS agent is a distinct unprivileged uid (1001)
+E         PASS agent has a shell
+E         PASS agent's home is its own (/home/agent)
+E         PASS agent is not in wheel
+E         PASS agent is not in docker
+E         PASS agent is not in kvm
+E         PASS agent is not in disk
+E         PASS agent is not in lxd
+E         PASS agent is not in incus-admin
+E         PASS both identities are in agent-dev
+E         PASS agent-dev holds only fedora and agent
+E         PASS agent holds no sudo rule
+E         PASS /home/fedora carries no grant for agent, access or default
+E         PASS /home/fedora carries no read grant, access or default
+E         PASS /srv/agent-work/wt: group:agent-dev:rwx
+E         PASS /srv/agent-work/wt: default:group:agent-dev:rwx
+E         PASS /srv/agent-work/wt/.git: group:agent-dev:r-x
+E         PASS /srv/agent-work/wt/.git: default:group:agent-dev:r-x
+E         PASS /srv/agent-work/wt/.git/objects: group:agent-dev:rwx
+E         PASS /srv/agent-work/wt/.git/objects: default:group:agent-dev:rwx
+E         PASS /srv/agent-work/wt/.git/refs: group:agent-dev:rwx
+E         PASS /srv/agent-work/wt/.git/refs: default:group:agent-dev:rwx
+E         PASS /srv/agent-work/wt/.git/logs: group:agent-dev:rwx
+E         PASS /srv/agent-work/wt/.git/logs: default:group:agent-dev:rwx
+E         PASS /srv/agent-work/wt/.git/config: no write grant for 'group:agent-dev'
+E         PASS /srv/agent-work/wt/.git/hooks: no write grant for 'group:agent-dev'
+E         PASS a command runs as agent (uid 1001)
+E         PASS agent can write and traverse /srv/agent-work/wt (kernel, not ACL text)
+E         PASS agent cannot traverse /home/fedora
+E         PASS agent cannot read /home/fedora/.bashrc
+E         PASS agent cannot list /home/fedora/.ssh
+E         PASS agent cannot traverse /home/fedora/.ssh
+E         PASS agent cannot read /home/fedora/.ssh/authorized_keys
+E         PASS agent cannot run sudo
+E         PASS agent cannot write /dev/kvm
+E         PASS the shared heavy pool holds 4 slot(s) at /var/lib/agent-account/heavy/default
+E         PASS agent can open every one of the 4 slot(s) read/write (kernel, not modes)
+E         PASS agent can read /var/lib/agent-account/heavy/default/slots (the shared budget)
+E         FAIL a scope cannot be created here: systemd-run failed (Failed to connect to user scope bus via local transport: No such file or directory) — `run` will refuse
+E         === 1 invariant(s) DO NOT hold (38 passed, 0 unverified) ===
+E         
+E         
+E       assert 1 == 0
+E        +  where 1 = CompletedProcess(args=['ssh', '-p', '50103', '-i', '/var/tmp/agent-isolation-tmp-r7/aa-vm-_tgjuj9v/id_ed25519', '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR', '-o', 'IdentitiesOnly=yes', '-o', 'ConnectTimeout=10', 'fedora@127.0.0.1', '/usr/local/bin/agent-account check --dev fedora /srv/agent-work/wt'], returncode=1, stdout="PASS agent is a distinct unprivileged uid (1001)\nPASS agent has a shell\nPASS agent's home is its own (/home/agent)\nPASS agent is not in wheel\nPASS agent is not in docker\nPASS agent is not in kvm\nPASS agent is not in disk\nPASS agent is not in lxd\nPASS agent is not in incus-admin\nPASS both identities are in agent-dev\nPASS agent-dev holds only fedora and agent\nPASS agent holds no sudo rule\nPASS /home/fedora carries no grant for agent, access or default\nPASS /home/fedora carries no read grant, access or default\nPASS /srv/agent-work/wt: group:agent-dev:rwx\nPASS /srv/agent-work/wt: default:group:agent-dev:rwx\nPASS /srv/agent-work/wt/.git: group:agent-dev:r-x\nPASS /srv/agent-work/wt/.git: default:group:agent-dev:r-x\nPASS /srv/agent-work/wt/.git/objects: group:agent-dev:rwx\nPASS /srv/agent-work/wt/.g...efs: default:group:agent-dev:rwx\nPASS /srv/agent-work/wt/.git/logs: group:agent-dev:rwx\nPASS /srv/agent-work/wt/.git/logs: default:group:agent-dev:rwx\nPASS /srv/agent-work/wt/.git/config: no write grant for 'group:agent-dev'\nPASS /srv/agent-work/wt/.git/hooks: no write grant for 'group:agent-dev'\nPASS a command runs as agent (uid 1001)\nPASS agent can write and traverse /srv/agent-work/wt (kernel, not ACL text)\nPASS agent cannot traverse /home/fedora\nPASS agent cannot read /home/fedora/.bashrc\nPASS agent cannot list /home/fedora/.ssh\nPASS agent cannot traverse /home/fedora/.ssh\nPASS agent cannot read /home/fedora/.ssh/authorized_keys\nPASS agent cannot run sudo\nPASS agent cannot write /dev/kvm\nPASS the shared heavy pool holds 4 slot(s) at /var/lib/agent-account/heavy/default\nPASS agent can open every one of the 4 slot(s) read/write (kernel, not modes)\nPASS agent can read /var/lib/agent-account/heavy/default/slots (the shared budget)\nFAIL a scope cannot be created here: systemd-run failed (Failed to connect to user scope bus via local transport: No such file or directory) — `run` will refuse\n=== 1 invariant(s) DO NOT hold (38 passed, 0 unverified) ===\n", stderr='').returncode
+
+tests/test_vm_install.py:497: AssertionError
+--------------------------- Captured stdout teardown ---------------------------
+--- guest console ---
+[   10.463547] cloud-init[689]: Your public key has been saved in /etc/ssh/ssh_host_ed25519_key.pub
+[   10.465593] cloud-init[689]: The key fingerprint is:
+[   10.466838] cloud-init[689]: SHA256:wjlmUILwMeyq/NZU8jfd5OneuL0I5CMyJLd0vJ0eShM root@agent-isolation-vm
+[   10.469047] cloud-init[689]: The key's randomart image is:
+[   10.470397] cloud-init[689]: +--[ED25519 256]--+
+[   10.471555] cloud-init[689]: |.oo.. .          |
+[   10.472709] cloud-init[689]: | .oo o           |
+[   10.473900] cloud-init[689]: | .. .            |
+[   10.475061] cloud-init[689]: |  .  + o.    .   |
+[   10.476218] cloud-init[689]: | .   .@+SE..+ .  |
+[   10.477348] cloud-init[689]: |.    +=+oo*..+   |
+[   10.478480] cloud-init[689]: |o   o  +.=.B.    |
+[   10.479616] cloud-init[689]: |.. . .  + = +.=  |
+[   10.480760] cloud-init[689]: |  o.     . ..=.+.|
+[   10.481918] cloud-init[689]: +----[SHA256]-----+
+[   10.483287] sh[851]: Completed socket interaction for boot stage final
+[!p]104[?7h[1G[0J[6n[32766;32766H[6n]3008;start=f9e9c980f8dc4446bdf3436828838803;user=root;hostname=agent-isolation-vm;machineid=473b872a313f4bcc870e6d9f9244b27a;bootid=d3bab45726794fefb96c1cc603822609;pid=846;pidfdid=847;comm=(agetty);servicename=serial-getty@ttyS0.service;invocationid=8f607a6e66184f9db315ba0c7ac35942;type=service\P+q6E616D65\
+
+Fedora Linux 43 (Cloud Edition)
+Kernel 6.17.1-300.fc43.x86_64 on x86_64 (ttyS0)
+
+ens3: 10.0.2.15 fec0::5054:ff:fe12:3456
+Try contacting this VM's SSH server via 'ssh vsock%1' from host.
+
+agent-isolation-vm login: 
+--- guest journal ---
+Dec 05 00:20:16 agent-isolation-vm audit[4134]: AUDIT1105 pid=4134 uid=1000 auid=1000 ses=60 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:session_open grantors=pam_keyinit,pam_limits,pam_keyinit,pam_limits,pam_systemd,pam_unix acct="agent" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+Dec 05 00:20:16 agent-isolation-vm sudo[4134]: pam_unix(sudo:session): session closed for user agent
+Dec 05 00:20:16 agent-isolation-vm audit[4134]: AUDIT1106 pid=4134 uid=1000 auid=1000 ses=60 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:session_close grantors=pam_keyinit,pam_limits,pam_keyinit,pam_limits,pam_systemd,pam_unix acct="agent" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4134]: AUDIT1104 pid=4134 uid=1000 auid=1000 ses=60 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="agent" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+Dec 05 00:20:16 agent-isolation-vm sshd-session[4040]: Received disconnect from 10.0.2.2 port 49584:11: disconnected by user
+Dec 05 00:20:16 agent-isolation-vm audit[4037]: AUDIT2404 pid=4037 uid=0 auid=1000 ses=60 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=session fp=? direction=both spid=4040 suid=1000 rport=49584 laddr=10.0.2.15 lport=22  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:20:16 agent-isolation-vm sshd-session[4040]: Disconnected from user fedora 10.0.2.2 port 49584
+Dec 05 00:20:16 agent-isolation-vm sshd-session[4037]: pam_unix(sshd:session): session closed for user fedora
+Dec 05 00:20:16 agent-isolation-vm audit[4037]: AUDIT1106 pid=4037 uid=0 auid=1000 ses=60 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:session_close grantors=pam_selinux,pam_loginuid,pam_selinux,pam_namespace,pam_keyinit,pam_keyinit,pam_limits,pam_systemd,pam_unix,pam_umask,pam_lastlog2 acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4037]: AUDIT1104 pid=4037 uid=0 auid=1000 ses=60 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4037]: AUDIT1106 pid=4037 uid=0 auid=1000 ses=60 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4037]: AUDIT1113 pid=4037 uid=0 auid=1000 ses=60 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:20:16 agent-isolation-vm systemd[1]: session-60.scope: Deactivated successfully.
+Dec 05 00:20:16 agent-isolation-vm systemd-logind[670]: Session 60 logged out. Waiting for processes to exit.
+Dec 05 00:20:16 agent-isolation-vm systemd-logind[670]: Removed session 60.
+Dec 05 00:20:16 agent-isolation-vm audit[4138]: AUDIT2407 pid=4138 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=start direction=from-server cipher=aes256-gcm@openssh.com ksize=256 mac=<implicit> pfs=mlkem768x25519-sha256 spid=4139 suid=74 rport=49596 laddr=10.0.2.15 lport=22  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4138]: AUDIT2407 pid=4138 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=start direction=from-client cipher=aes256-gcm@openssh.com ksize=256 mac=<implicit> pfs=mlkem768x25519-sha256 spid=4139 suid=74 rport=49596 laddr=10.0.2.15 lport=22  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4138]: AUDIT1100 pid=4138 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=pubkey_auth grantors=auth-key acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4138]: AUDIT2404 pid=4138 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=negotiate kind=auth-key fp=SHA256:20:2c:e4:5a:1e:a3:fa:d3:91:9c:99:8d:9c:78:71:c6:ba:5a:28:ff:47:82:ec:cd:e6:37:37:e8:31:69:77:7f exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4138]: AUDIT1101 pid=4138 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:accounting grantors=pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:20:16 agent-isolation-vm sshd-session[4138]: Accepted publickey for fedora from 10.0.2.2 port 49596 ssh2: ED25519 SHA256:ICzkWh6j+tORnJmNnHhxxrpaKP9HguzN5jc36DFpd38
+Dec 05 00:20:16 agent-isolation-vm audit[4138]: AUDIT2404 pid=4138 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=session fp=? direction=both spid=4139 suid=74 rport=49596 laddr=10.0.2.15 lport=22  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4138]: AUDIT1103 pid=4138 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4138]: AUDIT2300 pid=4138 uid=0 auid=1000 ses=61 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=pam_selinux default-context=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 selected-context=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:20:16 agent-isolation-vm systemd-logind[670]: New session '61' of user 'fedora' with class 'user' and type 'tty'.
+Dec 05 00:20:16 agent-isolation-vm systemd[1]: Started session-61.scope - Session 61 of User fedora.
+Dec 05 00:20:16 agent-isolation-vm sshd-session[4138]: pam_unix(sshd:session): session opened for user fedora(uid=1000) by fedora(uid=0)
+Dec 05 00:20:16 agent-isolation-vm audit[4138]: AUDIT1105 pid=4138 uid=0 auid=1000 ses=61 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:session_open grantors=pam_selinux,pam_loginuid,pam_selinux,pam_namespace,pam_keyinit,pam_keyinit,pam_limits,pam_systemd,pam_unix,pam_umask,pam_lastlog2 acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4141]: AUDIT2404 pid=4141 uid=0 auid=1000 ses=61 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=server fp=SHA256:a5:02:0b:bd:74:74:30:5a:f3:c4:07:98:b9:7e:a6:b4:d9:e0:7b:bf:7d:1e:19:49:a6:6d:2a:72:87:f5:2b:bb direction=? spid=4141 suid=0  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4141]: AUDIT2404 pid=4141 uid=0 auid=1000 ses=61 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=server fp=SHA256:11:04:56:46:b2:d9:6e:12:35:41:04:ae:d3:9b:67:9b:1e:28:76:d4:29:84:5e:40:a2:8f:ac:d3:60:fe:6c:8b direction=? spid=4141 suid=0  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4141]: AUDIT2404 pid=4141 uid=0 auid=1000 ses=61 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=server fp=SHA256:c2:39:66:50:82:f0:31:ec:aa:fc:d6:54:f2:37:dd:e4:e9:de:b8:bd:08:e4:23:32:24:b7:74:bc:9d:1e:4a:13 direction=? spid=4141 suid=0  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4141]: AUDIT1103 pid=4141 uid=0 auid=1000 ses=61 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4138]: AUDIT1112 pid=4138 uid=0 auid=1000 ses=61 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4138]: AUDIT1105 pid=4138 uid=0 auid=1000 ses=61 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4142]: AUDIT1101 pid=4142 uid=1000 auid=1000 ses=61 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:accounting grantors=pam_unix acct="fedora" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+Dec 05 00:20:16 agent-isolation-vm sudo[4142]:   fedora : PWD=/home/fedora ; USER=root ; COMMAND=/usr/sbin/journalctl -n 40 --no-pager
+Dec 05 00:20:16 agent-isolation-vm audit[4142]: AUDIT1123 pid=4142 uid=1000 auid=1000 ses=61 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='cwd="/home/fedora" cmd=6A6F75726E616C63746C202D6E203430202D2D6E6F2D7061676572 exe="/usr/bin/sudo" terminal=? res=success'
+Dec 05 00:20:16 agent-isolation-vm audit[4142]: AUDIT1110 pid=4142 uid=1000 auid=1000 ses=61 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="root" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+Dec 05 00:20:16 agent-isolation-vm sudo[4142]: pam_unix(sudo:session): session opened for user root(uid=0) by fedora(uid=1000)
+Dec 05 00:20:16 agent-isolation-vm audit[4142]: AUDIT1105 pid=4142 uid=1000 auid=1000 ses=61 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:session_open grantors=pam_keyinit,pam_limits,pam_keyinit,pam_limits,pam_systemd,pam_unix acct="root" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+____ TestVMInstall.test_run_works_for_the_documented_narrow_rule_developer _____
+
+self = <test_vm_install.TestVMInstall object at 0x7fdf17b3e650>
+installed_vm = <vm_harness.VM object at 0x7fdf17b8ef90>
+request = <FixtureRequest for <Function test_run_works_for_the_documented_narrow_rule_developer>>
+
+    def test_run_works_for_the_documented_narrow_rule_developer(self, installed_vm, request):
+        """`run` must work for the caller the CLI documents — not for a sudoer.
+    
+        The cloud image's account has `ALL=(ALL) NOPASSWD:ALL`, and that is exactly
+        the wrong fixture for this question: it can inspect anybody's policy, so a
+        `sudo -l -U agent` check passes for it and would look correct. The
+        DOCUMENTED developer holds one rule and nothing else —
+    
+            dev ALL=(agent) NOPASSWD: /usr/bin/env
+    
+        — which `sudoers(5)` does not let them use to list another account's
+        privileges. Measured on such a host: `sudo -n -l -U agent` answers
+        "Sorry, user dev is not allowed to execute 'list' as agent", so a launch
+        that depends on it is unusable for its intended caller. The agent's policy
+        has to be read from INSIDE the transition instead.
+    
+        Three directions, because either alone is a half-truth:
+          1. the narrow-rule developer CAN launch the agent;
+          2. a command-scoped NOPASSWD rule is DETECTED and refused;
+          3. the refused launch is not permanent — removing the rule restores it.
+        """
+        wt = worktree(installed_vm)
+        dev = 'devuser'
+    
+        # The developer exists before apply (so apply can name it), but holds NO
+        # sudo rule yet: `apply` writes /etc/sudoers.d/50-agent-account itself and
+        # refuses a file it did not author, which is its own contract.
+        installed_vm.ssh('sudo', 'sh', '-c',
+                    f'id {dev} >/dev/null 2>&1 || useradd -m -s /bin/bash {dev}')
+    
+        if installed_vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0:
+            applied = installed_vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+            assert applied.returncode == 0, applied.stdout + applied.stderr
+    
+        # NOW the documented world: the developer holds exactly the rule this tool
+        # writes for it, and nothing else.
+        #
+        # The drop-in must not survive this case however it ends (issue #36), so its
+        # removal is finalised BEFORE the write: a finalizer runs after both a
+        # successful and a failed test, and `rm -f` plus the assertion make it
+        # idempotent while still failing loudly when the file cannot be removed.
+        def drop_the_dropin() -> None:
+            gone = installed_vm.ssh('sudo', 'rm', '-f', '/etc/sudoers.d/50-agent-account', check=False)
+            assert gone.returncode == 0, (
+                f'could not remove /etc/sudoers.d/50-agent-account: {gone.stdout}{gone.stderr}'
+            )
+    
+        request.addfinalizer(drop_the_dropin)
+    
+        installed_vm.ssh('sudo', 'sh', '-c', (
+            f'printf "{dev} ALL=(agent) NOPASSWD: /usr/bin/env\\n" > /etc/sudoers.d/50-agent-account; '
+            'chmod 0440 /etc/sudoers.d/50-agent-account; '
+            'visudo -c -f /etc/sudoers.d/50-agent-account'
+        ))
+    
+        # The premise: this developer genuinely cannot inspect the agent's policy.
+        cannot_list = installed_vm.ssh('sudo', '-u', dev, 'sudo', '-n', '-l', '-U', 'agent', check=False)
+        assert cannot_list.returncode != 0, (
+            'the fixture developer can list the agent policy, so this case '
+            'does not test the documented caller at all'
+        )
+        assert 'not allowed to execute' in cannot_list.stderr
+    
+        def run_as_the_developer(*command):
+            # The documented invocation: the developer, ~no sudo beyond its one rule.
+            return installed_vm.ssh('sudo', '-u', dev, BIN, 'run', '--dev', dev, '--', *command,
+                               check=False)
+    
+        # 1. The documented path launches.
+        launched = run_as_the_developer('id', '-u')
+>       assert launched.returncode == 0, (
+            'the documented narrow-rule developer could not launch the agent:\n'
+            + launched.stdout + launched.stderr
+        )
+E       AssertionError: the documented narrow-rule developer could not launch the agent:
+E         agent-account: cannot inspect the shared heavy pool /var/lib/agent-account/heavy/default: Permission denied. A pool this reader cannot inspect is not an absent pool, and an agent that counts against a private pool while the developer counts against the shared one runs unaccounted.
+E         
+E       assert 2 == 0
+E        +  where 2 = CompletedProcess(args=['ssh', '-p', '50103', '-i', '/var/tmp/agent-isolation-tmp-r7/aa-vm-_tgjuj9v/id_ed25519', '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR', '-o', 'IdentitiesOnly=yes', '-o', 'ConnectTimeout=10', 'fedora@127.0.0.1', 'sudo -u devuser /usr/local/bin/agent-account run --dev devuser -- id -u'], returncode=2, stdout='', stderr='agent-account: cannot inspect the shared heavy pool /var/lib/agent-account/heavy/default: Permission denied. A pool this reader cannot inspect is not an absent pool, and an agent that counts against a private pool while the developer counts against the shared one runs unaccounted.\n').returncode
+
+tests/test_vm_install.py:639: AssertionError
+--------------------------- Captured stdout teardown ---------------------------
+--- guest console ---
+[   10.463547] cloud-init[689]: Your public key has been saved in /etc/ssh/ssh_host_ed25519_key.pub
+[   10.465593] cloud-init[689]: The key fingerprint is:
+[   10.466838] cloud-init[689]: SHA256:wjlmUILwMeyq/NZU8jfd5OneuL0I5CMyJLd0vJ0eShM root@agent-isolation-vm
+[   10.469047] cloud-init[689]: The key's randomart image is:
+[   10.470397] cloud-init[689]: +--[ED25519 256]--+
+[   10.471555] cloud-init[689]: |.oo.. .          |
+[   10.472709] cloud-init[689]: | .oo o           |
+[   10.473900] cloud-init[689]: | .. .            |
+[   10.475061] cloud-init[689]: |  .  + o.    .   |
+[   10.476218] cloud-init[689]: | .   .@+SE..+ .  |
+[   10.477348] cloud-init[689]: |.    +=+oo*..+   |
+[   10.478480] cloud-init[689]: |o   o  +.=.B.    |
+[   10.479616] cloud-init[689]: |.. . .  + = +.=  |
+[   10.480760] cloud-init[689]: |  o.     . ..=.+.|
+[   10.481918] cloud-init[689]: +----[SHA256]-----+
+[   10.483287] sh[851]: Completed socket interaction for boot stage final
+[!p]104[?7h[1G[0J[6n[32766;32766H[6n]3008;start=f9e9c980f8dc4446bdf3436828838803;user=root;hostname=agent-isolation-vm;machineid=473b872a313f4bcc870e6d9f9244b27a;bootid=d3bab45726794fefb96c1cc603822609;pid=846;pidfdid=847;comm=(agetty);servicename=serial-getty@ttyS0.service;invocationid=8f607a6e66184f9db315ba0c7ac35942;type=service\P+q6E616D65\
+
+Fedora Linux 43 (Cloud Edition)
+Kernel 6.17.1-300.fc43.x86_64 on x86_64 (ttyS0)
+
+ens3: 10.0.2.15 fec0::5054:ff:fe12:3456
+Try contacting this VM's SSH server via 'ssh vsock%1' from host.
+
+agent-isolation-vm login: 
+--- guest journal ---
+Dec 05 00:21:22 agent-isolation-vm sudo[7079]: pam_unix(sudo:session): session opened for user root(uid=0) by fedora(uid=1000)
+Dec 05 00:21:22 agent-isolation-vm sudo[7079]: pam_unix(sudo:session): session closed for user root
+Dec 05 00:21:22 agent-isolation-vm audit[7079]: AUDIT1106 pid=7079 uid=1000 auid=1000 ses=104 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:session_close grantors=pam_keyinit,pam_limits,pam_keyinit,pam_limits,pam_systemd,pam_unix acct="root" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7079]: AUDIT1104 pid=7079 uid=1000 auid=1000 ses=104 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="root" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+Dec 05 00:21:22 agent-isolation-vm sshd-session[7078]: Received disconnect from 10.0.2.2 port 47314:11: disconnected by user
+Dec 05 00:21:22 agent-isolation-vm audit[7075]: AUDIT2404 pid=7075 uid=0 auid=1000 ses=104 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=session fp=? direction=both spid=7078 suid=1000 rport=47314 laddr=10.0.2.15 lport=22  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:22 agent-isolation-vm sshd-session[7078]: Disconnected from user fedora 10.0.2.2 port 47314
+Dec 05 00:21:22 agent-isolation-vm sshd-session[7075]: pam_unix(sshd:session): session closed for user fedora
+Dec 05 00:21:22 agent-isolation-vm audit[7075]: AUDIT1106 pid=7075 uid=0 auid=1000 ses=104 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:session_close grantors=pam_selinux,pam_loginuid,pam_selinux,pam_namespace,pam_keyinit,pam_keyinit,pam_limits,pam_systemd,pam_unix,pam_umask,pam_lastlog2 acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7075]: AUDIT1104 pid=7075 uid=0 auid=1000 ses=104 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7075]: AUDIT1106 pid=7075 uid=0 auid=1000 ses=104 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7075]: AUDIT1113 pid=7075 uid=0 auid=1000 ses=104 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:22 agent-isolation-vm systemd[1]: session-104.scope: Deactivated successfully.
+Dec 05 00:21:22 agent-isolation-vm systemd-logind[670]: Session 104 logged out. Waiting for processes to exit.
+Dec 05 00:21:22 agent-isolation-vm systemd-logind[670]: Removed session 104.
+Dec 05 00:21:22 agent-isolation-vm audit[7110]: AUDIT2407 pid=7110 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=start direction=from-server cipher=aes256-gcm@openssh.com ksize=256 mac=<implicit> pfs=mlkem768x25519-sha256 spid=7111 suid=74 rport=47318 laddr=10.0.2.15 lport=22  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7110]: AUDIT2407 pid=7110 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=start direction=from-client cipher=aes256-gcm@openssh.com ksize=256 mac=<implicit> pfs=mlkem768x25519-sha256 spid=7111 suid=74 rport=47318 laddr=10.0.2.15 lport=22  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7110]: AUDIT1100 pid=7110 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=pubkey_auth grantors=auth-key acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7110]: AUDIT2404 pid=7110 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=negotiate kind=auth-key fp=SHA256:20:2c:e4:5a:1e:a3:fa:d3:91:9c:99:8d:9c:78:71:c6:ba:5a:28:ff:47:82:ec:cd:e6:37:37:e8:31:69:77:7f exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7110]: AUDIT1101 pid=7110 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:accounting grantors=pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:22 agent-isolation-vm sshd-session[7110]: Accepted publickey for fedora from 10.0.2.2 port 47318 ssh2: ED25519 SHA256:ICzkWh6j+tORnJmNnHhxxrpaKP9HguzN5jc36DFpd38
+Dec 05 00:21:22 agent-isolation-vm audit[7110]: AUDIT2404 pid=7110 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=session fp=? direction=both spid=7111 suid=74 rport=47318 laddr=10.0.2.15 lport=22  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7110]: AUDIT1103 pid=7110 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7110]: AUDIT2300 pid=7110 uid=0 auid=1000 ses=105 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=pam_selinux default-context=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 selected-context=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:22 agent-isolation-vm systemd-logind[670]: New session '105' of user 'fedora' with class 'user' and type 'tty'.
+Dec 05 00:21:22 agent-isolation-vm systemd[1]: Started session-105.scope - Session 105 of User fedora.
+Dec 05 00:21:22 agent-isolation-vm sshd-session[7110]: pam_unix(sshd:session): session opened for user fedora(uid=1000) by fedora(uid=0)
+Dec 05 00:21:22 agent-isolation-vm audit[7110]: AUDIT1105 pid=7110 uid=0 auid=1000 ses=105 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:session_open grantors=pam_selinux,pam_loginuid,pam_selinux,pam_namespace,pam_keyinit,pam_keyinit,pam_limits,pam_systemd,pam_unix,pam_umask,pam_lastlog2 acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7113]: AUDIT2404 pid=7113 uid=0 auid=1000 ses=105 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=server fp=SHA256:a5:02:0b:bd:74:74:30:5a:f3:c4:07:98:b9:7e:a6:b4:d9:e0:7b:bf:7d:1e:19:49:a6:6d:2a:72:87:f5:2b:bb direction=? spid=7113 suid=0  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7113]: AUDIT2404 pid=7113 uid=0 auid=1000 ses=105 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=server fp=SHA256:11:04:56:46:b2:d9:6e:12:35:41:04:ae:d3:9b:67:9b:1e:28:76:d4:29:84:5e:40:a2:8f:ac:d3:60:fe:6c:8b direction=? spid=7113 suid=0  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7113]: AUDIT2404 pid=7113 uid=0 auid=1000 ses=105 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=server fp=SHA256:c2:39:66:50:82:f0:31:ec:aa:fc:d6:54:f2:37:dd:e4:e9:de:b8:bd:08:e4:23:32:24:b7:74:bc:9d:1e:4a:13 direction=? spid=7113 suid=0  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7113]: AUDIT1103 pid=7113 uid=0 auid=1000 ses=105 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7110]: AUDIT1112 pid=7110 uid=0 auid=1000 ses=105 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7110]: AUDIT1105 pid=7110 uid=0 auid=1000 ses=105 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7114]: AUDIT1101 pid=7114 uid=1000 auid=1000 ses=105 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:accounting grantors=pam_unix acct="fedora" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+Dec 05 00:21:22 agent-isolation-vm sudo[7114]:   fedora : PWD=/home/fedora ; USER=root ; COMMAND=/usr/sbin/journalctl -n 40 --no-pager
+Dec 05 00:21:22 agent-isolation-vm audit[7114]: AUDIT1123 pid=7114 uid=1000 auid=1000 ses=105 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='cwd="/home/fedora" cmd=6A6F75726E616C63746C202D6E203430202D2D6E6F2D7061676572 exe="/usr/bin/sudo" terminal=? res=success'
+Dec 05 00:21:22 agent-isolation-vm audit[7114]: AUDIT1110 pid=7114 uid=1000 auid=1000 ses=105 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="root" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+Dec 05 00:21:22 agent-isolation-vm sudo[7114]: pam_unix(sudo:session): session opened for user root(uid=0) by fedora(uid=1000)
+Dec 05 00:21:22 agent-isolation-vm audit[7114]: AUDIT1105 pid=7114 uid=1000 auid=1000 ses=105 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:session_open grantors=pam_keyinit,pam_limits,pam_keyinit,pam_limits,pam_systemd,pam_unix acct="root" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+__ TestVMInstall.test_a_shared_toolchain_is_usable_and_the_home_stays_closed ___
+
+self = <test_vm_install.TestVMInstall object at 0x7fdf17b3d050>
+installed_vm = <vm_harness.VM object at 0x7fdf17b8ef90>
+
+    def test_a_shared_toolchain_is_usable_and_the_home_stays_closed(self, installed_vm):
+        """The shared toolchain, provisioned and USED — the case issue #9 introduced.
+    
+        The other cases provision a worktree; they say nothing about a
+        toolchain, because before this change a toolchain lived in the developer's
+        home. Now it lives under the host-managed shared root, granted `rX`, and
+        the agent has to be able to RUN a binary in it and READ a file in it — a
+        question only the kernel can answer. So this case provisions with
+        `--toolchain`, checks, and then runs the toolchain AS THE AGENT, and
+        looks at the developer's home from there.
+        """
+        shared = '/opt/agent-toolchains/demo'
+        # The shared root belongs to the HOST: the operator creates it, the tool
+        # only grants the agent access to what is inside.
+        for argv in (
+            ('sudo', 'install', '-d', '-m', '0755', '-o', 'root', '-g', 'root', '/opt/agent-toolchains'),
+            ('sudo', 'install', '-d', '-m', '0755', '-o', 'root', '-g', 'root', f'{shared}/bin'),
+            ('sudo', 'sh', '-c', f"printf '#!/bin/sh\\necho toolchain-ok\\n' > {shared}/bin/tool"),
+            ('sudo', 'chmod', '0755', f'{shared}/bin/tool'),
+            ('sudo', 'sh', '-c', f"printf 'runtime=1\\n' > {shared}/bin/tool.ini"),
+            ('sudo', 'chmod', '0644', f'{shared}/bin/tool.ini'),
+        ):
+            installed_vm.ssh(*argv)
+    
+        wt = worktree(installed_vm)
+        applied = installed_vm.ssh(BIN, 'apply', '--dev', BUILDER, '--toolchain', 'demo', wt, check=False)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        checked = installed_vm.ssh(BIN, 'check', '--dev', BUILDER, '--toolchain', 'demo', wt, check=False)
+>       assert checked.returncode == 0, f'{checked.stdout}\n{checked.stderr}'
+E       AssertionError: PASS agent is a distinct unprivileged uid (1002)
+E         PASS agent has a shell
+E         PASS agent's home is its own (/home/agent)
+E         PASS agent is not in wheel
+E         PASS agent is not in docker
+E         PASS agent is not in kvm
+E         PASS agent is not in disk
+E         PASS agent is not in lxd
+E         PASS agent is not in incus-admin
+E         PASS both identities are in agent-dev
+E         PASS agent-dev holds only fedora and agent
+E         PASS agent holds no sudo rule
+E         PASS /home/fedora carries no grant for agent, access or default
+E         PASS /home/fedora carries no read grant, access or default
+E         PASS /opt/agent-toolchains: the host's own permissions open the way
+E         PASS /opt: the host's own permissions open the way
+E         PASS /opt/agent-toolchains/demo: user:agent:r-x
+E         PASS /opt/agent-toolchains/demo: default:user:agent:r-x
+E         PASS /srv/agent-work/wt: group:agent-dev:rwx
+E         PASS /srv/agent-work/wt: default:group:agent-dev:rwx
+E         PASS /srv/agent-work/wt/.git: group:agent-dev:r-x
+E         PASS /srv/agent-work/wt/.git: default:group:agent-dev:r-x
+E         PASS /srv/agent-work/wt/.git/objects: group:agent-dev:rwx
+E         PASS /srv/agent-work/wt/.git/objects: default:group:agent-dev:rwx
+E         PASS /srv/agent-work/wt/.git/refs: group:agent-dev:rwx
+E         PASS /srv/agent-work/wt/.git/refs: default:group:agent-dev:rwx
+E         PASS /srv/agent-work/wt/.git/logs: group:agent-dev:rwx
+E         PASS /srv/agent-work/wt/.git/logs: default:group:agent-dev:rwx
+E         PASS /srv/agent-work/wt/.git/config: no write grant for 'group:agent-dev'
+E         PASS /srv/agent-work/wt/.git/hooks: no write grant for 'group:agent-dev'
+E         PASS a command runs as agent (uid 1002)
+E         PASS agent can read and traverse /opt/agent-toolchains/demo (kernel, not ACL text)
+E         PASS agent can execute /opt/agent-toolchains/demo/bin/tool (kernel, not ACL text)
+E         PASS agent ran /opt/agent-toolchains/demo/bin/tool (the kernel started it, not just the ACL text)
+E         PASS agent can read /opt/agent-toolchains/demo/bin/tool.ini (kernel, not ACL text)
+E         PASS agent can write and traverse /srv/agent-work/wt (kernel, not ACL text)
+E         PASS agent cannot write /opt/agent-toolchains (kernel, not ACL text)
+E         PASS agent cannot write /opt (kernel, not ACL text)
+E         PASS agent cannot write /opt/agent-toolchains/demo (kernel, not ACL text)
+E         PASS agent cannot traverse /home/fedora
+E         PASS agent cannot read /home/fedora/.bashrc
+E         PASS agent cannot list /home/fedora/.ssh
+E         PASS agent cannot traverse /home/fedora/.ssh
+E         PASS agent cannot read /home/fedora/.ssh/authorized_keys
+E         PASS agent cannot run sudo
+E         PASS agent cannot write /dev/kvm
+E         PASS the shared heavy pool holds 4 slot(s) at /var/lib/agent-account/heavy/default
+E         PASS agent can open every one of the 4 slot(s) read/write (kernel, not modes)
+E         PASS agent can read /var/lib/agent-account/heavy/default/slots (the shared budget)
+E         FAIL a scope cannot be created here: systemd-run failed (Failed to connect to user scope bus via local transport: No such file or directory) — `run` will refuse
+E         === 1 invariant(s) DO NOT hold (49 passed, 0 unverified) ===
+E         
+E         
+E       assert 1 == 0
+E        +  where 1 = CompletedProcess(args=['ssh', '-p', '50103', '-i', '/var/tmp/agent-isolation-tmp-r7/aa-vm-_tgjuj9v/id_ed25519', '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR', '-o', 'IdentitiesOnly=yes', '-o', 'ConnectTimeout=10', 'fedora@127.0.0.1', '/usr/local/bin/agent-account check --dev fedora --toolchain demo /srv/agent-work/wt'], returncode=1, stdout="PASS agent is a distinct unprivileged uid (1002)\nPASS agent has a shell\nPASS agent's home is its own (/home/agent)\nPASS agent is not in wheel\nPASS agent is not in docker\nPASS agent is not in kvm\nPASS agent is not in disk\nPASS agent is not in lxd\nPASS agent is not in incus-admin\nPASS both identities are in agent-dev\nPASS agent-dev holds only fedora and agent\nPASS agent holds no sudo rule\nPASS /home/fedora carries no grant for agent, access or default\nPASS /home/fedora carries no read grant, access or default\nPASS /opt/agent-toolchains: the host's own permissions open the way\nPASS /opt: the host's own permissions open the way\nPASS /opt/agent-toolchains/demo: user:agent:r-x\nPASS /opt/agent-toolchains/demo: default:user:agent:r-x\nPASS /srv/agent-work/wt: group:agent-dev:rwx\nPASS ...demo/bin/tool (the kernel started it, not just the ACL text)\nPASS agent can read /opt/agent-toolchains/demo/bin/tool.ini (kernel, not ACL text)\nPASS agent can write and traverse /srv/agent-work/wt (kernel, not ACL text)\nPASS agent cannot write /opt/agent-toolchains (kernel, not ACL text)\nPASS agent cannot write /opt (kernel, not ACL text)\nPASS agent cannot write /opt/agent-toolchains/demo (kernel, not ACL text)\nPASS agent cannot traverse /home/fedora\nPASS agent cannot read /home/fedora/.bashrc\nPASS agent cannot list /home/fedora/.ssh\nPASS agent cannot traverse /home/fedora/.ssh\nPASS agent cannot read /home/fedora/.ssh/authorized_keys\nPASS agent cannot run sudo\nPASS agent cannot write /dev/kvm\nPASS the shared heavy pool holds 4 slot(s) at /var/lib/agent-account/heavy/default\nPASS agent can open every one of the 4 slot(s) read/write (kernel, not modes)\nPASS agent can read /var/lib/agent-account/heavy/default/slots (the shared budget)\nFAIL a scope cannot be created here: systemd-run failed (Failed to connect to user scope bus via local transport: No such file or directory) — `run` will refuse\n=== 1 invariant(s) DO NOT hold (49 passed, 0 unverified) ===\n", stderr='').returncode
+
+tests/test_vm_install.py:696: AssertionError
+--------------------------- Captured stdout teardown ---------------------------
+--- guest console ---
+[   10.463547] cloud-init[689]: Your public key has been saved in /etc/ssh/ssh_host_ed25519_key.pub
+[   10.465593] cloud-init[689]: The key fingerprint is:
+[   10.466838] cloud-init[689]: SHA256:wjlmUILwMeyq/NZU8jfd5OneuL0I5CMyJLd0vJ0eShM root@agent-isolation-vm
+[   10.469047] cloud-init[689]: The key's randomart image is:
+[   10.470397] cloud-init[689]: +--[ED25519 256]--+
+[   10.471555] cloud-init[689]: |.oo.. .          |
+[   10.472709] cloud-init[689]: | .oo o           |
+[   10.473900] cloud-init[689]: | .. .            |
+[   10.475061] cloud-init[689]: |  .  + o.    .   |
+[   10.476218] cloud-init[689]: | .   .@+SE..+ .  |
+[   10.477348] cloud-init[689]: |.    +=+oo*..+   |
+[   10.478480] cloud-init[689]: |o   o  +.=.B.    |
+[   10.479616] cloud-init[689]: |.. . .  + = +.=  |
+[   10.480760] cloud-init[689]: |  o.     . ..=.+.|
+[   10.481918] cloud-init[689]: +----[SHA256]-----+
+[   10.483287] sh[851]: Completed socket interaction for boot stage final
+[!p]104[?7h[1G[0J[6n[32766;32766H[6n]3008;start=f9e9c980f8dc4446bdf3436828838803;user=root;hostname=agent-isolation-vm;machineid=473b872a313f4bcc870e6d9f9244b27a;bootid=d3bab45726794fefb96c1cc603822609;pid=846;pidfdid=847;comm=(agetty);servicename=serial-getty@ttyS0.service;invocationid=8f607a6e66184f9db315ba0c7ac35942;type=service\P+q6E616D65\
+
+Fedora Linux 43 (Cloud Edition)
+Kernel 6.17.1-300.fc43.x86_64 on x86_64 (ttyS0)
+
+ens3: 10.0.2.15 fec0::5054:ff:fe12:3456
+Try contacting this VM's SSH server via 'ssh vsock%1' from host.
+
+agent-isolation-vm login: 
+--- guest journal ---
+Dec 05 00:21:49 agent-isolation-vm sudo[8450]: pam_unix(sudo:session): session closed for user agent
+Dec 05 00:21:49 agent-isolation-vm audit[8450]: AUDIT1106 pid=8450 uid=1000 auid=1000 ses=123 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:session_close grantors=pam_keyinit,pam_limits,pam_keyinit,pam_limits,pam_systemd,pam_unix acct="agent" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8450]: AUDIT1104 pid=8450 uid=1000 auid=1000 ses=123 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="agent" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8328]: AUDIT2404 pid=8328 uid=0 auid=1000 ses=123 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=session fp=? direction=both spid=8331 suid=1000 rport=38932 laddr=10.0.2.15 lport=22  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:49 agent-isolation-vm sshd-session[8331]: Received disconnect from 10.0.2.2 port 38932:11: disconnected by user
+Dec 05 00:21:49 agent-isolation-vm sshd-session[8331]: Disconnected from user fedora 10.0.2.2 port 38932
+Dec 05 00:21:49 agent-isolation-vm sshd-session[8328]: pam_unix(sshd:session): session closed for user fedora
+Dec 05 00:21:49 agent-isolation-vm audit[8328]: AUDIT1106 pid=8328 uid=0 auid=1000 ses=123 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:session_close grantors=pam_selinux,pam_loginuid,pam_selinux,pam_namespace,pam_keyinit,pam_keyinit,pam_limits,pam_systemd,pam_unix,pam_umask,pam_lastlog2 acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8328]: AUDIT1104 pid=8328 uid=0 auid=1000 ses=123 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8328]: AUDIT1106 pid=8328 uid=0 auid=1000 ses=123 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8328]: AUDIT1113 pid=8328 uid=0 auid=1000 ses=123 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:49 agent-isolation-vm systemd[1]: session-123.scope: Deactivated successfully.
+Dec 05 00:21:49 agent-isolation-vm systemd[1]: session-123.scope: Consumed 1.113s CPU time, 26.5M memory peak.
+Dec 05 00:21:49 agent-isolation-vm systemd-logind[670]: Session 123 logged out. Waiting for processes to exit.
+Dec 05 00:21:49 agent-isolation-vm systemd-logind[670]: Removed session 123.
+Dec 05 00:21:49 agent-isolation-vm audit[8455]: AUDIT2407 pid=8455 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=start direction=from-server cipher=aes256-gcm@openssh.com ksize=256 mac=<implicit> pfs=mlkem768x25519-sha256 spid=8456 suid=74 rport=38938 laddr=10.0.2.15 lport=22  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8455]: AUDIT2407 pid=8455 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=start direction=from-client cipher=aes256-gcm@openssh.com ksize=256 mac=<implicit> pfs=mlkem768x25519-sha256 spid=8456 suid=74 rport=38938 laddr=10.0.2.15 lport=22  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8455]: AUDIT1100 pid=8455 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=pubkey_auth grantors=auth-key acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8455]: AUDIT2404 pid=8455 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=negotiate kind=auth-key fp=SHA256:20:2c:e4:5a:1e:a3:fa:d3:91:9c:99:8d:9c:78:71:c6:ba:5a:28:ff:47:82:ec:cd:e6:37:37:e8:31:69:77:7f exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8455]: AUDIT1101 pid=8455 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:accounting grantors=pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:49 agent-isolation-vm sshd-session[8455]: Accepted publickey for fedora from 10.0.2.2 port 38938 ssh2: ED25519 SHA256:ICzkWh6j+tORnJmNnHhxxrpaKP9HguzN5jc36DFpd38
+Dec 05 00:21:49 agent-isolation-vm audit[8455]: AUDIT2404 pid=8455 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=session fp=? direction=both spid=8456 suid=74 rport=38938 laddr=10.0.2.15 lport=22  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8455]: AUDIT1103 pid=8455 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8455]: AUDIT2300 pid=8455 uid=0 auid=1000 ses=124 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=pam_selinux default-context=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 selected-context=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:49 agent-isolation-vm systemd-logind[670]: New session '124' of user 'fedora' with class 'user' and type 'tty'.
+Dec 05 00:21:49 agent-isolation-vm systemd[1]: Started session-124.scope - Session 124 of User fedora.
+Dec 05 00:21:49 agent-isolation-vm sshd-session[8455]: pam_unix(sshd:session): session opened for user fedora(uid=1000) by fedora(uid=0)
+Dec 05 00:21:49 agent-isolation-vm audit[8455]: AUDIT1105 pid=8455 uid=0 auid=1000 ses=124 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:session_open grantors=pam_selinux,pam_loginuid,pam_selinux,pam_namespace,pam_keyinit,pam_keyinit,pam_limits,pam_systemd,pam_unix,pam_umask,pam_lastlog2 acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8458]: AUDIT2404 pid=8458 uid=0 auid=1000 ses=124 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=server fp=SHA256:a5:02:0b:bd:74:74:30:5a:f3:c4:07:98:b9:7e:a6:b4:d9:e0:7b:bf:7d:1e:19:49:a6:6d:2a:72:87:f5:2b:bb direction=? spid=8458 suid=0  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8458]: AUDIT2404 pid=8458 uid=0 auid=1000 ses=124 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=server fp=SHA256:11:04:56:46:b2:d9:6e:12:35:41:04:ae:d3:9b:67:9b:1e:28:76:d4:29:84:5e:40:a2:8f:ac:d3:60:fe:6c:8b direction=? spid=8458 suid=0  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8458]: AUDIT2404 pid=8458 uid=0 auid=1000 ses=124 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=server fp=SHA256:c2:39:66:50:82:f0:31:ec:aa:fc:d6:54:f2:37:dd:e4:e9:de:b8:bd:08:e4:23:32:24:b7:74:bc:9d:1e:4a:13 direction=? spid=8458 suid=0  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8458]: AUDIT1103 pid=8458 uid=0 auid=1000 ses=124 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8455]: AUDIT1112 pid=8455 uid=0 auid=1000 ses=124 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8455]: AUDIT1105 pid=8455 uid=0 auid=1000 ses=124 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8459]: AUDIT1101 pid=8459 uid=1000 auid=1000 ses=124 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:accounting grantors=pam_unix acct="fedora" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+Dec 05 00:21:49 agent-isolation-vm sudo[8459]:   fedora : PWD=/home/fedora ; USER=root ; COMMAND=/usr/sbin/journalctl -n 40 --no-pager
+Dec 05 00:21:49 agent-isolation-vm audit[8459]: AUDIT1123 pid=8459 uid=1000 auid=1000 ses=124 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='cwd="/home/fedora" cmd=6A6F75726E616C63746C202D6E203430202D2D6E6F2D7061676572 exe="/usr/bin/sudo" terminal=? res=success'
+Dec 05 00:21:49 agent-isolation-vm audit[8459]: AUDIT1110 pid=8459 uid=1000 auid=1000 ses=124 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="root" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+Dec 05 00:21:49 agent-isolation-vm sudo[8459]: pam_unix(sudo:session): session opened for user root(uid=0) by fedora(uid=1000)
+Dec 05 00:21:49 agent-isolation-vm audit[8459]: AUDIT1105 pid=8459 uid=1000 auid=1000 ses=124 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:session_open grantors=pam_keyinit,pam_limits,pam_keyinit,pam_limits,pam_systemd,pam_unix acct="root" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+_ TestVMInstall.test_a_sigkill_during_apply_leaves_a_journal_rollback_can_use __
+
+self = <test_vm_install.TestVMInstall object at 0x7fdf17384d70>
+installed_vm = <vm_harness.VM object at 0x7fdf17b8ef90>
+request = <FixtureRequest for <Function test_a_sigkill_during_apply_leaves_a_journal_rollback_can_use>>
+
+        def test_a_sigkill_during_apply_leaves_a_journal_rollback_can_use(self, installed_vm, request):
+            """`kill -9` mid-provisioning: the one interruption no `finally` can see.
+    
+            The in-process tests can fail the playbook at a seam, and the process then
+            unwinds normally — buffers flush, temp files come back, the lock is closed
+            by code. A SIGKILL does none of that, and it is the failure an operator
+            actually causes (Ctrl-C twice, a dropped ssh, an OOM kill, a crash).
+    
+            What must survive is the ONLY thing rollback restores from: the journal. So
+            this asserts that after a hard kill the state file still parses through the
+            application's own loader, still names what was created, and that `rollback`
+            can act on it and undo a half-made account.
+    
+            The kill is aimed DEEP: the poll waits for the journal AND for the playbook
+            to have created the account, so the interruption lands after real system
+            change. Killing on the first journal write would only prove the first few
+            lines run.
+    
+            The run is started in its own transient unit and killed through the CGROUP.
+            Killing a pid is not enough and was measured to be unreliable here:
+            `sudo` interposes its own process, so the pid the shell backgrounds is not
+            the one running the tool, and the real work is spread across the python
+            process and `ansible-playbook`. A `pkill -f` on the command line is worse
+            still — it matched the shell that issued it and SIGKILLed the test itself.
+            `systemctl kill` on the unit's cgroup takes the whole tree, deterministically.
+            """
+            state = '/var/lib/agent-account/state.json'
+            unit = 'aa-kill-apply'
+    
+            wt = worktree(installed_vm)
+    
+            # Start from an empty journal: an earlier case may have provisioned this
+            # host, and its records would make "recovered from the journal" mean
+            # nothing — the journal would be the earlier, successful one.
+            cleared = installed_vm.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+            assert cleared.returncode == 0, cleared.stdout + cleared.stderr
+            assert installed_vm.ssh('test', '-e', state, check=False).returncode != 0, (
+                'rollback left the journal behind, so the kill would be tested '
+                'against stale records'
+            )
+            assert installed_vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
+                'rollback left the account behind, so the kill would land on '
+                'a host that was already provisioned'
+            )
+    
+            def restore_the_host():
+                """Leave the host provisioned, whatever happened here.
+    
+                `test_uninstall_removes_code_and_leaves_the_account` observes that
+                `--uninstall` keeps the account, which is only meaningful if the
+                account exists when it runs — and it provisions one itself, so this is
+                only about leaving the host usable.
+                """
+                installed_vm.ssh('sudo', 'systemctl', 'kill', '--signal=KILL', unit, check=False)
+                installed_vm.ssh('sudo', 'systemctl', 'reset-failed', unit, check=False)
+                if installed_vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0:
+                    installed_vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+    
+            request.addfinalizer(restore_the_host)
+    
+            # A transient unit of its own, so the kill takes the whole tree: the CLI, the
+            # re-executed root half, and the `ansible-playbook` it is driving.
+            installed_vm.ssh('sudo', 'systemctl', 'reset-failed', unit, check=False)
+            installed_vm.ssh('sudo', 'systemd-run', '--unit', unit, '--collect', '--quiet',
+                        BIN, 'apply', '--dev', BUILDER, wt)
+    
+            # Wait for real system change, not for the first line: a journal AND the
+            # account. Both, or the interruption is not mid-provisioning.
+            #
+            # The verdict is the EXIT CODE, not a printed word: `NEVER-REACHED` contains
+            # `REACHED`, and a substring assertion on it passed while the poll had in fact
+            # timed out — measured, and it let a run with no journal at all reach the kill
+            # and fail later with the misleading "unit not loaded".
+            script = f'''
+    i=0
+    while [ "$i" -lt 2400 ]; do
+        if [ -s {state} ] && getent passwd agent >/dev/null 2>&1; then
+            exit 0
+        fi
+        sleep 0.05
+        i=$((i+1))
+    done
+    exit 3
+    '''
+            waited = installed_vm.ssh('sh', '-c', script, check=False, timeout=900)
+            assert waited.returncode == 0, (
+                'apply never reached the account-creation phase, so the kill tested '
+                'nothing (journal present: '
+                f'{installed_vm.ssh("test", "-s", state, check=False).returncode == 0}, '
+                'account present: '
+                f'{installed_vm.ssh("getent", "passwd", "agent", check=False).returncode == 0}):\n'
+                + waited.stdout + waited.stderr
+            )
+    
+            killed = installed_vm.ssh('sudo', 'systemctl', 'kill', '--signal=KILL', unit, check=False)
+            assert killed.returncode == 0, f'could not kill the unit: {killed.stderr}'
+    
+            # Let the kernel finish reaping, then confirm the run really stopped.
+            deadline = 60
+            while deadline:
+                if installed_vm.ssh('systemctl', 'is-active', '--quiet', unit, check=False).returncode != 0:
+                    break
+                time.sleep(1)
+                deadline -= 1
+            assert (installed_vm.ssh('systemctl', 'is-active', '--quiet', unit, check=False).returncode != 0), 'the killed unit is still running, so nothing was interrupted'
+    
+            # Sanity: `apply` did not reach its final line. The journal existing and the
+            # account existing only says it got past the identity phase.
+            finished = installed_vm.ssh('sudo', 'journalctl', '-u', unit, '--no-pager', check=False)
+            assert '=== done;' not in finished.stdout
+    
+            # THE ASSERTION THIS TEST EXISTS FOR: the journal survived a SIGKILL and is
+            # still loadable by the code that will read it.
+            probe = (
+                'from agent_isolation.state import StateStore; '
+                's = StateStore("/var/lib/agent-account").load(); '
+                'print("user=" + str(s.owned.get("user"))); '
+                'print("sudoers=" + str(s.owns("sudoers"))); '
+                'print("targets=" + str(len(s.targets)))'
+            )
+            journal = guest_text(installed_vm, 'sudo', f'{LIB}/agent-isolation/bin/python', '-I', '-c', probe)
+>           assert 'user=created' in journal, 'the journal lost the account record across the kill: ' + journal
+E           AssertionError: the journal lost the account record across the kill: user=None
+E             sudoers=True
+E             targets=3
+E             
+E           assert 'user=created' in 'user=None\nsudoers=True\ntargets=3\n'
+
+tests/test_vm_install.py:869: AssertionError
+--------------------------- Captured stdout teardown ---------------------------
+--- guest console ---
+[   10.463547] cloud-init[689]: Your public key has been saved in /etc/ssh/ssh_host_ed25519_key.pub
+[   10.465593] cloud-init[689]: The key fingerprint is:
+[   10.466838] cloud-init[689]: SHA256:wjlmUILwMeyq/NZU8jfd5OneuL0I5CMyJLd0vJ0eShM root@agent-isolation-vm
+[   10.469047] cloud-init[689]: The key's randomart image is:
+[   10.470397] cloud-init[689]: +--[ED25519 256]--+
+[   10.471555] cloud-init[689]: |.oo.. .          |
+[   10.472709] cloud-init[689]: | .oo o           |
+[   10.473900] cloud-init[689]: | .. .            |
+[   10.475061] cloud-init[689]: |  .  + o.    .   |
+[   10.476218] cloud-init[689]: | .   .@+SE..+ .  |
+[   10.477348] cloud-init[689]: |.    +=+oo*..+   |
+[   10.478480] cloud-init[689]: |o   o  +.=.B.    |
+[   10.479616] cloud-init[689]: |.. . .  + = +.=  |
+[   10.480760] cloud-init[689]: |  o.     . ..=.+.|
+[   10.481918] cloud-init[689]: +----[SHA256]-----+
+[   10.483287] sh[851]: Completed socket interaction for boot stage final
+[!p]104[?7h[1G[0J[6n[32766;32766H[6n]3008;start=f9e9c980f8dc4446bdf3436828838803;user=root;hostname=agent-isolation-vm;machineid=473b872a313f4bcc870e6d9f9244b27a;bootid=d3bab45726794fefb96c1cc603822609;pid=846;pidfdid=847;comm=(agetty);servicename=serial-getty@ttyS0.service;invocationid=8f607a6e66184f9db315ba0c7ac35942;type=service\P+q6E616D65\
+
+Fedora Linux 43 (Cloud Edition)
+Kernel 6.17.1-300.fc43.x86_64 on x86_64 (ttyS0)
+
+ens3: 10.0.2.15 fec0::5054:ff:fe12:3456
+Try contacting this VM's SSH server via 'ssh vsock%1' from host.
+
+agent-isolation-vm login: 
+--- guest journal ---
+Dec 05 00:22:41 agent-isolation-vm audit[11014]: AUDIT2404 pid=11014 uid=0 auid=1000 ses=167 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=server fp=SHA256:c2:39:66:50:82:f0:31:ec:aa:fc:d6:54:f2:37:dd:e4:e9:de:b8:bd:08:e4:23:32:24:b7:74:bc:9d:1e:4a:13 direction=? spid=11014 suid=0  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11014]: AUDIT1103 pid=11014 uid=0 auid=1000 ses=167 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11010]: AUDIT1112 pid=11010 uid=0 auid=1000 ses=167 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11010]: AUDIT1105 pid=11010 uid=0 auid=1000 ses=167 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:22:41 agent-isolation-vm sshd-session[11014]: Received disconnect from 10.0.2.2 port 51274:11: disconnected by user
+Dec 05 00:22:41 agent-isolation-vm audit[11010]: AUDIT2404 pid=11010 uid=0 auid=1000 ses=167 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=session fp=? direction=both spid=11014 suid=1000 rport=51274 laddr=10.0.2.15 lport=22  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:22:41 agent-isolation-vm sshd-session[11014]: Disconnected from user fedora 10.0.2.2 port 51274
+Dec 05 00:22:41 agent-isolation-vm sshd-session[11010]: pam_unix(sshd:session): session closed for user fedora
+Dec 05 00:22:41 agent-isolation-vm audit[11010]: AUDIT1106 pid=11010 uid=0 auid=1000 ses=167 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:session_close grantors=pam_selinux,pam_loginuid,pam_selinux,pam_namespace,pam_keyinit,pam_keyinit,pam_limits,pam_systemd,pam_unix,pam_umask,pam_lastlog2 acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11010]: AUDIT1104 pid=11010 uid=0 auid=1000 ses=167 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11010]: AUDIT1106 pid=11010 uid=0 auid=1000 ses=167 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11010]: AUDIT1113 pid=11010 uid=0 auid=1000 ses=167 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:22:41 agent-isolation-vm systemd[1]: session-167.scope: Deactivated successfully.
+Dec 05 00:22:41 agent-isolation-vm systemd-logind[670]: Session 167 logged out. Waiting for processes to exit.
+Dec 05 00:22:41 agent-isolation-vm systemd-logind[670]: Removed session 167.
+Dec 05 00:22:41 agent-isolation-vm audit[11044]: AUDIT2407 pid=11044 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=start direction=from-server cipher=aes256-gcm@openssh.com ksize=256 mac=<implicit> pfs=mlkem768x25519-sha256 spid=11045 suid=74 rport=51284 laddr=10.0.2.15 lport=22  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11044]: AUDIT2407 pid=11044 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=start direction=from-client cipher=aes256-gcm@openssh.com ksize=256 mac=<implicit> pfs=mlkem768x25519-sha256 spid=11045 suid=74 rport=51284 laddr=10.0.2.15 lport=22  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11044]: AUDIT1100 pid=11044 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=pubkey_auth grantors=auth-key acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11044]: AUDIT2404 pid=11044 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=negotiate kind=auth-key fp=SHA256:20:2c:e4:5a:1e:a3:fa:d3:91:9c:99:8d:9c:78:71:c6:ba:5a:28:ff:47:82:ec:cd:e6:37:37:e8:31:69:77:7f exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:22:41 agent-isolation-vm sshd-session[11044]: Accepted publickey for fedora from 10.0.2.2 port 51284 ssh2: ED25519 SHA256:ICzkWh6j+tORnJmNnHhxxrpaKP9HguzN5jc36DFpd38
+Dec 05 00:22:41 agent-isolation-vm audit[11044]: AUDIT1101 pid=11044 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:accounting grantors=pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11044]: AUDIT2404 pid=11044 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=session fp=? direction=both spid=11045 suid=74 rport=51284 laddr=10.0.2.15 lport=22  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11044]: AUDIT1103 pid=11044 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11044]: AUDIT2300 pid=11044 uid=0 auid=1000 ses=168 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=pam_selinux default-context=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 selected-context=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:22:41 agent-isolation-vm systemd-logind[670]: New session '168' of user 'fedora' with class 'user' and type 'tty'.
+Dec 05 00:22:41 agent-isolation-vm systemd[1]: Started session-168.scope - Session 168 of User fedora.
+Dec 05 00:22:41 agent-isolation-vm sshd-session[11044]: pam_unix(sshd:session): session opened for user fedora(uid=1000) by fedora(uid=0)
+Dec 05 00:22:41 agent-isolation-vm audit[11044]: AUDIT1105 pid=11044 uid=0 auid=1000 ses=168 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:session_open grantors=pam_selinux,pam_loginuid,pam_selinux,pam_namespace,pam_keyinit,pam_keyinit,pam_limits,pam_systemd,pam_unix,pam_umask,pam_lastlog2 acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11047]: AUDIT2404 pid=11047 uid=0 auid=1000 ses=168 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=server fp=SHA256:a5:02:0b:bd:74:74:30:5a:f3:c4:07:98:b9:7e:a6:b4:d9:e0:7b:bf:7d:1e:19:49:a6:6d:2a:72:87:f5:2b:bb direction=? spid=11047 suid=0  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11047]: AUDIT2404 pid=11047 uid=0 auid=1000 ses=168 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=server fp=SHA256:11:04:56:46:b2:d9:6e:12:35:41:04:ae:d3:9b:67:9b:1e:28:76:d4:29:84:5e:40:a2:8f:ac:d3:60:fe:6c:8b direction=? spid=11047 suid=0  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11047]: AUDIT2404 pid=11047 uid=0 auid=1000 ses=168 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=destroy kind=server fp=SHA256:c2:39:66:50:82:f0:31:ec:aa:fc:d6:54:f2:37:dd:e4:e9:de:b8:bd:08:e4:23:32:24:b7:74:bc:9d:1e:4a:13 direction=? spid=11047 suid=0  exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=? res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11047]: AUDIT1103 pid=11047 uid=0 auid=1000 ses=168 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="fedora" exe="/usr/libexec/openssh/sshd-session" hostname=10.0.2.2 addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11044]: AUDIT1112 pid=11044 uid=0 auid=1000 ses=168 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11044]: AUDIT1105 pid=11044 uid=0 auid=1000 ses=168 subj=system_u:system_r:sshd_session_t:s0-s0:c0.c1023 msg='op=login id=1000 exe="/usr/libexec/openssh/sshd-session" hostname=? addr=10.0.2.2 terminal=ssh res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11048]: AUDIT1101 pid=11048 uid=1000 auid=1000 ses=168 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:accounting grantors=pam_unix acct="fedora" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+Dec 05 00:22:41 agent-isolation-vm sudo[11048]:   fedora : PWD=/home/fedora ; USER=root ; COMMAND=/usr/sbin/journalctl -n 40 --no-pager
+Dec 05 00:22:41 agent-isolation-vm audit[11048]: AUDIT1123 pid=11048 uid=1000 auid=1000 ses=168 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='cwd="/home/fedora" cmd=6A6F75726E616C63746C202D6E203430202D2D6E6F2D7061676572 exe="/usr/bin/sudo" terminal=? res=success'
+Dec 05 00:22:41 agent-isolation-vm audit[11048]: AUDIT1110 pid=11048 uid=1000 auid=1000 ses=168 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:setcred grantors=pam_env,pam_unix acct="root" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+Dec 05 00:22:41 agent-isolation-vm sudo[11048]: pam_unix(sudo:session): session opened for user root(uid=0) by fedora(uid=1000)
+Dec 05 00:22:41 agent-isolation-vm audit[11048]: AUDIT1105 pid=11048 uid=1000 auid=1000 ses=168 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='op=PAM:session_open grantors=pam_keyinit,pam_limits,pam_keyinit,pam_limits,pam_systemd,pam_unix acct="root" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'
+=============================== warnings summary ===============================
+.venv/lib64/python3.14/site-packages/_hypothesis_pytestplugin.py:487
+  /home/max/orca/workspaces/agent-isolation/make-docker-kvm-e2e-verification-an-explicit-rel/.venv/lib64/python3.14/site-packages/_hypothesis_pytestplugin.py:487: UserWarning: Skipping collection of '.hypothesis' directory - this usually means you've explicitly set the `norecursedirs` pytest config option, replacing rather than extending the default ignores.
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+release evidence: verification_commit=38235e9dd102ef3f32ba7835b1bd9b805137f97b tree=clean
+=========================== short test summary info ============================
+FAILED tests/test_vm_install.py::TestVMInstall::test_apply_and_check_work_through_the_installed_tool
+FAILED tests/test_vm_install.py::TestVMInstall::test_run_works_for_the_documented_narrow_rule_developer
+FAILED tests/test_vm_install.py::TestVMInstall::test_a_shared_toolchain_is_usable_and_the_home_stays_closed
+FAILED tests/test_vm_install.py::TestVMInstall::test_a_sigkill_during_apply_leaves_a_journal_rollback_can_use
+============= 4 failed, 25 passed, 1 warning in 617.63s (0:10:17) ==============
