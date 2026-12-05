@@ -354,10 +354,11 @@ def run(
 @cli.command()
 @click.option("--agent-user", envvar="AGENT_USER", default="agent", show_default=True, show_envvar=True)
 @click.argument("session_id")
-@click.option("--stop", "stop_it", is_flag=True, help="Stop the session's scope before reporting.")
+@click.option("--stop", "stop_it", is_flag=True, help="Stop the session's scope gracefully (SIGTERM, then its stop timeout), then report.")
+@click.option("--kill", "kill_it", is_flag=True, help="Kill the session's scope outright (SIGKILL to every process in it), then report.")
 @click.pass_obj
-def session(deps: bootstrap.Deps, session_id: str, stop_it: bool, agent_user: str) -> None:
-    """The lifecycle of a launched session: session ID [--stop]
+def session(deps: bootstrap.Deps, session_id: str, stop_it: bool, kill_it: bool, agent_user: str) -> None:
+    """The lifecycle of a launched session: session ID [--stop | --kill]
 
     `run` puts the whole session in ONE systemd scope in the AGENT's own user
     manager, and that scope is the authority on whether the session's process
@@ -367,16 +368,16 @@ def session(deps: bootstrap.Deps, session_id: str, stop_it: bool, agent_user: st
     process id, because the kernel hands pids out again.
 
     Prints ONE word — `running`, `stopped` or `unknown` — and `unknown` is
-    never `stopped`, so it exits 3. With `--stop` the scope is stopped
-    FIRST, and the state AFTER the stop is what is reported: the exit code is
-    0 only when the cleanup is CONFIRMED. The contract this verb keeps is
-    written down in README.md.
+    never `stopped`, so it exits 3. With `--stop` or `--kill` the scope
+    is acted on FIRST, and the state AFTER the operation is what is reported:
+    the exit code is 0 only when the cleanup is CONFIRMED. The contract this
+    verb keeps is written down in README.md.
     """
     identifier = systemd.SessionId(session_id)
     scopes = bootstrap.scopes(deps, agent_user, deps.runner_factory(False))
-    state = scopes.stop(identifier) if stop_it else scopes.state(identifier)
+    state = scopes.answer(identifier, stop_it=stop_it, kill_it=kill_it)
     click.echo(state)
-    if state == systemd.STATE_UNKNOWN or (stop_it and state != systemd.STATE_STOPPED):
+    if state == systemd.STATE_UNKNOWN or ((stop_it or kill_it) and state != systemd.STATE_STOPPED):
         click.get_current_context().exit(3)
 
 

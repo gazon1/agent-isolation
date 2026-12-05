@@ -48,8 +48,10 @@ import time
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
 from agent_isolation import systemd
+from agent_isolation.cli import cli
 from agent_isolation.policy import HostLimits
 from agent_isolation.systemd import CONTROL_FILES, expected_value, probe_command, scope_argv
 from support.proc import run_command
@@ -374,20 +376,24 @@ time.sleep(300)
 """
 
 
-def _agent_scope_argv(unit, properties, command):
-    """The scope, created the way the LAUNCH creates it.
+def _agent_argv(argv):
+    """ARGV, asked of the AGENT's own manager, from the developer's side.
 
-    The transition is the launch's own: `sudo` into the agent's account, the
-    agent's runtime directory in the environment, and the scope created in the
-    manager that account owns.
+    The transition is the launch's own: `sudo` into the agent's account and
+    the agent's runtime directory in the environment — a manager answers ONE
+    user, so the question is asked inside the transition into that user.
     """
     account = _agent_account()
     directory = systemd.agent_runtime_dir(account.pw_uid)
-    scope = systemd.scope_argv(unit, properties, command)
     return [
         'sudo', '--non-interactive', f'--user={AGENT_USER}', '--',
-        '/usr/bin/env', '-i', f'XDG_RUNTIME_DIR={directory}', *scope,
+        '/usr/bin/env', '-i', f'XDG_RUNTIME_DIR={directory}', *argv,
     ]
+
+
+def _agent_scope_argv(unit, properties, command):
+    """The scope, created the way the LAUNCH creates it."""
+    return _agent_argv(systemd.scope_argv(unit, properties, command))
 
 
 class TestTheProductionPath:
@@ -484,6 +490,99 @@ class TestTheProductionPath:
                 time.sleep(0.1)
             assert not Path(f'/proc/{descendant}').exists(), 'the descendant outlived the scope'
         finally:
+            process.terminate()
+            process.wait(timeout=30)
+            with contextlib.suppress(OSError):
+                os.unlink(marker)
+
+#: A workload whose descendant ESCAPES the launcher's process group: it makes
+#: a POSIX session of its own (`setsid`), ignores SIGTERM, and the leader
+#: that spawned it goes away on its own. This is the workload a hard stop
+#: exists for — MEASURED on this host: the scope's GRACEFUL stop waits out
+#: its `TimeoutStopSec` (45 s by default here) before it kills what is left.
+ESCAPES_THE_GROUP = """
+import os, signal, subprocess, sys, time
+marker = sys.argv[1]
+child = subprocess.Popen([sys.executable, '-c',
+    'import os,signal,time; os.setsid(); signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)'])
+with open(marker, 'w') as held:
+    held.write(str(child.pid))
+time.sleep(0.3)
+os._exit(0)
+"""
+
+#: The scope's stop timeout, declared so the test can say what the hard stop
+#: did NOT wait for. The graceful stop of this scope takes this long; the
+#: hard stop does not take it at all.
+STOP_TIMEOUT = '30s'
+
+
+class TestTheHardStop:
+    """THE HARD STOP, on a REAL systemd: the escaped descendant dies, the
+    scope is really gone, and the verb says so.
+
+    The other half of this suite proves that a scope stops gracefully. This
+    proves the case a graceful stop CANNOT settle quickly: a descendant that
+    left the process group and ignores SIGTERM, with the leader gone on its
+    own. The graceful path waits the scope's stop timeout for such a
+    process; the hard stop does not wait at all.
+    """
+
+    def test_the_kill_takes_the_escaped_descendant_with_it(self):
+        """The whole guarantee, on the host's own systemd: the descendant
+        that escaped the process group is dead, the scope is reported
+        `stopped`, and the verb did not sit through the stop timeout.
+        """
+        reason = TestTheProductionPath._skip_reason()
+        if reason:
+            pytest.skip(reason)
+        session = systemd.SessionId.mint()
+        unit = systemd.unit_name(session)
+        marker = f'/tmp/agent-live-escaped-{os.getpid()}.txt'
+        argv = _agent_scope_argv(unit, (('TimeoutStopSec', STOP_TIMEOUT),),
+                                  [SYSTEM_PYTHON, '-c', ESCAPES_THE_GROUP, marker])
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        descendant = None
+        try:
+            for _ in range(100):
+                try:
+                    with open(marker) as held:
+                        descendant = int(held.read().strip())
+                    break
+                except (OSError, ValueError):
+                    time.sleep(0.1)
+            assert descendant, f'the scope never started its descendant: {marker}'
+            # THE DESCENDANT ESCAPED: a POSIX session of its own…
+            assert os.getsid(descendant) == descendant, 'the descendant did not make a session of its own'
+            # …and it is still in the scope's cgroup, which is what a scope-wide
+            # kill reaches and a process-group signal would not.
+            cgroup = Path(f'/proc/{descendant}/cgroup').read_text()
+            assert f'{unit}.scope' in cgroup, cgroup
+            assert Path(f'/proc/{descendant}').exists(), 'the descendant is not running'
+
+            started = time.monotonic()
+            result = CliRunner().invoke(cli, ['session', session.value, '--kill'])
+            elapsed = time.monotonic() - started
+            # THE VERB, ON THE REAL MANAGER: the scope is reported gone, and
+            # the exit code says the cleanup is confirmed.
+            assert result.exit_code == 0, f'{result.output}{result.exception}'
+            assert result.output.strip() == 'stopped', result.output
+            # THE ESCAPED DESCENDANT IS GONE.
+            for _ in range(100):
+                if not Path(f'/proc/{descendant}').exists():
+                    break
+                time.sleep(0.1)
+            assert not Path(f'/proc/{descendant}').exists(), 'the descendant outlived the kill'
+            # AND NONE OF IT WAITED FOR THE SCOPE'S STOP TIMEOUT: the graceful
+            # stop of this scope takes `TimeoutStopSec`, and this did not.
+            assert elapsed < 10, f'the kill took {elapsed:.1f}s — the scope would have taken {STOP_TIMEOUT}'
+        finally:
+            # A failed test must not leave a scope with an orphan descendant on
+            # the developer's manager: the scope is killed the same way.
+            _run(_agent_argv([
+                '/usr/bin/systemctl', '--user', 'kill',
+                '--signal=SIGKILL', '--kill-whom=all', f'{unit}.scope',
+            ]))
             process.terminate()
             process.wait(timeout=30)
             with contextlib.suppress(OSError):

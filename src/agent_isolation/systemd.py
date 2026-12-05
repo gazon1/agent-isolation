@@ -891,6 +891,32 @@ def scope_stop_argv(unit: str) -> list[str]:
     """
     return [SYSTEMCTL, "--user", "stop", scope_name(unit)]
 
+def scope_kill_argv(unit: str) -> list[str]:
+    """The `systemctl` arguments that KILL the scope's whole tree, at once.
+
+    `--stop` asks the unit to stop: systemd sends SIGTERM and waits for
+    the tree to go, and falls back to SIGKILL only when the stop TIMES OUT —
+    so a process that ignores SIGTERM holds the whole stop for that timeout
+    (MEASURED on this host: the graceful stop of a scope holding such a
+    process waits out the manager's `TimeoutStopSec` before the process
+    dies). This is the stop without the wait: SIGKILL to EVERY process the
+    unit holds, in one operation, and no timeout to sit through.
+
+    `--kill-whom=all` is what makes it SCOPE-WIDE: it names every process
+    the unit holds and not only its main one — and the cgroup is what holds
+    a descendant that made a POSIX session of its own (`setsid`) or that
+    ignores SIGTERM.
+
+    The kill is NOT a cleanup on its own: a scope that is already gone
+    answers "Unit … not loaded", so the state after it is what says whether
+    anything died.
+    """
+    return [
+        SYSTEMCTL, "--user", "kill",
+        "--signal=SIGKILL", "--kill-whom=all",
+        scope_name(unit),
+    ]
+
 
 def manager_argv(uid: int, agent_user: str, argv: Sequence[str]) -> list[str]:
     """The argv that asks the AGENT's own user manager, from the developer's side.
@@ -1058,4 +1084,45 @@ class Scopes:
         """
         unit = self.unit(session)
         self._ask(scope_stop_argv(unit))
+        return self.state(session)
+
+    def answer(self, session: SessionId, stop_it: bool = False, kill_it: bool = False) -> str:
+        """What the client asked for: to be TOLD, or to be STOPPED, or to be KILLED.
+
+        THE TWO STOPS ARE DIFFERENT, AND THE CLIENT NAMES ONE OF THEM. The
+        graceful stop waits for the tree to end — and a process that ignores
+        SIGTERM holds it for the scope's whole stop timeout. The hard kill
+        does not wait at all: SIGKILL to every process the scope holds.
+
+        ASKING FOR BOTH IS A REFUSAL. A client that named two different
+        stops has not said which one it meant, and a verb that quietly
+        picked one of them would be answering a question nobody asked.
+        """
+        if stop_it and kill_it:
+            raise AgentAccountError(
+                "a graceful stop and a hard kill are two different stops — ask for one of them"
+            )
+        if kill_it:
+            return self.kill(session)
+        if stop_it:
+            return self.stop(session)
+        return self.state(session)
+
+    def kill(self, session: SessionId) -> str:
+        """Kill the session's scope outright, and report the state AFTER.
+
+        THE SAME RULE AS THE STOP, AND THE SAME ONE WORD. The kill's own
+        exit code is not the answer — a scope that was killed answers "0",
+        and a scope that was ALREADY gone answers "Unit … not loaded" — so
+        only the state AFTER the kill is evidence, and `unknown` is never
+        `stopped`. A kill that could not be confirmed is not a cleanup.
+
+        REPEATING IT IS SAFE. The kill names a scope, not a process: a
+        scope that is already gone answers the kill with a refusal, and the
+        state after it still says `stopped` — so a second `--kill` on a
+        session that is already stopped reports the same thing the first
+        one did.
+        """
+        unit = self.unit(session)
+        self._ask(scope_kill_argv(unit))
         return self.state(session)

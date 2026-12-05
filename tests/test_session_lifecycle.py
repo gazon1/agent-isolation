@@ -48,6 +48,10 @@ def stop(session_id: str) -> list[str]:
     """The argv that stops one session's scope."""
     return systemd.manager_argv(AGENT_UID, 'agent', systemd.scope_stop_argv(_unit(session_id)))
 
+def kill(session_id: str) -> list[str]:
+    """The argv that kills one session's scope, outright."""
+    return systemd.manager_argv(AGENT_UID, 'agent', systemd.scope_kill_argv(_unit(session_id)))
+
 
 def journal(session_id: str) -> list[str]:
     """The argv that asks the agent's journal whether a scope ever existed."""
@@ -371,6 +375,88 @@ class TestTheSessionLifecycle:
         assert all(OTHER not in ' '.join(argv) for argv in touched), runner.executed
 
 
+class TestTheHardStop:
+    """The HARD stop: SIGKILL to every process in the scope, at once.
+
+    The graceful stop asks the unit to end and waits for the tree to go, so
+    a process that ignores SIGTERM holds it. The hard stop does not wait:
+    it signals every process the unit holds — the descendant that made a
+    POSIX session of its own included — and the RULE is the same one the
+    stop keeps: only the state AFTER the operation is the evidence.
+    """
+
+    def _scopes(self, tree, answers=None):
+        ctx = tree.context()
+        runner = Answers(answers)
+        return systemd.Scopes('agent', ctx.accounts, runner), runner
+
+    def test_the_kill_signals_every_process_in_the_scope(self, tree):
+        """SCOPE-WIDE, and a KILL: SIGKILL to every process the unit holds
+        and not only its main one — so a descendant that made a POSIX
+        session of its own and ignores SIGTERM dies with it. The scope is
+        named, so a kill can only ever reach the session that was asked for.
+        """
+        scopes, runner = self._scopes(tree, {tuple(show(ID)): [Result(0, loaded(), '')]})
+        scopes.kill(systemd.SessionId(ID))
+        assert runner.executed == [kill(ID), show(ID)], runner.executed
+        assert kill(ID)[-6:] == [
+            systemd.SYSTEMCTL, '--user', 'kill',
+            '--signal=SIGKILL', '--kill-whom=all',
+            f'agent-session-{ID}.scope',
+        ], kill(ID)
+
+    @pytest.mark.parametrize(
+        'kill_rc,after,expected',
+        (
+            (0, 'stopped', systemd.STATE_STOPPED),
+            (0, 'running', systemd.STATE_RUNNING),
+            (0, 'unknown', systemd.STATE_UNKNOWN),
+            (1, 'unknown', systemd.STATE_UNKNOWN),
+        ),
+    )
+    def test_only_the_state_after_the_kill_decides_the_answer(self, tree, kill_rc, after, expected):
+        """THE MATRIX of the kill, in one test. The kill's OWN exit code is
+        not the answer — a scope that was already gone answers "Unit … not
+        loaded" — so only the state AFTER the kill decides, and a kill that
+        could not be confirmed is `unknown`, never `stopped`.
+        """
+        after_answer = {
+            'stopped': Result(0, loaded(tasks=0, active='inactive'), ''),
+            'running': Result(0, loaded(tasks=2), ''),
+            'unknown': Result(1, '', 'Failed to connect to bus'),
+        }[after]
+        scopes, _ = self._scopes(tree, {
+            tuple(show(ID)): [after_answer],
+            tuple(kill(ID)): [Result(kill_rc, '', '')],
+        })
+        assert scopes.kill(systemd.SessionId(ID)) == expected
+
+    def test_a_kill_of_a_scope_that_is_already_gone_is_stopped(self, tree):
+        """REPEATING IT IS SAFE. The kill of a scope that is not there
+        answers "Unit … not loaded", and the state after it still says
+        `stopped` — the journal remembers the scope. So a second
+        `--kill` on a session that is already stopped says what the first one did.
+        """
+        scopes, _ = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, GONE, '')],
+            tuple(journal(ID)): [Result(0, REMEMBERED, '')],
+            tuple(kill(ID)): [Result(1, '', f'Unit agent-session-{ID}.scope not loaded.')],
+        })
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
+
+    def test_a_kill_names_only_its_own_scope(self, tree):
+        """A handle names ONE session: the kill names the scope of that
+        session and no other, so a second session keeps running."""
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, GONE, '')],
+            tuple(kill(ID)): [Result(0, '', '')],
+            tuple(show(OTHER)): [Result(0, loaded(), '')],
+        })
+        scopes.kill(systemd.SessionId(ID))
+        touched = [argv for argv in runner.executed if 'kill' in argv]
+        assert touched == [kill(ID)], runner.executed
+        assert all(OTHER not in ' '.join(argv) for argv in touched), runner.executed
+
 class TestTheSessionVerb:
     """The command a consumer runs: one word, and an exit code that means it."""
 
@@ -434,6 +520,44 @@ class TestTheSessionVerb:
         }, ID, '--stop')
         assert result.exit_code == 0, result.output
         assert result.output.strip() == 'stopped', result.output
+
+    def test_a_confirmed_kill_exits_zero(self, tree):
+        """The hard stop, confirmed: the tree is gone afterwards, so the
+        cleanup happened and the exit code says so."""
+        result = self._invoke(tree, {
+            tuple(show(ID)): [Result(0, loaded(tasks=0, active='inactive'), '')],
+            tuple(kill(ID)): [Result(0, '', '')],
+        }, ID, '--kill')
+        assert result.exit_code == 0, result.output
+        assert result.output.strip() == 'stopped', result.output
+
+    def test_a_kill_that_did_not_kill_exits_three(self, tree):
+        """A kill that left the tree there is not a cleanup, and the report
+        says so."""
+        result = self._invoke(tree, {
+            tuple(show(ID)): [Result(0, loaded(), '')],
+            tuple(kill(ID)): [Result(0, '', '')],
+        }, ID, '--kill')
+        assert result.exit_code == 3, result.output
+        assert result.output.strip() == 'running', result.output
+
+    def test_a_kill_that_cannot_be_confirmed_exits_three(self, tree):
+        """A cleanup that could not be confirmed is not a cleanup: the word
+        is `unknown` and the exit code says so."""
+        result = self._invoke(tree, {
+            tuple(show(ID)): [Result(1, '', '')],
+            tuple(kill(ID)): [Result(0, '', '')],
+        }, ID, '--kill')
+        assert result.exit_code == 3, result.output
+        assert result.output.strip() == 'unknown', result.output
+
+    def test_the_two_stops_are_two_verbs(self, tree):
+        """`--stop` waits for the tree to end and `--kill` does not wait, so
+        the client names ONE of them — a verb that did both would promise
+        two different things at once."""
+        result = self._invoke(tree, {}, ID, '--stop', '--kill')
+        assert result.exit_code == 2, result.output
+        assert 'two different stops' in result.output, result.output
 
     def test_a_name_that_is_not_a_session_id_is_a_refusal(self, tree):
         """The name is checked BEFORE the manager is asked: nothing is asked
