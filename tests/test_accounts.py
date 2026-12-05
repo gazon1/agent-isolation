@@ -6,6 +6,7 @@ import os
 import pytest
 
 from agent_isolation.accounts import (
+    AccountUpdate,
     PasswdEntry,
     SystemAccounts,
 )
@@ -181,26 +182,53 @@ class TestMembership:
         """`append: false` with a computed list would drop the developer from
         `wheel`/`docker`/`kvm` the first time the read was stale."""
         ctx = tree.context(seam_members=())
-        update = next(u for u in self._updates(tree, ctx) if u['name'] == DEV)
-        assert update['append'], 'the developer only ever gains the seam'
-        assert update['groups'] == [SEAM]
+        update = next(u for u in self._updates(tree, ctx) if u.name == DEV)
+        assert update.append, 'the developer only ever gains the seam'
+        assert update.groups == (SEAM,)
 
     def test_the_agent_is_reconciled_to_exactly_the_seam(self, tree):
         ctx = tree.context(agent_groups=('docker', 'wheel'))
-        update = next(u for u in self._updates(tree, ctx) if u['name'] == AGENT)
-        assert not (update['append']), 'the agent is reconciled, not appended to'
-        assert update['groups'] == [SEAM], 'a privileged group is the boundary defeated'
+        update = next(u for u in self._updates(tree, ctx) if u.name == AGENT)
+        assert not (update.append), 'the agent is reconciled, not appended to'
+        assert update.groups == (SEAM,), 'a privileged group is the boundary defeated'
 
     def test_an_already_correct_agent_still_declares_the_seam(self, tree):
         ctx = tree.context()
-        update = next(u for u in self._updates(tree, ctx) if u['name'] == AGENT)
-        assert update['groups'] == [SEAM]
+        update = next(u for u in self._updates(tree, ctx) if u.name == AGENT)
+        assert update.groups == (SEAM,)
 
     def test_a_primary_privileged_group_moves_the_primary_group(self, tree):
         ctx = tree.context()
         ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 2001, 969, str(tree.agent_home), '/bin/bash')
         updates = self._updates(tree, ctx)
-        assert any(u.get('primary_group') == AGENT for u in updates)
+        assert any(u.primary_group == AGENT for u in updates)
+
+class TestTheAccountUpdate:
+    """The typed update, and the playbook's shape of it."""
+
+    def test_a_field_that_is_not_set_is_not_part_of_the_update(self):
+        """The playbook reads a key that is THERE as a value it has to act on:
+        a "primary_group: None" would be a group named "None"."""
+        update = AccountUpdate(name=AGENT, groups=(SEAM,), append=True)
+        assert update.as_dict() == {'name': AGENT, 'groups': [SEAM], 'append': True}
+
+    def test_the_update_cannot_be_changed_after_it_is_made(self):
+        update = AccountUpdate(name=AGENT, groups=(SEAM,))
+        with pytest.raises(AttributeError):
+            update.groups.append('wheel')  # type: ignore[union-attr]
+
+    @pytest.mark.parametrize(('fields', 'expected'), [
+        ({}, {'name': AGENT}),
+        ({'groups': ()}, {'name': AGENT, 'groups': []}),
+        ({'append': False}, {'name': AGENT, 'append': False}),
+        ({'password_lock': False}, {'name': AGENT, 'password_lock': False}),
+        ({'password_unlock_to_empty': True}, {'name': AGENT, 'password_unlock_to_empty': True}),
+        ({'primary_group': SEAM}, {'name': AGENT, 'primary_group': SEAM}),
+    ])
+    def test_the_update_is_serialized_as_it_was_given(self, fields, expected):
+        """A field that is False is a field that IS set: the playbook acts on
+        the key being there, not on it being true."""
+        assert AccountUpdate(name=AGENT, **fields).as_dict() == expected
 
 
 #: Locations an agent home must never be: the path decides, not what is there yet.

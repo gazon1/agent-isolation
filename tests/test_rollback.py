@@ -1214,7 +1214,7 @@ class TestRollbackPlanning:
             dry_run=False,
         )
         with pytest.raises((TypeError, AttributeError)):
-            plan.account.user_updates[0]['groups'].append('wheel')  # type: ignore[index]
+            plan.account.user_updates[0].groups.append('wheel')  # type: ignore[union-attr]
         with pytest.raises(TypeError):
             facts.group_gid['docker'] = 1  # type: ignore[index]
 

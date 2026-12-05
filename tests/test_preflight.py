@@ -6,12 +6,15 @@ asked here without root, without a subprocess and without touching the
 filesystem — and the ordering they produce is asked of the coordinator itself.
 """
 
+import os
 from pathlib import Path
 
 import pytest
 
+from agent_isolation.accounts import AccountUpdate
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.provision import (
+    _entry_status,
     account_ownership,
     missing_toolchain_refusal,
     needs_own_group,
@@ -29,14 +32,14 @@ class TestTheOwnershipTheJournalRecords:
     """
 
     def test_a_new_account_creates_what_is_not_there(self):
-        assert account_ownership(True, False, False) == (
+        assert account_ownership(True, "absent", "absent") == (
             ("user", "created"),
             ("group", "created"),
             ("own-group", "created"),
         )
 
     def test_an_adopted_account_is_never_claimed(self):
-        assert account_ownership(False, True, True) == (
+        assert account_ownership(False, "verified", "verified") == (
             ("user", "adopted"),
             ("group", "adopted"),
             ("own-group", "adopted"),
@@ -46,29 +49,48 @@ class TestTheOwnershipTheJournalRecords:
         """A host may carry the collaboration group and no `agent`: claiming the
         group as created there would make rollback delete a group this script
         never made."""
-        assert dict(account_ownership(True, True, False))["group"] == "adopted"
-        assert dict(account_ownership(False, False, True))["group"] == "created"
+        assert dict(account_ownership(True, "verified", "absent"))["group"] == "adopted"
+        assert dict(account_ownership(False, "absent", "verified"))["group"] == "created"
 
     def test_the_private_group_is_independent_of_the_account_too(self):
-        assert dict(account_ownership(True, False, True))["own-group"] == "adopted"
-        assert dict(account_ownership(False, False, False))["own-group"] == "created"
+        assert dict(account_ownership(True, "absent", "verified"))["own-group"] == "adopted"
+        assert dict(account_ownership(False, "absent", "absent"))["own-group"] == "created"
 
 
 class TestThePrivateGroup:
     """Does this apply have to CREATE the group named after the agent?"""
 
     def test_a_new_account_needs_its_own_group(self):
-        assert needs_own_group(False, True, []) is True
+        assert needs_own_group("absent", True, ()) is True
 
     def test_an_existing_group_is_never_created_again(self):
-        assert needs_own_group(True, True, []) is False
-        assert needs_own_group(True, False, [{"name": "agent", "primary_group": "agent"}]) is False
+        assert needs_own_group("verified", True, ()) is False
+        assert needs_own_group("verified", False, (AccountUpdate(name="agent", primary_group="agent"),)) is False
 
     def test_an_adopted_account_needs_it_only_when_the_primary_group_changes(self):
         """`usermod` refuses a group that does not exist — so the group is created
         only when the account is moved onto it."""
-        assert needs_own_group(False, False, [{"name": "agent", "groups": ["seam"]}]) is False
-        assert needs_own_group(False, False, [{"name": "agent", "primary_group": "agent"}]) is True
+        assert needs_own_group("absent", False, (AccountUpdate(name="agent", groups=("seam",)),)) is False
+        assert needs_own_group("absent", False, (AccountUpdate(name="agent", primary_group="agent"),)) is True
+
+
+class TestTheOneVocabulary:
+    """One status for every fact about the host: absent, verified, unverifiable."""
+
+    def test_a_group_nobody_could_look_at_is_never_claimed(self):
+        """An entry that could not be read is NOT an absent one: claiming it
+        would make rollback delete a group this script never made."""
+        assert dict(account_ownership(True, "unverifiable", "unverifiable"))["group"] == "adopted"
+
+    def test_a_private_group_nobody_could_look_at_is_not_created(self):
+        assert needs_own_group("unverifiable", True, ()) is False
+
+    def test_an_entry_that_cannot_be_inspected_is_unverifiable(self, monkeypatch):
+        def refusing(path):
+            raise OSError(13, 'Permission denied')
+
+        monkeypatch.setattr(os, 'lstat', refusing)
+        assert _entry_status(Path('/etc/sudoers.d/50-agent-account')) == 'unverifiable'
 
 
 class TestTheToolchainRefusals:
@@ -146,5 +168,5 @@ class TestTheDecisionsAreTheSameOnEveryPath:
         store = StateStore(tree.tmp / 'state')
         build_provisioner(ctx, store).apply()
         saved = State.from_json(store.path.read_text())
-        expected = dict(account_ownership(False, True, True))
+        expected = dict(account_ownership(False, "verified", "verified"))
         assert {key: saved.owned.get(key) for key in expected} == expected

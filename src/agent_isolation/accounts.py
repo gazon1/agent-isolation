@@ -48,6 +48,40 @@ class GroupEntry:
     members: tuple[str, ...]
 
 
+class AccountUpdate(NamedTuple):
+    """One account update the playbook applies: a membership, a primary group
+    or a password.
+
+    A typed value, so the keys are checked where they are written and the
+    consumers do not cast them out of `object`. A field that is None is NOT
+    part of the update: `as_dict` leaves it out, because the playbook reads
+    a key that is THERE as a value it has to act on — a `primary_group: None`
+    would be a group named "None".
+    """
+
+    name: str
+    groups: tuple[str, ...] | None = None
+    append: bool | None = None
+    primary_group: str | None = None
+    password_lock: bool | None = None
+    password_unlock_to_empty: bool | None = None
+
+    def as_dict(self) -> dict[str, object]:
+        """The update as the playbook takes it: the fields that ARE set."""
+        fields: dict[str, object] = {"name": self.name}
+        if self.groups is not None:
+            fields["groups"] = list(self.groups)
+        if self.append is not None:
+            fields["append"] = self.append
+        if self.primary_group is not None:
+            fields["primary_group"] = self.primary_group
+        if self.password_lock is not None:
+            fields["password_lock"] = self.password_lock
+        if self.password_unlock_to_empty is not None:
+            fields["password_unlock_to_empty"] = self.password_unlock_to_empty
+        return fields
+
+
 class SystemAccounts:
     """The passwd/group databases, through NSS (so sssd/ldap accounts count too)."""
 

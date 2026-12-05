@@ -371,7 +371,7 @@ class TestPasswordState:
         return provisioner._plan_memberships(account, plan.passwd_code)[0]
 
     def _locked(self, tree, ctx) -> bool:
-        return any(u.get('password_lock') is True for u in self._updates(tree, ctx))
+        return any(u.password_lock is True for u in self._updates(tree, ctx))
 
     def test_a_usable_password_is_locked(self, tree):
         ctx = tree.context()
