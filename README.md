@@ -1849,6 +1849,42 @@ there.
 | **the scope is not a sandbox** | it bounds resources and tracks the process tree; it grants no permission of its own. What the agent may *reach* is still the ACL layer's business, and what it may *see* is still Bubblewrap's |
 | **the developer's own work is not capped** | the scope covers the agent's session. The developer's own builds are bounded by the **pool**, not by a cgroup |
 
+## Recovery of a partly executed apply
+
+An `apply` that dies half way leaves the host in a state the journal describes,
+and `rollback` undoes exactly what the journal says this tool made. Two things
+follow for the operator.
+
+A rollback is **not** "the host as it was". A resource the journal records as
+**created** is this tool's, and a rollback removes it; a resource it records as
+**adopted** is somebody else's, and a rollback keeps it; a resource a failed
+phase created and never recorded **survives** a rollback, because the journal
+does not know about it — it has to be removed by hand.
+
+A rollback restores the ACLs this apply may have written, and only those. The
+ACL phase is preceded by a write-ahead in the journal, so a failure before that
+phase leaves every ACL alone, and a failure during it restores the targets it
+may have touched.
+
+The limit of that write-ahead is worth stating: a change the operator made
+**outside** the targets it names survives a rollback, and a change the operator
+made **inside** one of them does **not** — a marked target goes back to the
+state before the first apply. Keeping it would need a second snapshot of the
+state this tool wrote, and this tool does not have one.
+
+A retry **converges**, or it **refuses with a concrete reason**: what is on the
+host, and what the operator has to do about it. It never claims something it
+did not do, and it never removes a resource it did not make. That is a claim
+about the failure boundaries the recovery matrix breaks on purpose — before the
+first mutation, in the middle of the identity, after the identity, during the
+ACL phase, after the ACL phase and before the record, and during the final audit
+— and not a promise about every failure there is.
+
+The contract of every stage — what it changes, what the journal says
+afterwards, what a failure after it leaves, what a retry does — is written down
+in [`docs/recovery.md`](docs/recovery.md). How each of those lines is proven is
+in [`docs/verification.md`](docs/verification.md).
+
 ## Install
 
 Prerequisites: a Linux host with ACL support, `sudo`, [`bubblewrap`](https://github.com/containers/bubblewrap) (`/usr/bin/bwrap`, for the filesystem view `run` builds), and [`uv`](https://docs.astral.sh/uv/).
@@ -2219,6 +2255,28 @@ whole tree gone starts it in its own session and signals the group.
 `apply` needs root and is not covered by that suite; `check` is the verdict you run on a
 real host.
 
+### Writing tests here
+
+A test depends on the behavior it needs, and on nothing else. That is the whole rule, and
+the ways it is broken are specific:
+
+- **Ask for what the test needs, not what the fixture has.** The shared builders
+  (`make_context()`, `Host`) are used by many tests, so a field added to them for one test
+  becomes a field every test carries. A test that needs one more thing on the host builds
+  that thing itself, or asks for a narrow helper of its own.
+- **Do not grow a shared fixture for a one-off convenience.** A field nobody else reads is
+  a field nobody else has to understand, and a test that depends on it is a test that
+  cannot be read on its own. The exception is a fact about the HOST that every test of
+  that host needs.
+- **Simplify the helpers a test touches.** When a test has to work around a shared
+  helper, the helper is usually the thing to fix — but only for the tests that touch it.
+  The others are left alone.
+- **A test does not migrate the suite.** The rule is about the test being written now.
+  Rewriting every other test to match it is a campaign, and a campaign nobody asked for is
+  a change nobody can review.
+- **`Host` and `make_context()` stay.** They are the shared language of the suite. The
+  rule is about what a new test adds to them, not about removing them.
+
 ### The launcher, on a real host
 
 `tests/test_launcher_live.py` answers the one question the fast suite cannot: does the argv
@@ -2402,6 +2460,7 @@ tests/test_check.py           check, and the three-outcome Report
 tests/test_config.py          Config and the validated path/name types
 tests/test_policy.py          the group and account naming policy
 tests/test_provision.py       apply
+tests/test_recovery.py        the recovery matrix on a host that really changes
 tests/test_runner.py          Result and Runner
 tests/test_rollback.py        rollback
 tests/test_rollback_matrix.py  the failure boundaries of a rollback, and what each must leave
@@ -2417,6 +2476,9 @@ tests/test_launcher_live.py   the production launcher's hand-off on a real host 
 tests/vm_harness.py           the cloud-init/KVM harness that suite uses
 tests/test_release_evidence.py  the release records in docs/releases, checked
 tests/support/release_evidence.py  the release record model, the three checks, and the one entry point
+docs/recovery.md             the recovery contract of a partly executed apply: what every
+                              stage changes, what the journal says afterwards, what a
+                              failure after it leaves, and what a retry does
 docs/verification.md          how the claims are proven on a host: the evidence labels, the
                               procedure, the phase matrix and the recorded evidence
 docs/verification-records/    the dated record of a run: the environment, the observed verdicts

@@ -70,7 +70,7 @@ from pathlib import Path
 from typing import IO
 
 from .config import Config
-from .errors import AgentAccountError
+from .errors import AgentAccountError, eprint
 
 #: The pool's name. `heavy` keeps one directory per pool under `HEAVY_DIR`, so
 #: the pool directory is `<base>/default`.
@@ -1132,7 +1132,7 @@ class Retirement:
         #: before it was closed. The mode is kept next to the DESCRIPTOR it
         #: belongs to, so it goes back onto the file that was closed and never
         #: onto whatever a path may point at by then.
-        self._files: list[tuple[IO[bytes], int]] = []
+        self._files: list[tuple[Path, IO[bytes], int]] = []
         #: The descriptor of the POOL directory, locked for as long as this
         #: retirement lasts. One retirement at a time per pool: two of them at
         #: once would close each other's files and put the modes back in the
@@ -1147,7 +1147,7 @@ class Retirement:
             self._lock_the_files()
             self._prove_it_is_empty()
         except BaseException:
-            self.release()
+            self._release_and_report()
             raise
 
     def _lock_the_pool(self) -> None:
@@ -1231,7 +1231,7 @@ class Retirement:
         """
         for path in self.paths:
             if not _is_a_plain_file(path):
-                self.release()
+                self._release_and_report()
                 raise AgentAccountError(
                     f"{path} is not a regular file — a slot file has to be a plain file, and this one "
                     "cannot be retired: `chmod` and `open` follow a symlink, so the retirement would "
@@ -1240,7 +1240,7 @@ class Retirement:
             try:
                 descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
             except OSError as error:
-                self.release()
+                self._release_and_report()
                 raise AgentAccountError(
                     f"cannot close {path} to new participants ({error.strerror or error}): the file "
                     "has to be closed before it can be taken away, or a participant may open it in the "
@@ -1250,14 +1250,14 @@ class Retirement:
                 info = os.fstat(descriptor)
             except OSError as error:
                 os.close(descriptor)
-                self.release()
+                self._release_and_report()
                 raise AgentAccountError(
                     f"cannot look at {path} ({error.strerror or error}): the file has to be read "
                     "before it can be closed to new participants"
                 ) from error
             if not stat.S_ISREG(info.st_mode):
                 os.close(descriptor)
-                self.release()
+                self._release_and_report()
                 raise AgentAccountError(
                     f"{path} is not a regular file — a slot file has to be a plain file, or the "
                     "pool cannot be retired safely"
@@ -1267,7 +1267,7 @@ class Retirement:
                 os.fchmod(descriptor, RETIRED_MODE)
             except OSError as error:
                 os.close(descriptor)
-                self.release()
+                self._release_and_report()
                 raise AgentAccountError(
                     f"cannot close {path} to new participants ({error.strerror or error}): the file "
                     "has to be closed before it can be taken away, or a participant may open it in the "
@@ -1285,7 +1285,7 @@ class Retirement:
                 with contextlib.suppress(OSError):
                     os.fchmod(descriptor, original)
                 os.close(descriptor)
-                self.release()
+                self._release_and_report()
                 raise AgentAccountError(
                     f"cannot read {path} for the retirement ({error.strerror or error}): the file has "
                     "to be held open until it is taken away, or a participant may open it in the gap "
@@ -1295,13 +1295,15 @@ class Retirement:
                 with contextlib.suppress(OSError):
                     os.fchmod(descriptor, original)
                 os.close(descriptor)
-                self.release()
+                self._release_and_report()
                 raise
-            self._files.append((handle, original))
+            self._files.append((path, handle, original))
 
     def _lock_the_files(self) -> None:
         """Take the exclusive lock on every file: a held file is a refusal."""
-        for path, (handle, _) in zip(self.paths, self._files, strict=True):
+        if len(self._files) != len(self.paths):
+            raise AgentAccountError("the retirement holds a different number of files than paths")
+        for path, handle, _ in self._files:
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as error:
@@ -1320,7 +1322,7 @@ class Retirement:
         """
         prove_the_pool_is_free(self.paths, self.action)
 
-    def release(self) -> None:
+    def release(self) -> tuple[str, ...]:
         """Let go of the files, and put their modes back.
 
         The modes go back because a retirement that did not happen must not
@@ -1339,17 +1341,47 @@ class Retirement:
         own lock keeps out), and overwriting that would put a mode on the
         file that nobody asked for. The retired mode is the only one this
         retirement may put back.
+
+        AND A MODE THAT COULD NOT BE PUT BACK IS REPORTED, NOT HIDDEN. A
+        slot that stays closed to new participants is a slot the pool has
+        lost, and a caller that is told "released" would never look for it.
+        The problems are RETURNED: the caller may be in the middle of a
+        failure of its own, and that error is the one the operator has to
+        see. Every descriptor is let go of anyway: one file that cannot be
+        put back does not keep the others closed.
         """
+        problems: list[str] = []
         while self._files:
-            handle, mode = self._files.pop()
-            with contextlib.suppress(OSError, ValueError):
+            path, handle, mode = self._files.pop()
+            try:
                 if stat.S_IMODE(os.fstat(handle.fileno()).st_mode) == RETIRED_MODE:
                     os.fchmod(handle.fileno(), mode)
-            with contextlib.suppress(OSError, ValueError):
+            except (OSError, ValueError) as error:
+                problems.append(f"{path}: the mode could not be put back ({error})")
+            try:
                 handle.close()
+            except (OSError, ValueError) as error:
+                problems.append(f"{path}: the file could not be closed ({error})")
         if self._pool is not None:
             descriptor, self._pool = self._pool, None
-            with contextlib.suppress(OSError):
+            try:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
+            except OSError as error:
+                problems.append(f"the pool's lock could not be released ({error})")
+            try:
                 os.close(descriptor)
+            except OSError as error:
+                problems.append(f"the pool's directory could not be closed ({error})")
+        return tuple(problems)
+
+    def _release_and_report(self) -> tuple[str, ...]:
+        """Release, and REPORT what could not be released.
+
+        The failure that is already on its way out is the one the operator
+        has to see, so the cleanup problems are printed next to it and never
+        replace it.
+        """
+        problems = self.release()
+        for problem in problems:
+            eprint(f"note: {problem}")
+        return problems

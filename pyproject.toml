@@ -253,6 +253,30 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
+# The property suite exercises the ACL policy and the journal as pure
+# functions: no host, no subprocess, no account. This contract is where that
+# claim is enforced -- `lint-imports` fails the build when one of these two
+# modules reaches for the machinery that talks to the machine.
+#
+# The rollback planner is pure as well, but it lives in the module that also
+# RUNS the rollback, so its purity is a behaviour the tests check, not a
+# boundary this file can draw.
+name = "the modules the property suite exercises do not reach for a host"
+type = "forbidden"
+source_modules = ["agent_isolation.acl", "agent_isolation.state"]
+forbidden_modules = [
+    "agent_isolation.accounts",
+    "agent_isolation.ansible",
+    "agent_isolation.executable",
+    "agent_isolation.git",
+    "agent_isolation.heavy",
+    "agent_isolation.namespace",
+    "agent_isolation.openat2",
+    "agent_isolation.runner",
+    "agent_isolation.systemd",
+]
+
+[[tool.importlinter.contracts]]
 name = "an ACL policy knows nothing about the host it is applied to"
 type = "forbidden"
 source_modules = ["agent_isolation.acl"]
