@@ -970,20 +970,16 @@ MANAGER_KILL_AFTER = 0.1
 #: caller waits for.
 MANAGER_BOUND_MARGIN = 0.25
 
-#: The smallest bound worth giving, in seconds. The command has to have a
-#: moment to be told to stop and to die, and a bound shorter than that is no
-#: bound at all.
-MANAGER_MIN_BOUND = 1.0
-
 #: What the bound itself refuses: a command that has less than half a second
 #: left is not run at all. `timeout 0` means NO timeout, so a bound that
 #: rounded to zero would unbind the very command the bound was for.
 BOUND_MIN_SECONDS = 0.5
 
 #: The smallest budget a destructive question may be asked with: the bound
-#: needs the margin and a second of its own, and a budget smaller than that
-#: cannot hold one.
-MANAGER_MIN_REMAINING = MANAGER_BOUND_MARGIN + MANAGER_MIN_BOUND
+#: needs the margin and the smallest bound worth giving — the SAME smallest
+#: bound the bound itself enforces — and a budget smaller than that cannot
+#: hold one. There is ONE smallest bound, and it is `BOUND_MIN_SECONDS`.
+MANAGER_MIN_REMAINING = MANAGER_BOUND_MARGIN + BOUND_MIN_SECONDS
 
 #: The script that bounds a command inside the transition.
 #:

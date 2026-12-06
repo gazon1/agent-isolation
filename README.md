@@ -2326,7 +2326,10 @@ that cannot be switched off, and a failure that says what ran, how it ended and
 what it said. A command that timed out and a command that refused are different
 exceptions, so the two are never confused. The timeout ends the command it
 started; a process that command spawned outlives it, so a case that needs the
-whole tree gone starts it in its own session and signals the group.
+whole tree gone starts it in its own session and signals the group. The
+timeout ends the WAITING too: a descendant that inherited stdout keeps its
+pipe open, and the helper closes it instead of waiting for the end of a pipe
+that is not its own.
 
 `apply` needs root and is not covered by that suite; `check` is the verdict you run on a
 real host.

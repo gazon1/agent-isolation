@@ -592,9 +592,63 @@ CLEANUP_TIMEOUT = 5.0
 #: transition, so this is what a command that ignores the stop gets.
 CLEANUP_KILL_AFTER = 0.5
 
+#: The smallest bound worth giving a cleanup command. It has to be told to
+#: stop and to die inside it, so a command with less than this left is not
+#: run at all.
+CLEANUP_MIN_BOUND = 0.5
 
-def _bounded(argv, *, timeout: float):
-    """Run a CLEANUP command with a deadline, and carry on whatever it does.
+#: THE BOUND THE CLEANUP GIVES ITS COMMANDS, WRITTEN BY THE CLEANUP ITSELF.
+#:
+#: It is a copy of the IDEA and not of the code: the cleanup must not clean
+#: up with the mechanism it is here to test. It reads the SAME clock the
+#: caller reads (CLOCK_MONOTONIC, in nanoseconds) and hands what is LEFT of
+#: the deadline to GNU `timeout` — so the command is dead by the deadline
+#: itself, whatever the transition into the agent cost.
+CLEANUP_BOUND_SCRIPT = """
+import os, sys, time
+deadline = int(sys.argv[1])
+tool, after, minimum = sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
+remaining = (deadline - time.monotonic_ns()) / 1e9
+if remaining < minimum:
+    sys.exit(125)
+os.execv(tool, [tool, f'--kill-after={after}', f'{remaining:.6f}', *sys.argv[5:]])
+"""
+
+#: The GNU coreutils `timeout` on this host, or None when there is none.
+_GNU_TIMEOUT: str | None = None
+_GNU_TIMEOUT_ASKED = False
+
+
+def _gnu_timeout() -> str | None:
+    """The host's GNU `timeout`, or None when the host has no usable one.
+
+    THE CLEANUP NEEDS IT, AND REFUSES WITHOUT IT. The cleanup's commands
+    run as the AGENT, where the developer cannot signal them: so the bound
+    has to be given to the command itself, and a host without GNU `timeout`
+    cannot have one. A cleanup that cannot be bounded is NOT a cleanup, so
+    the command is NOT run: the cleanup says it could not do its work
+    instead of running a command nobody on this side can stop.
+    """
+    global _GNU_TIMEOUT, _GNU_TIMEOUT_ASKED
+    if _GNU_TIMEOUT_ASKED:
+        return _GNU_TIMEOUT
+    _GNU_TIMEOUT_ASKED = True
+    if not os.access(systemd.TIMEOUT, os.X_OK):
+        return None
+    try:
+        answer = subprocess.run(
+            [systemd.TIMEOUT, '--version'], capture_output=True, text=True, timeout=10,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    _GNU_TIMEOUT = (
+        systemd.TIMEOUT if answer.returncode == 0 and 'coreutils' in answer.stdout else None
+    )
+    return _GNU_TIMEOUT
+
+
+def _bounded(argv, *, deadline: float):
+    """Run a CLEANUP command with an ABSOLUTE deadline, and carry on whatever it does.
 
     This is the standard library, and not the suite's helper: the helper's
     contract is "raise when the command fails", and a cleanup does not want
@@ -607,33 +661,53 @@ def _bounded(argv, *, timeout: float):
     signal it: so an outer timeout that only ends the WAITING would leave
     the command running as the agent — which is exactly what the tool's own
     bound exists to prevent. So GNU `timeout` is put INSIDE the transition,
-    around the command, and the outer timeout is only a backstop for a
-    transition that never got that far.
+    around the command.
+
+    THE BOUND IS THE DEADLINE ITSELF, NOT A DURATION. `deadline` is the
+    moment the command must be dead by, and the command works out what is
+    left of it AFTER the transition has been paid for: so the cleanup's
+    whole budget is ONE budget, and the transition is spent inside it
+    instead of on top of it.
+
+    WITHOUT GNU `timeout` THE COMMAND IS NOT RUN AT ALL. It would run as
+    the agent with nobody here able to stop it, and a cleanup that leaves
+    such a command running is not a cleanup: so the cleanup reports that it
+    could not be bounded, and the test that asked for it says so.
     """
-    inner = list(argv)
-    if os.access(systemd.TIMEOUT, os.X_OK):
-        inner = [
-            systemd.TIMEOUT, f'--kill-after={CLEANUP_KILL_AFTER}', f'{timeout:.3f}', *inner,
-        ]
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    tool = _gnu_timeout()
+    if tool is None:
+        return None
+    inner = [
+        SYSTEM_PYTHON, '-c', CLEANUP_BOUND_SCRIPT,
+        str(int(deadline * 1e9)), tool, str(CLEANUP_KILL_AFTER), str(CLEANUP_MIN_BOUND),
+        *argv,
+    ]
     try:
         return subprocess.run(
-            _agent_argv(inner), capture_output=True, text=True, timeout=timeout + 2,
+            # The backstop is the ESCALATION, not a second budget: the
+            # command is dead by the deadline, and the bound may take its
+            # kill-after on top of it before the tree is gone.
+            _agent_argv(inner), capture_output=True, text=True,
+            timeout=remaining + CLEANUP_KILL_AFTER + 1.0,
         )
     except (subprocess.TimeoutExpired, OSError):
         return None
 
 
-def _scope_is_gone(unit: str, timeout: float = CLEANUP_TIMEOUT) -> bool:
+def _scope_is_gone(unit: str, deadline: float) -> bool:
     """Whether the AGENT's manager still holds this scope.
 
     The MANAGER is asked, not the tool: the cleanup must not depend on the
-    mechanism under test. The question is given the time that is LEFT, so
-    one query cannot outlive the cleanup's own deadline.
+    mechanism under test. The question is given the cleanup's own DEADLINE,
+    so one query cannot outlive the cleanup's own budget.
     """
     answer = _bounded([
         '/usr/bin/systemctl', '--user', 'show',
         systemd.scope_name(unit), '-p', 'LoadState',
-    ], timeout=timeout)
+    ], deadline=deadline)
     return answer is not None and answer.returncode == 0 and 'LoadState=not-found' in answer.stdout
 
 
@@ -642,35 +716,34 @@ def _clean_scope(unit: str) -> bool:
 
     The cleanup is INDEPENDENT of the mechanism under test — it asks the
     manager, not the tool — and it is BOUNDED: a scope that does not go is
-    reported, never waited for forever. The deadline bounds the WHOLE
-    cleanup: a question that is asked is given only what is left of it.
+    reported, never waited for forever. ONE deadline bounds the WHOLE
+    cleanup: every question is asked with that deadline, so the commands
+    draw on one budget and not on one budget each.
     """
     deadline = time.monotonic() + CLEANUP_SECONDS
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return False
     _bounded([
         '/usr/bin/systemctl', '--user', 'kill',
         '--signal=SIGKILL', '--kill-whom=all', systemd.scope_name(unit),
-    ], timeout=min(CLEANUP_TIMEOUT, remaining))
+    ], deadline=deadline)
     while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        if _scope_is_gone(unit, timeout=min(CLEANUP_TIMEOUT, remaining)):
+        if _scope_is_gone(unit, deadline=deadline):
             return True
+        if time.monotonic() >= deadline:
+            return False
         time.sleep(0.1)
 
 
-def test_the_cleanup_gives_its_first_command_only_what_is_left(monkeypatch):
+def test_the_cleanup_gives_its_first_command_the_same_deadline(monkeypatch):
     """THE CLEANUP'S OWN DEADLINE BOUNDS ITS FIRST COMMAND TOO. The kill
     that starts the cleanup is a question like any other: it is given what
-    is LEFT of the deadline, not a fresh timeout of its own.
+    the cleanup's own DEADLINE is, not a fresh timeout of its own — so the
+    command inside the transition works out what is left of it, and the
+    transition is spent inside the budget instead of on top of it.
     """
     asked = []
 
-    def remember(argv, *, timeout):
-        asked.append(timeout)
+    def remember(argv, *, deadline):
+        asked.append(deadline)
 
     class Clock:
         """A clock that jumps forward: the deadline is made, and the first
@@ -687,21 +760,56 @@ def test_the_cleanup_gives_its_first_command_only_what_is_left(monkeypatch):
 
     monkeypatch.setattr(sys.modules[__name__], '_bounded', remember)
     monkeypatch.setattr(sys.modules[__name__], 'time', Clock([1000.0, 1008.0]))
-    monkeypatch.setattr(sys.modules[__name__], '_scope_is_gone', lambda unit, timeout=None: True)
+    monkeypatch.setattr(
+        sys.modules[__name__], '_scope_is_gone', lambda unit, deadline=None: True,
+    )
     assert _clean_scope('agent-session-x.scope') is True
     assert asked, 'the cleanup asked nothing'
-    # The deadline was made at 1000.0, so two seconds of it were left.
-    assert asked[0] == pytest.approx(2.0), asked
-    assert asked[0] < CLEANUP_TIMEOUT, asked
+    # The deadline was made at 1000.0, and the command is given THAT one:
+    # eight seconds later there are two seconds of it left, and the command
+    # inside the transition is the one that works out what is left.
+    assert asked[0] == pytest.approx(1000.0 + CLEANUP_SECONDS), asked
 
-def _stop_process(process) -> None:
-    """Stop a workload this test started, without letting it hold the test."""
+
+def test_the_cleanup_refuses_to_run_a_command_it_cannot_bound(monkeypatch):
+    """NO GNU `timeout`, NO CLEANUP COMMAND. The command would run as the
+    agent, where nobody on this side can signal it — so it is not run at
+    all, and the cleanup says it could not do its work.
+    """
+    monkeypatch.setattr(sys.modules[__name__], '_gnu_timeout', lambda: None)
+
+    def never(argv, **kwargs):
+        raise AssertionError('the cleanup ran a command it could not bound')
+
+    monkeypatch.setattr(subprocess, 'run', never)
+    assert _bounded(['/usr/bin/true'], deadline=time.monotonic() + 5.0) is None
+    # AND THE CLEANUP SAYS SO: a scope it cannot ask about is not cleaned.
+    monkeypatch.setattr(sys.modules[__name__], 'CLEANUP_SECONDS', 0.5)
+    assert _clean_scope('agent-session-x.scope') is False
+
+
+def _stop_process(process) -> bool:
+    """Stop a workload this test started, and say whether it is really gone.
+
+    THE WORKLOAD IS THIS SIDE'S OWN, so it can be asked to stop and then
+    KILLED when it does not: a process that ignores the stop must not keep
+    the host busy after the test is over. And the answer is the answer: a
+    workload that is still there when the escalation is spent is REPORTED,
+    so the test that started it fails instead of leaving it behind quietly.
+    """
     if process is None:
-        return
+        return True
     with contextlib.suppress(Exception):
         process.terminate()
     with contextlib.suppress(Exception):
-        process.wait(timeout=10)
+        process.wait(timeout=5)
+    if process.poll() is not None:
+        return True
+    with contextlib.suppress(Exception):
+        process.kill()
+    with contextlib.suppress(Exception):
+        process.wait(timeout=5)
+    return process.poll() is not None
 
 
 def _remove_files(paths) -> None:
@@ -712,7 +820,7 @@ def _remove_files(paths) -> None:
     """
     for path in paths:
         with contextlib.suppress(Exception):
-            _bounded(['/usr/bin/rm', '-f', path], timeout=CLEANUP_TIMEOUT)
+            _bounded(['/usr/bin/rm', '-f', path], deadline=time.monotonic() + CLEANUP_TIMEOUT)
 
 
 class TestTheCleanupBound:
@@ -733,7 +841,8 @@ class TestTheCleanupBound:
         marker = f'/tmp/agent-live-cleanup-{os.getpid()}.txt'
         try:
             answer = _bounded(
-                [SYSTEM_PYTHON, '-c', IGNORES_THE_TERM, marker], timeout=2.0,
+                [SYSTEM_PYTHON, '-c', IGNORES_THE_TERM, marker],
+                deadline=time.monotonic() + 2.0,
             )
             assert answer is not None, 'the cleanup command never answered'
             leader = None
@@ -885,10 +994,12 @@ class TestTheHardStop:
             # AND THE MANAGER DOES NOT HOLD THE SCOPE ANYMORE: the hard
             # stop is a cleanup of the UNIT, not only of the processes.
             for _ in range(100):
-                if _scope_is_gone(unit):
+                if _scope_is_gone(unit, deadline=time.monotonic() + CLEANUP_TIMEOUT):
                     break
                 time.sleep(0.1)
-            assert _scope_is_gone(unit), 'the manager still holds the scope'
+            assert _scope_is_gone(unit, deadline=time.monotonic() + CLEANUP_TIMEOUT), (
+                'the manager still holds the scope'
+            )
             # AND THE HARD STOP IS SAFE TO REPEAT: the scope holds nothing
             # now, so the second kill has nothing to signal — and it says
             # so, instead of failing on a scope that is already over.
@@ -919,8 +1030,10 @@ class TestTheHardStop:
                         problems.append(f'{named} is still on the manager')
                 except Exception as error:
                     problems.append(f'{named}: {error}')
-            _stop_process(process)
-            _stop_process(other_process)
+            if not _stop_process(process):
+                problems.append('the workload of this session is still running')
+            if not _stop_process(other_process):
+                problems.append('the workload of the sentinel session is still running')
             # The markers are written by the AGENT, and /tmp is sticky: the
             # developer cannot unlink them, so the agent removes its own.
             _remove_files([marker, other_marker])
@@ -978,7 +1091,8 @@ class TestTheHardStop:
                     problems.append(f'{unit} is still on the manager')
             except Exception as error:
                 problems.append(f'{unit}: {error}')
-            _stop_process(process)
+            if not _stop_process(process):
+                problems.append('the workload of this session is still running')
             _remove_files([marker])
             if problems:
                 raise AssertionError('the cleanup did not finish: ' + '; '.join(problems))
@@ -1057,5 +1171,9 @@ class TestTheBoundInsideTheTransition:
             assert not Path(f'/proc/{leader}').exists(), 'the workload outlived the bound'
             assert not Path(f'/proc/{descendant}').exists(), 'the descendant outlived the bound'
         finally:
-            _stop_process(process)
+            problems = []
+            if not _stop_process(process):
+                problems.append('the bounded workload is still running')
             _remove_files([marker])
+            if problems:
+                raise AssertionError('the cleanup did not finish: ' + '; '.join(problems))
