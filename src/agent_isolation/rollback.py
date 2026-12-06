@@ -90,16 +90,51 @@ def _something_is_there(path: Path) -> bool:
     all takes it back. A path that cannot be there is not there either: when
     one of the parts before the last one is not a directory, the kernel says
     so, and the file the record named cannot be at that path.
+
+    BUT A LINK AMONG THE PARTS BEFORE THE LAST ONE IS A DIFFERENT THING.
+    `lstat()` follows the links of the parts before the last one, so a
+    DANGLING link among them makes the whole path answer ENOENT -- and that
+    answer is about the link, not about the file the record named: the link
+    may be repaired, and the slot may well be there. So a path that cannot
+    be REACHED keeps the record: there is no proof that the file is gone,
+    only a proof that the path does not lead to it now.
     """
     try:
         os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
-        return False
+        return _a_dangling_link_is_in_the_way(path)
     except OSError:
         # The question was not answered -- the path is there, or we were
         # not allowed to look. Either way the record is kept.
         return True
     return True
+
+
+def _a_dangling_link_is_in_the_way(path: Path) -> bool:
+    """Whether a link among the PARTS of the path points nowhere.
+
+    The parts before the last one are followed by the kernel, and a link
+    among them that points nowhere makes the whole path answer ENOENT. The
+    answer is then about the link, and not about the file the record named.
+    """
+    parts = path.parts
+    for index in range(1, len(parts)):
+        ancestor = Path(*parts[:index])
+        try:
+            is_link = ancestor.is_symlink()
+        except OSError:
+            # The part could not be looked at: the path cannot be reached,
+            # and that is not a proof that the file is gone.
+            return True
+        if not is_link:
+            continue
+        try:
+            os.stat(ancestor)
+        except OSError:
+            # The link points nowhere: the path cannot be reached, and the
+            # file the record named may be behind it all the same.
+            return True
+    return False
 
 
 @dataclass(frozen=True)

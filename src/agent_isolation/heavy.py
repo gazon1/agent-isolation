@@ -1752,100 +1752,127 @@ class Retirement:
         """
         failures: list[tuple[Path, str]] = []
         try:
-            while self._files:
-                handle, mode, path = self._files.pop()
-                try:
-                    descriptor = handle.fileno()
-                except ValueError:
-                    # The file object is closed already: there is no descriptor,
-                    # and no mode to put back through it.
-                    failures.append((path, "could not be looked at — the descriptor is not open any more, "
-                                    "so the mode was not put back"))
-                else:
+            try:
+                while self._files:
+                    handle, mode, path = self._files.pop()
                     try:
-                        current = stat.S_IMODE(os.fstat(descriptor).st_mode)
-                    except (OSError, ValueError) as error:
-                        failures.append((path, f"could not be looked at ({error})"))
-                    else:
-                        if current == mode:
-                            # It already carries the mode it had: there is nothing
-                            # to put back, and nothing that could have gone wrong.
-                            pass
-                        elif current == RETIRED_MODE:
-                            try:
-                                os.fchmod(descriptor, mode)
-                            except (OSError, ValueError) as error:
-                                failures.append((path, f"could not be put back ({error})"))
-                        else:
-                            failures.append(
-                                (path, f"carries mode {current:04o}, which this retirement did not set")
-                            )
-                try:
-                    handle.close()
-                except (OSError, ValueError) as error:
-                    # A CLOSE THAT FAILED IS NOT TRIED AGAIN. The kernel may
-                    # have let go of the descriptor even when it reported an
-                    # error, and the number it had may be the number of another
-                    # file by now: closing it again would close a file that has
-                    # nothing to do with this retirement. So the problem is
-                    # kept and reported, and the process goes on to its end.
-                    # A descriptor that is NOT open any more is not a problem:
-                    # there is nothing left to let go of.
-                    if not (descriptor_is_already_gone(error) or the_file_object_is_closed_already(error)):
-                        failures.append((path, f"could not be closed ({error})"))
-            if self._pool is not None:
-                descriptor, self._pool = self._pool, None
-                # The directory the lock was taken on is kept WITH the
-                # descriptor: the paths of the retirement may have changed
-                # since, and the release has to name the right directory. It
-                # is the NAME the lock was taken on, and not a proof of what
-                # the name points at now: a directory that was replaced since
-                # is named by the name the lock was taken on.
-                directory = self._pool_directory
-                self._pool_directory = None
-                if directory is None:
-                    directory = self.paths[0].parent if self.paths else Path('.')
-                unlock_error: Exception | None = None
-                try:
-                    try:
-                        fcntl.flock(descriptor, fcntl.LOCK_UN)
-                    except Exception as error:
-                        # The unlock may fail in more ways than one, and none of
-                        # them may keep the directory from being closed: a
-                        # release that gave up on the directory would leave it
-                        # open, and the lock it holds would never be let go of.
-                        # An INTERRUPT is not one of them: it is not swallowed,
-                        # it goes on its way -- but the report of what was found
-                        # is kept all the same.
-                        unlock_error = error
-                finally:
-                    try:
-                        os.close(descriptor)
-                    except (OSError, ValueError) as error:
-                        # The same reason as for a slot file: the number of the
-                        # descriptor may belong to somebody else by now, and it
-                        # is not closed again.
-                        if not descriptor_is_already_gone(error):
-                            failures.append(
-                                (directory, f"the pool's directory could not be closed ({error})")
-                            )
-                if unlock_error is not None:
-                    # THE LOCK IS NOT HELD AFTERWARDS. Closing the directory
-                    # lets go of the lock, and the kernel lets go of the
-                    # descriptor even when the close reports an error: the
-                    # unlock failed, and that is said -- but the pool is not
-                    # locked, and the operator is not sent to a lock that is
-                    # not there.
-                    failures.append(
-                        (
-                            directory,
-                            f"the pool's lock could not be released explicitly ({unlock_error}), but "
-                            "the closing of the directory lets go of it",
-                        )
-                    )
+                        self._put_the_mode_back(handle, mode, path, failures)
+                    finally:
+                        # THE HANDLE IS CLOSED WHATEVER HAPPENED ABOVE. An
+                        # interrupt between taking the handle out of the list
+                        # and closing it would leave the descriptor open --
+                        # and the handle is not in the list any more, so no
+                        # later release could close it.
+                        self._close_the_handle(handle, path, failures)
+            finally:
+                # THE POOL IS LET GO OF WHATEVER HAPPENED ABOVE. An interrupt
+                # in the loop must not leave the pool's lock held: the
+                # directory is closed, and the lock goes with it.
+                self._release_the_pool(failures)
         finally:
             # The report is kept even when the release was INTERRUPTED: the
             # problems that were found are the operator's, and an interrupt is
             # not a reason to lose them.
             self.failures.extend(failures)
         return self.failures
+
+    def _put_the_mode_back(
+        self,
+        handle: object,
+        mode: int,
+        path: Path,
+        failures: list[tuple[Path, str]],
+    ) -> None:
+        """Put the mode of one slot file back, and say what could not be done."""
+        try:
+            descriptor = handle.fileno()
+        except ValueError:
+            # The file object is closed already: there is no descriptor,
+            # and no mode to put back through it.
+            failures.append((path, "could not be looked at — the descriptor is not open any more, "
+                            "so the mode was not put back"))
+            return
+        try:
+            current = stat.S_IMODE(os.fstat(descriptor).st_mode)
+        except (OSError, ValueError) as error:
+            failures.append((path, f"could not be looked at ({error})"))
+            return
+        if current == mode:
+            # It already carries the mode it had: there is nothing to put
+            # back, and nothing that could have gone wrong.
+            return
+        if current == RETIRED_MODE:
+            try:
+                os.fchmod(descriptor, mode)
+            except (OSError, ValueError) as error:
+                failures.append((path, f"could not be put back ({error})"))
+            return
+        failures.append(
+            (path, f"carries mode {current:04o}, which this retirement did not set")
+        )
+
+    def _close_the_handle(self, handle: object, path: Path, failures: list[tuple[Path, str]]) -> None:
+        """Close one slot file, and say what could not be done."""
+        try:
+            handle.close()
+        except (OSError, ValueError) as error:
+            # A CLOSE THAT FAILED IS NOT TRIED AGAIN. The kernel may have
+            # let go of the descriptor even when it reported an error, and
+            # the number it had may be the number of another file by now:
+            # closing it again would close a file that has nothing to do with
+            # this retirement. So the problem is kept and reported, and the
+            # process goes on to its end. A descriptor that is NOT open any
+            # more is not a problem: there is nothing left to let go of.
+            if not (descriptor_is_already_gone(error) or the_file_object_is_closed_already(error)):
+                failures.append((path, f"could not be closed ({error})"))
+
+    def _release_the_pool(self, failures: list[tuple[Path, str]]) -> None:
+        """Let go of the pool's lock, and of the directory that holds it."""
+        if self._pool is None:
+            return
+        descriptor, self._pool = self._pool, None
+        # The directory the lock was taken on is kept WITH the descriptor: the
+        # paths of the retirement may have changed since, and the release has
+        # to name the right directory. It is the NAME the lock was taken on,
+        # and not a proof of what the name points at now: a directory that was
+        # replaced since is named by the name the lock was taken on.
+        directory = self._pool_directory
+        self._pool_directory = None
+        if directory is None:
+            directory = self.paths[0].parent if self.paths else Path('.')
+        unlock_error: Exception | None = None
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            except Exception as error:
+                # The unlock may fail in more ways than one, and none of them
+                # may keep the directory from being closed: a release that
+                # gave up on the directory would leave it open, and the lock
+                # it holds would never be let go of. An INTERRUPT is not one of
+                # them: it is not swallowed, it goes on its way -- but the
+                # report of what was found is kept all the same.
+                unlock_error = error
+        finally:
+            try:
+                os.close(descriptor)
+            except (OSError, ValueError) as error:
+                # The same reason as for a slot file: the number of the
+                # descriptor may belong to somebody else by now, and it is
+                # not closed again.
+                if not descriptor_is_already_gone(error):
+                    failures.append(
+                        (directory, f"the pool's directory could not be closed ({error})")
+                    )
+        if unlock_error is not None:
+            # THE LOCK IS NOT HELD AFTERWARDS. Closing the directory lets go
+            # of the lock, and the kernel lets go of the descriptor even when
+            # the close reports an error: the unlock failed, and that is said
+            # -- but the pool is not locked, and the operator is not sent to a
+            # lock that is not there.
+            failures.append(
+                (
+                    directory,
+                    f"the pool's lock could not be released explicitly ({unlock_error}), but "
+                    "the closing of the directory lets go of it",
+                )
+            )

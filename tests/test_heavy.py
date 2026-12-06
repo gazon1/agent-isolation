@@ -2442,6 +2442,37 @@ class TestTheCloseThatFailed:
 
         assert the_descriptor_is_gone(pool_descriptor), 'the directory was not closed'
 
+    def test_an_interrupted_release_in_the_loop_lets_go_of_the_file_and_the_pool(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """AN INTERRUPT IN THE LOOP LETS GO OF EVERYTHING.
+
+        The interrupt lands while the slots are being walked -- before the
+        pool is touched at all. The file that was being walked is closed
+        all the same (it was taken out of the list, so no later release
+        could close it), and the pool's directory is closed too, so the
+        lock is not held after the interrupt.
+        """
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        pool_descriptor = retirement._pool
+        descriptors = [handle.fileno() for handle, _, _ in retirement._files]
+
+        real_fchmod = os.fchmod
+
+        def failing_fchmod(descriptor, mode):
+            raise KeyboardInterrupt('the operator interrupted the run')
+
+        monkeypatch.setattr(os, 'fchmod', failing_fchmod)
+        with pytest.raises(KeyboardInterrupt):
+            retirement.release()
+        monkeypatch.setattr(os, 'fchmod', real_fchmod)
+
+        for descriptor in descriptors:
+            assert the_descriptor_is_gone(descriptor), 'a slot file was left open'
+        assert the_descriptor_is_gone(pool_descriptor), 'the directory was left open'
+
     def test_a_pool_whose_lock_could_not_be_released_is_not_called_locked(
         self, tmp_path, monkeypatch, the_kernel_sees_every_process
     ):

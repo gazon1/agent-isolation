@@ -404,17 +404,36 @@ afterwards: a release that gave up on the directory would leave it open, and
 the lock it holds would never be let go of.
 
 AND A DESCRIPTOR THAT IS NOT OPEN ANY MORE IS NOT A PROBLEM. `EBADF` says the
-number is not a descriptor, and a file object that was closed already says
-the same: there is nothing left to let go of, and a report would send the
-operator after a descriptor that is not open. The mode that could not be put
-back is a problem, and it is reported as one.
+number is not a descriptor: there is nothing left to let go of, and a report
+would send the operator after a descriptor that is not open. A file object
+that was closed already says the same thing, and for the same reason. The
+mode that could not be put back is a problem, and it is reported as one. A
+CLOSE THAT FAILED IN ANY OTHER WAY IS A CLOSE THAT FAILED: a `ValueError`
+from `os.close()` is not a file object, and the number it was given may be the
+number of another file — so it is reported.
+
+AND AN INTERRUPT LOSES NOTHING. The operator's Ctrl-C is not a cleanup
+failure, and the release does not swallow it: it goes on its way. The problems
+that were found before it are kept, and the pool's directory is closed all the
+same — an interrupt is not a reason to leave the pool's lock held. The file
+that was being walked is closed all the same: it was taken out of the list, so
+no later release could close it, and the pool's lock is let go of even when
+the interrupt landed before the pool was touched at all.
 
 AND A FILE THAT CANNOT BE THERE IS A FILE THAT IS GONE. When one of the parts
 before the last one is not a directory, the kernel says so — and there is no
 closed slot left to put a mode back on, so the record of it is taken back. This
 is about the PATH of a slot file, not about the observation of a resource:
-only `ENOENT` and `ENOTDIR` are absences here, and neither of them can be a
-file that is still there with the mode this apply set.
+an `ENOTDIR` is an absence here, and so is an `ENOENT` that is not about a
+link — and neither of them can be a file that is still there with the mode
+this apply set.
+
+AND A PATH THAT CANNOT BE REACHED IS NOT A FILE THAT IS GONE. The parts before
+the last one are FOLLOWED by the kernel, and a link among them that points
+nowhere makes the whole path answer `ENOENT` — and that answer is about the
+link, and not about the file the record named: the link may be repaired, and
+the slot may well be there. So a path that cannot be reached keeps the
+record, and the operator is told that the file cannot be told apart.
 
 ## What `durable` means here
 

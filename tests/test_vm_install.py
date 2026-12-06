@@ -937,10 +937,19 @@ class TestVMInstall:
         # `REACHED`, and a substring assertion on it passed while the poll had in fact
         # timed out — measured, and it let a run with no journal at all reach the kill
         # and fail later with the misleading "unit not loaded".
+        # The KILL HAPPENS HERE, in the guest, in the same loop that waits for
+        # it. A kill issued over a second ssh would land hundreds of
+        # milliseconds later -- and a kill that lands after the playbook has
+        # returned is a kill of a different thing: the ownership record is
+        # written right after the playbook, so the journal would name the
+        # account as a FACT rather than as the CLAIM the apply made before
+        # the playbook. The kill is aimed DEEP: inside the playbook, where
+        # the account is already on the host and nothing has been settled.
         script = f'''
 i=0
 while [ "$i" -lt 2400 ]; do
     if [ -s {state} ] && getent passwd agent >/dev/null 2>&1; then
+        sudo systemctl kill --signal=KILL {unit} || exit 4
         exit 0
     fi
     sleep 0.05
@@ -950,16 +959,17 @@ exit 3
 '''
         waited = installed_vm.ssh('sh', '-c', script, check=False, timeout=900)
         assert waited.returncode == 0, (
-            'apply never reached the account-creation phase, so the kill tested '
-            'nothing (journal present: '
-            f'{installed_vm.ssh("test", "-s", state, check=False).returncode == 0}, '
-            'account present: '
-            f'{installed_vm.ssh("getent", "passwd", "agent", check=False).returncode == 0}):\n'
+            'the kill tested nothing -- '
+            + ('the kill could not be issued'
+               if waited.returncode == 4 else
+               'apply never reached the account-creation phase')
+            + ' (journal present: '
+            + str(installed_vm.ssh('test', '-s', state, check=False).returncode == 0)
+            + ', account present: '
+            + str(installed_vm.ssh('getent', 'passwd', 'agent', check=False).returncode == 0)
+            + '):\n'
             + waited.stdout + waited.stderr
         )
-
-        killed = installed_vm.ssh('sudo', 'systemctl', 'kill', '--signal=KILL', unit, check=False)
-        assert killed.returncode == 0, f'could not kill the unit: {killed.stderr}'
 
         # Let the kernel finish reaping, then confirm the run really stopped.
         deadline = 60
@@ -995,8 +1005,16 @@ exit 3
             'print("targets=" + str(len(s.targets)))'
         )
         journal = guest_text(installed_vm, 'sudo', f'{LIB}/agent-isolation/bin/python', '-I', '-c', probe)
-        assert re.search(r'owned_user=created', journal) or re.search(r'pending_user=\d+', journal), (
-            'the journal lost the account record across the kill: ' + journal
+        # The ownership record is written AFTER the playbook, and the kill was
+        # before it: the account is named by the CLAIM the apply made BEFORE
+        # the playbook, and by nothing else. A journal that carried the
+        # ownership record here would say the apply had finished -- and it
+        # did not.
+        assert 'owned_user=None' in journal, (
+            'the journal claims the account was finished before the kill: ' + journal
+        )
+        assert re.search(r'pending_user=\d+', journal), (
+            'the journal lost the account claim across the kill: ' + journal
         )
         assert 'sudoers=True' in journal, 'the journal lost the sudoers record across the kill: ' + journal
         assert 'targets=0' not in journal, 'the journal lost its snapshots across the kill: ' + journal

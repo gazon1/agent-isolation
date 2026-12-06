@@ -705,6 +705,7 @@ class TestTheClosedSlotIsRestored:
         assert stat.S_IMODE(slot.stat().st_mode) == 0o644, 'the mode was not put back'
         assert complete is False, 'the rollback said it was finished while a close had failed'
         assert closer.calls == 1, f'the close was tried {closer.calls} times'
+        assert the_descriptor_is_gone(closer.seen[0]), 'the descriptor was not let go of'
 
         # The descriptor is let go of, so its number is worth another file --
         # and a rollback that follows does not close that file.
@@ -764,6 +765,41 @@ class TestTheClosedSlotIsRestored:
         if store.exists():
             saved = State.from_json(store.path.read_text())
             assert saved.retired == [], 'the journal still names a slot that cannot be there'
+
+    def test_a_slot_behind_a_dangling_link_keeps_its_record(self, tree, capsys):
+        """A PATH THAT CANNOT BE REACHED IS NOT A FILE THAT IS GONE.
+
+        A link among the parts BEFORE the last one that points nowhere
+        makes the whole path answer ENOENT -- and that answer is about the
+        link, and not about the file the record named: the link may be
+        repaired, and the slot may well be there. So the record is kept,
+        and the operator is told that the file cannot be told apart.
+        """
+        store = StateStore(tree.tmp / 'state')
+        pool = tree.tmp / 'state' / 'heavy' / 'default'
+        pool.mkdir(parents=True, exist_ok=True)
+        slot = pool / 'slot-0'
+        slot.touch()
+        slot.chmod(0o600)
+        store.save(
+            State(
+                owned={'group': 'created'},
+                retired=[RetiredSlot(path=str(slot), mode=0o644)],
+            )
+        )
+        # The pool is moved away -- the slot is still there -- and a link that
+        # points nowhere takes its place.
+        pool.rename(tree.tmp / 'state' / 'heavy' / 'moved')
+        pool.symlink_to(tree.tmp / 'state' / 'heavy' / 'nowhere')
+
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert 'names no identity' in err, err
+        assert complete is False, 'the rollback said it was finished while a record was left'
+        assert store.exists(), 'the journal was taken away'
+        saved = State.from_json(store.path.read_text())
+        assert saved.retired != [], 'the journal forgot a slot that may still be there'
 
     def test_the_next_rollback_puts_the_mode_back_once_the_cause_is_gone(self, tree, capsys, monkeypatch):
         """The cause is fixed, and the next rollback finishes the job: the mode

@@ -667,7 +667,12 @@ and pinned down here.
 | the pool's directory is CLOSED whatever the unlock did | a release that gave up on the directory would leave it open, and the lock it holds would never be let go of | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_a_pool_directory_that_cannot_be_closed_is_closed_anyway` |
 | the pool's directory is NAMED where the lock was taken | the release must not guess the directory from the paths of the retirement, which may have changed since the lock was taken | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_a_pool_directory_is_named_where_the_lock_was_taken` |
 | a descriptor that is NOT open any more is not a problem | `EBADF` says the number is not a descriptor: there is nothing left to let go of | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_a_descriptor_that_is_not_open_any_more_is_not_a_problem` |
+| a file object that was CLOSED ALREADY is not a problem, and a close that failed in ANOTHER way is | a file object that was closed already has nothing left to let go of; a `ValueError` from `os.close()` is a close that failed, and it is reported | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_a_descriptor_that_is_not_open_any_more_is_not_a_problem` — `unit`: `test_recovery.py::TestTheClosedSlotIsRestored::test_a_slot_whose_close_fails_in_another_way_is_reported` |
+| the close of the POOL'S DIRECTORY that failed is REPORTED | a release that swallowed it would look exactly like a release that closed the directory | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_a_pool_directory_that_cannot_be_closed_is_reported_by_every_release` |
+| an INTERRUPTED release keeps what it found and lets go of the directory | the problems that were found are the operator's, and an interrupt is not a reason to lose them — nor a reason to leave the pool's lock held | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_an_interrupted_release_keeps_what_it_found_and_lets_go_of_the_directory` |
+| an INTERRUPT in the loop lets go of the FILE and of the POOL | the file that was being walked was taken out of the list, so no later release could close it; and the pool's lock must not be held after the interrupt | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_an_interrupted_release_in_the_loop_lets_go_of_the_file_and_the_pool` |
 | a file that CANNOT be there is a file that is gone | when one of the parts before the last one is not a directory, the kernel says so, and there is no closed slot left to put a mode back on | `unit`: `test_recovery.py::TestTheClosedSlotIsRestored::test_a_slot_whose_parent_is_not_a_directory_needs_nothing` |
+| a path that CANNOT BE REACHED is not a file that is gone | a link among the parts before the last one that points nowhere makes the path answer `ENOENT`, and that answer is about the link — the slot may still be there | `unit`: `test_recovery.py::TestTheClosedSlotIsRestored::test_a_slot_behind_a_dangling_link_keeps_its_record` |
 | the widening is measured against the KERNEL's bits | a report that claims effective bits the mask does not imply cannot make a narrowing look like a widening | `unit`: `test_properties.py::test_the_widening_names_third_parties_only` — the property fails against the old measurement |
 
 The close-error fake is ONE helper — `support.fakes.CloseThatReleasesAndFails` —
@@ -685,7 +690,9 @@ the two tests that close a descriptor the tool may close AGAIN —
 `test_a_descriptor_that_cannot_be_closed_is_not_closed_again` (the retirement)
 and `test_a_slot_that_cannot_be_closed_is_reported` (the rollback). They prove
 that the file which takes the number is still open after the release, or the
-rollback, that follows.
+rollback, that follows. What they prove is the NO-SECOND-CLOSE rule and
+nothing else: they say nothing about how a close that failed is CLASSIFIED,
+and the rows above that speak about the classification name their own tests.
 
 These rules are `unit` evidence, and only that: they are about the tool's own
 decisions and about the kernel's answer to a close, and no host claim is made
