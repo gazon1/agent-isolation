@@ -853,16 +853,19 @@ written for. The monotonic clock never steps, so the two readings are the same
 numbers and the bound is inside the deadline by construction.
 
 **A QUESTION THAT CANNOT BE BOUND IS NOT ASKED.** The bound is what keeps the
-agent's own command from outliving the deadline, and it is the KILL that
-cannot be asked without it: the kill changes something, and nobody on this
-side of the transition can stop it. So on a host without `timeout`, or with
-a deadline too short to hold a bound, the kill is **not sent at all** and the
-operation is `unknown` — a signal that nobody confirmed is worse than no
-signal. A bound too small to be written is no bound either, so it is not given.
-The questions that only LOOK (the scope, the journal) are bounded the same way:
-they change nothing, but a command that outlived the deadline while holding the
-pipes open would hold the **tool** with it — so the tool stops waiting when the
-deadline is spent, and reports the truth it has.
+agent's own command from outliving the deadline, and nobody on this side of the
+transition can stop that command — it runs as the agent. So a question that
+cannot be given a bound is **not asked at all**: on a host without `timeout`,
+or with a deadline too short to hold a bound, every question that has a
+deadline is refused, and the answer is `unknown` — never `stopped`. That
+includes the questions that only LOOK (the scope, the journal): they change
+nothing, but a command that outlived the deadline while holding the pipes open
+would hold the **tool** with it, and the caller's own timeout would only end
+the WAITING for it, not the command. A question asked without a bound is not a
+question this side can hold to its deadline, so it is not asked. The kill
+changes something and is refused the same way — a signal that nobody
+confirmed is worse than no signal. A bound too small to be written is no bound
+either, so it is not given.
 
 **THE BOUND IS A DEADLINE FOR THE COMMAND, NOT A CLOCK FOR THE VERB.** The 5 s and
 the 2 s are what the tool WAITS FOR: a question that runs out of its budget is given

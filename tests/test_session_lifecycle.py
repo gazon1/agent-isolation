@@ -845,9 +845,27 @@ class TestTheHardStop:
         })
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
         assert [argv for argv in runner.executed if argv == kill(ID)] == [], runner.executed
-        # And the questions that ARE asked carry no bound: this host has
-        # no timeout to give one.
-        assert all(not systemd.is_bounded(argv) for argv in runner.asked), runner.asked
+        # And NOTHING that has a deadline is asked on this host: a question
+        # that cannot be bounded is a question nobody on this side can
+        # stop, so it is not asked at all.
+        assert runner.asked == [], runner.asked
+
+    def test_a_question_that_cannot_be_bounded_is_not_asked(self, tree, monkeypatch):
+        """A QUESTION THAT CANNOT BE BOUNDED IS NOT ASKED. The question
+        that merely LOOKS changes nothing — but the command that answers it
+        runs as the AGENT, and nobody on this side can signal it: so the
+        caller's own timeout would only end the WAITING for it, not the
+        command. A host that cannot bound a question is not asked it, and
+        the answer is `unknown` — never `stopped`.
+        """
+        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', False)
+        monkeypatch.setattr(systemd, 'time', FakeClock())
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
+        })
+        deadline = systemd.time.monotonic() + systemd.KILL_COMMAND_SECONDS
+        assert scopes.state(systemd.SessionId(ID), deadline) == systemd.STATE_UNKNOWN
+        assert runner.asked == [], runner.asked
 
     def test_a_deadline_with_no_room_for_a_bound_asks_nothing(self, tree, monkeypatch):
         """THERE IS NO ROOM FOR A BOUND, SO THERE IS NO KILL. The budget

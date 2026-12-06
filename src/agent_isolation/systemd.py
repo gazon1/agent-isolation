@@ -1269,8 +1269,15 @@ class Scopes:
         nothing either — but a command that outlives it while holding the
         pipes open would hold the TOOL with it, and the tool must not wait
         for a question that ran out of time. So every question that has a
-        deadline is bounded inside the transition, and the destructive one is
-        the one that is REFUSED when it cannot be bounded at all.
+        deadline is bounded inside the transition.
+
+        A QUESTION THAT CANNOT BE BOUNDED IS NOT ASKED AT ALL. The bound is
+        what makes the question safe: the command that answers it runs as
+        the AGENT, and nobody on this side can signal it — so a question
+        that is asked without a bound is a question this side cannot stop,
+        and the caller's own timeout would only end the WAITING for it, not
+        the command. So a host that cannot bound a question is not asked it:
+        the answer is `unknown`, which is never `stopped`.
 
         WITHOUT a deadline the question is asked as it always was — the
         `--stop` path and the plain report keep their own timing.
@@ -1278,6 +1285,13 @@ class Scopes:
         uid = self._uid()
         remaining = None
         if deadline is not None:
+            if not HAS_TIMEOUT:
+                # This question CANNOT be given a bound: the command that
+                # answers it would run as the agent with nobody here able
+                # to stop it, and the caller's timeout would only end the
+                # waiting for it. So it is NOT asked — an unbounded question
+                # is not a question this side can hold to its deadline.
+                return Result(124, "", "the question cannot be bounded")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 # The budget is spent: the question is NOT asked at all, and
@@ -1300,7 +1314,7 @@ class Scopes:
         # left of it for itself — so the transition is INSIDE the deadline
         # instead of being a guess about a cost nobody can bound from here.
         inner = None
-        if remaining is not None and HAS_TIMEOUT:
+        if remaining is not None:
             # THE DEADLINE IS IN THE CLOCK THE COMMAND READS. CLOCK_MONOTONIC
             # is the machine's own monotonic clock: every process on the
             # machine reads the same numbers and the clock never steps. The
