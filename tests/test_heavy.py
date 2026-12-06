@@ -2311,7 +2311,10 @@ class TestTheCloseThatFailed:
 
         The unlock failed, and the close that follows lets go of the
         descriptor -- and the lock with it: the pool is not locked, and
-        there is nothing to report about a lock that is not held.
+        there is nothing to report about a lock that is not held. The unlock
+        that failed IS reported -- a release that swallowed it would look
+        exactly like a release that succeeded -- and it says that the pool
+        is not locked.
         """
         slots = self._slots(tmp_path)
         retirement = heavy.Retirement(slots)
@@ -2326,7 +2329,91 @@ class TestTheCloseThatFailed:
         monkeypatch.setattr(fcntl, 'flock', failing_flock)
         problems = retirement.release()
 
-        assert not problems, problems
+        assert any('could not be released explicitly' in problem for _, problem in problems), problems
+        assert not any('is still held' in problem for _, problem in problems), problems
+        assert any('lets go of it' in problem for _, problem in problems), problems
+
+    def test_a_pool_directory_that_cannot_be_closed_is_closed_anyway(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE DIRECTORY IS CLOSED WHATEVER THE UNLOCK DID.
+
+        A release that gave up on the directory would leave it open, and the
+        lock it holds would never be let go of. So the close of the
+        directory is in a `finally` around the unlock: the unlock may fail
+        in more ways than one, and none of them may keep the directory from
+        being closed.
+        """
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        pool_descriptor = retirement._pool
+        real_flock = fcntl.flock
+
+        def failing_flock(descriptor, operation):
+            if operation & fcntl.LOCK_UN:
+                raise ValueError('the unlock failed in a way nobody expected')
+            return real_flock(descriptor, operation)
+
+        monkeypatch.setattr(fcntl, 'flock', failing_flock)
+        problems = retirement.release()
+
+        assert any('could not be released explicitly' in problem for _, problem in problems), problems
+        assert the_descriptor_is_gone(pool_descriptor), 'the directory was not closed'
+
+    def test_a_pool_directory_is_named_where_the_lock_was_taken(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE DIRECTORY THE LOCK WAS TAKEN ON IS THE ONE THAT IS NAMED.
+
+        The release has to name the directory the lock was taken on -- and
+        the paths of the retirement may have changed since, so the
+        directory cannot be guessed from them.
+        """
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        pool_descriptor = retirement._pool
+        real_flock = fcntl.flock
+
+        def failing_flock(descriptor, operation):
+            if operation & fcntl.LOCK_UN:
+                raise OSError(errno.EIO, 'the lock could not be released')
+            return real_flock(descriptor, operation)
+
+        monkeypatch.setattr(fcntl, 'flock', failing_flock)
+        # The paths of the retirement are gone: the release still names the
+        # directory the lock was taken on.
+        retirement.paths[:] = []
+        problems = retirement.release()
+
+        assert problems, problems
+        assert any(directory == tmp_path for directory, _ in problems), problems
+        assert the_descriptor_is_gone(pool_descriptor), 'the directory was not closed'
+
+    def test_a_descriptor_that_is_not_open_any_more_is_not_a_problem(
+        self, tmp_path, the_kernel_sees_every_process
+    ):
+        """A DESCRIPTOR THAT IS NOT OPEN ANY MORE IS NOT A PROBLEM.
+
+        `EBADF` says the number is not a descriptor: there is nothing left
+        to let go of, and a report would send the operator after a
+        descriptor that is not open. The mode could not be put back, and
+        THAT is said.
+        """
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        handle, _mode, _path = retirement._files[0]
+        descriptor = handle.fileno()
+
+        # Somebody else closed the descriptor behind our back.
+        os.close(descriptor)
+
+        problems = retirement.release()
+
+        assert not any('could not be closed' in problem for _, problem in problems), problems
+        assert any('could not be looked at' in problem for _, problem in problems), problems
 
     def test_a_pool_whose_lock_could_not_be_released_is_not_called_locked(
         self, tmp_path, monkeypatch, the_kernel_sees_every_process

@@ -21,6 +21,7 @@ from agent_isolation.sudoers_fs import (
     read_the_file_at,
     remove_the_file_at,
 )
+from support.fakes import CloseThatReleasesAndFails, the_descriptor_is_gone
 
 
 def _the_pair(path):
@@ -239,7 +240,6 @@ class TestTheLinkNeverReplaces:
         target = tmp_path / 'sudoers'
         expected = _the_pair(source)
         real_open = os.open
-        real_close = os.close
         real_link = os.link
         opened = []
         victim = {}
@@ -249,11 +249,6 @@ class TestTheLinkNeverReplaces:
             opened.append((descriptor, flags))
             return descriptor
 
-        def failing_close(descriptor):
-            if descriptor == victim.get('fd'):
-                raise OSError(5, 'the disk had a moment')
-            return real_close(descriptor)
-
         def taking_link(*args, **kwargs):
             # The source is held open while the link is made: its descriptor is
             # the last one that was opened.
@@ -261,13 +256,20 @@ class TestTheLinkNeverReplaces:
             return real_link(*args, **kwargs)
 
         monkeypatch.setattr(os, 'open', recording_open)
-        monkeypatch.setattr(os, 'close', failing_close)
+        # The ONE close fake: it lets go of the descriptor and reports the
+        # error all the same, which is what the kernel does.
+        closer = CloseThatReleasesAndFails(
+            target=lambda descriptor: descriptor == victim.get('fd'),
+            message='the disk had a moment',
+        ).install(monkeypatch)
         monkeypatch.setattr(os, 'link', taking_link)
         outcome = link_onto_a_free_name(source, target, expected)
         assert victim.get('fd'), 'the link was not made where it was told to'
         assert outcome.state == 'created', outcome
         assert 'could not be closed' in outcome.note, outcome.note
         assert target.read_text(encoding='utf-8') == 'rule\n', 'the rule was not installed'
+        assert closer.calls == 1, f'the close was tried {closer.calls} times'
+        assert the_descriptor_is_gone(victim['fd']), 'the descriptor was not let go of'
 
     def test_the_link_that_worked_is_not_reported_as_a_refusal(self, tmp_path, monkeypatch):
         """The link worked, and the temporary file cannot be read afterwards.
@@ -445,7 +447,6 @@ class TestTheRemovalMovesTheFileFirst:
         path.write_text('rule\n', encoding='utf-8')
         expected = _the_identity(path)
         real_open = os.open
-        real_close = os.close
         real_unlink = os.unlink
         opened = []
         victim = {}
@@ -454,11 +455,6 @@ class TestTheRemovalMovesTheFileFirst:
             descriptor = real_open(name, flags, *args, **kwargs)
             opened.append((descriptor, flags))
             return descriptor
-
-        def failing_close(descriptor):
-            if descriptor == victim.get('fd'):
-                raise OSError(5, 'the disk had a moment')
-            return real_close(descriptor)
 
         def taking_unlink(name, *args, **kwargs):
             # The private directory of this tool is the last DIRECTORY that
@@ -470,7 +466,12 @@ class TestTheRemovalMovesTheFileFirst:
             return real_unlink(name, *args, **kwargs)
 
         monkeypatch.setattr(os, 'open', recording_open)
-        monkeypatch.setattr(os, 'close', failing_close)
+        # The ONE close fake: it lets go of the descriptor and reports the
+        # error all the same, which is what the kernel does.
+        closer = CloseThatReleasesAndFails(
+            target=lambda descriptor: descriptor == victim.get('fd'),
+            message='the disk had a moment',
+        ).install(monkeypatch)
         monkeypatch.setattr(os, 'unlink', taking_unlink)
         removal = remove_the_file_at(path, expected)
         assert victim.get('fd'), 'the file was not removed where it was told to'
@@ -478,6 +479,10 @@ class TestTheRemovalMovesTheFileFirst:
         assert 'could not be closed' in removal.detail, removal.detail
         assert not path.exists(), 'the file was not removed'
         assert list(tmp_path.glob('.sudoers.*')) == [], 'the private directory was left behind'
+        # The number of the descriptor is let go of, and the file that takes
+        # it afterwards is let go of as well: nothing is left open.
+        assert closer.calls >= 1, 'the close was not tried at all'
+        assert the_descriptor_is_gone(victim['fd']), 'the descriptor was not let go of'
 
     def test_a_file_that_is_not_the_one_that_was_named_is_not_removed(self, tmp_path):
         path = tmp_path / 'sudoers'

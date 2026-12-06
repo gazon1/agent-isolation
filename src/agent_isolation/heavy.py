@@ -1345,6 +1345,25 @@ def sweep_unpublished(directory: Path) -> list[str]:
     return removed
 
 
+def descriptor_is_already_gone(error: BaseException) -> bool:
+    """Whether the error says the descriptor is NOT open any more.
+
+    `EBADF` says the number is not a descriptor, and a file object that was
+    closed already says the same thing (`ValueError`). Neither is a cleanup
+    problem: there is nothing left to let go of, and a report that says
+    "could not be closed" would send the operator after a descriptor that
+    is not open.
+
+    The kernel lets go of a descriptor even when the close reports an
+    error, so a close that failed is NOT a proof that a file is still held
+    open -- but `EBADF` is the one error that says the opposite: the
+    descriptor was never open, or is not open any more.
+    """
+    if isinstance(error, ValueError):
+        return True
+    return getattr(error, 'errno', None) == errno.EBADF
+
+
 class Retirement:
     """The admission lock the pool's own maintenance takes before it takes a
     slot away.
@@ -1421,6 +1440,11 @@ class Retirement:
         #: once would close each other's files and put the modes back in the
         #: wrong order.
         self._pool: int | None = None
+        #: The directory the pool's lock was taken on. It is kept WITH the
+        #: descriptor, because the release has to name the directory the
+        #: lock was taken on -- and the paths of the retirement may have
+        #: changed since, so the directory cannot be guessed from them.
+        self._pool_directory: Path | None = None
 
     def close(self) -> None:
         """Close every slot to new participants, and prove nobody is inside."""
@@ -1482,6 +1506,7 @@ class Retirement:
                 "cannot be locked cannot be retired"
             ) from error
         self._pool = descriptor
+        self._pool_directory = directory
 
     def _close_the_files(self) -> None:
         """Make the files owner-only, so no participant can open them.
@@ -1699,29 +1724,50 @@ class Retirement:
         CLOSED. The lock is let go of by the closing of the directory, and
         the kernel lets go of the descriptor even when the close reports an
         error: the unlock failed, and the pool is not locked. The operator
-        is not sent to a lock that is not there.
+        is not sent to a lock that is not there -- but the unlock that
+        failed is still REPORTED, because a release that swallowed it would
+        look exactly like a release that succeeded.
+
+        AND A DESCRIPTOR THAT IS NOT OPEN ANY MORE IS NOT A PROBLEM. `EBADF`
+        says the number is not a descriptor, and a file object that was
+        closed already says the same: there is nothing left to let go of,
+        and a report would send the operator after a descriptor that is not
+        open.
+
+        AND THE POOL'S DIRECTORY IS ALWAYS CLOSED. The unlock is tried
+        first, and the close of the directory happens whatever the unlock
+        did: a release that gave up on the directory would leave it open,
+        and the lock it holds would never be let go of.
         """
         failures: list[tuple[Path, str]] = []
         while self._files:
             handle, mode, path = self._files.pop()
             try:
-                current = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
-            except (OSError, ValueError) as error:
-                failures.append((path, f"could not be looked at ({error})"))
+                descriptor = handle.fileno()
+            except ValueError:
+                # The file object is closed already: there is no descriptor,
+                # and no mode to put back through it.
+                failures.append((path, "could not be looked at — the descriptor is not open any more, "
+                                "so the mode was not put back"))
             else:
-                if current == mode:
-                    # It already carries the mode it had: there is nothing
-                    # to put back, and nothing that could have gone wrong.
-                    pass
-                elif current == RETIRED_MODE:
-                    try:
-                        os.fchmod(handle.fileno(), mode)
-                    except (OSError, ValueError) as error:
-                        failures.append((path, f"could not be put back ({error})"))
+                try:
+                    current = stat.S_IMODE(os.fstat(descriptor).st_mode)
+                except (OSError, ValueError) as error:
+                    failures.append((path, f"could not be looked at ({error})"))
                 else:
-                    failures.append(
-                        (path, f"carries mode {current:04o}, which this retirement did not set")
-                    )
+                    if current == mode:
+                        # It already carries the mode it had: there is nothing
+                        # to put back, and nothing that could have gone wrong.
+                        pass
+                    elif current == RETIRED_MODE:
+                        try:
+                            os.fchmod(descriptor, mode)
+                        except (OSError, ValueError) as error:
+                            failures.append((path, f"could not be put back ({error})"))
+                    else:
+                        failures.append(
+                            (path, f"carries mode {current:04o}, which this retirement did not set")
+                        )
             try:
                 handle.close()
             except (OSError, ValueError) as error:
@@ -1731,37 +1777,53 @@ class Retirement:
                 # file by now: closing it again would close a file that has
                 # nothing to do with this retirement. So the problem is
                 # kept and reported, and the process goes on to its end.
-                failures.append((path, f"could not be closed ({error})"))
+                # A descriptor that is NOT open any more is not a problem:
+                # there is nothing left to let go of.
+                if not descriptor_is_already_gone(error):
+                    failures.append((path, f"could not be closed ({error})"))
         if self._pool is not None:
             descriptor, self._pool = self._pool, None
-            # The pool is locked only when there are paths, so the directory
-            # the lock was taken on is the parent of the first of them.
-            directory = self.paths[0].parent
-            unlock_error: OSError | None = None
+            # The directory the lock was taken on is kept WITH the
+            # descriptor: the paths of the retirement may have changed
+            # since, and the release has to name the right directory.
+            directory = self._pool_directory
+            self._pool_directory = None
+            if directory is None:
+                directory = self.paths[0].parent if self.paths else Path('.')
+            unlock_error: Exception | None = None
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-            except OSError as error:
-                unlock_error = error
-            try:
-                os.close(descriptor)
-            except OSError as error:
-                # The same reason as for a slot file: the number of the
-                # descriptor may belong to somebody else by now, and it is
-                # not closed again.
-                failures.append((directory, f"the pool's directory could not be closed ({error})"))
-                if unlock_error is not None:
-                    # THE LOCK IS NOT HELD AFTERWARDS. Closing the directory
-                    # lets go of the lock, and the kernel lets go of the
-                    # descriptor even when the close reports an error: the
-                    # unlock failed, and that is said -- but the pool is not
-                    # locked, and the operator is not sent to a lock that is
-                    # not there.
-                    failures.append(
-                        (
-                            directory,
-                            f"the pool's lock could not be released explicitly ({unlock_error}), but "
-                            "the closing of the directory lets go of it",
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+                except Exception as error:
+                    # The unlock may fail in more ways than one, and none of
+                    # them may keep the directory from being closed: a
+                    # release that gave up on the directory would leave it
+                    # open, and the lock it holds would never be let go of.
+                    unlock_error = error
+            finally:
+                try:
+                    os.close(descriptor)
+                except (OSError, ValueError) as error:
+                    # The same reason as for a slot file: the number of the
+                    # descriptor may belong to somebody else by now, and it
+                    # is not closed again.
+                    if not descriptor_is_already_gone(error):
+                        failures.append(
+                            (directory, f"the pool's directory could not be closed ({error})")
                         )
+            if unlock_error is not None:
+                # THE LOCK IS NOT HELD AFTERWARDS. Closing the directory
+                # lets go of the lock, and the kernel lets go of the
+                # descriptor even when the close reports an error: the
+                # unlock failed, and that is said -- but the pool is not
+                # locked, and the operator is not sent to a lock that is
+                # not there.
+                failures.append(
+                    (
+                        directory,
+                        f"the pool's lock could not be released explicitly ({unlock_error}), but "
+                        "the closing of the directory lets go of it",
                     )
+                )
         self.failures.extend(failures)
         return self.failures

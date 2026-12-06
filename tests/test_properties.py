@@ -474,7 +474,14 @@ def test_pure_state_transitions_do_not_mutate_input(state):
 @settings(max_examples=80, suppress_health_check=[HealthCheck.too_slow])
 def test_plan_rollback_never_deletes_adopted_resources(state, facts):
     state = state.model_copy(update={
-        "owned": {**state.owned, "user": "adopted", "group": "adopted", "own-group": "adopted"},
+        "owned": {
+            **state.owned,
+            "user": "adopted",
+            "group": "adopted",
+            "own-group": "adopted",
+            "heavy-base": "adopted",
+            "heavy-pool": "adopted",
+        },
     })
     facts = facts.__class__(**{**facts.__dict__, "has_record": True})
     plan = plan_rollback(
@@ -492,6 +499,11 @@ def test_plan_rollback_never_deletes_adopted_resources(state, facts):
     assert plan.account.remove_user is False
     assert plan.account.remove_group is False
     assert plan.account.remove_own_group is False
+    # The shared directories are resources of their own: one that was
+    # ADOPTED is not this tool's to take away.
+    assert plan.account.remove_heavy_base is False
+    assert plan.account.remove_heavy_pool is False
+    assert plan.take_pool is False
 
 
 @given(states(), rollback_facts())

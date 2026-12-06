@@ -39,6 +39,7 @@ from .heavy import (
     NotAPlainFile,
     Retirement,
     base_dir,
+    descriptor_is_already_gone,
     identity_of,
     open_a_plain_file,
     pool_dir,
@@ -1288,11 +1289,15 @@ class Rollback:
                 # host, and nothing else says so.
                 try:
                     os.close(descriptor)
-                except OSError as error:
-                    failures.append(
-                        f"the slot {path} could not be closed ({error.strerror or error})"
-                    )
-                    eprint(f"note: {failures[-1]}")
+                except (OSError, ValueError) as error:
+                    # A descriptor that is NOT open any more is not a
+                    # problem: there is nothing left to let go of, and the
+                    # mode is already back.
+                    if not descriptor_is_already_gone(error):
+                        failures.append(
+                            f"the slot {path} could not be closed ({getattr(error, 'strerror', None) or error})"
+                        )
+                        eprint(f"note: {failures[-1]}")
             if restored:
                 self._forget_the_retired_slot(slot.path)
         return failures

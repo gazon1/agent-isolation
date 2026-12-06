@@ -50,7 +50,7 @@ from support.builders import (
     the_reserved_gid,
     the_reserved_uid,
 )
-from support.fakes import CloseThatReleasesAndFails
+from support.fakes import CloseThatReleasesAndFails, the_descriptor_is_gone
 
 #: The `getfacl` answer every host in this file gives: a real dump, so the
 #: snapshot is a snapshot and not an accident.
@@ -697,13 +697,29 @@ class TestTheClosedSlotIsRestored:
         store = StateStore(tree.tmp / 'state')
         slot = _a_closed_slot(tree, store)
 
-        CloseThatReleasesAndFails(path=slot).install(monkeypatch)
+        closer = CloseThatReleasesAndFails(path=slot).install(monkeypatch)
         rollback = build_rollback(_a_host(tree, agent_exists=False), store)
         complete = rollback.run()
         err = capsys.readouterr().err
         assert 'could not be closed' in err, err
         assert stat.S_IMODE(slot.stat().st_mode) == 0o644, 'the mode was not put back'
         assert complete is False, 'the rollback said it was finished while a close had failed'
+        assert closer.calls == 1, f'the close was tried {closer.calls} times'
+
+        # The descriptor is let go of, so its number is worth another file --
+        # and a rollback that follows does not close that file.
+        descriptor = closer.seen[0]
+        assert the_descriptor_is_gone(descriptor), 'the descriptor was not let go of'
+        other_path = tree.tmp / 'another-file'
+        other_path.write_text('another\n', encoding='utf-8')
+        other = os.open(other_path, os.O_RDONLY)
+        try:
+            assert other == descriptor, 'the file did not take the number of the descriptor'
+            again = build_rollback(_a_host(tree, agent_exists=False), store)
+            again.run()
+            assert os.fstat(other).st_ino == other_path.stat().st_ino, 'the file was closed by the rollback'
+        finally:
+            os.close(other)
 
     def test_a_slot_whose_parent_is_not_a_directory_needs_nothing(self, tree, capsys):
         """A FILE THAT CANNOT BE THERE IS A FILE THAT IS GONE.
@@ -1512,7 +1528,6 @@ class TestThePublishThatIsPublished:
         provisioner = build_provisioner(ctx, store)
         opened = {}
         real_open = os.open
-        real_close = os.close
 
         def watching_open(path, flags, *args, **kwargs):
             descriptor = real_open(path, flags, *args, **kwargs)
@@ -1520,18 +1535,20 @@ class TestThePublishThatIsPublished:
                 opened['descriptor'] = descriptor
             return descriptor
 
-        def failing_close(descriptor):
-            if descriptor == opened.get('descriptor'):
-                raise OSError(errno.EIO, 'Input/output error')
-            return real_close(descriptor)
-
         monkeypatch.setattr(os, 'open', watching_open)
-        monkeypatch.setattr(os, 'close', failing_close)
+        # The ONE close fake: it lets go of the descriptor and reports the
+        # error all the same, which is what the kernel does.
+        closer = CloseThatReleasesAndFails(
+            target=lambda descriptor: descriptor == opened.get('descriptor'),
+            message='Input/output error',
+        ).install(monkeypatch)
         provisioner._publish_the_directory('heavy-base', base_dir(ctx.cfg), 0o2750)
 
         assert base_dir(ctx.cfg).is_dir(), 'the published directory was taken away'
         err = capsys.readouterr().err
         assert 'could not be closed' in err, err
+        assert closer.calls == 1, f'the close was tried {closer.calls} times'
+        assert the_descriptor_is_gone(opened['descriptor']), 'the descriptor was not let go of'
         saved = State.from_json(store.path.read_text())
         assert 'heavy-base' in saved.pending, saved.pending
 

@@ -36,18 +36,34 @@ class CloseThatReleasesAndFails:
 
     The descriptor may be named by its number, or by the PATH it stands for:
     a path is the honest way to say "the file of this test", because the
-    number is not known before the code opens it.
+    number is not known before the code opens it. It may also be named by a
+    PREDICATE, for the case where the descriptor is only known while the
+    code runs -- the test says "this one", and the helper says which.
     """
 
-    def __init__(self, descriptor=None, path=None, message='the file could not be closed'):
+    def __init__(
+        self,
+        descriptor=None,
+        path=None,
+        message='the file could not be closed',
+        target=None,
+    ):
         self.descriptor = descriptor
         self.path = path
         self.message = message
+        #: A predicate that says whether a descriptor is THE one. It is
+        #: asked while the code runs, so it may look at a number the test
+        #: only learns while the code is running.
+        self.target = target
         #: How many times a close of THIS descriptor was tried.
         self.calls = 0
+        #: Every descriptor this fake was asked to close, in order.
+        self.seen: list[int] = []
         self._real_close = os.close
 
     def _is_ours(self, descriptor):
+        if self.target is not None:
+            return bool(self.target(descriptor))
         if self.descriptor is not None:
             return descriptor == self.descriptor
         if self.path is not None:
@@ -60,6 +76,7 @@ class CloseThatReleasesAndFails:
     def release_and_fail(self, descriptor):
         """Let go of the descriptor, and report the error all the same."""
         self.calls += 1
+        self.seen.append(descriptor)
         self._real_close(descriptor)
         raise OSError(errno.EIO, self.message)
 

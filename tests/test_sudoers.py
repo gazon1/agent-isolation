@@ -17,6 +17,7 @@ from agent_isolation.runner import Result
 from agent_isolation.state import Journal, State, StateStore
 from agent_isolation.sudoers import SudoersCheck, SudoersPromoter
 from support.builders import AGENT, DEV, build_provisioner, build_rollback
+from support.fakes import CloseThatReleasesAndFails, the_descriptor_is_gone
 
 
 def _the_promoter(tree, ctx=None, path=None, dry_run=False):
@@ -978,7 +979,6 @@ class TestWhatIsLeftBehind:
         check = promoter.check()
         assert check.ownership == 'created', check
         real_open = os.open
-        real_close = os.close
         real_link = os.link
         opened = []
         victim = {}
@@ -988,11 +988,6 @@ class TestWhatIsLeftBehind:
             opened.append((descriptor, flags))
             return descriptor
 
-        def failing_close(descriptor):
-            if descriptor == victim.get('fd'):
-                raise OSError(5, 'the disk had a moment')
-            return real_close(descriptor)
-
         def taking_link(*args, **kwargs):
             # The source is held open while the link is made: its descriptor is
             # the last one that was opened.
@@ -1000,7 +995,12 @@ class TestWhatIsLeftBehind:
             return real_link(*args, **kwargs)
 
         monkeypatch.setattr(os, 'open', recording_open)
-        monkeypatch.setattr(os, 'close', failing_close)
+        # The ONE close fake: it lets go of the descriptor and reports the
+        # error all the same, which is what the kernel does.
+        closer = CloseThatReleasesAndFails(
+            target=lambda descriptor: descriptor == victim.get('fd'),
+            message='the disk had a moment',
+        ).install(monkeypatch)
         monkeypatch.setattr(os, 'link', taking_link)
         _result = promoter.install(check)
         _captured = capsys.readouterr()
@@ -1014,6 +1014,8 @@ class TestWhatIsLeftBehind:
         assert 'could not be written' not in err, err
         assert 'was not installed' not in err, err
         assert 'could not be closed' in err, err
+        assert closer.calls == 1, f'the close was tried {closer.calls} times'
+        assert the_descriptor_is_gone(victim['fd']), 'the descriptor was not let go of'
 
     def test_the_copy_of_the_rule_leaves_nothing_behind_when_the_descriptor_cannot_be_copied(
         self, tree, monkeypatch

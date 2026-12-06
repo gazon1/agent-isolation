@@ -661,7 +661,11 @@ and pinned down here.
 |---|---|---|
 | a close that failed is REPORTED | the operator has to know that a close failed, and the process goes on to its end | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_a_descriptor_that_cannot_be_closed_is_not_closed_again`, `test_recovery.py::TestTheClosedSlotIsRestored::test_a_slot_that_cannot_be_closed_is_reported` |
 | a close that failed is NOT tried again | the kernel lets go of a descriptor even when the close reports an error, and the number may be another file's by the next release | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_a_descriptor_that_cannot_be_closed_is_not_closed_again` — the file that took the number is still open afterwards |
+| the same, in the ROLLBACK | the file the rollback opens again to put a mode back is closed once, and the number it had is not closed again | `unit`: `test_recovery.py::TestTheClosedSlotIsRestored::test_a_slot_that_cannot_be_closed_is_reported` — the file that took the number is still open after the second rollback |
 | the pool's lock is NOT reported as held after the directory was closed | closing the directory lets go of the lock, and the kernel lets go of the descriptor even when the close reports an error | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_a_pool_whose_lock_could_not_be_released_is_not_locked_after_the_close`, `test_a_pool_whose_lock_could_not_be_released_is_not_called_locked` |
+| the pool's lock that could NOT be released explicitly is REPORTED | a release that swallowed the failure would look exactly like a release that succeeded | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_a_pool_whose_lock_could_not_be_released_is_not_locked_after_the_close` |
+| the pool's directory is CLOSED whatever the unlock did | a release that gave up on the directory would leave it open, and the lock it holds would never be let go of | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_a_pool_directory_that_cannot_be_closed_is_closed_anyway` |
+| a descriptor that is NOT open any more is not a problem | `EBADF` says the number is not a descriptor: there is nothing left to let go of | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_a_descriptor_that_is_not_open_any_more_is_not_a_problem` |
 | a file that CANNOT be there is a file that is gone | when one of the parts before the last one is not a directory, the kernel says so, and there is no closed slot left to put a mode back on | `unit`: `test_recovery.py::TestTheClosedSlotIsRestored::test_a_slot_whose_parent_is_not_a_directory_needs_nothing` |
 | the widening is measured against the KERNEL's bits | a report that claims effective bits the mask does not imply cannot make a narrowing look like a widening | `unit`: `test_properties.py::test_the_widening_names_third_parties_only` — the property fails against the old measurement |
 
@@ -670,9 +674,17 @@ and it behaves the way Linux behaves: the descriptor is released FOR REAL and
 the error is reported all the same. A fake that only raised would leave the
 descriptor open, and the production code — which treats a failed close as a
 descriptor that is gone — would then be wrong to believe that the number is
-still ours. Every test that fakes a close asserts that the descriptor is
-invalid afterwards, and that the file which took the number is still open
-after the second release.
+still ours. EVERY test that fakes a close uses this one helper — the publish,
+the sudoers rule, the removal of the rule, the slot file and the pool's
+directory — and every one of them asserts that the descriptor is invalid
+afterwards, so no test leaves a descriptor open until the process ends.
+
+The descriptor-REUSE experiment is a separate, stronger thing: it is made by
+the two tests that close a descriptor the tool may close AGAIN —
+`test_a_descriptor_that_cannot_be_closed_is_not_closed_again` (the retirement)
+and `test_a_slot_that_cannot_be_closed_is_reported` (the rollback). They prove
+that the file which takes the number is still open after the release, or the
+rollback, that follows.
 
 These rules are `unit` evidence, and only that: they are about the tool's own
 decisions and about the kernel's answer to a close, and no host claim is made

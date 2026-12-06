@@ -395,7 +395,19 @@ AND THE POOL'S LOCK IS NOT REPORTED AS HELD AFTER THE DIRECTORY WAS CLOSED.
 The lock is let go of by the closing of the directory, and the kernel lets go
 of the descriptor even when the close reports an error: the unlock failed,
 and that is said — but the pool is not locked, and the operator is not sent to
-a lock that is not there.
+a lock that is not there. The unlock that failed is REPORTED all the same: a
+release that swallowed it would look exactly like a release that succeeded.
+
+AND THE POOL'S DIRECTORY IS CLOSED WHATEVER THE UNLOCK DID. The close of the
+directory is not skipped because the unlock failed, and it is not tried again
+afterwards: a release that gave up on the directory would leave it open, and
+the lock it holds would never be let go of.
+
+AND A DESCRIPTOR THAT IS NOT OPEN ANY MORE IS NOT A PROBLEM. `EBADF` says the
+number is not a descriptor, and a file object that was closed already says
+the same: there is nothing left to let go of, and a report would send the
+operator after a descriptor that is not open. The mode that could not be put
+back is a problem, and it is reported as one.
 
 AND A FILE THAT CANNOT BE THERE IS A FILE THAT IS GONE. When one of the parts
 before the last one is not a directory, the kernel says so — and there is no
