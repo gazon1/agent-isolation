@@ -1778,7 +1778,7 @@ class Retirement:
 
     def _put_the_mode_back(
         self,
-        handle: object,
+        handle: IO[bytes],
         mode: int,
         path: Path,
         failures: list[tuple[Path, str]],
@@ -1811,7 +1811,7 @@ class Retirement:
             (path, f"carries mode {current:04o}, which this retirement did not set")
         )
 
-    def _close_the_handle(self, handle: object, path: Path, failures: list[tuple[Path, str]]) -> None:
+    def _close_the_handle(self, handle: IO[bytes], path: Path, failures: list[tuple[Path, str]]) -> None:
         """Close one slot file, and say what could not be done."""
         try:
             handle.close()
