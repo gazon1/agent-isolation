@@ -55,7 +55,7 @@ from agent_isolation import systemd
 from agent_isolation.cli import cli
 from agent_isolation.policy import HostLimits
 from agent_isolation.systemd import CONTROL_FILES, expected_value, probe_command, scope_argv
-from support.proc import bounded_run, run_command
+from support.proc import run_command
 
 #: This suite needs a real host and a real user manager, and it is opt-in by
 #: an environment variable.
@@ -588,6 +588,21 @@ CLEANUP_SECONDS = 10.0
 CLEANUP_TIMEOUT = 5.0
 
 
+def _bounded(argv, *, timeout: float):
+    """Run a CLEANUP command with a deadline, and carry on whatever it does.
+
+    This is the standard library, and not the suite's helper: the helper's
+    contract is "raise when the command fails", and a cleanup does not want
+    that — the scope may be gone, the marker may not be removable, and
+    neither is worth holding the suite for. So the cleanup asks the standard
+    library and takes the answer, or the lack of one.
+    """
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
 def _scope_is_gone(unit: str, timeout: float = CLEANUP_TIMEOUT) -> bool:
     """Whether the AGENT's manager still holds this scope.
 
@@ -595,7 +610,7 @@ def _scope_is_gone(unit: str, timeout: float = CLEANUP_TIMEOUT) -> bool:
     mechanism under test. The question is given the time that is LEFT, so
     one query cannot outlive the cleanup's own deadline.
     """
-    answer = bounded_run(_agent_argv([
+    answer = _bounded(_agent_argv([
         '/usr/bin/systemctl', '--user', 'show',
         systemd.scope_name(unit), '-p', 'LoadState',
     ]), timeout=timeout)
@@ -614,7 +629,7 @@ def _clean_scope(unit: str) -> bool:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return False
-    bounded_run(_agent_argv([
+    _bounded(_agent_argv([
         '/usr/bin/systemctl', '--user', 'kill',
         '--signal=SIGKILL', '--kill-whom=all', systemd.scope_name(unit),
     ]), timeout=min(CLEANUP_TIMEOUT, remaining))
@@ -650,7 +665,7 @@ def test_the_cleanup_gives_its_first_command_only_what_is_left(monkeypatch):
         def sleep(self, seconds):
             pass
 
-    monkeypatch.setattr(sys.modules[__name__], 'bounded_run', remember)
+    monkeypatch.setattr(sys.modules[__name__], '_bounded', remember)
     monkeypatch.setattr(sys.modules[__name__], 'time', Clock([1000.0, 1008.0]))
     monkeypatch.setattr(sys.modules[__name__], '_scope_is_gone', lambda unit, timeout=None: True)
     assert _clean_scope('agent-session-x.scope') is True
@@ -677,7 +692,7 @@ def _remove_files(paths) -> None:
     """
     for path in paths:
         with contextlib.suppress(Exception):
-            bounded_run(_agent_argv(['/usr/bin/rm', '-f', path]), timeout=CLEANUP_TIMEOUT)
+            _bounded(_agent_argv(['/usr/bin/rm', '-f', path]), timeout=CLEANUP_TIMEOUT)
 
 
 class TestTheHardStop:

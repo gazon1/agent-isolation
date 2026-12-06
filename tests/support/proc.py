@@ -132,20 +132,6 @@ def run_command(
     return result
 
 
-def bounded_run(argv, *, timeout: float):
-    """Run argv with a timeout, and answer None when it does not finish.
-
-    A command that does not finish, or does not exist, is not a reason to
-    keep the caller waiting: the caller is told nothing and carries on. This
-    is what a CLEANUP wants — the scope may be gone, the marker may not be
-    removable, and neither is worth holding the suite for.
-    """
-    try:
-        return run_command(argv, check=False, timeout=timeout)
-    except (CommandTimeout, OSError):
-        return None
-
-
 def _as_text(value: Any) -> str:
     """What a stream holds, as text: bytes decode, text passes through."""
     if value is None:

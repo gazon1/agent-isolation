@@ -43,9 +43,20 @@ def plain(argv) -> list[str]:
     """The argv of a question WITHOUT the bound the manager gives it.
 
     The bound is a deadline taken from the clock, so it is different every
-    time — the tests key on the QUESTION, not on the number.
+    time — the tests key on the QUESTION, not on the number. The bound sits
+    between the transition and the question, and it is exactly BOUND_ARGV
+    arguments long: this helper knows that layout, and the production code
+    does not have to.
     """
-    return systemd.unbounded_argv(argv)
+    argv = list(argv)
+    if argv[systemd.MANAGER_ARGV] == systemd.BOUND_PYTHON:
+        return argv[:systemd.MANAGER_ARGV] + argv[systemd.MANAGER_ARGV + systemd.BOUND_ARGV:]
+    return argv
+
+
+def bounded(argv) -> bool:
+    """Whether the question was asked with the bound around it."""
+    return list(argv)[systemd.MANAGER_ARGV] == systemd.BOUND_PYTHON
 
 
 def bound_of(argv) -> int:
@@ -892,6 +903,17 @@ class TestTheHardStop:
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
         assert [argv for argv in runner.executed if argv == kill(ID)] == [], runner.executed
 
+    def test_a_destructive_question_without_a_deadline_is_not_asked(self, tree):
+        """FAIL CLOSED. A destructive question with no deadline is a
+        command nobody here can hold to anything — so it is not asked at
+        all. The kill always carries one; this is the guard for the path
+        that does not.
+        """
+        scopes, runner = self._scopes(tree, {})
+        result = scopes._ask(systemd.scope_kill_argv(_unit(ID)), None, destructive=True)
+        assert result.rc == 124, result
+        assert runner.asked == [], runner.asked
+
     def test_a_bound_that_cannot_be_given_is_refused(self, tree, monkeypatch):
         """FAIL CLOSED. A function that promises a bounded command must not
         answer with an unbounded one: so a host that cannot bound refuses,
@@ -902,7 +924,8 @@ class TestTheHardStop:
             systemd.bounded_argv(['/usr/bin/systemctl'], 1)
         monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
         argv = systemd.bounded_argv(['/usr/bin/systemctl'], 1)
-        assert systemd.is_bounded(argv), argv
+        assert argv[:2] == [systemd.BOUND_PYTHON, '-c'], argv
+        assert argv[4:] == ['/usr/bin/systemctl'], argv
 
     def test_a_bound_is_the_deadline_it_was_given(self, tree, monkeypatch):
         """A BOUND IS AN ABSOLUTE DEADLINE. It is the moment the command
@@ -1012,10 +1035,10 @@ class TestTheHardStop:
         # one that is REFUSED when it cannot be bounded at all.
         journal_question = [argv for argv in runner.asked if plain(argv) == journal(ID)]
         assert journal_question, runner.asked
-        assert all(systemd.is_bounded(argv) for argv in journal_question), runner.asked
+        assert all(bounded(argv) for argv in journal_question), runner.asked
         kill_question = [argv for argv in runner.asked if plain(argv) == kill(ID)]
         assert kill_question, runner.asked
-        assert all(systemd.is_bounded(argv) for argv in kill_question), runner.asked
+        assert all(bounded(argv) for argv in kill_question), runner.asked
 
     def test_the_question_before_the_kill_shares_the_kill_s_budget(self, tree, monkeypatch):
         """ONE BUDGET, NOT TWO. The question asked before the kill and the

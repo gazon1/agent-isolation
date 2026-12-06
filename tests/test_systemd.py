@@ -1120,3 +1120,91 @@ class TestTheBound:
         # written — and the command is dead by then, whatever the start
         # cost. The second above it is the host's scheduling.
         assert elapsed < 3.0 + systemd.MANAGER_KILL_AFTER + 1.0, elapsed
+
+    def test_a_deadline_that_is_already_spent_never_runs_the_command(self, tmp_path):
+        """A DEADLINE THAT IS SPENT IS REFUSED, NOT LATE.
+
+        The transition may be slow in a way nobody here can bound: the
+        `sudo` itself may hang before the command inside it is even
+        started. So the bound is written with the deadline, and the command
+        reads the clock for itself when it starts: if the deadline is
+        already spent by then, the command is NOT run at all.
+
+        That is the difference between a kill that is refused and a kill
+        that arrives late: a destructive command that nobody confirmed is
+        worse than no command.
+        """
+        marker = tmp_path / 'ran'
+        argv = self._bound_of(['/bin/sh', '-c', f'touch {marker}'], -5.0)
+        result = run_command(argv, timeout=10.0, check=False)
+        # 125 is the refusal of the bound: there was nothing left, so the
+        # command was NOT run.
+        assert result.returncode == 125, result
+        assert not marker.exists(), marker
+
+
+class TestTheCapability:
+    """THE HOST IS ASKED WHETHER IT CAN BOUND, NOT WHETHER A FILE IS THERE.
+
+    The bound needs the GNU coreutils `timeout`: the process group that
+    takes the descendants with it, and `--kill-after`. A `timeout` of
+    another family has neither, so a host that has one cannot bound a
+    command — and the hard stop has to refuse there, before anything is
+    sent.
+    """
+
+    def _timeout(self, tmp_path, body: str) -> str:
+        """A `timeout` of our own making, that says what it is."""
+        script = tmp_path / 'timeout'
+        script.write_text('#!/bin/sh\n' + body)
+        script.chmod(0o755)
+        return str(script)
+
+    def test_the_gnu_timeout_can_bound(self, tmp_path, monkeypatch):
+        """The real thing: coreutils, and the options the bound uses."""
+        monkeypatch.setattr(systemd, 'TIMEOUT', self._timeout(tmp_path, '''
+case "$1" in
+  --version) echo "timeout (GNU coreutils) 9.4"; exit 0;;
+esac
+case "$*" in
+  *--kill-after*) exit 0;;
+esac
+exit 125
+'''))
+        assert systemd._can_bound() is True
+
+    def test_a_timeout_of_another_family_cannot_bound(self, tmp_path, monkeypatch):
+        """A `timeout` that is there and is not coreutils' cannot bound: it
+        has no process group and no `--kill-after`, so the bound would be a
+        promise the host cannot keep.
+        """
+        monkeypatch.setattr(systemd, 'TIMEOUT', self._timeout(tmp_path, '''
+case "$1" in
+  --version) echo "timeout (BusyBox) 1.36"; exit 0;;
+esac
+exit 0
+'''))
+        assert systemd._can_bound() is False
+
+    def test_a_timeout_that_does_not_understand_the_options_cannot_bound(self, tmp_path, monkeypatch):
+        """THE OPTIONS ARE PROBED, NOT ASSUMED. A coreutils old enough not
+        to know `--kill-after` is coreutils all the same, and cannot do what
+        the bound asks of it.
+        """
+        monkeypatch.setattr(systemd, 'TIMEOUT', self._timeout(tmp_path, '''
+case "$1" in
+  --version) echo "timeout (GNU coreutils) 8.20"; exit 0;;
+esac
+case "$*" in
+  *--kill-after*) echo "unrecognized option"; exit 125;;
+esac
+exit 0
+'''))
+        assert systemd._can_bound() is False
+
+    def test_a_host_without_the_python_cannot_bound(self, tmp_path, monkeypatch):
+        """The bound is written in a clock the command reads for itself: a
+        host without the python that reads it cannot bound a command.
+        """
+        monkeypatch.setattr(systemd, 'BOUND_PYTHON', str(tmp_path / 'nowhere'))
+        assert systemd._can_bound() is False

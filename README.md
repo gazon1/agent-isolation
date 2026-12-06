@@ -795,124 +795,65 @@ evidence**, so that is the one the verb asks for and the one it reports. `unknow
 (exit `3`) means the manager could not be asked, or answered something the tool cannot
 read: unknown is **never** `stopped` and never a success.
 
-**`--stop` is graceful, `--kill` is the hard stop.** `--stop` asks the scope to end:
-the processes get `SIGTERM`, and the scope's own stop timeout (`TimeoutStopSec` — the
-agent's manager default is 45 s) decides how long they may take to leave, after which the
-manager kills what is left. That is the verb for a session that should end cleanly.
-**`--kill` asks nothing**: `SIGKILL` to **every** process in the scope at once — no
-signal to ignore, no timeout to wait for. MEASURED on this host: the scope-wide kill
-was done in **0.06 s**, where the graceful stop of the same scope took **45 s** and had
-to end in the manager's own kill anyway. (A manual measurement on this host:
-the suite proves that the hard stop is fast and stays inside its own budgets,
-not the comparison itself.) The command returns before the processes are
-gone, so the verb asks the state afterwards until the scope is — for **2 s** at most,
-which is a budget the tool waits for, not a wall-clock guarantee (see below).
-A process that `SIGKILL` cannot end (one stuck in an uninterruptible sleep) can
-outlive even that, and the answer is then `running` (exit `3`), never `stopped`.
+**`--stop` is graceful, `--kill` is the hard stop.** `--stop` asks the scope to end: the
+processes get `SIGTERM`, and the scope's own stop timeout (`TimeoutStopSec` — the
+agent's manager default is 45 s) decides how long they may take to leave. `--kill`
+asks nothing: `SIGKILL` to **every** process in the scope at once — no signal to
+ignore, no timeout to wait for. MEASURED in one experiment on this host: the
+scope-wide kill took **0.06 s**, where the graceful stop of the same scope took the
+manager's whole **45 s** and had to end in the manager's own kill anyway. That is
+what the two experiments measured — it is not a promise about any host's timings.
 
-**THE WHOLE HARD STOP IS BOUNDED.** Every question it asks the manager has a deadline: the
-question asked **before** the kill and the kill itself **share one 5 s budget**, and the
-state after it gets a settling wait of its own, **2 s**. A question that ran out of time was **not answered** — so it is never a state,
-never `stopped` — and an operation that could not finish is `unknown` (exit `3`),
-like any other failure. The `--stop` path is unchanged: it was never a bounded operation.
+**THE CONFIRMATION IS THE SAME FOR BOTH, AND IT IS THE ONLY ANSWER.** The verb acts
+first and asks the scope afterwards, until it says `stopped` (or `unknown`), for **2 s**
+at most. `unknown` is never `stopped`: a manager that could not be asked has
+confirmed nothing, so the answer is `unknown` and the exit code is `3`. A scope that
+holds no processes is already stopped, and it is reported as it is **without a kill** —
+which is what makes `--kill` safe to repeat. A kill that **failed** is a failed
+operation, not a cleanup: it is `unknown` too, even when the scope happens to be gone
+afterwards.
 
-**THE BOUND IS GIVEN TO THE COMMAND INSIDE THE TRANSITION.** A question is asked
-inside the transition into the agent (`sudo --user=agent -- env -i … systemctl
---user …`), so the process that answers it runs as the **agent** — and the developer
-cannot signal it: MEASURED on this host, a signal to a process of the agent's user is
-refused. So the deadline is not the only bound: every question that has a
-deadline carries one of its own — the caller's own **deadline**, written in the
-host's own clock — and the command is told to stop
-(`SIGTERM`) and then killed (`SIGKILL`) **before** that deadline is spent. The
-caller's own timeout is the last resort, not the plan — a timeout that reported
-the end of a command while that command was still running would be a lie about
-the host.
+**THE HARD STOP IS BOUNDED, AND THE BOUND IS THE DEADLINE.** The question asked before
+the kill and the kill itself share one **5 s** budget. The question is asked inside
+the transition into the agent (`sudo --user=agent -- env -i … systemctl --user …`), so
+the process that answers it runs as the **agent** — and the developer cannot signal
+it. So the command carries a bound **of its own**: the caller's **absolute deadline**,
+written in the host's monotonic clock, and the command is told to stop (`SIGTERM`) and
+then killed (`SIGKILL`) before that deadline is spent. The deadline is absolute and not
+a duration, so whatever the transition costs is spent **inside** it instead of being
+guessed at before the command is even started. A question that cannot be given a
+bound is **not asked at all**: a destructive command that nobody confirmed is worse
+than no command.
 
-**THE BOUND IS THE DEADLINE ITSELF, SO THE TRANSITION IS INSIDE IT.** The bound is
-not a duration that starts counting when the transition is done: it is the
-**absolute deadline** the caller was given — the same moment, read by the same
-clock, on both sides of the transition. That is what makes it a bound: whatever the
-transition costs is spent **inside** the deadline, instead of being guessed at
-before the command is even started. A reservation would have been exactly that
-guess, about a cost nobody can bound from here: MEASURED on this host, a transition
-costs 0.30 s with a cold PAM cache and 0.04 s when it is warm — and a host whose
-`sudo` takes seconds instead of milliseconds breaks any guess. With an absolute
-deadline there is nothing to break: a slow transition spends the deadline, and the
-command that follows is dead by it all the same. If the transition is so slow that
-nothing is left, the command is **not run at all** — there was no room for a bound,
-and a destructive command that cannot be bounded is not sent.
+**WHAT THE BOUND GUARANTEES, AND WHAT IT DOES NOT.** It guarantees that the COMMAND is
+dead by the deadline, and that the tool stops **waiting** by it. It does not promise
+that the verb returns within a wall-clock time: `subprocess` cannot interrupt the
+creation of a process, and a process stuck in an uninterruptible sleep can outlive any
+wait. And the transition itself may be slow — MEASURED on this host: 0.30 s with a cold
+PAM cache, 0.04 s when it is warm — so there are three outcomes, and only one of them
+is a cleanup:
 
-**THE DEADLINE IS IN THE CLOCK BOTH SIDES READ.** The deadline is written in
-**CLOCK_MONOTONIC** — the machine-wide monotonic clock, in nanoseconds — and the
-command inside the transition reads that same clock for itself. It is not translated
-into another clock and back, and it is not the wall clock: a wall clock can jump
-(NTP, an administrator, a resumed machine), and a jump between the caller's reading
-and the command's reading would move the deadline the command sees without moving
-the one the caller waits for — the bound would then outlive the very deadline it was
-written for. The monotonic clock never steps, so the two readings are the same
-numbers and the bound is inside the deadline by construction.
+| outcome | what it means | what is reported |
+| --- | --- | --- |
+| the command was **not run** | the deadline was spent before the command started, or no bound could be given | `unknown` (exit `3`) — nothing was sent |
+| the command **ran, and was not confirmed** | the question ran out of time, or the transition itself hung | `unknown` (exit `3`) — the tool stops waiting, and the command is bound to the deadline from the inside |
+| the command **ran and the scope was checked afterwards** | the state after the operation proves the tree is gone | `stopped` (exit `0`) |
 
-**A QUESTION THAT CANNOT BE BOUND IS NOT ASKED.** The bound is what keeps the
-agent's own command from outliving the deadline, and nobody on this side of the
-transition can stop that command — it runs as the agent. So a question that
-cannot be given a bound is **not asked at all**: on a host without `timeout`,
-or with a deadline too short to hold a bound, every question that has a
-deadline is refused, and the answer is `unknown` — never `stopped`. That
-includes the questions that only LOOK (the scope, the journal): they change
-nothing, but a command that outlived the deadline while holding the pipes open
-would hold the **tool** with it, and the caller's own timeout would only end
-the WAITING for it, not the command. A question asked without a bound is not a
-question this side can hold to its deadline, so it is not asked. The kill
-changes something and is refused the same way — a signal that nobody
-confirmed is worse than no signal. A bound too small to be written is no bound
-either, so it is not given.
-
-**THE BOUND IS A DEADLINE FOR THE COMMAND, NOT A CLOCK FOR THE VERB.** The 5 s and
-the 2 s are what the tool WAITS FOR: a question that runs out of its budget is given
-up on, and the operation ends as `unknown`. They are not a promise that the verb
-returns within 7 s of wall-clock time. `subprocess` cannot interrupt the creation of
-a process, and a process stuck in an uninterruptible sleep can outlive any wait.
-What the bound guarantees about the tool is that it does not keep WAITING — that it
-stops asking, and reports the truth it has. What it guarantees about the COMMAND is
-narrower, and is about the command's own life: it is told to stop and then killed
-before the deadline, and its whole process group goes with it.
-
-**WHAT THE BOUND NEEDS FROM THE HOST.** Two things, inside the transition:
-GNU coreutils `timeout`, which stops the command and then kills its process group
-— so a descendant goes with it — and `/usr/bin/python3`, which reads the monotonic
-clock the deadline is written in and hands `timeout` what is left of it. The python
-is the host's own: `install.sh` refuses to install the tool without
-`/usr/bin/python3` (it builds the venv from it), so a host that has the tool has it.
-Without them the kill is not sent at all.
+**WHAT THE BOUND NEEDS FROM THE HOST.** Two things, inside the transition: **GNU
+coreutils `timeout`** — the tool that stops the command and then kills its process
+group, so a descendant goes with it — and **`/usr/bin/python3`**, which reads the
+monotonic clock the deadline is written in and hands `timeout` what is left of it. The
+host is asked whether it can do this, not whether the files are there: a `timeout` that
+is not coreutils' cannot bound a command, and then the kill is **not sent at all**
+(`unknown`, exit `3`). The python is the host's own: `install.sh` refuses to install
+the tool without `/usr/bin/python3` (it builds the venv from it), so a host that has
+the tool has it.
 
 The hard stop reaches the same tree as the graceful one and one step further: it is
 sent to the **cgroup**, so a descendant that made a POSIX session of its own (`setsid`)
 and ignored `SIGTERM` dies with it. One scope, the agent's own manager, nothing outside
 that session touched. The two stops are **not** interchangeable: asking for both is
 refused (exit `2`) rather than guessed at.
-
-**The verb's own exit code is still not the answer.** `--kill` succeeds only when the
-state **after** the kill says `stopped`, read by the same independent query `--stop`
-uses: `running` or `unknown` after a kill is a failure (exit `3`), never a success.
-
-**THE SCOPE IS ASKED BEFORE THE KILL, so a scope that holds nothing is not signalled at
-all.** A scope whose cgroup holds no processes is already **stopped**: `loaded` says
-the manager knows the unit, and the cgroup is the witness that no tree is left in it. A
-signal to such a scope is a signal to nothing, and a signal to nothing can only fail —
-and a failed signal is a failed operation. So the scope is asked first, and an already
-stopped scope is reported as it is, **without a kill**. That is what makes `--kill` safe
-to repeat: the second kill of a session that is already over reports `stopped` and
-sends nothing. A scope the journal remembers but the manager no longer holds is stopped
-the same way.
-
-**A KILL THAT FAILED IS A FAILED OPERATION, and it is never turned into a cleanup.** An
-unsuccessful signal proves nothing: not that the tree is gone, and not that it is still
-there. So a failed kill is `unknown` (exit `3`) — even when the scope happens to be
-gone afterwards, and even when the scope was already gone before the kill (a scope the
-journal does not remember is `unknown`, not `stopped`: it may never have existed at
-all). A scope whose state **cannot be read** is killed conservatively — a tree is taken
-down on the chance that it is there — but it is reported only when the state **after**
-the kill proves that the tree is gone.
 
 **THE SCOPE IS CREATED DURING THE LAUNCH**, so the first moments of a session answer
 `unknown`: the launch is running and its scope does not exist yet — MEASURED on this
@@ -1973,6 +1914,13 @@ there.
 
 Prerequisites: a Linux host with ACL support, `sudo`, [`bubblewrap`](https://github.com/containers/bubblewrap) (`/usr/bin/bwrap`, for the filesystem view `run` builds), and [`uv`](https://docs.astral.sh/uv/).
 
+Two more are needed by the **hard stop** (`session <id> --kill`) and by the installer:
+`/usr/bin/python3` (the installer builds the tool's venv from it, and the bound reads
+the monotonic clock with it) and **GNU coreutils `timeout`** (`/usr/bin/timeout` — the
+tool that stops the command and then kills its process group). A host whose `timeout`
+is not coreutils' cannot bound a command, and the kill is then **not sent at all**:
+the verb reports `unknown` (exit `3`).
+
 ```console
 $ sudo ./install.sh
 ```
@@ -2333,6 +2281,21 @@ $ AGENT_ISOLATION_CONTAINER_TEST=1 uv run pytest -m container -v
 # the VM E2E suite
 $ AGENT_ISOLATION_VM_TEST=1 uv run pytest -m vm -v
 ```
+
+The **systemd live suite** is opt-in in the same way, and for the same reason — it puts
+a real transient scope on a real user manager:
+
+```console
+$ AGENT_ISOLATION_SYSTEMD_TEST=1 uv run pytest tests/test_systemd_live.py -v
+```
+
+It needs the provisioned `agent` account, its own systemd user manager
+(`/run/user/<uid>`) and the `sudo` rule the tool writes, so it runs on a disposable
+host and **not** in the ordinary CI: the GitHub runner has neither a user manager for
+the runner's account nor the `agent` account, and the suite would skip there rather
+than prove anything. The hard stop (`--kill`) is therefore proved on a real host by
+that suite, and by the process-tree tests in `tests/test_systemd.py`, which need no
+manager at all.
 
 For a diagnosis, pytest itself answers — no extra plugin is needed:
 
