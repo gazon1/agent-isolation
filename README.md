@@ -1849,6 +1849,118 @@ there.
 | **the scope is not a sandbox** | it bounds resources and tracks the process tree; it grants no permission of its own. What the agent may *reach* is still the ACL layer's business, and what it may *see* is still Bubblewrap's |
 | **the developer's own work is not capped** | the scope covers the agent's session. The developer's own builds are bounded by the **pool**, not by a cgroup |
 
+## Recovery of a partly executed apply
+
+An `apply` that dies half way leaves the host in a state the journal
+describes, and `rollback` undoes exactly what the journal says this tool made.
+
+A rollback is **not** "the host as it was". A resource the journal records as
+**created** and whose identity the host still carries is this tool's, and a
+rollback removes it; a resource it records as **adopted** is somebody else's,
+and a rollback keeps it; a resource a failed phase created and never recorded
+**survives** a rollback, because the journal does not know about it — it has
+to be removed by hand.
+
+The identity is what makes a claim actable: the journal keeps the uid of an
+account, the gid of a group, and the device and the inode of a directory. A
+resource that carries **another** number is not this tool's, whoever made it:
+it is kept, it is named, and the journal is kept until the operator has looked
+at it. A record that names no identity — a journal from before this tool kept
+one — cannot be confirmed at all, so nothing is removed on its word.
+
+An apply that was **interrupted** leaves an unfinished phase in the journal,
+and a phase that cannot be settled — a resource that carries another number,
+a path that is not a directory, a resource nobody could look at — **stops the
+next apply**: the host is not changed at all, the journal stays as it is, and
+the operator settles the conflict by hand. The next apply never replaces the
+intents of the interrupted phase with its own, so the conflict cannot be lost.
+
+An identity phase that **ran to its end** is settled against the host right
+after it, and a resource the settlement could not attribute stops the apply
+**there**: the identity phase has already changed the host, so the apply does
+not go on to the audit and the ACL phase — a host it does not understand is
+not a host it may change further. The journal keeps the intents of the
+phase, so the next run settles the same intents again, against the host.
+
+The refusal comes **before the host is touched** — before the preflight,
+before the sudoers rule, before the first write, and before the modes of a
+pool an earlier run closed are put back. So a pool that waits for a conflict
+to be settled stays **half retired**: its slots are closed to new
+participants until the operator settles the conflict and runs the apply
+again.
+
+The **private group** of the agent is a resource of its account: it is the
+primary group of the account and the owner of its files. A private group
+that cannot be attributed to the apply is a group somebody else may own, so
+the account that wears it is not touched either — its memberships, its
+primary group and its password stay as they are.
+
+An unresolved resource is a **refusal, not a note**: while a phase left a
+resource that could not be attributed, the rollback does not remove what the
+journal claims. An account this apply created stays when its private group
+could not be attributed — removing the account would take that group away
+with it — and a collaboration group this apply created stays when the group
+itself could not be attributed. The journal is kept, and the operator settles
+the conflict by hand.
+
+The account takes its own group with it: the private group **is** the primary
+group of the account, and the host removes that group together with the
+account — whether or not the removal asked for the home directory as well.
+So the account is removed only when that group is this tool's own. A private
+group that **predates the apply**, or one that carries **another** number, is
+not this tool's to take away — and the account that wears it stays, with its
+memberships, its primary group and its password. The journal is kept, and
+the operator removes the account by hand.
+
+A rollback leaves alone what it could not ask about: a recorded target, or
+the sudoers file, that the host did not answer for stays exactly as it is,
+and the journal is kept — the snapshot and the rule may still be there.
+
+The **pool** is closed and taken away only when the directory on the host is
+the one this tool made: a pool that was replaced — by a link to somebody
+else's directory, or by another directory — is left exactly as it is, and its
+slot files are not touched.
+
+A rollback that finds an unfinished phase writes down what it confirmed: the
+account it found on the host carries the number this apply reserved, so the
+journal claims that account — with that number — and the rollback takes it
+back. The resource it could not attribute stays an intent, the journal is
+kept, and the operator settles that one by hand.
+
+| Situation | What is left on the host | What the operator does |
+|---|---|---|
+| The apply was refused before its first change | nothing: the host is as it was found | do what the refusal named, and run the apply again |
+| The apply died in the middle of the identity phase | the account and the groups that are really there | run the rollback: the resources that carry the number this apply reserved are removed, and the ones that carry another number are left alone and named |
+| The apply died after the identity phase, and a shared directory is there | the account, the groups, and the shared directory | the rollback confirms the account by the number it carries, claims it in the journal and takes it back; the directory carries no number, so nothing says this apply made it: it is kept, the journal is kept, and the operator takes it away by hand before running the rollback again |
+| The apply died during the ACL phase | the grants it may have written | run the rollback: the targets it may have touched go back to the ACL they had before the first apply, and every other path is left alone |
+| The apply was refused by an audit | a provisioned host | remove the sudo rule the audit named, and run the rollback |
+| The apply died, and a resource could not be attributed to it | the resource itself, untouched, and the journal | the next apply refuses until the conflict is settled: look at the resource the refusal named, and run the apply again — a pool that was half retired stays half retired until then |
+| The identity phase left a resource that could not be attributed | the account and the groups the phase really made, and the journal with the intents | the apply stopped before the audit and the ACL phase: settle the conflict the refusal named by hand, and run the apply again — the same intents are settled against the host once more |
+| The private group of the account is not this tool's | the account, with its memberships, its primary group and its password | the rollback kept the account, because removing it would take that group away with it: remove the account by hand, and decide about that group first |
+| The rollback itself could not finish | the host as far as the rollback got, and the journal | the journal is kept on purpose — run the rollback again |
+
+A rollback restores only the ACLs the journal marks, and the limit of that is
+worth stating: a change the operator made **outside** the marked targets
+survives, and a change made **inside** one of them does **not** — a marked
+target goes back to the state before the first apply.
+
+A retry **converges**, or it **refuses with a concrete reason**: what is on
+the host, and what the operator has to do about it. It never claims something
+it did not do, and it never removes a resource it did not make.
+
+The tool **trusts the host it is given**: a resource that carries the number
+this apply reserved **and** the identity the journal recorded is this tool's,
+and a rollback removes it, whatever made it. Changes made from outside this
+tool — a `useradd` that took the number, a `groupadd`, a path somebody else
+replaced — are outside the responsibility of this tool, and the tool does not
+defend against them. That is a **limitation of security**, and it is stated
+here rather than left to be discovered.
+
+The contract of every stage — what it changes, what the journal says
+afterwards, what a failure after it leaves, what a retry does — is written down
+in [`docs/recovery.md`](docs/recovery.md). How each of those lines is proven
+is in [`docs/verification.md`](docs/verification.md).
+
 ## Install
 
 Prerequisites: a Linux host with ACL support, `sudo`, [`bubblewrap`](https://github.com/containers/bubblewrap) (`/usr/bin/bwrap`, for the filesystem view `run` builds), and [`uv`](https://docs.astral.sh/uv/).
@@ -2219,6 +2331,28 @@ whole tree gone starts it in its own session and signals the group.
 `apply` needs root and is not covered by that suite; `check` is the verdict you run on a
 real host.
 
+### Writing tests here
+
+A test depends on the behavior it needs, and on nothing else. That is the whole rule, and
+the ways it is broken are specific:
+
+- **Ask for what the test needs, not what the fixture has.** The shared builders
+  (`make_context()`, `Host`) are used by many tests, so a field added to them for one test
+  becomes a field every test carries. A test that needs one more thing on the host builds
+  that thing itself, or asks for a narrow helper of its own.
+- **Do not grow a shared fixture for a one-off convenience.** A field nobody else reads is
+  a field nobody else has to understand, and a test that depends on it is a test that
+  cannot be read on its own. The exception is a fact about the HOST that every test of
+  that host needs.
+- **Simplify the helpers a test touches.** When a test has to work around a shared
+  helper, the helper is usually the thing to fix — but only for the tests that touch it.
+  The others are left alone.
+- **A test does not migrate the suite.** The rule is about the test being written now.
+  Rewriting every other test to match it is a campaign, and a campaign nobody asked for is
+  a change nobody can review.
+- **`Host` and `make_context()` stay.** They are the shared language of the suite. The
+  rule is about what a new test adds to them, not about removing them.
+
 ### The launcher, on a real host
 
 `tests/test_launcher_live.py` answers the one question the fast suite cannot: does the argv
@@ -2402,6 +2536,7 @@ tests/test_check.py           check, and the three-outcome Report
 tests/test_config.py          Config and the validated path/name types
 tests/test_policy.py          the group and account naming policy
 tests/test_provision.py       apply
+tests/test_recovery.py        the recovery matrix on a host that really changes
 tests/test_runner.py          Result and Runner
 tests/test_rollback.py        rollback
 tests/test_rollback_matrix.py  the failure boundaries of a rollback, and what each must leave
@@ -2417,6 +2552,9 @@ tests/test_launcher_live.py   the production launcher's hand-off on a real host 
 tests/vm_harness.py           the cloud-init/KVM harness that suite uses
 tests/test_release_evidence.py  the release records in docs/releases, checked
 tests/support/release_evidence.py  the release record model, the three checks, and the one entry point
+docs/recovery.md             the recovery contract of a partly executed apply: what every
+                              stage changes, what the journal says afterwards, what a
+                              failure after it leaves, and what a retry does
 docs/verification.md          how the claims are proven on a host: the evidence labels, the
                               procedure, the phase matrix and the recorded evidence
 docs/verification-records/    the dated record of a run: the environment, the observed verdicts

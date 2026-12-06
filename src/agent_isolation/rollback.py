@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
@@ -26,8 +26,9 @@ from .ansible import Ansible
 from .config import Config
 from .errors import AgentAccountError, eprint
 from .heavy import Retirement, base_dir, pool_dir, prove_the_pool_is_free, slot_files
+from .recovery import observe_a_directory, observe_a_path, restore_an_unfinished_retirement, settle_the_pending_phase
 from .runner import Runner
-from .state import State, StateStore, TargetRecord
+from .state import Journal, Observation, Ownership, RetirementRecord, SlotRecord, State, StateStore, TargetRecord
 from .sudoers_fs import FileIdentity, read_the_file_at, remove_the_file_at
 
 
@@ -39,7 +40,10 @@ class TargetAction:
     kind: str
     dump: str | None
     dump_present: bool
-    path_exists: bool
+    #: What the path holds NOW: absent, present, or unknown. An unknown is
+    #: never an absence -- the target is left as it is, and the journal that
+    #: carries its snapshot is kept.
+    path_observation: Observation
 
 
 @dataclass(frozen=True)
@@ -48,7 +52,9 @@ class SudoersAction:
 
     path: str
     owned: bool
-    path_exists: bool
+    #: What the path holds NOW: absent, present, or unknown. An unknown is
+    #: never an absence -- the rule is left as it is, and the journal is kept.
+    path_observation: Observation
     content: str | None  # None when the file could not be read / not needed
     rule: str
     # The identity of the file this tool CREATED, as it was recorded when the
@@ -121,15 +127,28 @@ class RollbackFacts:
     dev_supplementary_groups: tuple[str, ...]
     group_gid: Mapping[str, int | None]
     passwd_status: str | None  # None when not readable / not needed
-    target_exists: Mapping[str, bool]
+    #: What every recorded target holds NOW: absent, present, or unknown.
+    #: An unknown is never an absence.
+    target_observation: Mapping[str, Observation]
     dump_present: Mapping[str, bool]
-    sudoers_path_exists: bool
+    #: What the sudoers path holds NOW: absent, present, or unknown. An
+    #: unknown is never an absence.
+    sudoers_observation: Observation
     sudoers_content: str | None  # None when unreadable/not needed
     pool_paths: tuple[str, ...]
+    #: The uid the account carries NOW. It is compared with the uid the
+    #: journal recorded, and a difference means the account on the host is
+    #: not the one this tool made.
+    agent_uid: int | None = None
+    #: What the two shared directories hold NOW: absent, present with the
+    #: device and the inode they carry, or unknown -- the host could not be
+    #: asked. An unknown is never an absence.
+    heavy_base: Observation = field(default_factory=lambda: Observation("unknown"))
+    heavy_pool: Observation = field(default_factory=lambda: Observation("unknown"))
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "group_gid", _freeze_mapping(self.group_gid))
-        object.__setattr__(self, "target_exists", _freeze_mapping(self.target_exists))
+        object.__setattr__(self, "target_observation", _freeze_mapping(self.target_observation))
         object.__setattr__(self, "dump_present", _freeze_mapping(self.dump_present))
 
 
@@ -155,6 +174,16 @@ class RollbackPlan:
     sudoers: SudoersAction | None
     account: AccountAction
     destroy_journal: bool
+    #: The resources an unfinished phase wanted to create and that could NOT
+    #: be attributed to this apply. They are left as they are, and the
+    #: journal is kept: a rollback that removed them would remove somebody
+    #: else's account.
+    unresolved: tuple[str, ...] = ()
+    #: THE HOST COULD NOT BE ASKED about a recorded target or about the
+    #: sudoers file. Those are left as they are, and the journal is KEPT:
+    #: the snapshot and the rule may still be there, and a later rollback may
+    #: put them back.
+    inspection_failed: bool = False
 
 
 def plan_rollback(
@@ -175,17 +204,23 @@ def plan_rollback(
     Pure: it reads only its arguments and returns a plan value. Host facts are
     collected at the infrastructure boundary before calling this.
     """
+    # ONLY the targets the write-ahead marked. A snapshot says that the
+    # state was READ; the mark says that this apply MAY have changed it, and
+    # only a changed target is one a rollback has to put back. A target this
+    # apply never wrote keeps whatever the operator made of it.
     targets = tuple(
         TargetAction(
             path=key,
             kind=record.kind,
             dump=record.dump,
             dump_present=facts.dump_present.get(key, False),
-            path_exists=facts.target_exists.get(key, False),
+            path_observation=facts.target_observation.get(key, Observation("unknown")),
         )
         for key, record in state.targets.items()
+        if state.restore_required is None or key in state.restore_required
     )
     sudoers = _plan_sudoers(state, facts, sudoers_path=sudoers_path, sudoers_rule=sudoers_rule)
+    unresolved = tuple(resource.key for resource in state.pending)
     account = _plan_account(
         state,
         facts,
@@ -195,39 +230,144 @@ def plan_rollback(
         heavy_base=heavy_base,
         heavy_pool=heavy_pool,
         dry_run=dry_run,
+        unresolved=unresolved,
+    )
+    # THE POOL IS TAKEN ONLY WHEN IT IS CONFIRMED. A pool this tool made is
+    # a directory it can name by its device and its inode; a pool that is
+    # absent, unknown or somebody else's is not taken.
+    take_pool = account.remove_heavy_pool and facts.heavy_pool.present
+    # AN UNKNOWN IS NEVER AN ABSENCE. A target or the sudoers file the host
+    # would not answer about is left as it is, and the journal is kept: the
+    # rollback could not finish what it was asked to undo.
+    inspection_failed = any(target.path_observation.unknown for target in targets) or (
+        sudoers is not None and sudoers.path_observation.unknown
     )
     return RollbackPlan(
         agent=agent,
         group=group,
         has_record=facts.has_record,
         agent_exists=facts.agent_exists,
-        has_targets=bool(state.targets),
+        has_targets=bool(targets),
         owns_group=state.owns("group"),
         owns_heavy_pool=state.owns("heavy-pool"),
         owns_heavy_base=state.owns("heavy-base"),
-        take_pool=state.owns("heavy-pool"),
-        pool_paths=facts.pool_paths if state.owns("heavy-pool") else (),
+        # THE POOL IS TAKEN AWAY ONLY WHEN IT IS CONFIRMED AND IT IS GOING.
+        # The claim says what this tool made; the host says whether the
+        # directory still IS that one. A pool that was replaced -- by a link
+        # to somebody else's directory, or by another directory -- is not
+        # taken: taking it would close the slot files of a directory this
+        # tool never made. And a pool that is not going to be removed is not
+        # closed to participants either: there is no removal to protect.
+        take_pool=take_pool,
+        pool_paths=facts.pool_paths if take_pool else (),
         targets=targets,
         sudoers=sudoers,
         account=account,
-        destroy_journal=account.restorable,
+        destroy_journal=account.restorable and not unresolved and not inspection_failed,
+        unresolved=unresolved,
+        inspection_failed=inspection_failed,
     )
 
 
 def _plan_sudoers(
     state: State, facts: RollbackFacts, *, sudoers_path: str, sudoers_rule: str
 ) -> SudoersAction | None:
-    if not facts.sudoers_path_exists:
+    if facts.sudoers_observation.absent:
         return None
     record = state.sudoers
     return SudoersAction(
         path=sudoers_path,
         owned=state.owns("sudoers"),
-        path_exists=True,
+        path_observation=facts.sudoers_observation,
         content=facts.sudoers_content,
         rule=sudoers_rule,
         identity=record.identity if record is not None else None,
     )
+
+
+def _the_directory_may_be_removed(
+    record: Ownership | None, observed: Observation, what: str
+) -> tuple[bool, str | None]:
+    """Whether a shared directory may be removed, and what to say if it may not.
+
+    THREE ANSWERS, and they are not the same one: the path is GONE (there
+    is nothing to remove), the path is there and it IS the directory this
+    tool made (it may be removed), and everything else -- it could not be
+    checked, it is not a directory, it is a different one -- and none of
+    those is a permission to remove anything.
+    """
+    if observed.absent:
+        return True, None
+    if observed.unknown:
+        return False, (
+            f"kept {what}: it could not be checked on the host, so it cannot be confirmed as "
+            "this tool's -- it was left as it is"
+        )
+    if observed.directory is False:
+        return False, (
+            f"kept {what}: it is not a directory, so it is not the directory this tool made -- "
+            "it was left as it is"
+        )
+    if not _the_directory_is_confirmed(record, (observed.device, observed.inode)):
+        return False, _the_note_about_a_directory_that_is_not_confirmed(what, record)
+    return True, None
+
+
+def _is_confirmed(record: Ownership | None, observed: int | None) -> bool:
+    """Whether the resource on the host is the one the journal recorded.
+
+    The record has to NAME the number it created, and the host has to carry
+    that number: a record without an identity cannot be confirmed at all, and
+    a number that differs belongs to somebody else.
+    """
+    if record is None or observed is None:
+        return False
+    number = record.reserved
+    return number is not None and number == observed
+
+
+def _the_directory_is_confirmed(record: Ownership | None, observed: tuple[int, int] | None) -> bool:
+    """Whether the directory on the host is the one the journal recorded.
+
+    A directory carries no number, so its identity is the device and the
+    inode it holds -- and a directory that took the name after this tool made
+    one is somebody else's.
+    """
+    if record is None or observed is None:
+        return False
+    return record.device == observed[0] and record.inode == observed[1]
+
+
+def _the_note_about_a_resource_that_is_not_confirmed(
+    what: str, record: Ownership | None, observed: int | None
+) -> str:
+    """What the operator is told about a resource that cannot be confirmed.
+
+    TWO CASES, and they are not the same one: a record that names NO
+    identity is a record from before this tool kept one, and a record whose
+    identity does not match the host is a CONFLICT -- somebody else's
+    resource stands where this tool's used to be. Neither of them is a
+    permission to remove anything.
+    """
+    if record is None or record.reserved is None:
+        return (
+            f"kept {what}: the journal names no identity for it, so it cannot be confirmed as this "
+            "tool's -- it was left as it is"
+        )
+    return (
+        f"kept {what}: it carries {observed} and not the {record.reserved} this tool recorded, so it "
+        "is not this tool's -- it was left as it is"
+    )
+
+
+def _the_note_about_a_directory_that_is_not_confirmed(what: str, record: Ownership | None) -> str:
+    """What the operator is told about a directory that cannot be confirmed."""
+    if record is None or record.inode is None:
+        return (
+            f"kept {what}: the journal names no identity for it, so it cannot be confirmed as this "
+            "tool's -- it was left as it is"
+        )
+    return f"kept {what}: it is not the directory this tool created -- it was left as it is"
 
 
 def _plan_account(
@@ -240,6 +380,7 @@ def _plan_account(
     heavy_base: str,
     heavy_pool: str,
     dry_run: bool,
+    unresolved: tuple[str, ...],
 ) -> AccountAction:
     """Decide account/group/password rollback actions from journal and facts."""
     updates: list[dict[str, object]] = []
@@ -247,7 +388,116 @@ def _plan_account(
     restorable = True
     incomplete: str | None = None
 
-    if not state.owns("user"):
+    # THE IDENTITY IS THE PERMISSION TO REMOVE. A record that says "created"
+    # is not enough: it has to name the resource it made, and the host has
+    # to carry that same resource. A record that names no identity -- one
+    # written before this tool kept one -- cannot be confirmed at all, and a
+    # record whose identity does not match the host is a CONFLICT: somebody
+    # else's resource stands where this tool's used to be. In both cases the
+    # resource is left alone, the operator is told, and the journal is kept.
+    confirmed_user = True
+    if state.owns("user") and facts.agent_exists:
+        confirmed_user = _is_confirmed(state.ownership("user"), facts.agent_uid)
+        if not confirmed_user:
+            restorable = False
+            notes.append(
+                _the_note_about_a_resource_that_is_not_confirmed(
+                    f"the {agent} account", state.ownership("user"), facts.agent_uid
+                )
+            )
+    confirmed_group = True
+    if state.owns("group") and facts.group_exists:
+        confirmed_group = _is_confirmed(state.ownership("group"), facts.group_gid.get(group))
+        if not confirmed_group:
+            restorable = False
+            notes.append(
+                _the_note_about_a_resource_that_is_not_confirmed(
+                    f"the {group} group", state.ownership("group"), facts.group_gid.get(group)
+                )
+            )
+    confirmed_own_group = True
+    if state.owns("own-group") and facts.own_group_exists:
+        confirmed_own_group = _is_confirmed(
+            state.ownership("own-group"), facts.group_gid.get(agent)
+        )
+        if not confirmed_own_group:
+            restorable = False
+            notes.append(
+                _the_note_about_a_resource_that_is_not_confirmed(
+                    f"the private group {agent}", state.ownership("own-group"), facts.group_gid.get(agent)
+                )
+            )
+    # THE ACCOUNT TAKES ITS OWN GROUP WITH IT. The private group IS the
+    # account's primary group, and `userdel` removes that group when the
+    # host allows it -- with the account, and not because the playbook
+    # asked for it. So the account may only be removed when that group is
+    # this tool's own, or when it is not there any more: a group this tool
+    # did not create must not be taken away by a removal that was allowed
+    # by a claim about something else.
+    own_group_may_be_removed = not facts.own_group_exists or (
+        state.owns("own-group") and confirmed_own_group
+    )
+    remove_heavy_base = state.owns("heavy-base")
+    if remove_heavy_base:
+        remove_heavy_base, problem = _the_directory_may_be_removed(
+            state.ownership("heavy-base"),
+            facts.heavy_base,
+            f"the shared base directory {heavy_base}",
+        )
+        if problem is not None:
+            restorable = False
+            notes.append(problem)
+    remove_heavy_pool = state.owns("heavy-pool")
+    if remove_heavy_pool:
+        remove_heavy_pool, problem = _the_directory_may_be_removed(
+            state.ownership("heavy-pool"),
+            facts.heavy_pool,
+            f"the shared pool {heavy_pool}",
+        )
+        if problem is not None:
+            restorable = False
+            notes.append(problem)
+
+    # An UNRESOLVED resource is a THIRD state, and it is NOT the absence of
+    # an ownership: the account on the host is one this apply could not
+    # attribute to itself. A rollback that "restored" it would change
+    # somebody else's account -- its memberships, its primary group and its
+    # password -- so it is left ALONE.
+    unresolved_user = "user" in unresolved
+    unresolved_group = "group" in unresolved
+    # THE PRIVATE GROUP IS THE ACCOUNT'S OWN GROUP: it is the primary group
+    # of the account and the owner of its files. A private group that could
+    # not be attributed is a group somebody else may own, so the account
+    # that wears it is not touched either -- its memberships, its primary
+    # group and its password stay as they are.
+    unresolved_own_group = "own-group" in unresolved
+    if unresolved_user:
+        restorable = False
+        notes.append(
+            f"kept the {agent} account: an unfinished phase wanted to create it and it could not "
+            "be attributed to this apply, so it was left as it is -- with its memberships, its "
+            "primary group and its password"
+        )
+    if unresolved_group:
+        restorable = False
+        notes.append(
+            f"kept the {group} group: an unfinished phase wanted to create it and it could not be "
+            "attributed to this apply, so it was left as it is"
+        )
+    if unresolved_own_group:
+        restorable = False
+        notes.append(
+            f"kept the private group {agent}: an unfinished phase wanted to create it and it could "
+            "not be attributed to this apply, so it was left as it is"
+        )
+        if not unresolved_user:
+            notes.append(
+                f"kept the {agent} account: the private group {agent} could not be attributed to "
+                "this apply, so the account was left as it is -- with its memberships, its primary "
+                "group and its password"
+            )
+
+    if not state.owns("user") and not unresolved_user and not unresolved_own_group:
         notes.append(f"kept the {agent} account: this script adopted it rather than created it")
         current = list(facts.supplementary_groups)
         desired = [g for g in current if g != group]
@@ -312,7 +562,7 @@ def _plan_account(
                 f"the recorded baseline ({baseline}); the rollback is incomplete"
             )
 
-    if not state.owns("group"):
+    if not state.owns("group") and not unresolved_group:
         notes.append(f"kept the {group} group: this script adopted it rather than created it")
         current = list(facts.dev_supplementary_groups)
         if group in current and not state.was_member(dev_name, group):
@@ -363,24 +613,67 @@ def _plan_account(
                 "rollback cannot confirm that the account is back the way it was"
             )
 
+    # THE ACCOUNT STAYS when its own group is not this tool's. The removal
+    # of the account takes that group with it, and a group this tool did
+    # not create is not this tool's to take away. The account is left as it
+    # is -- with its memberships, its primary group and its password -- and
+    # the operator decides what to do with it.
+    if (
+        not own_group_may_be_removed
+        and state.owns("user")
+        and facts.agent_exists
+        and confirmed_user
+        and not lingering_unknown
+    ):
+        restorable = False
+        notes.append(
+            f"kept the {agent} account: the private group {agent} is not this tool's, and removing "
+            "the account would take that group away with it -- remove the account by hand, and "
+            "decide about that group first"
+        )
+
     return AccountAction(
         agent=agent,
         group=group,
         agent_home=facts.agent_home,
         agent_exists=facts.agent_exists,
-        remove_user=state.owns("user") and facts.agent_exists and not lingering_unknown,
-        remove_group=state.owns("group") and facts.group_exists,
+        # AN UNRESOLVED RESOURCE IS NOT THE ABSENCE OF AN OWNERSHIP: while
+        # a resource could not be attributed to this apply, the account that
+        # carries it is NOT this tool's to remove -- and neither is the
+        # private group the account wears.
+        remove_user=(
+            state.owns("user")
+            and facts.agent_exists
+            and not lingering_unknown
+            and confirmed_user
+            and not unresolved_user
+            and not unresolved_own_group
+            # A GROUP THAT IS NOT OURS IS NOT TAKEN AWAY WITH THE ACCOUNT.
+            and own_group_may_be_removed
+        ),
+        remove_group=(
+            state.owns("group")
+            and facts.group_exists
+            and confirmed_group
+            and not unresolved_group
+        ),
         # The account's OWN group belongs to the account: an account that stays
         # keeps the private group it was given, or it is left without the group
         # its files are owned by.
-        remove_own_group=state.owns("own-group") and facts.own_group_exists and not lingering_unknown,
+        remove_own_group=(
+            state.owns("own-group")
+            and facts.own_group_exists
+            and not lingering_unknown
+            and confirmed_own_group
+            and not unresolved_own_group
+        ),
         group_exists=facts.group_exists,
         own_group_exists=facts.own_group_exists,
         user_updates=tuple(updates),
         heavy_base=heavy_base,
         heavy_pool=heavy_pool,
-        remove_heavy_base=state.owns("heavy-base"),
-        remove_heavy_pool=state.owns("heavy-pool"),
+        remove_heavy_base=remove_heavy_base,
+        remove_heavy_pool=remove_heavy_pool,
         restorable=restorable,
         notes=tuple(notes),
         linger_baseline=linger_baseline,
@@ -405,7 +698,10 @@ class Rollback:
         self.accounts = accounts
         self.ansible = ansible
         self.store = store
-        self.state = store.load()
+        #: The journal, so an unfinished phase and an unfinished retirement
+        #: can be settled before this rollback undoes anything.
+        self.journal = Journal(store, store.load())
+        self.state = self.journal.state
         #: The admission lock the rollback takes while the playbook removes the
         #: pool. It is taken BEFORE anything else is changed, so it is also the
         #: preflight: a refusal here happens before the first mutation.
@@ -435,15 +731,15 @@ class Rollback:
         ):
             passwd_status = self._password_state()
 
-        target_exists = {key: os.path.exists(key) for key in state.targets}
+        target_observation = {key: observe_a_path(Path(key)) for key in state.targets}
         dump_present = {
             key: record.dump is not None and self.store.dump_exists(record.dump)
             for key, record in state.targets.items()
         }
 
-        sudoers_path_exists = cfg.sudoers_path.exists()
+        sudoers_observation = observe_a_path(cfg.sudoers_path)
         sudoers_content: str | None = None
-        if sudoers_path_exists and state.owns("sudoers"):
+        if sudoers_observation.present and state.owns("sudoers"):
             try:
                 entry = read_the_file_at(cfg.sudoers_path)
             except (PermissionError, AgentAccountError):
@@ -455,6 +751,9 @@ class Rollback:
 
         return RollbackFacts(
             has_record=has_record,
+            agent_uid=existing.uid if existing is not None else None,
+            heavy_base=observe_a_directory(base_dir(cfg)),
+            heavy_pool=observe_a_directory(pool_dir(cfg)),
             agent_exists=existing is not None,
             agent_home=agent_home_dir,
             group_exists=self.accounts.group(cfg.agent_group) is not None,
@@ -463,9 +762,9 @@ class Rollback:
             dev_supplementary_groups=dev_supplementary_groups,
             group_gid=group_gid,
             passwd_status=passwd_status,
-            target_exists=target_exists,
+            target_observation=target_observation,
             dump_present=dump_present,
-            sudoers_path_exists=sudoers_path_exists,
+            sudoers_observation=sudoers_observation,
             sudoers_content=sudoers_content,
             pool_paths=pool_paths,
         )
@@ -500,6 +799,12 @@ class Rollback:
         survives for a later attempt instead of being destroyed by a partial rollback.
         """
         cfg = self.cfg
+        self._recover_the_unfinished_work()
+        if self.state.rolled_back:
+            # The record says the rollback ALREADY removed what this tool
+            # made: it is leftover data and not the record of an apply. The
+            # host is not touched a second time.
+            return self._remove_the_leftover_record("the rollback had already completed")
         facts = self.collect_facts()
         plan = self.build_plan(facts)
         # Without a record there is nothing that says what is this script's.
@@ -512,12 +817,19 @@ class Rollback:
         if (
             not plan.agent_exists
             and not plan.has_targets
-            and not plan.owns_group
-            and not plan.owns_heavy_pool
-            and not plan.owns_heavy_base
+            and not plan.unresolved
+            and not any(
+                self.state.owns(key)
+                for key in ("user", "group", "own-group", "heavy-base", "heavy-pool", "sudoers")
+            )
         ):
+            # NOTHING IS LEFT TO UNDO: the record names no resource of this
+            # tool's, and nothing is left unresolved. It is leftover data
+            # then -- and a rollback that reports success must not leave its
+            # recovery data behind: the next run would read it as a journal
+            # to undo.
             print(f"nothing to roll back: no {cfg.agent_user}")
-            return True
+            return self._remove_the_leftover_record("there was nothing to roll back")
         if not plan.agent_exists:
             eprint(f"the {cfg.agent_user} account is already gone; undoing this script's remaining writes")
 
@@ -547,7 +859,13 @@ class Rollback:
             # undoing wt1 and leaving wt2 writable would then delete the group whose gid
             # those entries name.
             for target in plan.targets:
-                if not target.path_exists:
+                if target.path_observation.unknown:
+                    eprint(
+                        f"note: recorded target {target.path} could not be checked on the host, "
+                        "so it was left as it is"
+                    )
+                    continue
+                if target.path_observation.absent:
                     eprint(f"note: recorded target {target.path} no longer exists")
                     continue
                 record = TargetRecord(kind=target.kind, dump=target.dump)
@@ -567,15 +885,101 @@ class Rollback:
             # next rollback falls back to REMOVING entries instead of restoring them.
             # An unresolvable step is the same shape: nothing is destroyed until every
             # step that could run has run, and the journal is kept when one could not.
-            if complete:
-                self.store.destroy()
+            if complete and not plan.unresolved and not plan.inspection_failed:
+                # THE ROLLBACK IS OVER, and the record says so BEFORE the
+                # record is removed: a record that comes back after a power
+                # cut is a record of a rollback that is over, and the next run
+                # must not undo the host a second time.
+                self.journal.mark_rolled_back()
+                problems = self.store.destroy()
+                if problems:
+                    eprint(
+                        "the rollback finished, but its record could not be removed: "
+                        + "; ".join(problems)
+                    )
+                    eprint("the record was kept: run the rollback again to remove it")
+                    return False
                 print("=== rolled back; the worktrees, their branches and their git data were not touched ===")
             else:
-                reason = plan.account.incomplete or "its password state could not be restored"
-                eprint(f"the journal for {cfg.agent_user} was kept: {reason}, so the rollback is incomplete")
-            return complete
+                if plan.unresolved:
+                    reason = (
+                        "these resources could not be attributed to this apply, so they were left as "
+                        "they are: " + ", ".join(plan.unresolved)
+                    )
+                elif plan.inspection_failed:
+                    reason = (
+                        "the host could not be asked about a recorded target or about the sudoers "
+                        "file, so they were left as they are"
+                    )
+                else:
+                    reason = "the rollback could not be completed"
+                eprint(
+                    f"the journal for {cfg.agent_user} was kept: {plan.account.incomplete or reason}, "
+                    "so the rollback is incomplete"
+                )
+            return complete and not plan.unresolved and not plan.inspection_failed
         finally:
             self._release_pool()
+
+    def _remove_the_leftover_record(self, why: str) -> bool:
+        """A record that has nothing left in it is only leftover data.
+
+        It is removed, and the host is NOT touched: the rollback that
+        removed what this tool made has already run, and the host is not to
+        be undone a second time.
+        """
+        problems = self.store.destroy()
+        if problems:
+            eprint(f"{why}, but its record could not be removed: " + "; ".join(problems))
+            eprint("the record was kept: run the rollback again to remove it")
+            return False
+        print(f"{why}; its leftover record was removed")
+        return True
+
+    def _recover_the_unfinished_work(self) -> None:
+        """Settle what an earlier run left unfinished, before this one undoes anything.
+
+        THE RETIREMENT COMES FIRST: the modes it changed are put back, and a
+        mode that cannot be put back is a refusal that says why — a rollback
+        that starts on a host it cannot make whole is not a rollback that may
+        make it worse.
+
+        THE PHASE COMES SECOND: the resources an unfinished phase was going
+        to create are settled against the host. The ones that carry the
+        number this apply reserved for them are this tool's, and the ones
+        that do not are left alone — with a note for the operator, because a
+        rollback that removed them would remove somebody else's account.
+        """
+        cfg = self.cfg
+        if cfg.dry_run:
+            # A PLAN changes nothing: not the host, and not the journal.
+            record = self.journal.state.retirement
+            if record is not None:
+                print(
+                    f"would put back the mode of {len(record.slots)} slot file(s) an earlier run closed"
+                )
+            pending = self.journal.state.pending
+            if pending:
+                print(f"would settle the phase that did not finish ({len(pending)} resources)")
+        else:
+            problems = restore_an_unfinished_retirement(self.journal)
+            if problems:
+                raise AgentAccountError(
+                    "an earlier run left the shared pool half retired, and the modes could not be put "
+                    "back: " + "; ".join(problems) + ". The pool is left as it is: look at the slot "
+                    "files by hand before running anything else"
+                )
+        # THE ROLLBACK WRITES THE PARTIAL SETTLEMENT. The identity it
+        # confirmed against the host is what allows it to remove the
+        # resource, and that claim belongs in the journal: an apply that
+        # refuses writes nothing at all, but a rollback that keeps the
+        # journal has to say what it found.
+        outcome = settle_the_pending_phase(
+            self.journal, self.accounts, self.cfg, dry_run=cfg.dry_run, write_partial=True
+        )
+        self.state = outcome.state
+        for note in outcome.notes:
+            eprint(f"note: {note}")
 
     def _take_the_pool(self) -> None:
         """Close the shared pool to new participants and prove it is empty.
@@ -606,6 +1010,21 @@ class Rollback:
             prove_the_pool_is_free(paths, "be removed")
             return
         self._retirement = Retirement(paths, action="be removed")
+        slots = self._retirement.prepare()
+        # THE WRITE-AHEAD, and it comes BEFORE the change: the modes the
+        # retirement is about to change are the only thing that says what has
+        # to be put back, and they live nowhere but in this process. A
+        # process that dies between the change and the end would leave a pool
+        # with closed slots and no record of what they were.
+        self.journal.retirement(
+            RetirementRecord(
+                action="be removed",
+                slots=[
+                    SlotRecord(path=str(slot.path), mode=slot.mode, device=slot.device, inode=slot.inode)
+                    for slot in slots
+                ],
+            )
+        )
         self._retirement.close()
 
     def _release_pool(self) -> None:
@@ -617,8 +1036,15 @@ class Rollback:
         """
         if self._retirement is None:
             return
-        self._retirement.release()
+        problems = self._retirement.release()
+        for problem in problems:
+            eprint(f"note: {problem}")
         self._retirement = None
+        if not problems and self.store.exists():
+            # The retirement is over: nothing of it is left to put back. The
+            # journal is only written while it is there: a rollback that
+            # destroyed it must not bring it back.
+            self.journal.clear_retirement()
 
     def _restore(self, key: str, record: TargetRecord) -> bool:
         """Put a snapshot back. A path named in the dump may be gone by now — a file
@@ -686,6 +1112,12 @@ class Rollback:
         if action is None:
             return
         path = Path(action.path)
+        if action.path_observation.unknown:
+            eprint(
+                f"kept {path}: it could not be checked on the host, so the rule may still be there "
+                "-- it was left as it is"
+            )
+            return
         if not action.owned:
             eprint(f"kept {path}: this script adopted it rather than created it")
             return
