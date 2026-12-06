@@ -843,17 +843,23 @@ is a cleanup:
 
 **WHAT THE BOUND NEEDS FROM THE HOST.** Two things, inside the transition: **GNU
 coreutils `timeout`** — the tool that stops the command and then kills its process
-group, so a descendant goes with it — and **`/usr/bin/python3`**, which reads the
-monotonic clock the deadline is written in and hands `timeout` what is left of it. The
-host is asked whether it can do this, not whether the files are there: a `timeout` that
-is not coreutils' cannot bound a command, and then the kill is **not sent at all**
-(`unknown`, exit `3`). The python is the host's own: `install.sh` refuses to install
-the tool without `/usr/bin/python3` (it builds the venv from it), so a host that has
-the tool has it. The host is asked **when a bound is wanted**, not when the tool
-starts: a command that only prints a report asks the host nothing. And the ask is
-given **what is left of the deadline**: the probe runs two commands, and it may not
-take more than the question it was to enable — so a host that cannot be asked in time
-is a host that cannot bound, and nothing is sent.
+group — and **`/usr/bin/python3`**, which reads the monotonic clock the deadline is
+written in and hands `timeout` what is left of it. The host is asked whether it can do
+this, not whether the files are there: a `timeout` that is not coreutils' cannot bound
+a command, and then the kill is **not sent at all** (`unknown`, exit `3`). The python
+is the host's own: `install.sh` refuses to install the tool without `/usr/bin/python3`
+(it builds the venv from it), so a host that has the tool has it. The host is asked
+**when a bound is wanted**, not when the tool starts: a command that only prints a
+report asks the host nothing. And the ask is given **what is left of the deadline**:
+the probe runs two commands, and it may not take more than the question it was to
+enable — so a host that cannot be asked in time is a host that cannot bound, and
+nothing is sent.
+
+**THE BOUND IS ABOUT THE COMMAND, NOT ABOUT A TREE.** `timeout` escalates to the kill
+only while the command it watches is still running, so a descendant that ignores the
+stop can outlive it. Ending a whole tree is the **scope**'s job:
+`systemctl kill --kill-whom=all` reaches every process the unit holds, the descendant
+that made a POSIX session of its own included.
 
 The hard stop reaches the same tree as the graceful one and one step further: it is
 sent to the **cgroup**, so a descendant that made a POSIX session of its own (`setsid`)
