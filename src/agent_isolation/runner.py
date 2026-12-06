@@ -34,13 +34,20 @@ TRUSTED_TMP_PARENT = Path("/var/lib/agent-isolation")
 #:
 #: They are NOT forgotten: a forgotten `Popen` is a warning at collection
 #: time, and a warning is not a lifecycle. So they stay here — and they are
-#: REAPED at exit, when they have gone: a child of ours that has died is a
-#: ZOMBIE until somebody waits for it, and the only somebody here is us.
+#: looked at at exit: a child of ours that has died is a ZOMBIE until
+#: somebody waits for it, and the only somebody here is us. That look is ONE
+#: poll, and it is not a wait: a child that is still running at exit is left
+#: to the OS, not waited for here.
 _ABANDONED: list[subprocess.Popen] = []
 
 
 def _reap_abandoned() -> None:
-    """Wait for the children we could not kill, if they are gone."""
+    """Reap the children we could not kill, IF they are gone.
+
+    One poll each, at exit: the ones that have died by then are reaped, and
+    the ones that have not are left alone — this never waits for a process
+    that is still running, because exit is not the place to wait.
+    """
     for proc in _ABANDONED:
         with contextlib.suppress(Exception):
             proc.poll()

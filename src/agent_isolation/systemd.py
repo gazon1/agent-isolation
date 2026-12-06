@@ -1431,6 +1431,26 @@ class Scopes:
         that says whether it ever was. A question that ran out of time
         establishes NOTHING, so it is `unknown`: never `stopped`.
         """
+        return self._state(session, deadline)
+
+    def _state(
+        self,
+        session: SessionId,
+        deadline: float | None,
+        existed: bool | None = None,
+    ) -> str:
+        """The state of the session, with WHAT IS ALREADY KNOWN about it.
+
+        `existed` says whether the scope is known to have existed:
+        `True` when the caller has seen it, `False` when it never was, and
+        `None` when nobody knows — and only then is the journal asked.
+
+        THE JOURNAL IS A LAST RESORT, NOT A STEP. It answers for a scope
+        that was never seen: the manager cannot tell a scope that is gone
+        from one that was never created. A scope the caller SAW is not
+        that case, and asking the journal about it would make the answer
+        depend on a second source that may not answer at all.
+        """
         unit = self.unit(session)
         result = self._ask(scope_show_argv(unit), deadline)
         if result.rc != 0:
@@ -1439,7 +1459,9 @@ class Scopes:
         # about a scope that is not there because it was never loaded:
         # `not-found` is the one load state that says "there is no unit".
         gone = _properties(result.out).get("LoadState") == "not-found"
-        return parse_state(result.rc, result.out, existed=self._existed(unit, deadline) if gone else False)
+        if gone and existed is None:
+            existed = self._existed(unit, deadline)
+        return parse_state(result.rc, result.out, existed=bool(existed))
 
     def stop(self, session: SessionId) -> str:
         """Stop the session's scope, and report the state AFTER the stop.
@@ -1477,6 +1499,13 @@ class Scopes:
         never reported as cleaned up without a confirmation that comes
         AFTER the kill.
 
+        A SCOPE THAT WAS SEEN IS A SCOPE THAT EXISTED. `running` before the
+        kill is the manager's own answer that the unit was there and held a
+        tree, and that proof is carried into the question AFTER the kill:
+        so a scope the manager has let go of afterwards is GONE, and the
+        journal — which answers for a scope nobody SAW — is not asked. A
+        state that could not be read is no such proof, so it keeps asking.
+
         A KILL THAT FAILED IS A FAILED OPERATION. An unsuccessful signal
         proves nothing: not that the tree is gone, and not that it is
         still there. So a kill that failed is `unknown` — even when the
@@ -1513,6 +1542,14 @@ class Scopes:
             # to it could only fail — and a failed signal is a failed
             # operation. The operation is not started at all.
             return STATE_STOPPED
+        # A SCOPE THAT WAS SEEN IS A SCOPE THAT EXISTED. `running` is the
+        # manager's own answer that the unit was there and held processes:
+        # that is a proof of existence, and it is carried into the question
+        # AFTER the kill. So a scope the manager has let go of afterwards is
+        # GONE, and the journal is not asked about it: the journal is what
+        # answers for a scope nobody SAW. A state that could not be read is
+        # not such a proof, so it keeps asking.
+        existed = True if before == STATE_RUNNING else None
         # The kill is a BOUNDED question: it must not outlive the deadline,
         # and nobody on this side of the transition can stop it.
         result = self._ask(scope_kill_argv(unit), deadline, destructive=True)
@@ -1521,15 +1558,25 @@ class Scopes:
             # reported but the truth — not even when the scope happens to
             # be gone afterwards.
             return STATE_UNKNOWN
-        return self._settled_state(session, timeout)
+        return self._settled_state(session, timeout, existed=existed)
 
-    def _settled_state(self, session: SessionId, timeout: float) -> str:
+    def _settled_state(
+        self,
+        session: SessionId,
+        timeout: float,
+        existed: bool | None = None,
+    ) -> str:
         """The state AFTER the kill, once the tree has had its moment to go.
 
         The kill is confirmed by the state, and the state can be asked while
         the tree is still leaving. `unknown` is returned as it is — a
         manager that cannot be asked is not asked again — and a tree that is
         still there when the wait is spent is `running`.
+
+        `existed` is WHAT IS ALREADY KNOWN about the scope: the proof the
+        caller carries over from the question before the kill. A scope that
+        was seen is a scope that existed, so the journal is not asked about
+        it again — and a scope nobody saw keeps asking.
 
         EVERY QUESTION GETS WHAT IS LEFT OF THE WAIT. The state is asked
         through the same DEADLINE the wait is measured in, so no question
@@ -1550,7 +1597,7 @@ class Scopes:
                 # The wait is spent: the tree is not asked again, and the
                 # last thing that was SEEN is what is reported.
                 return state
-            state = self.state(session, deadline)
+            state = self._state(session, deadline, existed)
             if state != STATE_RUNNING:
                 return state
             time.sleep(min(KILL_POLL_SECONDS, remaining))

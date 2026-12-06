@@ -875,6 +875,12 @@ and says nothing about a name that never was. A scope the journal remembers and 
 manager no longer holds is `stopped`; a scope the journal does not remember is
 `unknown`, because it may simply not exist yet.
 
+**The hard stop carries that proof with it.** A scope that was **seen** holding a tree
+before the kill is a scope that existed, so a manager that lets go of it afterwards has
+ended it: the journal is not asked again, and the answer is `stopped` without it. The
+journal stays what it was for — a scope nobody saw. A kill that **failed** is `unknown`
+whatever the scope looks like afterwards: a signal that was refused proves nothing.
+
 **Only `not-found` is the journal's business.** `LoadState=loaded` is read for the
 state of the scope itself; any other load state (`error`, `bad-setting`, `masked`), a
 missing property or an answer that cannot be read is `unknown`, even when the scope

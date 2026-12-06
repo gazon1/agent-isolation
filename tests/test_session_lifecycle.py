@@ -579,6 +579,10 @@ class TestTheHardStop:
             # A kill that WORKED, and the scope the manager has already
             # let go of: the journal still remembers it, so it is stopped.
             ('running', 0, 'gone', True, systemd.STATE_STOPPED, True),
+            # The same, and the journal does NOT remember it — it does not
+            # have to: the scope was SEEN holding a tree before the kill,
+            # and a scope that was seen is a scope that existed.
+            ('running', 0, 'gone', False, systemd.STATE_STOPPED, True),
             # A kill that FAILED is a failed operation, however the scope
             # looks afterwards — not even a scope that left by itself.
             ('running', 1, 'stopped', True, systemd.STATE_UNKNOWN, True),
@@ -622,6 +626,71 @@ class TestTheHardStop:
         assert [argv for argv in runner.executed if argv == kill(ID)] == (
             [kill(ID)] if signalled else []
         ), runner.executed
+
+    @pytest.mark.parametrize(
+        'journal_answer',
+        (
+            # The journal says nothing about this scope.
+            Result(0, '', ''),
+            # The journal cannot be read at all.
+            Result(1, '', 'Failed to connect to bus'),
+            # The journal ran out of time.
+            Result(124, '', 'timed out after 5.0s'),
+        ),
+    )
+    def test_a_scope_that_was_seen_is_stopped_without_asking_the_journal(
+        self, tree, journal_answer,
+    ):
+        """THE PROOF IS CARRIED OVER, NOT ASKED FOR AGAIN. The scope was
+        SEEN holding a tree before the kill: that is the manager's own
+        answer that the unit was there. So when the manager has let go of
+        it afterwards, the scope is GONE — and the journal, which answers
+        for a scope nobody SAW, is not asked at all: a second source that
+        may not answer must not decide an answer that is already proved.
+        """
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [
+                Result(0, loaded(tasks=2), ''),
+                Result(0, GONE, ''),
+            ],
+            tuple(journal(ID)): [journal_answer],
+            tuple(kill(ID)): [Result(0, '', '')],
+        })
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
+        assert journal(ID) not in runner.executed, runner.executed
+
+    def test_a_kill_that_failed_is_unknown_even_when_the_scope_is_gone(self, tree):
+        """A FAILED SIGNAL PROVES NOTHING. The scope was seen, and it is
+        gone afterwards — but the kill itself failed, so the operation is a
+        failed one: `unknown`, and never a cleanup. The proof of existence
+        does not turn a failed kill into a successful one.
+        """
+        scopes, _ = self._scopes(tree, {
+            tuple(show(ID)): [
+                Result(0, loaded(tasks=2), ''),
+                Result(0, GONE, ''),
+            ],
+            tuple(journal(ID)): [Result(0, REMEMBERED, '')],
+            tuple(kill(ID)): [Result(1, '', f'Unit agent-session-{ID}.scope not loaded.')],
+        })
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
+
+    def test_a_scope_that_was_never_seen_still_asks_the_journal(self, tree):
+        """UNKNOWN IS NOT A PROOF. A scope whose state could not be read
+        before the kill is not a scope anybody SAW, so the journal is still
+        asked about it afterwards: a scope the journal does not remember
+        never existed, and that is `unknown`, not `stopped`.
+        """
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [
+                Result(1, '', 'Failed to connect to bus'),
+                Result(0, GONE, ''),
+            ],
+            tuple(journal(ID)): [Result(0, '', '')],
+            tuple(kill(ID)): [Result(0, '', '')],
+        })
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
+        assert journal(ID) in runner.executed, runner.executed
 
     def test_the_tree_may_still_be_there_when_the_kill_returns(self, tree):
         """`systemctl kill` sends the signal and RETURNS: it does not wait
