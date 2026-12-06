@@ -689,11 +689,13 @@ class TestTheHardStop:
         assert touched == [kill(ID)], runner.executed
         assert all(OTHER not in ' '.join(argv) for argv in touched), runner.executed
 
-    def test_every_question_of_the_kill_has_a_deadline(self, tree, monkeypatch):
-        """THE OPERATION IS BOUNDED. A question of the manager that never
-        comes back must not hold the verb FOREVER, so every question the
-        kill asks is given what is left of the budget it was given — the
-        kill itself, and the state after it.
+    def test_every_question_of_the_kill_has_a_caller_deadline(self, tree, monkeypatch):
+        """THE OPERATION IS BOUNDED ON THE CALLER SIDE. A question of the
+        manager that never comes back must not hold the verb FOREVER, so every
+        question the kill asks is given what is left of the budget it was
+        given — the kill itself, and the state after it. The bound the COMMAND
+        carries is a different thing, and it is asked about where it is given:
+        on the destructive question only.
         """
         monkeypatch.setattr(systemd, 'time', FakeClock())
         scopes, runner = self._scopes(tree, {
