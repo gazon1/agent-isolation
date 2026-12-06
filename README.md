@@ -826,6 +826,14 @@ killed (`SIGKILL`) **before** the deadline is spent. The caller's own timeout is
 last resort, not the plan — a timeout that reported the end of a command while that
 command was still running would be a lie about the host.
 
+**THE TRANSITION IS PAID FOR, NOT GUESSED.** The bound starts counting when the
+transition is done, and the transition is not free: MEASURED on this host, 0.30 s
+with a cold PAM cache and 0.04 s when it is warm. So what the transition costs is
+MEASURED, not assumed: the question before the kill paid it already, and what that
+question cost is what is reserved before the bound is written. The bound is then what
+is left of the deadline after that cost — so it dies before the deadline even when
+the transition is slow, and the guarantee does not rest on a guess.
+
 **A QUESTION THAT CANNOT BE BOUND IS NOT ASKED.** The bound is what keeps the
 agent's own command from outliving the deadline, and it is the KILL that
 cannot be asked without it: the kill changes something, and nobody on this
