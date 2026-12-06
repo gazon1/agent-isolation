@@ -1259,6 +1259,35 @@ exit 0
         assert systemd._CAPABILITY is None
         assert systemd.can_bound(0.0) is False
 
+    def test_a_probe_that_times_out_is_not_remembered(self, tmp_path, monkeypatch):
+        """A HOST THAT DID NOT ANSWER IN TIME IS NOT REMEMBERED. The
+        first question is answered and the second one runs out of the
+        budget: that is not an answer, it is a host that was not asked —
+        so it may answer the next question, with a budget of its own.
+        """
+        monkeypatch.setattr(systemd, 'TIMEOUT', self._timeout(tmp_path, '''
+case "$1" in
+  --version) echo "timeout (GNU coreutils) 9.4"; exit 0;;
+esac
+exec sleep 30
+'''))
+        monkeypatch.setattr(systemd, '_CAPABILITY', None)
+        assert systemd._can_bound(0.5) is None
+        assert systemd.can_bound(0.5) is False
+        assert systemd._CAPABILITY is None, 'a host that did not answer was remembered'
+
+    def test_a_timeout_that_cannot_be_run_at_all_cannot_bound(self, tmp_path, monkeypatch):
+        """A TOOL THAT CANNOT BE RUN IS AN ANSWER, NOT A CRASH. The file
+        is there and it is executable, and running it fails — so the host
+        has no usable `timeout`, and the question is `false` rather than a
+        traceback out of the verb.
+        """
+        tool = tmp_path / 'timeout'
+        tool.write_text('this is not a program')
+        tool.chmod(0o755)
+        monkeypatch.setattr(systemd, 'TIMEOUT', str(tool))
+        assert systemd._can_bound(5.0) is False
+
     def test_reading_the_module_asks_the_host_nothing(self):
         """AND NOTHING IS ASKED AT IMPORT. A fresh interpreter that only
         reads the module has asked the host nothing: the capability is

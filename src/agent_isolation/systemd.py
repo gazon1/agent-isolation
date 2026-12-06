@@ -1055,17 +1055,29 @@ def _can_bound(budget: float) -> bool | None:
             return subprocess.run(argv, capture_output=True, text=True, timeout=remaining)
         except subprocess.TimeoutExpired:
             return None
-        except OSError:
-            return False
 
-    version = ask([TIMEOUT, "--version"])
+    try:
+        version = ask([TIMEOUT, "--version"])
+    except OSError:
+        # The tool could not be RUN at all: this host has no usable
+        # `timeout`, and that is an answer, not a question that went
+        # unanswered.
+        return False
     if version is None:
+        # The host did not answer in time: it is not a host that cannot
+        # bound, it is a host that was NOT ASKED — and it is not
+        # remembered, so the next question may ask it again.
         return None
     if version.returncode != 0 or "coreutils" not in version.stdout:
         return False
-    probe = ask([TIMEOUT, f"--kill-after={MANAGER_KILL_AFTER}", "10", "true"])
-    if probe is None:
+    try:
+        probe = ask([TIMEOUT, f"--kill-after={MANAGER_KILL_AFTER}", "10", "true"])
+    except OSError:
         return False
+    if probe is None:
+        # NOT ANSWERED IN TIME — the same as above: not remembered, and the
+        # caller treats it as a host it cannot ask.
+        return None
     return probe.returncode == 0
 
 
