@@ -1154,6 +1154,11 @@ class Scopes:
         with no room left in it — the question is NOT asked at all. A
         destructive command that nobody confirmed is worse than no command.
 
+        ONLY THE DESTRUCTIVE QUESTION IS BOUNDED. The questions that merely
+        LOOK (the scope, the journal) are asked as they always were: they
+        change nothing, so a command that outlives the caller's timeout
+        harms nothing either, and they keep the timing they had.
+
         WITHOUT a deadline the question is asked as it always was — the
         `--stop` path and the plain report keep their own timing.
         """
@@ -1174,7 +1179,9 @@ class Scopes:
             # deadline: so it is NOT asked — a destructive command that
             # outlives the deadline is a signal nobody confirmed.
             return Result(124, "", "the question cannot be bounded")
-        argv = manager_argv(uid, self.agent_user, argv, remaining)
+        # The bound goes to the DESTRUCTIVE question only: the questions
+        # that merely look keep the timing they always had.
+        argv = manager_argv(uid, self.agent_user, argv, remaining if bounded else None)
         if remaining is None:
             return self.runner.capture(*argv)
         return self.runner.capture(*argv, timeout=remaining)

@@ -754,20 +754,25 @@ class TestTheHardStop:
             tuple(kill(ID)): [Result(0, '', '')],
         })
         scopes.kill(systemd.SessionId(ID))
-        asked = runner.asked[0]
+        # The KILL is the question that must be bounded: it changes
+        # something, and the question that merely looks is asked as it
+        # always was.
+        index = [i for i, argv in enumerate(runner.asked) if plain(argv) == kill(ID)]
+        assert index, runner.asked
+        asked = runner.asked[index[0]]
         assert systemd.TIMEOUT in asked, asked
         # The bound is INSIDE the transition: the sudo that changes the
         # user, the clean environment, and only then the bound, and the
         # manager's own command is what it bounds.
-        index = asked.index(systemd.TIMEOUT)
-        assert asked[:index].count('--') == 1, asked
-        assert asked[index - 1].startswith('XDG_RUNTIME_DIR='), asked
-        assert asked[index + 3:] == systemd.scope_show_argv(systemd.unit_name(systemd.SessionId(ID))), asked
+        at = asked.index(systemd.TIMEOUT)
+        assert asked[:at].count('--') == 1, asked
+        assert asked[at - 1].startswith('XDG_RUNTIME_DIR='), asked
+        assert asked[at + 3:] == systemd.scope_kill_argv(systemd.unit_name(systemd.SessionId(ID))), asked
         bound = bound_of(asked)
-        assert 0 < bound < runner.timeouts[0], (asked, runner.timeouts)
+        assert 0 < bound < runner.timeouts[index[0]], (asked, runner.timeouts)
         # The command is DEAD before the deadline is spent: the term comes
         # first, and the kill follows it.
-        assert bound + kill_after_of(asked) < runner.timeouts[0], (asked, runner.timeouts)
+        assert bound + kill_after_of(asked) < runner.timeouts[index[0]], (asked, runner.timeouts)
 
     def test_the_bound_is_what_is_left_of_the_deadline(self, tree, monkeypatch):
         """THE BOUND IS THE TIME THAT IS LEFT. The question before the kill
@@ -786,16 +791,17 @@ class TestTheHardStop:
         })
         scopes = systemd.Scopes('agent', tree.context().accounts, runner)
         scopes.kill(systemd.SessionId(ID))
-        bounds = [bound_of(argv) for argv in runner.asked]
+        # Only the destructive question carries a bound: the question that
+        # merely looks is asked as it always was.
+        bounds = [
+            bound_of(argv) for argv in runner.asked if systemd.TIMEOUT in argv
+        ]
+        assert len(bounds) == 1, runner.asked
+        # The kill is given what is LEFT: the clock moved by the answer to
+        # the question before it, so the bound is smaller by exactly that.
         assert bounds[0] == pytest.approx(
-            systemd.KILL_COMMAND_SECONDS - systemd.MANAGER_BOUND_MARGIN
-        ), bounds
-        # The second question is given what is LEFT: the clock moved by the
-        # first answer, so the bound is smaller by exactly that much.
-        assert bounds[1] == pytest.approx(
             systemd.KILL_COMMAND_SECONDS - 0.25 - systemd.MANAGER_BOUND_MARGIN
         ), bounds
-        assert bounds[1] < bounds[0], bounds
 
     def test_a_host_that_cannot_bound_the_kill_does_not_kill(self, tree, monkeypatch):
         """A HOST THAT CANNOT BOUND THE KILL DOES NOT KILL. The kill is a

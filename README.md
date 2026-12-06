@@ -820,11 +820,11 @@ like any other failure. The `--stop` path is unchanged: it was never a bounded o
 inside the transition into the agent (`sudo --user=agent -- env -i … systemctl
 --user …`), so the process that answers it runs as the **agent** — and the developer
 cannot signal it: MEASURED on this host, a signal to a process of the agent's user is
-refused. So the deadline is not the only bound: the command carries a bound of its own,
-what is LEFT of that deadline, and it is told to stop (`SIGTERM`) and then killed
-(`SIGKILL`) **before** the deadline is spent. The caller's own timeout is the last
-resort, not the plan — a timeout that reported the end of a command while that command
-was still running would be a lie about the host.
+refused. So the deadline is not the only bound: the KILL carries a bound of its
+own — what is LEFT of that deadline — and it is told to stop (`SIGTERM`) and then
+killed (`SIGKILL`) **before** the deadline is spent. The caller's own timeout is the
+last resort, not the plan — a timeout that reported the end of a command while that
+command was still running would be a lie about the host.
 
 **A QUESTION THAT CANNOT BE BOUND IS NOT ASKED.** The bound is what keeps the
 agent's own command from outliving the deadline, and it is the KILL that
