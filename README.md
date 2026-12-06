@@ -825,6 +825,16 @@ what is LEFT of that deadline, and it is told to stop (`SIGTERM`) and then kille
 (`SIGKILL`) **before** the deadline is spent. The caller's own timeout is the last
 resort, not the plan — a timeout that reported the end of a command while that command
 was still running would be a lie about the host.
+
+**A QUESTION THAT CANNOT BE BOUND IS NOT ASKED.** The bound is what keeps the
+agent's own command from outliving the deadline, and it is the KILL that
+cannot be asked without it: the kill changes something, and nobody on this
+side of the transition can stop it. So on a host without `timeout`, or with
+a deadline too short to hold a bound, the kill is **not sent at all** and the
+operation is `unknown` — a signal that nobody confirmed is worse than no
+signal. The questions that only LOOK (the scope, the journal) are asked as
+they always were.
+
 **THE BOUND IS A BUDGET, NOT A CLOCK.** The 5 s and the 2 s are what the tool WAITS
 FOR: a question that runs out of its budget is given up on, and the operation ends as
 `unknown`. They are not a promise that the verb returns within 7 s of wall-clock time.

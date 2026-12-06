@@ -978,8 +978,12 @@ def bounded_argv(argv: Sequence[str], seconds: float) -> list[str]:
     """
     if not HAS_TIMEOUT:
         return list(argv)
-    bound = max(0.01, seconds - MANAGER_BOUND_MARGIN)
-    kill_after = max(0.01, min(MANAGER_KILL_AFTER, seconds - bound - 0.01))
+    bound = seconds - MANAGER_BOUND_MARGIN
+    kill_after = min(MANAGER_KILL_AFTER, seconds - bound - 0.01)
+    if bound <= 0 or kill_after <= 0 or bound + kill_after >= seconds:
+        # There is no room for a bound that is DEAD before the deadline is
+        # spent: so the command is not bound, rather than bound past it.
+        return list(argv)
     return [TIMEOUT, f'--kill-after={kill_after:.3f}', f'{bound:.3f}', *argv]
 
 
@@ -1116,7 +1120,12 @@ class Scopes:
             )
         return entry.uid
 
-    def _ask(self, argv: Sequence[str], deadline: float | None = None) -> Result:
+    def _ask(
+        self,
+        argv: Sequence[str],
+        deadline: float | None = None,
+        bounded: bool = False,
+    ) -> Result:
         """Ask the agent's own user manager, from the developer's side.
 
         A DEADLINE, when the caller has one, is the caller's: the question
@@ -1130,6 +1139,13 @@ class Scopes:
         killed by the agent's own side, before the deadline is spent, and
         the caller's timeout is only the last resort.
 
+        A BOUNDED QUESTION IS A DESTRUCTIVE ONE. A question that asks the
+        manager to CHANGE something (the kill) must not outlive the deadline,
+        and nobody on this side of the transition can stop it: so when it
+        cannot be given that bound — a host without `timeout`, or a deadline
+        with no room left in it — the question is NOT asked at all. A
+        destructive command that nobody confirmed is worse than no command.
+
         WITHOUT a deadline the question is asked as it always was — the
         `--stop` path and the plain report keep their own timing.
         """
@@ -1141,6 +1157,11 @@ class Scopes:
                 # The budget is spent: the question is NOT asked at all, and
                 # an unasked question is answered by nobody.
                 return Result(124, "", "the deadline is spent")
+        if bounded and (not HAS_TIMEOUT or remaining is None or remaining <= MANAGER_BOUND_MARGIN):
+            # This question CANNOT be given a bound that dies before the
+            # deadline: so it is NOT asked — a destructive command that
+            # outlives the deadline is a signal nobody confirmed.
+            return Result(124, "", "the question cannot be bounded")
         argv = manager_argv(uid, self.agent_user, argv, remaining)
         if remaining is None:
             return self.runner.capture(*argv)
@@ -1269,7 +1290,9 @@ class Scopes:
             # to it could only fail — and a failed signal is a failed
             # operation. The operation is not started at all.
             return STATE_STOPPED
-        result = self._ask(scope_kill_argv(unit), deadline)
+        # The kill is a BOUNDED question: it must not outlive the deadline,
+        # and nobody on this side of the transition can stop it.
+        result = self._ask(scope_kill_argv(unit), deadline, bounded=True)
         if result.rc != 0:
             # The signal FAILED: nothing was proved, so nothing is
             # reported but the truth — not even when the scope happens to

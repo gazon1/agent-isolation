@@ -755,6 +755,13 @@ class TestTheHardStop:
         scopes.kill(systemd.SessionId(ID))
         asked = runner.asked[0]
         assert systemd.TIMEOUT in asked, asked
+        # The bound is INSIDE the transition: the sudo that changes the
+        # user, the clean environment, and only then the bound, and the
+        # manager's own command is what it bounds.
+        index = asked.index(systemd.TIMEOUT)
+        assert asked[:index].count('--') == 1, asked
+        assert asked[index - 1].startswith('XDG_RUNTIME_DIR='), asked
+        assert asked[index + 3:] == systemd.scope_show_argv(systemd.unit_name(systemd.SessionId(ID))), asked
         bound = bound_of(asked)
         assert 0 < bound < runner.timeouts[0], (asked, runner.timeouts)
         # The command is DEAD before the deadline is spent: the term comes
@@ -781,25 +788,99 @@ class TestTheHardStop:
         assert bounds[0] == pytest.approx(
             systemd.KILL_COMMAND_SECONDS - systemd.MANAGER_BOUND_MARGIN
         ), bounds
+        # The second question is given what is LEFT: the clock moved by the
+        # first answer, so the bound is smaller by exactly that much.
+        assert bounds[1] == pytest.approx(
+            systemd.KILL_COMMAND_SECONDS - 0.25 - systemd.MANAGER_BOUND_MARGIN
+        ), bounds
         assert bounds[1] < bounds[0], bounds
 
-    def test_a_host_without_a_timeout_asks_the_question_as_it_was(self, tree, monkeypatch):
-        """A HOST WITHOUT `timeout` IS NOT A HOST WITHOUT A QUESTION. The
-        bound is what keeps the agent's own command from outliving the
-        deadline; a host that has no `timeout` cannot be given one — so the
-        question is asked the old way, which is no worse than before.
+    def test_a_host_that_cannot_bound_the_kill_does_not_kill(self, tree, monkeypatch):
+        """A HOST THAT CANNOT BOUND THE KILL DOES NOT KILL. The kill is a
+        destructive question: it runs as the agent, and nobody on this
+        side can stop it. A host without `timeout` cannot give that
+        command a bound — so the kill is NOT asked at all, and the
+        operation is `unknown`: a signal nobody confirmed is worse than
+        no signal.
         """
         monkeypatch.setattr(systemd, 'HAS_TIMEOUT', False)
         monkeypatch.setattr(systemd, 'time', FakeClock())
         scopes, runner = self._scopes(tree, {
-            tuple(show(ID)): [
-                Result(0, loaded(tasks=2), ''),
-                Result(0, loaded(tasks=0, active='inactive'), ''),
-            ],
+            tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
             tuple(kill(ID)): [Result(0, '', '')],
         })
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
+        assert [argv for argv in runner.executed if argv == kill(ID)] == [], runner.executed
+        # And the questions that ARE asked carry no bound: this host has
+        # no timeout to give one.
+        assert all(systemd.TIMEOUT not in argv for argv in runner.asked), runner.asked
+
+    def test_a_deadline_with_no_room_for_a_bound_asks_nothing(self, tree, monkeypatch):
+        """THERE IS NO ROOM FOR A BOUND, SO THERE IS NO KILL. The budget
+        left is smaller than the margin the bound needs, so the destructive
+        question cannot be given a bound that dies before the deadline —
+        so it is NOT asked, and the operation is `unknown`.
+        """
+        clock = FakeClock()
+        monkeypatch.setattr(systemd, 'time', clock)
+
+        class Greedy(Answers):
+            """A manager whose first answer takes all but a sliver."""
+
+            def _exec(self, argv, input_text, capture, timeout=None):
+                result = super()._exec(argv, input_text, capture, timeout)
+                clock.now += systemd.KILL_COMMAND_SECONDS - 0.1
+                return result
+
+        runner = Greedy({
+            tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
+            tuple(kill(ID)): [Result(0, '', '')],
+        })
+        scopes = systemd.Scopes('agent', tree.context().accounts, runner)
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
+        assert [argv for argv in runner.executed if argv == kill(ID)] == [], runner.executed
+
+    def test_a_bound_is_always_dead_before_the_deadline(self, tree, monkeypatch):
+        """A BOUND NEVER OUTLIVES THE DEADLINE. Whatever is left of the
+        budget, the command is either not bound at all — there is no room
+        for a bound — or given one that is DEAD before the deadline is
+        spent. Never one that runs past it.
+        """
+        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
+        for seconds in (0.001, 0.01, 0.015, 0.1, 0.26, 1.0, 5.0):
+            argv = systemd.bounded_argv(['/usr/bin/systemctl'], seconds)
+            if systemd.TIMEOUT not in argv:
+                continue
+            assert bound_of(argv) + kill_after_of(argv) < seconds, (seconds, argv)
+
+    def test_the_bound_dies_before_the_deadline_even_when_it_is_short(self, tree, monkeypatch):
+        """THE BOUND IS DEAD BEFORE THE DEADLINE, WHATEVER IT IS. The
+        budget can be almost spent when the kill is asked; the command
+        still gets a bound that ends BEFORE the deadline, never one that
+        outlives it.
+        """
+        clock = FakeClock()
+        monkeypatch.setattr(systemd, 'time', clock)
+
+        class Greedy(Answers):
+            """A manager whose first answer takes all but a sliver."""
+
+            def _exec(self, argv, input_text, capture, timeout=None):
+                result = super()._exec(argv, input_text, capture, timeout)
+                clock.now += systemd.KILL_COMMAND_SECONDS - 0.3
+                return result
+
+        runner = Greedy({
+            tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
+            tuple(kill(ID)): [Result(0, '', '')],
+        })
+        scopes = systemd.Scopes('agent', tree.context().accounts, runner)
         scopes.kill(systemd.SessionId(ID))
-        assert systemd.TIMEOUT not in runner.asked[0], runner.asked[0]
+        index = [i for i, argv in enumerate(runner.asked) if plain(argv) == kill(ID)]
+        assert index, runner.asked
+        asked = runner.asked[index[0]]
+        bound = bound_of(asked)
+        assert bound + kill_after_of(asked) < runner.timeouts[index[0]], (asked, runner.timeouts)
 
     def test_a_deadline_that_is_spent_before_the_kill_asks_nothing(self, tree, monkeypatch):
         """THE DEADLINE WENT BEFORE THE COMMAND. The question before the
