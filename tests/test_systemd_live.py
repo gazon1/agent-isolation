@@ -54,7 +54,7 @@ from agent_isolation import systemd
 from agent_isolation.cli import cli
 from agent_isolation.policy import HostLimits
 from agent_isolation.systemd import CONTROL_FILES, expected_value, probe_command, scope_argv
-from support.proc import run_command
+from support.proc import bounded_run, run_command
 
 #: This suite needs a real host and a real user manager, and it is opt-in by
 #: an environment variable.
@@ -560,28 +560,17 @@ CLEANUP_SECONDS = 10.0
 CLEANUP_TIMEOUT = 5.0
 
 
-def _cleanup_run(argv, timeout: float = CLEANUP_TIMEOUT):
-    """Run ARGV for the CLEANUP, BOUNDED, and never raise.
-
-    The cleanup is best effort: a command that does not finish, or does not
-    exist, is not a reason to keep the suite waiting.
-    """
-    try:
-        return run_command(argv, check=False, timeout=timeout)
-    except Exception:
-        return None
-
-
-def _scope_is_gone(unit: str) -> bool:
+def _scope_is_gone(unit: str, timeout: float = CLEANUP_TIMEOUT) -> bool:
     """Whether the AGENT's manager still holds this scope.
 
     The MANAGER is asked, not the tool: the cleanup must not depend on the
-    mechanism under test.
+    mechanism under test. The question is given the time that is LEFT, so
+    one query cannot outlive the cleanup's own deadline.
     """
-    answer = _cleanup_run(_agent_argv([
+    answer = bounded_run(_agent_argv([
         '/usr/bin/systemctl', '--user', 'show',
         systemd.scope_name(unit), '-p', 'LoadState',
-    ]))
+    ]), timeout=timeout)
     return answer is not None and answer.returncode == 0 and 'LoadState=not-found' in answer.stdout
 
 
@@ -590,18 +579,21 @@ def _clean_scope(unit: str) -> bool:
 
     The cleanup is INDEPENDENT of the mechanism under test — it asks the
     manager, not the tool — and it is BOUNDED: a scope that does not go is
-    reported, never waited for forever.
+    reported, never waited for forever. The deadline bounds the WHOLE
+    cleanup: a question that is asked is given only what is left of it.
     """
-    _cleanup_run(_agent_argv([
+    bounded_run(_agent_argv([
         '/usr/bin/systemctl', '--user', 'kill',
         '--signal=SIGKILL', '--kill-whom=all', systemd.scope_name(unit),
-    ]))
+    ]), timeout=CLEANUP_TIMEOUT)
     deadline = time.monotonic() + CLEANUP_SECONDS
-    while time.monotonic() < deadline:
-        if _scope_is_gone(unit):
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if _scope_is_gone(unit, timeout=min(CLEANUP_TIMEOUT, remaining)):
             return True
         time.sleep(0.1)
-    return False
 
 
 def _stop_process(process) -> None:
@@ -620,19 +612,7 @@ def _remove_files(paths) -> None:
     """
     for path in paths:
         with contextlib.suppress(Exception):
-            _cleanup_run(_agent_argv(['/usr/bin/rm', '-f', path]))
-
-
-def test_the_cleanup_command_is_bounded():
-    """THE CLEANUP'S OWN COMMANDS ARE BOUNDED. A command that does not
-    finish is not a reason to keep the suite waiting: the cleanup gives it
-    up, and it says so by answering nothing at all.
-    """
-    started = time.monotonic()
-    answer = _cleanup_run([sys.executable, '-c', 'import time; time.sleep(30)'], timeout=0.5)
-    elapsed = time.monotonic() - started
-    assert answer is None, 'the cleanup waited for a command that never ends'
-    assert elapsed < 10, f'the cleanup held the suite for {elapsed:.1f}s'
+            bounded_run(_agent_argv(['/usr/bin/rm', '-f', path]), timeout=CLEANUP_TIMEOUT)
 
 
 class TestTheHardStop:

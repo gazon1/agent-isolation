@@ -16,7 +16,7 @@ import time
 
 import pytest
 
-from support.proc import CommandFailed, CommandTimeout, describe, run_command
+from support.proc import CommandFailed, CommandTimeout, bounded_run, describe, run_command
 
 
 def _own_process_group() -> None:
@@ -159,6 +159,22 @@ class TestTheHelper:
         """A shell would expand the glob; an argv does not."""
         result = run_command(['printf', '%s', '$HOME'])
         assert result.stdout == '$HOME'
+
+    def test_a_command_that_never_finishes_is_given_up_on(self):
+        """THE BOUND IS REAL. A command that outlives its timeout is not
+        waited for: the caller is told nothing, and it is told in time. A
+        cleanup that uses this cannot be held by a manager that stopped
+        answering.
+        """
+        started = time.monotonic()
+        answer = bounded_run(['sh', '-c', 'sleep 30'], timeout=0.5)
+        elapsed = time.monotonic() - started
+        assert answer is None
+        assert elapsed < 3, f'the helper waited {elapsed:.1f}s for a command that never ends'
+
+    def test_a_command_that_does_not_exist_is_given_up_on(self):
+        """A command that is not there is not a reason to raise either."""
+        assert bounded_run(['/nowhere/at/all'], timeout=1.0) is None
 
     def test_the_diagnostic_formatter_says_the_same_thing(self):
         message = describe(['ls', '/nowhere'], 2, '', 'no such file')
