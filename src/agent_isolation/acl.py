@@ -689,6 +689,12 @@ def unrelated_would_widen(
     `setfacl --modify` raises the mask to cover the union of the existing mask and the
     bits it adds. Using `needed` alone would report a widening for bits the new mask
     never grants.
+
+    Both sides of the comparison are the KERNEL's own bits -- the entry's bits
+    capped by the mask that is there now -- and not the bits a report CLAIMS are
+    effective: a stale or hand-edited snapshot can claim bits the mask does not
+    imply, and measuring against such a claim can call a narrowing a widening,
+    or let a third party gain a bit in silence.
     """
     mask = find_entry(entries, AclSpec("mask", "", "rwx", default=default))
     if mask is None:
@@ -726,7 +732,14 @@ def unrelated_would_widen(
         # `user::` (owner) and `other::` are outside the mask.
         if entry.tag in ("user", "other") and entry.qualifier == "":
             continue
-        before = entry.effective_perms
+        # The bits the KERNEL grants now: the entry's own bits capped by the
+        # mask that is there NOW. The REPORTED effective bits are not the
+        # yardstick -- a stale or hand-edited snapshot can claim bits the
+        # mask does not imply, and measuring the new bits against such a
+        # claim can call a narrowing a widening, or let a third party gain a
+        # bit in silence. Both sides are computed the same way, so "after"
+        # can only ADD bits to "before".
+        before = "".join(bit if (bit in entry.perms and bit in old_ceiling) else "-" for bit in "rwx")
         after = "".join(bit if (bit in entry.perms and bit in new_ceiling) else "-" for bit in "rwx")
         if after != before:
             widened.append(f"{entry} ({before} -> {after})")
