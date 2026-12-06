@@ -2,6 +2,7 @@
 
 import inspect
 import pathlib
+import tomllib
 
 from agent_isolation.acl import calculate_grants
 from agent_isolation.bootstrap import reexec_command
@@ -93,6 +94,48 @@ class TestArchitecture:
         assert 'facts' in signature.parameters, signature.parameters
         assert signature.parameters['common_dirs'].kind == inspect.Parameter.KEYWORD_ONLY, 'the host answers are keyword-only, so a caller cannot pass them positionally'
         assert signature.parameters['facts'].kind == inspect.Parameter.KEYWORD_ONLY, 'the host answers are keyword-only, so a caller cannot pass them positionally'
+
+    def test_the_property_suite_needs_no_host(self):
+        """The property tests are about policy, so they may not touch a host.
+
+        A generated example that shells out would need root, would be slow, and
+        would test the machine instead of the rule. The modules the suite
+        exercises are pure, and that is what makes the suite possible.
+
+        The claim is enforced by an architecture contract, not by a check of
+        this file's own: an import-linter contract names the modules the
+        property suite exercises and the host machinery they may not reach, so
+        the boundary is the one the CI runs. This test only says that the
+        contract is there and that it covers those modules -- a contract
+        quietly narrowed would let the boundary rot without anybody noticing.
+        """
+        manifest = tomllib.loads((REPO_ROOT / 'pyproject.toml').read_text(encoding='utf-8'))
+        contracts = manifest['tool']['importlinter']['contracts']
+        pinned = [
+            contract
+            for contract in contracts
+            if contract['name'] == 'the modules the property suite exercises do not reach for a host'
+        ]
+        assert pinned, 'no contract pins the modules the property suite exercises'
+        contract = pinned[0]
+        assert {'agent_isolation.acl', 'agent_isolation.state'} <= set(contract['source_modules']), contract
+        forbidden = set(contract['forbidden_modules'])
+        for host in ('agent_isolation.accounts', 'agent_isolation.ansible', 'agent_isolation.runner',
+                     'agent_isolation.systemd', 'agent_isolation.heavy'):
+            assert host in forbidden, f'{host} may not be reachable from the property suite modules'
+
+    def test_the_property_library_is_a_dev_dependency_and_not_a_runtime_one(self):
+        """A property library in the runtime dependencies would be installed
+
+        on every host for a test-time need, and the elevated half re-executes
+        what is installed: the shipped tool must not carry what only the
+        tests use.
+        """
+        manifest = tomllib.loads((REPO_ROOT / 'pyproject.toml').read_text(encoding='utf-8'))
+        runtime = manifest['project']['dependencies']
+        assert not [dep for dep in runtime if dep.startswith('hypothesis')], 'hypothesis is a test-time library'
+        dev = manifest['dependency-groups']['dev']
+        assert [dep for dep in dev if dep.startswith('hypothesis')], 'the property suite needs the library in the dev group'
 
     def test_the_privileged_half_is_composed_from_nothing_it_receives(self):
         """The re-exec command carries settings, never objects: a container or a

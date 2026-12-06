@@ -1,8 +1,10 @@
 """The journal: what is recorded, and what it records first."""
 
+import shutil
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -13,6 +15,8 @@ from agent_isolation.runner import Result
 from agent_isolation.state import (
     GrantRecord,
     Journal,
+    Observation,
+    Ownership,
     State,
     StateStore,
     observe_member,
@@ -20,9 +24,11 @@ from agent_isolation.state import (
     record_linger,
     record_owned,
     record_passwd,
+    record_pending,
     record_removed_group,
     record_sudoers,
     record_target,
+    resolve_pending,
     unown_sudoers,
 )
 from agent_isolation.sudoers_fs import FileIdentity
@@ -149,7 +155,7 @@ class TestStateStore:
             store.load()  # the half-write is refused, not silently accepted
 
         store.save(State(owned={'user': 'created'}))
-        assert store.load().owned['user'] == 'created'
+        assert store.load().disposition('user') == 'created'
 
     def test_a_reader_never_sees_a_half_written_journal(self, tree):
         """The atomicity claim, tested against a REAL competing writer.
@@ -199,9 +205,9 @@ class TestJournal:
         provisioner.apply()
 
         saved = State.from_json(store.path.read_text())
-        assert saved.owned['user'] == 'created'
-        assert saved.owned['group'] == 'created'
-        assert saved.owned['own-group'] == 'created'
+        assert saved.disposition('user') == 'created'
+        assert saved.disposition('group') == 'created'
+        assert saved.disposition('own-group') == 'created'
         # The playbook is what creates it, so the record must already exist.
         assert ctx.ansible.calls
 
@@ -212,7 +218,7 @@ class TestJournal:
         provisioner.apply()
 
         saved = State.from_json(store.path.read_text())
-        assert saved.owned['user'] == 'adopted'
+        assert saved.disposition('user') == 'adopted'
 
     def test_a_preexisting_group_is_adopted_and_an_absent_one_is_created(self, tree, capsys):
         ctx = tree.context(seam_exists=False)
@@ -220,7 +226,7 @@ class TestJournal:
         build_provisioner(ctx, store).apply()
         capsys.readouterr()
         saved = State.from_json(store.path.read_text())
-        assert saved.owned['group'] == 'created'
+        assert saved.disposition('group') == 'created'
 
         ctx = tree.context(seam_exists=True)
         store = StateStore(tree.tmp / 'other-state')
@@ -228,7 +234,7 @@ class TestJournal:
         build_provisioner(ctx, store).apply()
         capsys.readouterr()
         saved = State.from_json(store.path.read_text())
-        assert saved.owned['group'] == 'adopted'
+        assert saved.disposition('group') == 'adopted'
 
     def test_created_is_sticky_and_adopted_is_first_write_wins(self):
         state = State()
@@ -264,7 +270,7 @@ class TestJournal:
 
         assert original == snapshot
         assert next_state is not original
-        assert next_state.owned['group'] == 'created'
+        assert next_state.disposition('group') == 'created'
         assert next_state.observed_members['devel:agent-dev'] is False
         assert next_state.passwd == 'P'
         assert len(next_state.removed_groups) == 2
@@ -293,7 +299,7 @@ class TestJournal:
         ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 2001, 969, str(tree.agent_home), '/bin/bash')
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
-        plan = provisioner._plan_account(ctx.accounts.passwd(AGENT), *provisioner._group_facts())
+        plan = provisioner._plan_account(ctx.accounts.passwd(AGENT))
         primary = [r for r in plan.removed if r.primary]
         assert [r.group for r in primary] == ['docker']
 
@@ -367,7 +373,7 @@ class TestPasswordState:
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
         account = ctx.accounts.passwd(AGENT)
-        plan = provisioner._plan_account(account, *provisioner._group_facts())
+        plan = provisioner._plan_account(account)
         return provisioner._plan_memberships(account, plan.passwd_code)[0]
 
     def _locked(self, tree, ctx) -> bool:
@@ -466,11 +472,11 @@ class TestTheSudoersRecord:
 
     def test_a_record_written_before_version_two_is_migrated(self):
         state = State.from_json('{"version": 1, "owned": {"sudoers": "created", "user": "adopted"}}')
-        assert state.version == 3
+        assert state.version == 6
         assert state.sudoers is not None
         assert state.sudoers.ownership == 'created'
         assert state.owned.get('sudoers') is None, 'the old key is only read to migrate it'
-        assert state.owned.get('user') == 'adopted', 'the other claims are untouched'
+        assert state.disposition('user') == 'adopted', 'the other claims are untouched'
         assert state.owns('sudoers'), 'the claim survived the migration'
 
     def test_a_migrated_record_names_no_file(self):
@@ -539,14 +545,14 @@ class TestTheLingerBaseline:
         """A record from before this field existed is brought forward with no
         baseline — and "no" would be a claim nobody made."""
         state = State.from_json('{"version": 2, "owned": {"user": "created"}}')
-        assert state.version == 3
+        assert state.version == 6
         assert state.linger == 'unknown'
         assert state.linger_baseline == 'unknown'
         assert state.owns('user'), 'the claims of the old record are kept'
 
     def test_a_record_written_before_the_sudoers_field_is_migrated_too(self):
         state = State.from_json('{"version": 1, "owned": {"sudoers": "created", "user": "adopted"}}')
-        assert state.version == 3
+        assert state.version == 6
         assert state.linger == 'unknown'
         assert state.sudoers is not None
         assert state.sudoers.ownership == 'created'
@@ -570,3 +576,268 @@ class TestTheLingerBaseline:
         journal = Journal(store, State())
         journal.linger('no')
         assert State.from_json(store.path.read_text()).linger == 'no'
+
+
+class TestTheCleanupOfTheRecoveryData:
+    """The cleanup of the recovery data has a VERIFIABLE result.
+
+    It says what it could not remove, it removes the record LAST, and every
+    removal is made durable: a name lives in the directory that holds it, so
+    the directory is synced after the name is gone.
+    """
+
+    def _a_store_with_a_snapshot(self, tree):
+        store = StateStore(tree.tmp / 'state')
+        store.save(State())
+        store.write_dump('/a/b', 'getfacl output')
+        return store
+
+    def _refuse_the_snapshots(self, monkeypatch, store):
+        real = shutil.rmtree
+
+        def refuse(path, *args, **kwargs):
+            if Path(path) == store.acl_dir:
+                raise OSError(13, 'Permission denied')
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, 'rmtree', refuse)
+
+    def test_a_cleanup_that_cannot_remove_the_snapshots_says_so(self, tree, monkeypatch):
+        store = self._a_store_with_a_snapshot(tree)
+        self._refuse_the_snapshots(monkeypatch, store)
+        problems = store.destroy()
+        assert problems, 'a cleanup that removed nothing must say so'
+        assert store.exists(), 'the record must stay when the snapshots could not be removed'
+
+    def test_a_cleanup_that_removes_everything_leaves_nothing(self, tree):
+        store = self._a_store_with_a_snapshot(tree)
+        problems = store.destroy()
+        assert problems == [], problems
+        assert not store.exists(), 'the record must be gone'
+        assert not store.acl_dir.exists(), 'the snapshots must be gone'
+
+    def test_the_removal_is_made_durable(self, tree, monkeypatch):
+        """A power cut cannot bring back a record that was removed: the
+        directory that held its name is synced after the name is gone."""
+        store = self._a_store_with_a_snapshot(tree)
+        synced = []
+        monkeypatch.setattr(
+            'agent_isolation.state._fsync_the_directory', lambda path: synced.append(Path(path))
+        )
+        store.destroy()
+        assert store.directory in synced, 'the directory that held the record must be synced'
+
+    def test_the_lock_file_stays(self, tree):
+        """The lock file is not data: its INODE is the lock, and a second file
+        under the same name is a second lock."""
+        store = self._a_store_with_a_snapshot(tree)
+        lock = store.directory / 'lock'
+        lock.touch()
+        store.destroy()
+        assert lock.exists(), 'the lock file must stay'
+
+
+class TestThePendingPhase:
+    """THE HOST IS THE EVIDENCE, and the phase is not.
+
+    A phase that ran to the end does not say it made what it was going to
+    make, and a resource nobody could look at is a resource nobody saw. So
+    every intent is settled by what the host holds NOW, and an intent that
+    cannot be settled stays an intent.
+    """
+
+    @staticmethod
+    def _intent(key='user', uid=None, gid=None):
+        return State(
+            pending=[Ownership(key=key, disposition='intended', uid=uid, gid=gid)],
+            restore_required=[],
+        )
+
+    def test_a_fact_that_could_not_be_looked_at_leaves_the_intent_pending(self):
+        """"I could not look" is not "it is not there"."""
+        state = self._intent(uid=4242)
+        outcome = resolve_pending(state, {}, finished=False)
+        assert [resource.key for resource in outcome.state.pending] == ['user']
+        assert outcome.state.owned == {}
+        assert outcome.notes, 'the operator is not told about it'
+
+    def test_a_host_that_could_not_be_asked_leaves_the_intent_pending(self):
+        """UNKNOWN is never ABSENT: a resource nobody could check is a
+        resource nobody saw, so the intent stays."""
+        state = self._intent(uid=4242)
+        outcome = resolve_pending(state, {'user': Observation('unknown')}, finished=False)
+        assert [resource.key for resource in outcome.state.pending] == ['user']
+        assert outcome.state.owned == {}
+        assert outcome.unresolved, 'the caller has to decide on it'
+        assert outcome.notes, 'the operator is not told about it'
+
+    def test_a_resource_that_is_not_there_is_settled_as_not_created(self):
+        """The host was observed and the resource is NOT there: it was never
+        created, so the intent is over and nothing is claimed."""
+        state = self._intent(uid=4242)
+        outcome = resolve_pending(state, {'user': Observation('absent')}, finished=False)
+        assert outcome.state.pending == []
+        assert outcome.state.owned == {}
+        assert outcome.notes == ()
+
+    def test_a_number_that_is_not_the_reserved_one_leaves_the_intent_pending(self):
+        """The resource on the host carries somebody else's number: the
+        intent stays, nothing is claimed, and the operator is told."""
+        state = self._intent(uid=4242)
+        outcome = resolve_pending(state, {'user': Observation('present', uid=9999)}, finished=False)
+        assert [resource.key for resource in outcome.state.pending] == ['user']
+        assert outcome.state.owned == {}
+        assert outcome.notes, 'the operator is not told about it'
+
+    def test_the_reserved_number_is_the_claim_and_it_carries_the_identity(self):
+        """The resource carries the number this apply reserved: it IS this
+        apply's, and the claim keeps the identity it was observed with."""
+        state = self._intent(uid=4242)
+        outcome = resolve_pending(state, {'user': Observation('present', uid=4242)}, finished=False)
+        assert outcome.state.pending == []
+        record = outcome.state.ownership('user')
+        assert record.disposition == 'created'
+        assert record.uid == 4242
+
+    def test_a_directory_is_claimed_only_when_the_phase_ran_to_the_end(self):
+        """A directory carries no number, so nothing says this apply made it
+        unless the phase that would have made it ran to the end."""
+        state = self._intent(key='heavy-pool')
+        facts = {'heavy-pool': Observation('present', device=51, inode=13963860, directory=True)}
+        interrupted = resolve_pending(state, facts, finished=False)
+        assert [resource.key for resource in interrupted.state.pending] == ['heavy-pool']
+        assert interrupted.state.owned == {}
+        assert interrupted.notes, 'the operator is not told about it'
+        finished = resolve_pending(state, facts, finished=True)
+        assert finished.state.pending == []
+        record = finished.state.ownership('heavy-pool')
+        assert record.disposition == 'created'
+        assert (record.device, record.inode) == (51, 13963860)
+
+    def test_a_path_that_is_not_a_directory_is_a_conflict(self):
+        """A path that took the name is somebody else's, whatever it is: it
+        is never claimed, and the phase stays unfinished."""
+        state = self._intent(key='heavy-pool')
+        facts = {'heavy-pool': Observation('present', device=51, inode=13963860, directory=False)}
+        outcome = resolve_pending(state, facts, finished=True)
+        assert [resource.key for resource in outcome.state.pending] == ['heavy-pool']
+        assert outcome.state.owned == {}
+        assert outcome.notes, 'the operator is not told about it'
+
+    def test_a_path_the_host_did_not_describe_is_a_conflict(self):
+        """A path that is there, and that the host did not say WHAT it is,
+        cannot be the directory this apply made: only a directory can be, and
+        an answer that does not say so is not a confirmation."""
+        state = self._intent(key='heavy-pool')
+        facts = {'heavy-pool': Observation('present', device=51, inode=13963860)}
+        outcome = resolve_pending(state, facts, finished=True)
+        assert [resource.key for resource in outcome.state.pending] == ['heavy-pool']
+        assert outcome.state.owned == {}
+        assert outcome.notes, 'the operator is not told about it'
+
+    def test_the_result_names_the_resources_that_stayed_unresolved(self):
+        """The caller DECIDES on the resources, not on the wording of a note."""
+        state = self._intent(uid=4242)
+        outcome = resolve_pending(state, {'user': Observation('present', uid=9999)}, finished=False)
+        assert [resource.key for resource in outcome.unresolved] == ['user']
+
+    def test_a_new_phase_does_not_replace_an_unresolved_one(self):
+        """The intents that are still there say what an earlier apply could
+        not attribute: overwriting them would lose the conflict."""
+        state = self._intent(uid=4242)
+        with pytest.raises(AgentAccountError):
+            record_pending(state, [Ownership(key='group', disposition='intended', gid=4243)])
+
+    def test_a_settlement_that_left_a_resource_unresolved_is_not_written(self, tree):
+        """THE SETTLEMENT IS ALL OR NOTHING.
+
+        A settlement that left a resource unresolved is NOT written: the run
+        that reads it refuses, and a run that refuses changes NOTHING -- not
+        the host, and not the journal. So the intents that could not be
+        attributed stay as they are, and so do the ones that could: the next
+        run settles them again, against the host.
+        """
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(
+            pending=[
+                Ownership(key='user', disposition='intended', uid=4242),
+                Ownership(key='group', disposition='intended', gid=4243),
+            ],
+            restore_required=[],
+        ))
+        before = store.path.read_bytes()
+        journal = Journal(store, store.load())
+
+        outcome = journal.resolve_pending(
+            {'user': Observation('present', uid=9999), 'group': Observation('absent')},
+            finished=False,
+        )
+
+        assert [resource.key for resource in outcome.unresolved] == ['user']
+        assert store.path.read_bytes() == before, (
+            'the journal was written although a resource stayed unresolved'
+        )
+        assert [resource.key for resource in journal.state.pending] == ['user', 'group'], (
+            'an intent that could be settled was settled in the journal'
+        )
+
+    def test_the_partial_settlement_is_written_when_the_caller_asks_for_it(self, tree):
+        """THE ROLLBACK WRITES THE PARTIAL SETTLEMENT.
+
+        An apply that refuses writes NOTHING -- not the host, and not the
+        journal -- so the intents are settled again by the next run,
+        against the host. A rollback is different: the identity it
+        confirmed against the host is what allows it to remove the
+        resource, and that claim belongs in the journal. So it asks for
+        the partial settlement: the claim is written, and the intent that
+        could not be attributed stays an intent.
+        """
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(
+            pending=[
+                Ownership(key='user', disposition='intended', uid=4242),
+                Ownership(key='group', disposition='intended', gid=4243),
+            ],
+            restore_required=[],
+        ))
+        journal = Journal(store, store.load())
+
+        outcome = journal.resolve_pending(
+            {'user': Observation('present', uid=4242), 'group': Observation('present', gid=9999)},
+            finished=False,
+            write_partial=True,
+        )
+
+        assert [resource.key for resource in outcome.unresolved] == ['group']
+        claim = journal.state.ownership('user')
+        assert claim.disposition == 'created'
+        assert claim.uid == 4242
+        assert [resource.key for resource in journal.state.pending] == ['group'], (
+            'an intent that could not be attributed was settled anyway'
+        )
+
+
+class TestTheIdentityMigration:
+    """A record written before the identities existed keeps the word and
+    invents nothing.
+
+    A resource whose identity was never recorded cannot be confirmed against
+    the host, and a resource it cannot confirm is a resource a rollback KEEPS.
+    """
+
+    def test_a_record_of_the_old_version_keeps_the_word_and_names_no_identity(self):
+        state = State.from_json('{"version": 5, "owned": {"user": "created", "group": "adopted"}}')
+        assert state.version == 6
+        assert state.disposition('user') == 'created'
+        assert state.disposition('group') == 'adopted'
+        record = state.ownership('user')
+        assert record.uid is None and record.gid is None
+        assert record.device is None and record.inode is None
+
+    def test_a_record_of_the_new_version_keeps_its_identity(self):
+        state = State.from_json(
+            '{"version": 6, "owned": {"user": {"disposition": "created", "uid": 4242}}}'
+        )
+        record = state.ownership('user')
+        assert record.disposition == 'created'
+        assert record.uid == 4242

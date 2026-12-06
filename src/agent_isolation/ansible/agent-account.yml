@@ -93,6 +93,12 @@
     #: same reason: a gid that is in no group database may still own a directory.
     #: Unset when the group already exists.
     agent_gid:
+    #: The gid the COLLABORATION group is created with. The caller reserves it
+    #: before the playbook runs, for the same reason the uid is reserved: a
+    #: group that carries the number this apply reserved is the group this
+    #: apply made, and a group that carries another number is somebody else's.
+    #: Unset when the group already exists.
+    agent_group_gid:
     #: The ACL tasks name their entity, and `setfacl` resolves that name while it
     #: PLANS. On a fresh host under --check the account does not exist yet, so the
     #: entry cannot be built — same shape as `agent_group_exists` above.
@@ -130,6 +136,7 @@
     - name: Ensure the collaboration group exists
       ansible.builtin.group:
         name: "{{ agent_group }}"
+        gid: "{{ agent_group_gid | default(omit, true) }}"
         system: true
         state: present
       when:
@@ -269,9 +276,10 @@
         - (agent_manager_unit.rc | default(0)) not in [3, 4]
 
     # `userdel --remove`, and ONLY for an account this tool created: the journal
-    # answers that, so it arrives as `agent_remove_user`. `remove` also deletes the
-    # account's own group when USERGROUPS_ENAB allows it — rollback asks separately
-    # whether that group is still there afterwards.
+    # answers that, so it arrives as `agent_remove_user`. The account's own group
+    # goes with it when USERGROUPS_ENAB allows it — the group IS the primary group
+    # of the account, and it goes whether or not the home directory goes as well —
+    # so the caller asks for this removal only when that group is this tool's own.
     - name: Remove the agent account this tool created
       ansible.builtin.user:
         name: "{{ agent_user }}"
@@ -281,10 +289,10 @@
         - agent_account_state == 'absent'
         - agent_remove_user | bool
 
-    # `userdel --remove` deletes the account's own group only when USERGROUPS_ENAB
-    # is yes in /etc/login.defs; on a host that sets it no, every apply/rollback
-    # cycle used to leave that group orphaned. So it is declared by name, and the
-    # caller says whether it is still there.
+    # The account's own group is removed by name as well: `userdel` removes it
+    # only when USERGROUPS_ENAB is yes in /etc/login.defs, and on a host that sets
+    # it no every apply/rollback cycle used to leave that group orphaned. So it is
+    # declared by name, and the caller says whether it is still there.
     - name: Remove the agent's own group this tool created
       ansible.builtin.group:
         name: "{{ agent_user }}"
