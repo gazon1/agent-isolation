@@ -602,19 +602,34 @@ def _clean_scope(unit: str) -> bool:
 def test_the_cleanup_gives_its_first_command_only_what_is_left(monkeypatch):
     """THE CLEANUP'S OWN DEADLINE BOUNDS ITS FIRST COMMAND TOO. The kill
     that starts the cleanup is a question like any other: it is given what
-    is LEFT of the deadline, not its own timeout on top of it.
+    is LEFT of the deadline, not a fresh timeout of its own.
     """
     asked = []
 
     def remember(argv, *, timeout):
         asked.append(timeout)
 
+    class Clock:
+        """A clock that jumps forward: the deadline is made, and the first
+        question is asked eight seconds later."""
+
+        def __init__(self, values):
+            self.values = list(values)
+
+        def monotonic(self):
+            return self.values.pop(0) if len(self.values) > 1 else self.values[0]
+
+        def sleep(self, seconds):
+            pass
+
     monkeypatch.setattr(sys.modules[__name__], 'bounded_run', remember)
+    monkeypatch.setattr(sys.modules[__name__], 'time', Clock([1000.0, 1008.0]))
     monkeypatch.setattr(sys.modules[__name__], '_scope_is_gone', lambda unit, timeout=None: True)
     assert _clean_scope('agent-session-x.scope') is True
     assert asked, 'the cleanup asked nothing'
-    assert asked[0] <= CLEANUP_SECONDS, asked
-    assert asked[0] <= CLEANUP_TIMEOUT, asked
+    # The deadline was made at 1000.0, so two seconds of it were left.
+    assert asked[0] == pytest.approx(2.0), asked
+    assert asked[0] < CLEANUP_TIMEOUT, asked
 
 def _stop_process(process) -> None:
     """Stop a workload this test started, without letting it hold the test."""
