@@ -50,6 +50,7 @@ from support.builders import (
     the_reserved_gid,
     the_reserved_uid,
 )
+from support.fakes import CloseThatReleasesAndFails
 
 #: The `getfacl` answer every host in this file gives: a real dump, so the
 #: snapshot is a snapshot and not an accident.
@@ -682,6 +683,49 @@ class TestTheClosedSlotIsRestored:
         assert 'could not be looked at' in err, err
         assert store.exists(), 'the journal must survive a slot that could not be restored'
 
+    def test_a_slot_that_cannot_be_closed_is_reported(self, tree, capsys, monkeypatch):
+        """A CLOSE THAT FAILED IS A PROBLEM, NOT A CRASH.
+
+        The file is opened again to put a mode back, and the close of that
+        descriptor fails: the error is reported, because the caller has to
+        know about it, and the mode that was put back stays put back.
+
+        The descriptor is LET GO OF even then -- that is what the kernel
+        does -- so the number it had is worth another file, and the close is
+        not tried again.
+        """
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+
+        CloseThatReleasesAndFails(path=slot).install(monkeypatch)
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert 'could not be closed' in err, err
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o644, 'the mode was not put back'
+        assert complete is False, 'the rollback said it was finished while a close had failed'
+
+    def test_a_slot_whose_parent_is_not_a_directory_needs_nothing(self, tree, capsys):
+        """A FILE THAT CANNOT BE THERE IS A FILE THAT IS GONE.
+
+        When one of the parts before the last one is not a directory, the
+        kernel says so -- and there is no closed slot left to put a mode back
+        on, so the record of it is taken back and the journal goes.
+        """
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+        pool = slot.parent
+        slot.unlink()
+        pool.rmdir()
+        pool.write_text('', encoding='utf-8')
+
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        assert complete is True, 'the rollback did not finish, and there was nothing to finish'
+        if store.exists():
+            saved = State.from_json(store.path.read_text())
+            assert saved.retired == [], 'the journal still names a slot that cannot be there'
+
     def test_the_next_rollback_puts_the_mode_back_once_the_cause_is_gone(self, tree, capsys, monkeypatch):
         """The cause is fixed, and the next rollback finishes the job: the mode
         is back, the record is taken back, and the journal goes."""
@@ -753,6 +797,33 @@ class TestTheClosedSlotIsRestored:
         assert store.exists(), 'the journal must survive a record that names no identity'
         saved = State.from_json(store.path.read_text())
         assert [record.path for record in saved.retired] == [str(slot)], saved.retired
+
+    def test_a_record_without_an_identity_whose_file_is_gone_needs_nothing(self, tree, capsys):
+        """A FILE THAT IS GONE NEEDS NOTHING.
+
+        The record names no file, so its mode cannot be put back -- but there
+        is no slot left to lose: the file is not there, and the record of it
+        has nothing left to say. The record is taken back, and the rollback
+        finishes.
+        """
+        store = StateStore(tree.tmp / 'state')
+        pool = tree.tmp / 'state' / 'heavy' / 'default'
+        pool.mkdir(parents=True, exist_ok=True)
+        slot = pool / 'slot-0'
+        store.save(
+            State(
+                version=4,
+                owned={'group': 'created'},
+                retired=[RetiredSlot(path=str(slot), mode=0o644)],
+            )
+        )
+
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        assert complete is True, 'the rollback did not finish, and there was nothing to finish'
+        if store.exists():
+            saved = State.from_json(store.path.read_text())
+            assert saved.retired == [], 'the journal still names a slot that is not there'
 
     def test_a_mode_that_neither_the_original_nor_the_retired_one_is_not_overwritten(self, tree, capsys):
         """Somebody else changed the mode of the slot this apply closed.

@@ -5,6 +5,7 @@ else. They are deliberately dumb: the behaviour under test lives in the
 production modules, not here.
 """
 
+import errno
 import os
 import stat
 
@@ -16,6 +17,98 @@ from agent_isolation.runner import Result, Runner
 DEV = 'devel'
 AGENT = 'agent'
 SEAM = 'agent-dev'
+
+
+class CloseThatReleasesAndFails:
+    """The Linux close-error semantics, as ONE helper.
+
+    The kernel lets go of a descriptor EVEN WHEN the close reports an error,
+    and the number it had may be the number of another file by the time the
+    next release comes. So a fake that only raised would be a lie: it would
+    leave the descriptor open, and the production code -- which treats a
+    failed close as a descriptor that is gone -- would then be wrong to
+    believe that the number is still ours.
+
+    So this fake RELEASES the descriptor for real and raises all the same,
+    and it is used for every close that has to fail: the one of a slot file,
+    the one of the pool's directory, and the one of the file a rollback opens
+    again to put a mode back.
+
+    The descriptor may be named by its number, or by the PATH it stands for:
+    a path is the honest way to say "the file of this test", because the
+    number is not known before the code opens it.
+    """
+
+    def __init__(self, descriptor=None, path=None, message='the file could not be closed'):
+        self.descriptor = descriptor
+        self.path = path
+        self.message = message
+        #: How many times a close of THIS descriptor was tried.
+        self.calls = 0
+        self._real_close = os.close
+
+    def _is_ours(self, descriptor):
+        if self.descriptor is not None:
+            return descriptor == self.descriptor
+        if self.path is not None:
+            try:
+                return os.readlink(f'/proc/self/fd/{descriptor}') == str(self.path)
+            except OSError:
+                return False
+        return True
+
+    def release_and_fail(self, descriptor):
+        """Let go of the descriptor, and report the error all the same."""
+        self.calls += 1
+        self._real_close(descriptor)
+        raise OSError(errno.EIO, self.message)
+
+    def install(self, monkeypatch):
+        """Make `os.close` fail for THIS descriptor, and for nothing else."""
+        real = self._real_close
+
+        def close(descriptor, *args, **kwargs):
+            if self._is_ours(descriptor):
+                self.release_and_fail(descriptor)
+            return real(descriptor, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'close', close)
+        return self
+
+    def handle(self):
+        """A file handle whose `close()` has these semantics.
+
+        A file object closes itself through the C library, and that call
+        cannot be patched from here -- so the handle is a small stand-in that
+        says the same thing: the descriptor is let go of, and the error is
+        reported all the same.
+        """
+        return _AHandleWhoseCloseReleasesAndFails(self)
+
+
+class _AHandleWhoseCloseReleasesAndFails:
+    """The handle of one descriptor, closed the way Linux closes it."""
+
+    def __init__(self, closer):
+        self._closer = closer
+        #: How many times the close was tried.
+        self.calls = 0
+
+    def fileno(self):
+        return self._closer.descriptor
+
+    def close(self):
+        self.calls += 1
+        self._closer.release_and_fail(self._closer.descriptor)
+
+
+def the_descriptor_is_gone(descriptor):
+    """The kernel let go of the descriptor: the number is not a file any more."""
+    try:
+        os.fstat(descriptor)
+    except OSError as error:
+        return error.errno == errno.EBADF
+    return False
 
 
 class FakeAccounts:

@@ -11,6 +11,7 @@ root-owned files — so the ownership verdicts are asserted where root exists
 (the container suite) and the rest is asserted here.
 """
 
+import contextlib
 import errno
 import fcntl
 import os
@@ -26,6 +27,7 @@ from agent_isolation.errors import AgentAccountError
 from agent_isolation.policy import ExecutionPlan, HostLimits
 from agent_isolation.pool import Pool
 from support.builders import SEAM, build_launcher
+from support.fakes import CloseThatReleasesAndFails, the_descriptor_is_gone
 from support.proc import run_command
 
 
@@ -2203,3 +2205,186 @@ class TestTheProcRaces:
             assert heavy.holds_open(os.getpid(), slot) is False
         finally:
             handle.close()
+
+
+class TestTheCloseThatFailed:
+    """A CLOSE THAT FAILED IS REPORTED, AND IT IS NOT TRIED AGAIN.
+
+    The kernel lets go of a descriptor even when the close reports an error,
+    and the number it had may be the number of another file by the time the
+    next release comes: closing that number again would close a file that
+    has nothing to do with this retirement.
+
+    So the close is tried ONCE, the problem is kept, and every release that
+    follows reports it. The error is NOT a proof that the file is still held
+    open -- what it may mean is a writeback that failed.
+
+    AND THE POOL'S LOCK IS NOT REPORTED AS HELD AFTER THE DIRECTORY WAS
+    CLOSED: the lock is let go of by the closing of the directory, and the
+    operator is not sent to a lock that is not there.
+    """
+
+    @staticmethod
+    def _slots(tmp_path, count=1, mode=0o660):
+        """Slot files with the modes the playbook declares."""
+        paths = []
+        for number in range(count):
+            path = tmp_path / f'slot-{number}'
+            path.write_text('', encoding='utf-8')
+            path.chmod(mode)
+            paths.append(path)
+        return paths
+
+    def test_a_descriptor_that_cannot_be_closed_is_not_closed_again(
+        self, tmp_path, the_kernel_sees_every_process
+    ):
+        """A CLOSE THAT FAILED IS NOT TRIED AGAIN.
+
+        The descriptor is let go of even when the close reports an error, so
+        the number it had is worth another file by the next release. A second
+        release that closed it again would close THAT file.
+        """
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        handle, mode, path = retirement._files[0]
+        descriptor = handle.fileno()
+
+        closer = CloseThatReleasesAndFails(descriptor)
+        retirement._files[:] = [(closer.handle(), mode, path)]
+
+        first = retirement.release()
+        assert any('could not be closed' in problem for _, problem in first), first
+        assert the_descriptor_is_gone(descriptor), 'the descriptor was not let go of'
+
+        # A file takes the number of the descriptor that was let go of: the
+        # kernel hands out the numbers that are free, lowest first.
+        others = []
+        for _ in range(64):
+            other = os.open(slots[0], os.O_RDONLY)
+            others.append(other)
+            if other == descriptor:
+                break
+        assert other == descriptor, 'the file did not take the number of the descriptor'
+
+        try:
+            second = retirement.release()
+            assert any('could not be closed' in problem for _, problem in second), second
+            # THE FILE THAT TOOK THE NUMBER IS STILL OPEN: nothing closed it.
+            assert os.fstat(other).st_ino == slots[0].stat().st_ino
+        finally:
+            for number in others:
+                os.close(number)
+            # The descriptor was let go of by the close that failed, so the
+            # file object has nothing left to close.
+            with contextlib.suppress(OSError):
+                handle.close()
+
+    def test_a_pool_directory_that_cannot_be_closed_is_reported_by_every_release(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE POOL'S DIRECTORY IS NOT CLOSED AGAIN EITHER.
+
+        The number of the descriptor may be the number of another file by the
+        time the next release comes, so the close is tried once, and the
+        problem is kept: a pool whose directory may still be open is a pool
+        the operator has to look at by hand.
+        """
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        pool_descriptor = retirement._pool
+
+        closer = CloseThatReleasesAndFails(pool_descriptor).install(monkeypatch)
+        first = retirement.release()
+        assert any("the pool's directory could not be closed" in problem for _, problem in first), first
+        assert the_descriptor_is_gone(pool_descriptor), 'the descriptor was not let go of'
+
+        second = retirement.release()
+        assert any("the pool's directory could not be closed" in problem for _, problem in second), second
+        assert closer.calls == 1, f'the close of the pool was tried {closer.calls} times'
+
+    def test_a_pool_whose_lock_could_not_be_released_is_not_locked_after_the_close(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE CLOSING OF THE DIRECTORY LETS GO OF THE LOCK.
+
+        The unlock failed, and the close that follows lets go of the
+        descriptor -- and the lock with it: the pool is not locked, and
+        there is nothing to report about a lock that is not held.
+        """
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        real_flock = fcntl.flock
+
+        def failing_flock(descriptor, operation):
+            if operation & fcntl.LOCK_UN:
+                raise OSError(errno.EIO, 'the lock could not be released')
+            return real_flock(descriptor, operation)
+
+        monkeypatch.setattr(fcntl, 'flock', failing_flock)
+        problems = retirement.release()
+
+        assert not problems, problems
+
+    def test_a_pool_whose_lock_could_not_be_released_is_not_called_locked(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE POOL IS NOT LOCKED AFTER THE DIRECTORY WAS CLOSED.
+
+        The lock is let go of by the closing of the directory, and the kernel
+        lets go of the descriptor even when the close reports an error: the
+        unlock failed, and that is said -- but the pool is not locked, and the
+        operator is not sent to a lock that is not there.
+        """
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        pool_descriptor = retirement._pool
+        real_flock = fcntl.flock
+
+        def failing_flock(descriptor, operation):
+            if operation & fcntl.LOCK_UN:
+                raise OSError(errno.EIO, 'the lock could not be released')
+            return real_flock(descriptor, operation)
+
+        monkeypatch.setattr(fcntl, 'flock', failing_flock)
+        CloseThatReleasesAndFails(pool_descriptor).install(monkeypatch)
+        problems = retirement.release()
+
+        assert any('could not be released explicitly' in problem for _, problem in problems), problems
+        assert not any('is still held' in problem for _, problem in problems), problems
+        assert any('lets go of it' in problem for _, problem in problems), problems
+
+    def test_a_slot_that_cannot_be_put_back_and_cannot_be_closed_says_both(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE TWO OBLIGATIONS OF ONE SLOT ARE KEPT APART.
+
+        The mode could not be put back, and the file could not be closed:
+        both are said, and neither of them takes the other away.
+        """
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        handle, mode, path = retirement._files[0]
+        descriptor = handle.fileno()
+
+        def failing(descriptor, mode):
+            raise OSError(errno.EACCES, 'the mode could not be put back')
+
+        monkeypatch.setattr(os, 'fchmod', failing)
+        closer = CloseThatReleasesAndFails(descriptor)
+        retirement._files[:] = [(closer.handle(), mode, path)]
+        try:
+            first = retirement.release()
+            assert len(first) == 2, first
+            assert any('could not be put back' in problem for _, problem in first), first
+            assert any('could not be closed' in problem for _, problem in first), first
+            assert the_descriptor_is_gone(descriptor), 'the descriptor was not let go of'
+        finally:
+            # The descriptor was let go of by the close that failed, so the
+            # file object has nothing left to close.
+            with contextlib.suppress(OSError):
+                handle.close()

@@ -261,8 +261,15 @@ kept — cannot be acted on at all: a path says WHERE, not WHICH, and the file
 at that path cannot be told apart from the one this apply closed. The verdict
 is UNKNOWN: the mode is not changed, the record is kept, and the operator is
 told.
+
 * the lingering it enabled, when it was the apply that enabled it — an account
   that already lingered keeps its lingering and its manager.
+
+Unless there is NOTHING at that path: a file that is gone needs nothing put
+back — there is no slot left to lose, and the record of it has nothing left
+to say — so the record is taken back. The NAME is asked about, and not what a
+link points at: a link that is broken is an entry all the same, and it keeps
+the record.
 
 **The journal is kept while the restoration is unfinished.** A slot file whose
 mode could not be put back, a slot file that could not even be looked at, and
@@ -371,6 +378,31 @@ So the release REPORTS what it could not do, the record of the slot is KEPT,
 and the run says "the cleanup did not finish". When the run had already
 failed, the failure that caused it is kept as the CAUSE of that message: the
 first error is not lost by being said twice.
+
+AND A CLOSE THAT FAILED IS REPORTED, AND IT IS NOT TRIED AGAIN. The kernel
+lets go of a descriptor even when the close reports an error, and the number
+it had may be the number of another file by the time the next release comes:
+closing that number again would close a file that has nothing to do with this
+retirement. So the close is tried ONCE, the problem is kept, and every release
+that follows reports it — the operator has to know that a close failed, and the
+process goes on to its end. The error is NOT a proof that the file is still
+held open: the descriptor is let go of even then, and what the error may mean
+is a writeback that failed. The same goes for the close of the file the
+rollback opens again to put a mode back: the error is reported, and the mode
+that was put back stays put back.
+
+AND THE POOL'S LOCK IS NOT REPORTED AS HELD AFTER THE DIRECTORY WAS CLOSED.
+The lock is let go of by the closing of the directory, and the kernel lets go
+of the descriptor even when the close reports an error: the unlock failed,
+and that is said — but the pool is not locked, and the operator is not sent to
+a lock that is not there.
+
+AND A FILE THAT CANNOT BE THERE IS A FILE THAT IS GONE. When one of the parts
+before the last one is not a directory, the kernel says so — and there is no
+closed slot left to put a mode back on, so the record of it is taken back. This
+is about the PATH of a slot file, not about the observation of a resource:
+only `ENOENT` and `ENOTDIR` are absences here, and neither of them can be a
+file that is still there with the mode this apply set.
 
 ## What `durable` means here
 

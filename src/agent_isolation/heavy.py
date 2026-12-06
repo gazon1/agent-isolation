@@ -60,7 +60,6 @@ Neither directory is writable by the group, and that is the whole design:
 
 from __future__ import annotations
 
-import contextlib
 import errno
 import fcntl
 import os
@@ -1684,6 +1683,23 @@ class Retirement:
         own lock keeps out), and overwriting that would put a mode on the
         file that nobody asked for. The retired mode is the only one this
         retirement may put back.
+
+        AND A CLOSE THAT FAILED IS REPORTED, AND IT IS NOT TRIED AGAIN. The
+        kernel lets go of a descriptor even when the close reports an error,
+        and the number it had may be the number of another file by the time
+        the next release comes: closing that number again would close a file
+        that has nothing to do with this retirement. So the close is tried
+        ONCE, the problem is kept, and every release that follows reports
+        it — the operator has to know that a close failed, and the process
+        goes on to its end. The error is NOT a proof that the file is still
+        held open: the descriptor is let go of even then, and what the error
+        may mean is a writeback that failed.
+
+        AND THE POOL'S LOCK IS NOT REPORTED AS HELD AFTER THE DIRECTORY WAS
+        CLOSED. The lock is let go of by the closing of the directory, and
+        the kernel lets go of the descriptor even when the close reports an
+        error: the unlock failed, and the pool is not locked. The operator
+        is not sent to a lock that is not there.
         """
         failures: list[tuple[Path, str]] = []
         while self._files:
@@ -1706,13 +1722,46 @@ class Retirement:
                     failures.append(
                         (path, f"carries mode {current:04o}, which this retirement did not set")
                     )
-            with contextlib.suppress(OSError, ValueError):
+            try:
                 handle.close()
+            except (OSError, ValueError) as error:
+                # A CLOSE THAT FAILED IS NOT TRIED AGAIN. The kernel may
+                # have let go of the descriptor even when it reported an
+                # error, and the number it had may be the number of another
+                # file by now: closing it again would close a file that has
+                # nothing to do with this retirement. So the problem is
+                # kept and reported, and the process goes on to its end.
+                failures.append((path, f"could not be closed ({error})"))
         if self._pool is not None:
             descriptor, self._pool = self._pool, None
-            with contextlib.suppress(OSError):
+            # The pool is locked only when there are paths, so the directory
+            # the lock was taken on is the parent of the first of them.
+            directory = self.paths[0].parent
+            unlock_error: OSError | None = None
+            try:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
+            except OSError as error:
+                unlock_error = error
+            try:
                 os.close(descriptor)
+            except OSError as error:
+                # The same reason as for a slot file: the number of the
+                # descriptor may belong to somebody else by now, and it is
+                # not closed again.
+                failures.append((directory, f"the pool's directory could not be closed ({error})"))
+                if unlock_error is not None:
+                    # THE LOCK IS NOT HELD AFTERWARDS. Closing the directory
+                    # lets go of the lock, and the kernel lets go of the
+                    # descriptor even when the close reports an error: the
+                    # unlock failed, and that is said -- but the pool is not
+                    # locked, and the operator is not sent to a lock that is
+                    # not there.
+                    failures.append(
+                        (
+                            directory,
+                            f"the pool's lock could not be released explicitly ({unlock_error}), but "
+                            "the closing of the directory lets go of it",
+                        )
+                    )
         self.failures.extend(failures)
         return self.failures

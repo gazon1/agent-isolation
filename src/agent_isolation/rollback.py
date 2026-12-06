@@ -76,6 +76,31 @@ def _what_a_directory_holds(path: str) -> tuple[str, tuple[str, ...]]:
     return (DIRECTORY_EMPTY if not entries else DIRECTORY_OCCUPIED), entries
 
 
+def _something_is_there(path: Path) -> bool:
+    """Whether ANYTHING is at the path -- the file the record named or not.
+
+    A record that names no file cannot say WHICH file it closed, so the
+    answer can only be about the path: something is there, or nothing is. A
+    file that is gone needs nothing put back.
+
+    The NAME is asked about, and not what a link points at: a link is an
+    entry of its own, and a link that is BROKEN is an entry all the same --
+    so a broken link keeps the record, and only a name that is not there at
+    all takes it back. A path that cannot be there is not there either: when
+    one of the parts before the last one is not a directory, the kernel says
+    so, and the file the record named cannot be at that path.
+    """
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        # The question was not answered -- the path is there, or we were
+        # not allowed to look. Either way the record is kept.
+        return True
+    return True
+
+
 @dataclass(frozen=True)
 class TargetAction:
     """One recorded ACL target: restore its snapshot, or scrub only this tool's entries."""
@@ -1164,6 +1189,16 @@ class Rollback:
                 # the path says WHERE, not WHICH. So the verdict is UNKNOWN
                 # — the file is left alone, and the record is kept, because
                 # a journal that forgets it cannot explain a closed slot.
+                if not _something_is_there(path):
+                    # A FILE THAT IS GONE NEEDS NOTHING: there is no slot
+                    # left to lose, and the record of it has nothing left to
+                    # say. The NAME is asked about, and not what a link
+                    # points at: a link is an entry of its own, and a broken
+                    # link is an entry all the same -- so a link that is
+                    # there keeps the record, and only a name that is not
+                    # there at all takes it back.
+                    self._forget_the_retired_slot(slot.path)
+                    continue
                 failures.append(
                     f"the record of the slot {path} names no identity — an older journal wrote it "
                     "without one, and the file at that path cannot be told apart from the one this "
@@ -1180,6 +1215,14 @@ class Rollback:
             except FileNotFoundError:
                 # The file is gone: it is not closed to anybody any more, so
                 # the record of it is taken back.
+                self._forget_the_retired_slot(slot.path)
+                continue
+            except NotADirectoryError:
+                # A file that CANNOT BE THERE is a file that is gone: when
+                # one of the parts before the last one is not a directory,
+                # the kernel says so. The slot was under a directory that
+                # is not one any more, so there is no closed slot left to
+                # put a mode back on, and the record of it is taken back.
                 self._forget_the_retired_slot(slot.path)
                 continue
             except NotAPlainFile:
@@ -1237,7 +1280,19 @@ class Rollback:
                     eprint(f"note: {failures[-1]}")
                     continue
             finally:
-                os.close(descriptor)
+                # A CLOSE THAT FAILED IS A PROBLEM, NOT A CRASH. The kernel
+                # lets go of the descriptor even when the close reports an
+                # error, so the close is not tried again -- and the error is
+                # reported, because the caller has to know about it: a file
+                # that could not be closed may still be held open by the
+                # host, and nothing else says so.
+                try:
+                    os.close(descriptor)
+                except OSError as error:
+                    failures.append(
+                        f"the slot {path} could not be closed ({error.strerror or error})"
+                    )
+                    eprint(f"note: {failures[-1]}")
             if restored:
                 self._forget_the_retired_slot(slot.path)
         return failures

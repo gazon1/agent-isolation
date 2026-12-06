@@ -650,3 +650,32 @@ $ AGENT_ISOLATION_VM_TEST=1 pytest tests/test_vm_install.py -k TestVMHostLifecyc
   `src/agent_isolation/accounts.py`, and they are verified by the unit
   suite and by the guest suite — not by a document path that was never there.
 
+## 8. The cleanup rules, and what proves them
+
+The cleanup of a retirement is the part of the recovery that runs when
+everything else has gone wrong, so its rules are written down in
+[`docs/recovery.md`](recovery.md) — "A cleanup that did not finish says so" —
+and pinned down here.
+
+| Rule | What it says | Evidence |
+|---|---|---|
+| a close that failed is REPORTED | the operator has to know that a close failed, and the process goes on to its end | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_a_descriptor_that_cannot_be_closed_is_not_closed_again`, `test_recovery.py::TestTheClosedSlotIsRestored::test_a_slot_that_cannot_be_closed_is_reported` |
+| a close that failed is NOT tried again | the kernel lets go of a descriptor even when the close reports an error, and the number may be another file's by the next release | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_a_descriptor_that_cannot_be_closed_is_not_closed_again` — the file that took the number is still open afterwards |
+| the pool's lock is NOT reported as held after the directory was closed | closing the directory lets go of the lock, and the kernel lets go of the descriptor even when the close reports an error | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_a_pool_whose_lock_could_not_be_released_is_not_locked_after_the_close`, `test_a_pool_whose_lock_could_not_be_released_is_not_called_locked` |
+| a file that CANNOT be there is a file that is gone | when one of the parts before the last one is not a directory, the kernel says so, and there is no closed slot left to put a mode back on | `unit`: `test_recovery.py::TestTheClosedSlotIsRestored::test_a_slot_whose_parent_is_not_a_directory_needs_nothing` |
+| the widening is measured against the KERNEL's bits | a report that claims effective bits the mask does not imply cannot make a narrowing look like a widening | `unit`: `test_properties.py::test_the_widening_names_third_parties_only` — the property fails against the old measurement |
+
+The close-error fake is ONE helper — `support.fakes.CloseThatReleasesAndFails` —
+and it behaves the way Linux behaves: the descriptor is released FOR REAL and
+the error is reported all the same. A fake that only raised would leave the
+descriptor open, and the production code — which treats a failed close as a
+descriptor that is gone — would then be wrong to believe that the number is
+still ours. Every test that fakes a close asserts that the descriptor is
+invalid afterwards, and that the file which took the number is still open
+after the second release.
+
+These rules are `unit` evidence, and only that: they are about the tool's own
+decisions and about the kernel's answer to a close, and no host claim is made
+here. The host-level evidence for the recovery is the crash battery and the
+guest suite named in §4.
+
