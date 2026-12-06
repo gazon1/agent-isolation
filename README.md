@@ -826,9 +826,12 @@ kill that found the scope already gone is `stopped` — the scope is gone, which
 whole point — so `--kill` is safe to repeat, and safe on a session that is already over.
 
 **A KILL THAT FAILED IS A FAILED OPERATION, and it is never turned into a cleanup.** It
-is harmless in one case only: the scope is not there, so there was nothing to kill and
-nothing is left running. Any other failure — a manager that refused, a transition that
-did not happen — is `unknown` (exit `3`), even when the scope happens to be gone.
+is harmless in one case only: the scope was **already gone** when the kill was asked, so
+there was nothing to kill and nothing is left running. The manager is asked about the
+scope BEFORE the kill, so the question is about the scope as it was — a scope that left
+by itself while the kill was failing is a failed operation, not a cleanup. Any other
+failure — a manager that refused, a transition that did not happen — is `unknown`
+(exit `3`), even when the scope happens to be gone afterwards.
 
 **THE SCOPE IS CREATED DURING THE LAUNCH**, so the first moments of a session answer
 `unknown`: the launch is running and its scope does not exist yet — MEASURED on this

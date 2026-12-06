@@ -427,10 +427,13 @@ class TestTheHardStop:
         named, so a kill can only ever reach the session that was asked for.
         """
         scopes, runner = self._scopes(tree, {
-            tuple(show(ID)): [Result(0, loaded(tasks=0, active='inactive'), '')],
+            tuple(show(ID)): [
+                Result(0, loaded(tasks=0, active='inactive'), ''),
+                Result(0, loaded(tasks=0, active='inactive'), ''),
+            ],
         })
         scopes.kill(systemd.SessionId(ID))
-        assert runner.executed == [kill(ID), show(ID)], runner.executed
+        assert runner.executed == [show(ID), kill(ID), show(ID)], runner.executed
         assert kill(ID)[-6:] == [
             systemd.SYSTEMCTL, '--user', 'kill',
             '--signal=SIGKILL', '--kill-whom=all',
@@ -484,6 +487,7 @@ class TestTheHardStop:
         scopes, _ = self._scopes(tree, {
             tuple(show(ID)): [
                 Result(0, loaded(tasks=2), ''),
+                Result(0, loaded(tasks=2), ''),
                 Result(0, loaded(tasks=0, active='inactive'), ''),
             ],
             tuple(kill(ID)): [Result(0, '', '')],
@@ -530,6 +534,24 @@ class TestTheHardStop:
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
 
+    def test_a_kill_that_failed_on_a_scope_that_was_there_is_a_failure(self, tree):
+        """A FAILED KILL IS NOT A CLEANUP, even when the scope happens to be
+        gone afterwards. The manager was asked BEFORE the kill and the scope
+        WAS there, so the kill failed on a live scope: a permission error, a
+        transition that did not happen. The scope leaving by itself in the
+        meantime does not make the failed operation a cleanup — the answer is
+        `unknown`, and the exit code says so.
+        """
+        scopes, _ = self._scopes(tree, {
+            tuple(show(ID)): [
+                Result(0, loaded(tasks=2), ''),
+                Result(0, GONE, ''),
+            ],
+            tuple(journal(ID)): [Result(0, REMEMBERED, '')],
+            tuple(kill(ID)): [Result(1, '', 'Failed to kill unit: Operation not permitted')],
+        })
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
+
     def test_a_kill_names_only_its_own_scope(self, tree):
         """A handle names ONE session: the kill names the scope of that
         session and no other, so a second session keeps running."""
@@ -571,6 +593,35 @@ class TestTheHardStop:
         }, sticky=True)
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
 
+    def test_a_kill_command_that_ran_out_of_time_is_a_failed_operation(self, tree):
+        """THE KILL QUESTION RAN OUT OF TIME. It was NOT answered, so the
+        operation is a failed one — and a failed operation is never a
+        cleanup, however the scope looks afterwards.
+        """
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
+            tuple(kill(ID)): [Result(124, '', 'timed out after 5.0s')],
+        }, sticky=True)
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
+        assert all(t is not None for t in runner.timeouts), runner.timeouts
+
+    def test_the_journal_is_asked_with_a_deadline_too(self, tree):
+        """EVERY QUESTION IS BOUNDED, the journal included: it is a question
+        of the manager like any other. A journal that cannot be asked
+        remembers nothing, so the scope is not remembered — and the answer
+        is `unknown`, never `stopped`.
+        """
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [
+                Result(0, GONE, ''),
+                Result(0, GONE, ''),
+            ],
+            tuple(journal(ID)): [Result(124, '', 'timed out')],
+            tuple(kill(ID)): [Result(1, '', f'Unit agent-session-{ID}.scope not loaded.')],
+        })
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
+        assert all(t is not None for t in runner.timeouts), runner.timeouts
+
     def test_a_wait_with_no_time_left_asks_nothing(self, tree, monkeypatch):
         """THE BUDGET IS SPENT, so the state is not asked at all: a question
         that is not asked cannot answer anything, and nothing was proved.
@@ -581,7 +632,7 @@ class TestTheHardStop:
             tuple(kill(ID)): [Result(0, '', '')],
         }, sticky=True)
         assert scopes.kill(systemd.SessionId(ID), timeout=0.0) == systemd.STATE_UNKNOWN
-        assert runner.executed == [kill(ID)], runner.executed
+        assert runner.executed == [show(ID), kill(ID)], runner.executed
 
     def test_the_wait_is_bounded_and_the_last_thing_seen_stands(self, tree, monkeypatch):
         """THE WAIT IS BOUNDED, and the tree is asked until the budget is
@@ -685,7 +736,10 @@ class TestTheSessionVerb:
         """The hard stop, confirmed: the tree is gone afterwards, so the
         cleanup happened and the exit code says so."""
         result = self._invoke(tree, {
-            tuple(show(ID)): [Result(0, loaded(tasks=0, active='inactive'), '')],
+            tuple(show(ID)): [
+                Result(0, loaded(tasks=0, active='inactive'), ''),
+                Result(0, loaded(tasks=0, active='inactive'), ''),
+            ],
             tuple(kill(ID)): [Result(0, '', '')],
         }, ID, '--kill')
         assert result.exit_code == 0, result.output

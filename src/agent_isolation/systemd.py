@@ -1165,11 +1165,14 @@ class Scopes:
         `stopped`. A kill that could not be confirmed is not a cleanup.
 
         A KILL THAT FAILED IS A FAILED OPERATION. It is harmless in ONE
-        case only: the scope is not there, so there was nothing to kill and
-        nothing is left running. Any other failure — a manager that
-        refused, a transition that did not happen — is reported `unknown`,
-        because an unsuccessful signal is never turned into a successful
-        cleanup.
+        case only: the scope was ALREADY GONE, so there was nothing to
+        kill and nothing is left running. The manager is asked about the
+        scope BEFORE the kill, so the question is about the scope as it
+        was: a scope that left by itself while the kill was failing is a
+        failed operation, not a cleanup. Any other failure — a manager
+        that refused, a transition that did not happen — is reported
+        `unknown`, because an unsuccessful signal is never
+        turned into a successful cleanup.
 
         THE KILL IS NOT FINISHED WHEN THE COMMAND RETURNS. `systemctl
         kill` sends the signal and returns; it does not wait for the
@@ -1189,25 +1192,31 @@ class Scopes:
         # The manager gets a DEADLINE to answer the kill itself: a question
         # that never comes back must not hold the verb FOREVER.
         deadline = time.monotonic() + KILL_COMMAND_SECONDS
+        # WAS THERE ANYTHING TO KILL? A kill that FAILED is harmless only
+        # when there was NOTHING there: a scope that was already gone. The
+        # manager is asked BEFORE the kill, so the question is about the
+        # scope as it WAS — a scope that left by itself while the kill was
+        # failing is a failed operation, not a cleanup.
+        was_there = self._was_there(unit, deadline)
         result = self._ask(scope_kill_argv(unit), deadline)
-        if result.rc != 0 and not self._is_gone(unit, deadline):
-            # The operation FAILED and the scope is still there: nothing was
+        if result.rc != 0 and was_there:
+            # The operation FAILED on a scope that WAS there: nothing was
             # proved, so nothing is reported but the truth.
             return STATE_UNKNOWN
         return self._settled_state(session, timeout)
 
-    def _is_gone(self, unit: str, deadline: float | None = None) -> bool:
-        """Whether the manager still holds this scope.
+    def _was_there(self, unit: str, deadline: float | None = None) -> bool:
+        """Whether the manager held this scope when it was asked.
 
-        A kill that failed is harmless ONLY when the scope is not there: the
-        manager refused to kill a unit it does not have. A manager that
-        cannot be asked has not said anything, so it has not said the scope
-        is gone either.
+        A scope that was not there was never there to kill, so a kill that
+        failed on it failed on nothing. A manager that cannot be asked has
+        said nothing at all, so the scope counts as there: when the
+        operation failed, the answer that proves nothing is the safe one.
         """
         result = self._ask(scope_show_argv(unit), deadline)
         if result.rc != 0:
-            return False
-        return _properties(result.out).get("LoadState") == "not-found"
+            return True
+        return _properties(result.out).get("LoadState") != "not-found"
 
     def _settled_state(self, session: SessionId, timeout: float) -> str:
         """The state AFTER the kill, once the tree has had its moment to go.
