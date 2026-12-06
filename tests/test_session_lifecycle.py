@@ -744,6 +744,7 @@ class TestTheHardStop:
         SMALLER than the deadline it was given: the command is told to stop
         and then killed before the deadline is spent.
         """
+        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
         monkeypatch.setattr(systemd, 'time', FakeClock())
         scopes, runner = self._scopes(tree, {
             tuple(show(ID)): [
@@ -774,6 +775,7 @@ class TestTheHardStop:
         bound each command carries — the second one is given less.
         """
         clock = FakeClock()
+        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
         monkeypatch.setattr(systemd, 'time', clock)
         runner = TickingAnswers(clock, {
             tuple(show(ID)): [
@@ -847,10 +849,13 @@ class TestTheHardStop:
         spent. Never one that runs past it.
         """
         monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
-        for seconds in (0.001, 0.01, 0.015, 0.1, 0.26, 1.0, 5.0):
+        for seconds in (0.001, 0.01, 0.015, 0.1, 0.2504, 0.26, 1.0, 5.0):
             argv = systemd.bounded_argv(['/usr/bin/systemctl'], seconds)
             if systemd.TIMEOUT not in argv:
                 continue
+            # The bound is never ZERO: `timeout 0` means NO timeout, which
+            # would unbind the very command the bound was for.
+            assert bound_of(argv) >= systemd.MANAGER_MIN_BOUND, (seconds, argv)
             assert bound_of(argv) + kill_after_of(argv) < seconds, (seconds, argv)
 
     def test_the_bound_dies_before_the_deadline_even_when_it_is_short(self, tree, monkeypatch):
@@ -860,6 +865,7 @@ class TestTheHardStop:
         outlives it.
         """
         clock = FakeClock()
+        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
         monkeypatch.setattr(systemd, 'time', clock)
 
         class Greedy(Answers):

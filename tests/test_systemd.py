@@ -16,6 +16,7 @@ reads 1073741824, `MemoryHigh=512M` reads 536870912 and `TasksMax=64` reads
 import errno
 import json
 import os
+import signal
 import socket
 import stat
 import sys
@@ -34,6 +35,7 @@ from agent_isolation.policy import HostLimits
 from agent_isolation.runner import Result, Runner
 from support.builders import AGENT, DEV, build_checker, build_launcher
 from support.fakes import FakeAccounts, FakeRunner
+from support.proc import run_command
 
 LIMITS = HostLimits(cpu_quota='50%', memory_high='512M', memory_max='1G', tasks_max=64)
 
@@ -968,3 +970,49 @@ class TestTheBusyIdentity:
     def test_a_process_that_does_not_exist_has_no_cgroup(self):
         """A pid that is not there has no `/proc` entry to read."""
         assert systemd.process_cgroup(99999999) is None
+
+
+def _still_running(pid: int) -> bool:
+    """Whether that process is still running — a zombie is not running.
+
+    The entry can be gone between the question and the read, and a process
+    name is bytes: so the read is forgiving, and a process that cannot be
+    read is not a running process.
+    """
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_bytes().decode('utf-8', 'replace')
+    except OSError:
+        return False
+    state = stat.rsplit(') ', 1)[-1].split(' ', 1)[0]
+    return state != 'Z'
+
+
+class TestTheBound:
+    """The bound the manager's command carries — against a REAL process.
+
+    The bound is what keeps the agent's own command from outliving the
+    deadline, and the process it has to deal with is one that IGNORES
+    SIGTERM: that is what the hard stop is for.
+    """
+
+    def test_the_bound_kills_a_process_that_ignores_the_term(self, tmp_path):
+        """THE BOUND ESCALATES, AND THE PROCESS IS GONE. The command is
+        told to stop, and when it does not, it is killed — and the bound
+        is spent before the deadline it was given.
+        """
+        if not systemd.HAS_TIMEOUT:
+            pytest.skip('this host has no usable timeout')
+        pidfile = tmp_path / 'pid'
+        argv = systemd.bounded_argv(
+            ['/bin/sh', '-c', f"trap '' TERM; echo $$ > {pidfile}; sleep 30"],
+            1.0,
+        )
+        started = time.monotonic()
+        result = run_command(argv, timeout=10.0, check=False)
+        elapsed = time.monotonic() - started
+        # The command was killed: `timeout` reports the command's death
+        # as it was - a signal, or the 124 of a command that ran out of time.
+        assert result.returncode in (124, -signal.SIGKILL), result
+        assert elapsed < 10.0, elapsed
+        assert pidfile.exists(), pidfile
+        assert not _still_running(int(pidfile.read_text())), pidfile.read_text()

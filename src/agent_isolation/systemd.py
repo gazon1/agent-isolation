@@ -951,15 +951,21 @@ def scope_kill_argv(unit: str) -> list[str]:
 #: `systemctl` running.
 TIMEOUT = "/usr/bin/timeout"
 
-#: Whether this host has that `timeout`. A host without it asks the question
-#: without the bound — the old way, and no worse.
-HAS_TIMEOUT = os.path.exists(TIMEOUT)
+#: Whether this host has a USABLE `timeout`. A host without it can only
+#: ask the questions that merely LOOK — a destructive one is not asked at
+#: all, because it could not be given a bound.
+HAS_TIMEOUT = os.path.exists(TIMEOUT) and os.access(TIMEOUT, os.X_OK)
 
 #: How much of the deadline is left to the command itself, and how long after
 #: the term it may take to die. The bound is what is LEFT of the deadline, so
 #: the command is dead BEFORE the deadline is spent.
 MANAGER_BOUND_MARGIN = 0.25
 MANAGER_KILL_AFTER = 0.1
+
+#: The smallest bound worth giving. `timeout 0` means NO timeout at all, so
+#: a bound that rounds to zero would UNBOUND the command it was meant to
+#: bound — so a bound that small is not a bound, it is no bound.
+MANAGER_MIN_BOUND = 0.001
 
 
 def bounded_argv(argv: Sequence[str], seconds: float) -> list[str]:
@@ -980,11 +986,13 @@ def bounded_argv(argv: Sequence[str], seconds: float) -> list[str]:
         return list(argv)
     bound = seconds - MANAGER_BOUND_MARGIN
     kill_after = min(MANAGER_KILL_AFTER, seconds - bound - 0.01)
-    if bound <= 0 or kill_after <= 0 or bound + kill_after >= seconds:
+    if bound < MANAGER_MIN_BOUND or kill_after <= 0 or bound + kill_after >= seconds:
         # There is no room for a bound that is DEAD before the deadline is
         # spent: so the command is not bound, rather than bound past it.
         return list(argv)
-    return [TIMEOUT, f'--kill-after={kill_after:.3f}', f'{bound:.3f}', *argv]
+    # The bound is written with enough digits that it cannot round to zero:
+    # `timeout 0` means NO timeout, which would unbind the command.
+    return [TIMEOUT, f'--kill-after={kill_after:.6f}', f'{bound:.6f}', *argv]
 
 
 def manager_argv(
@@ -1157,7 +1165,11 @@ class Scopes:
                 # The budget is spent: the question is NOT asked at all, and
                 # an unasked question is answered by nobody.
                 return Result(124, "", "the deadline is spent")
-        if bounded and (not HAS_TIMEOUT or remaining is None or remaining <= MANAGER_BOUND_MARGIN):
+        if bounded and (
+            not HAS_TIMEOUT
+            or remaining is None
+            or remaining < MANAGER_BOUND_MARGIN + MANAGER_MIN_BOUND
+        ):
             # This question CANNOT be given a bound that dies before the
             # deadline: so it is NOT asked — a destructive command that
             # outlives the deadline is a signal nobody confirmed.

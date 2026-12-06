@@ -832,8 +832,9 @@ cannot be asked without it: the kill changes something, and nobody on this
 side of the transition can stop it. So on a host without `timeout`, or with
 a deadline too short to hold a bound, the kill is **not sent at all** and the
 operation is `unknown` — a signal that nobody confirmed is worse than no
-signal. The questions that only LOOK (the scope, the journal) are asked as
-they always were.
+signal. A bound too small to be written is no bound either (`timeout 0` means
+NO timeout), so it is not given. The questions that only LOOK (the scope, the
+journal) are asked as they always were.
 
 **THE BOUND IS A BUDGET, NOT A CLOCK.** The 5 s and the 2 s are what the tool WAITS
 FOR: a question that runs out of its budget is given up on, and the operation ends as
