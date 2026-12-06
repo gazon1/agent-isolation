@@ -16,6 +16,7 @@ from agent_isolation.state import (
     State,
     StateStore,
     observe_member,
+    record_created_home,
     record_grants,
     record_linger,
     record_owned,
@@ -466,7 +467,7 @@ class TestTheSudoersRecord:
 
     def test_a_record_written_before_version_two_is_migrated(self):
         state = State.from_json('{"version": 1, "owned": {"sudoers": "created", "user": "adopted"}}')
-        assert state.version == 5
+        assert state.version == 6
         assert state.sudoers is not None
         assert state.sudoers.ownership == 'created'
         assert state.owned.get('sudoers') is None, 'the old key is only read to migrate it'
@@ -539,14 +540,14 @@ class TestTheLingerBaseline:
         """A record from before this field existed is brought forward with no
         baseline — and "no" would be a claim nobody made."""
         state = State.from_json('{"version": 2, "owned": {"user": "created"}}')
-        assert state.version == 5
+        assert state.version == 6
         assert state.linger == 'unknown'
         assert state.linger_baseline == 'unknown'
         assert state.owns('user'), 'the claims of the old record are kept'
 
     def test_a_record_written_before_the_sudoers_field_is_migrated_too(self):
         state = State.from_json('{"version": 1, "owned": {"sudoers": "created", "user": "adopted"}}')
-        assert state.version == 5
+        assert state.version == 6
         assert state.linger == 'unknown'
         assert state.sudoers is not None
         assert state.sudoers.ownership == 'created'
@@ -570,3 +571,62 @@ class TestTheLingerBaseline:
         journal = Journal(store, State())
         journal.linger('no')
         assert State.from_json(store.path.read_text()).linger == 'no'
+
+
+class TestEveryOldRecordComesForward:
+    """A journal written by an older version is MIGRATED, not rejected.
+
+    Each old version comes forward as the current one, and everything the
+    old record does not say comes forward as the honest answer: no fact
+    about the home, no baseline of the lingering, no pending claim.
+    """
+
+    def test_every_old_version_is_brought_forward_to_the_current_one(self):
+        for version in (1, 2, 3, 4, 5):
+            state = State.from_json(f'{{"version": {version}, "owned": {{"user": "created"}}}}')
+            assert state.version == 6, version
+            assert state.created_home is False, 'an old record says nothing about the home'
+            assert state.linger_baseline == 'unknown', 'an old record has no lingering baseline'
+            assert state.pending == {}, 'an old record has no pending claim'
+            assert state.owns('user'), 'the claims of the old record are kept'
+
+
+class TestTheHomeFact:
+    """The home did NOT exist before this apply.
+
+    It is a fact about the host, and it is what tells the rollback whether
+    the home is its own to take back. A home that was already there belongs
+    to somebody else — so a record written before this fact existed comes
+    forward WITHOUT it, because the honest answer for it is "no".
+    """
+
+    def test_a_record_written_before_the_fact_is_migrated(self):
+        state = State.from_json('{"version": 5, "owned": {"user": "created"}}')
+        assert state.version == 6
+        assert state.created_home is False
+        assert state.owns('user'), 'the claims of the old record are kept'
+
+    def test_the_fact_survives_a_save_and_a_load(self):
+        state = record_created_home(State(), True)
+        again = State.from_json(state.to_json())
+        assert again.created_home is True
+
+    def test_the_fact_is_written_once(self):
+        """The fact is about the host before the FIRST apply, and a later
+        apply finds the home this tool made — which is its own doing, and
+        not the state the host was in.
+        """
+        state = record_created_home(State(), True)
+        again = record_created_home(state, False)
+        assert again.created_home is True, 'the first fact is the one that counts'
+
+    def test_a_home_that_was_there_before_is_not_ours(self):
+        state = record_created_home(State(), False)
+        assert state.created_home is False
+
+    def test_the_journal_records_the_fact(self, tree):
+        store = StateStore(tree.tmp / 'state')
+        journal = Journal(store, State())
+        journal.created_home(True)
+        assert State.from_json(store.path.read_text()).created_home is True
+

@@ -164,7 +164,6 @@ class TestAnUnknownLingeringKeepsTheAccount:
         plan = build_rollback(ctx, store).build_plan()
         assert plan.account.remove_user is False
         assert plan.account.restorable is False
-        assert plan.destroy_journal is False
 
     def test_the_playbook_is_told_not_to_remove_the_account(self, tree, capsys):
         ctx, store = self._saved(tree)
@@ -219,7 +218,6 @@ class TestAnUnknownLingeringKeepsTheAccount:
         ctx, store = self._saved(tree, owned={'user': 'adopted', 'group': 'adopted'})
         plan = build_rollback(ctx, store).build_plan()
         assert plan.account.restorable is False
-        assert plan.destroy_journal is False
 
     def test_a_journal_of_the_old_version_keeps_the_account_too(self, tree, capsys):
         """A journal written before the baseline existed is migrated to
@@ -228,7 +226,7 @@ class TestAnUnknownLingeringKeepsTheAccount:
         ctx, store = self._saved(tree, version=2)
         plan = build_rollback(ctx, store).build_plan()
         assert plan.account.remove_user is False
-        assert plan.destroy_journal is False
+        assert plan.account.restorable is False
 
     def test_a_baseline_of_no_still_removes_the_account(self, tree, capsys):
         """THE CONTROL: a recorded baseline is a baseline, and the rollback
@@ -1157,7 +1155,7 @@ class TestRollbackPlanning:
         assert plan.account.remove_group is False
         assert plan.account.remove_own_group is False
         assert plan.sudoers is not None and plan.sudoers.owned is False
-        assert plan.destroy_journal is True
+        assert plan.account.restorable is True
 
     def test_plan_rollback_plans_created_resources_for_removal(self):
         state = record_linger(State(
@@ -1198,7 +1196,6 @@ class TestRollbackPlanning:
             dry_run=False,
         )
         assert plan.account.restorable is False
-        assert plan.destroy_journal is False
         assert any('no password baseline' in note for note in plan.account.notes)
 
     def test_rollback_plan_nested_collections_are_immutable(self):

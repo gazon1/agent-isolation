@@ -55,6 +55,17 @@
     agent_create_user: true
     agent_remove_user: false
     agent_remove_group: false
+    #: Whether the HOME goes, on its own: this apply created it, and it is
+    #: empty. The removal is an rmdir — a home that holds data is kept, and
+    #: the removal of the ACCOUNT never takes it.
+    agent_remove_home_dir: false
+    #: The group the account is moved onto before it goes: `userdel` takes
+    #: the account's PRIMARY group with it, and a group this tool adopted is
+    #: not the tool's to remove. Empty when the account may go as it is.
+    agent_move_account_to: ""
+    #: The private state directories this rollback takes back: the ones
+    #: inside a home this apply created, and the ones that are empty.
+    agent_remove_private_dirs: []
     agent_private_dirs: []
     #: A group the task below needs to resolve. False only under --check on a host
     #: that does not have it yet: `user` validates every group it is given, and in
@@ -274,18 +285,85 @@
         - not ansible_check_mode
         - (agent_manager_unit.rc | default(0)) not in [3, 4]
 
-    # `userdel --remove`, and ONLY for an account this tool created: the journal
-    # answers that, so it arrives as `agent_remove_user`. `remove` also deletes the
-    # account's own group when USERGROUPS_ENAB allows it — rollback asks separately
-    # whether that group is still there afterwards.
+    # `userdel` removes the account's PRIMARY group when that group is named
+    # after the account and the host allows it (USERGROUPS_ENAB). A group this
+    # tool ADOPTED is not the tool's to remove, and the rollback takes a group
+    # back only when the journal says it created one. So the account is moved
+    # onto another group BEFORE it goes — a group that is not the tool's to
+    # remove is not taken away by the side effect of a removal.
+    #
+    # The group is named by the caller, which read the account's primary gid
+    # and the gid of the group and decided. It runs HERE and not before the
+    # playbook: the account's manager has to be stopped first, and `usermod`
+    # refuses an account that still has a running process.
+    - name: Move the account off the private group this tool did not create
+      ansible.builtin.command:
+        argv:
+          - usermod
+          - --gid
+          - "{{ agent_move_account_to }}"
+          - "{{ agent_user }}"
+      when:
+        - agent_account_state == 'absent'
+        - agent_remove_user | bool
+        - agent_move_account_to | length > 0
+        - not ansible_check_mode
+
+    # `userdel`, and ONLY for an account this tool created: the journal
+    # answers that, so it arrives as `agent_remove_user`.
+    #
+    # NOT `userdel --remove`: the recursive removal takes the HOME with it,
+    # and with the home the data of an agent — data this tool never wrote.
+    # The HOME is a resource of its own, and it goes below with an rmdir,
+    # while it is empty.
     - name: Remove the agent account this tool created
       ansible.builtin.user:
         name: "{{ agent_user }}"
-        remove: true
         state: absent
       when:
         - agent_account_state == 'absent'
         - agent_remove_user | bool
+
+    # The private state directories this apply created, inside the account's
+    # own home. They are named one by one, and only the ones that are EMPTY
+    # are named — the caller decides which of them are empty, and a
+    # directory that holds data may not be this tool's to delete.
+    #
+    # The removal is an RMDIR and not a recursive one: the rmdir takes a
+    # directory only while it holds nothing.
+    - name: Remove the private state directories this apply created
+      ansible.builtin.command:
+        argv:
+          - rmdir
+          - "{{ item }}"
+      loop: "{{ agent_remove_private_dirs | default([]) }}"
+      when:
+        - agent_account_state == 'absent'
+        - not ansible_check_mode
+
+    # The HOME this apply created, taken back ON ITS OWN — without the
+    # account. It is a resource of its own whenever the account stays: the
+    # home of an account this tool did not create may not be taken away with
+    # that account, and an empty directory this tool made is this tool's to
+    # take back.
+    #
+    # The removal is an RMDIR and not a recursive removal: what is in the
+    # home may not be this tool's to delete, and the rmdir takes a directory
+    # only while it holds nothing. A home that is already gone is not a
+    # failure: there is nothing left to take back.
+    - name: Remove the home this apply created
+      ansible.builtin.command:
+        argv:
+          - rmdir
+          - "{{ agent_home }}"
+      register: agent_home_removed
+      failed_when:
+        - agent_home_removed.rc != 0
+        - "'No such file or directory' not in agent_home_removed.stderr"
+      when:
+        - agent_account_state == 'absent'
+        - agent_remove_home_dir | bool
+        - not ansible_check_mode
 
     # `userdel --remove` deletes the account's own group only when USERGROUPS_ENAB
     # is yes in /etc/login.defs; on a host that sets it no, every apply/rollback
@@ -324,7 +402,11 @@
     - name: Ensure the agent account exists
       ansible.builtin.user:
         name: "{{ agent_user }}"
-        create_home: true
+        # NOT `create_home`: the module copies the SKELETON into the home
+        # it creates, and the skeleton is data this tool never wrote — and a
+        # home that holds data is not this tool's to delete. The home is
+        # created by the task below that owns it, and it is empty.
+        create_home: false
         home: "{{ agent_home }}"
         shell: "{{ agent_shell }}"
         group: "{{ agent_user if not (ansible_check_mode and not (agent_own_group_exists | bool)) else omit }}"
@@ -408,7 +490,6 @@
     #   groups/append      the seam membership, or a privileged group given back
     #   primary_group      an account moved off `docker` as its PRIMARY gid
     #   password_lock      an adopted account whose usable password is locked
-    #   remove             `userdel --remove` for an account this tool created
     - name: Reconcile the declared account facets
       ansible.builtin.user:
         name: "{{ item.name }}"
@@ -419,8 +500,14 @@
         append: "{{ (item.append | default(true)) if item.groups is defined else omit }}"
         group: "{{ item.primary_group | default(omit) }}"
         password_lock: "{{ item.password_lock | default(omit) }}"
-        remove: "{{ item.remove | default(false) }}"
         state: "{{ item.state | default('present') }}"
+        # The module creates the HOME when it is missing, and it copies the
+        # SKELETON into it — and the skeleton is data this tool never wrote.
+        # The tool creates homes itself, empty, so the module never does: a
+        # ROLLBACK that took the home back must not have it come back by the
+        # side effect of another task, and an apply must not fill a home with
+        # a skeleton nobody asked for.
+        create_home: false
       loop: "{{ agent_user_updates }}"
       # Measured: an EXISTING account's `groups` are validated at module execution,
       # so under --check on a fresh host ("would create agent-dev" is all check mode

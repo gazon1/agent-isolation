@@ -2078,6 +2078,39 @@ so it is kept), and **unknown** (present, but not provable — it is kept, the j
 kept, and the operator is told). Existence is not ownership: a retry never turns an
 unknown claim into ours just because a path with that name is there.
 
+A claim this apply **created** and the host cannot confirm is unfinished work of ours:
+the resource is kept, the journal is kept, and the rollback is not finished. A
+**pending** claim the host PROVES is somebody else's is not our work at all: the
+resource is kept, and the rollback is finished — nothing of ours is left on the host.
+
+The HOME is a resource of its own, and not a part of the account. It is taken back only
+when THIS apply created it: a home that was already there belongs to somebody else and
+is never taken away. It goes ON ITS OWN, with an `rmdir`, and only while it is empty —
+never WITH the account: a recursive removal would take the data of an agent along with
+it, and that data is not this tool's to delete. So `apply` creates the home EMPTY (the
+skeleton a host's own `useradd` copies into it is data this tool never wrote), and the
+rollback removes it with a plain `rmdir`, which takes a directory only while it holds
+nothing. A home that holds data this tool did not create is KEPT, the journal is KEPT,
+and the operator is told that the rollback is not finished.
+
+The identity of every resource is read AGAIN right before it goes: the uid of the account
+and the gid of each group are checked at the moment of the removal, not remembered from
+the plan. A resource that was replaced in between is KEPT, and the rollback says it is
+not finished. The private group — the group that carries the account's own name — belongs
+to the account: it goes when the account goes in the same run, and it is KEPT while the
+account that stays still uses it as its primary group or as a member. A state that could
+not be read is not a proof in either direction, so the resource stays.
+
+`userdel` has a side effect of its own: on a host whose `/etc/login.defs` says
+`USERGROUPS_ENAB yes`, it removes the group named after the account it removes — the
+private group — when that group is the account's primary one. So the removal of an
+account this tool created would take a group this tool ADOPTED with it, and the
+rollback would destroy a group it never created. The account is therefore MOVED onto
+another group — the collaboration group, which lives until the account is gone — before
+it goes. When there is no such group on the host, the account is NOT removed at all: it
+stays, the journal stays, and the operator is told why. The decision is the plan's, and
+it does not depend on what the host's `userdel` happens to do — the same rollback behaves
+the same way on a host that keeps its groups and on a host that removes them.
 The pool directories are PUBLISHED, not created in place: the directory is prepared
 under a name of its own inside the tool's own state directory, the claim about it — its
 (device, inode) — is written to the journal BEFORE it is published, and the publish never
