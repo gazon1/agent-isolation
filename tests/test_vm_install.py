@@ -977,15 +977,27 @@ exit 3
 
         # THE ASSERTION THIS TEST EXISTS FOR: the journal survived a SIGKILL and is
         # still loadable by the code that will read it.
+        # WHAT THE JOURNAL KNOWS AFTER THE KILL. The apply was killed in the
+        # MIDDLE of the playbook, so it never came to write the ownership
+        # down: that record is written AFTER the playbook, and the kill was
+        # before it. The journal's word about the account is therefore the
+        # CLAIM the apply made BEFORE the playbook -- the intent, carrying the
+        # number it reserved. That is what a rollback acts on, and it is the
+        # record that survives a kill the ownership record cannot: an
+        # ownership record that was never written is a rollback with nothing
+        # to undo, and the account would stay on the host.
         probe = (
             'from agent_isolation.state import StateStore; '
             's = StateStore("/var/lib/agent-account").load(); '
-            'print("user=" + str(s.owned.get("user"))); '
+            'print("owned_user=" + str(s.owned.get("user"))); '
+            'print("pending_user=" + str(s.pending["user"].fact if "user" in s.pending else None)); '
             'print("sudoers=" + str(s.owns("sudoers"))); '
             'print("targets=" + str(len(s.targets)))'
         )
         journal = guest_text(installed_vm, 'sudo', f'{LIB}/agent-isolation/bin/python', '-I', '-c', probe)
-        assert 'user=created' in journal, 'the journal lost the account record across the kill: ' + journal
+        assert re.search(r'owned_user=created', journal) or re.search(r'pending_user=\d+', journal), (
+            'the journal lost the account record across the kill: ' + journal
+        )
         assert 'sudoers=True' in journal, 'the journal lost the sudoers record across the kill: ' + journal
         assert 'targets=0' not in journal, 'the journal lost its snapshots across the kill: ' + journal
 
