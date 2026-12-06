@@ -114,12 +114,14 @@ from .state import (
     GrantRecord,
     Journal,
     Ownership,
+    RecoveryOutcome,
     RemovedGroup,
     RetirementRecord,
     SlotRecord,
     State,
     StateStore,
     holds_nothing,
+    the_name_of_a_pending_resource,
 )
 from .sudoers import SudoersCheck, SudoersPromoter
 
@@ -1944,7 +1946,7 @@ class Provisioner:
             return
         self.journal.pending(intents)
 
-    def _settle_the_pending_phase(self, finished: bool = False) -> None:
+    def _settle_the_pending_phase(self, finished: bool = False) -> RecoveryOutcome:
         """Settle the phase that ran.
 
         THE PHASE THAT RAN TO THE END is settled by what it did: what it
@@ -1955,10 +1957,15 @@ class Provisioner:
         them are this tool's, and the ones that do not are left alone — with
         a note for the operator, because a rollback that removed them would
         remove somebody else's account.
+
+        The RESULT is a value: the resources that stayed unresolved are
+        returned, and the caller DECIDES on them. An apply that may not go
+        on reads that list — it does not read the wording of a note.
         """
-        _, notes = settle_the_pending_phase(self.journal, self.accounts, self.cfg, finished=finished)
-        for note in notes:
+        outcome = settle_the_pending_phase(self.journal, self.accounts, self.cfg, finished=finished)
+        for note in outcome.notes:
             eprint(f"note: {note}")
+        return outcome
 
     def _recover_the_unfinished_work(self) -> None:
         """Settle what an earlier run left unfinished, before this run changes anything.
@@ -1971,6 +1978,13 @@ class Provisioner:
 
         THE PHASE COMES SECOND: the resources it was going to create are
         settled against what the host holds.
+
+        AN UNRESOLVED PHASE STOPS THE RUN. A resource that cannot be
+        attributed to this apply is a conflict the operator has to settle,
+        and an apply that goes on would change a host it does not
+        understand — and would replace the intents that say so with a new
+        set of its own. The refusal happens HERE: before the preflight,
+        before the sudoers rule, before the first write.
         """
         cfg = self.cfg
         if cfg.dry_run:
@@ -1980,9 +1994,12 @@ class Provisioner:
                 print(
                     f"would put back the mode of {len(record.slots)} slot file(s) an earlier run closed"
                 )
-            pending = self.journal.state.pending
-            if pending:
-                print(f"would settle the phase that did not finish ({len(pending)} resources)")
+            outcome = settle_the_pending_phase(
+                self.journal, self.accounts, self.cfg, dry_run=True
+            )
+            for note in outcome.notes:
+                print(f"note: {note}")
+            self._refuse_on_an_unresolved_phase(outcome)
             return
         problems = restore_an_unfinished_retirement(self.journal)
         if problems:
@@ -1991,7 +2008,23 @@ class Provisioner:
                 + "; ".join(problems)
                 + ". The pool is left as it is: look at the slot files by hand before running anything else"
             )
-        self._settle_the_pending_phase()
+        self._refuse_on_an_unresolved_phase(self._settle_the_pending_phase())
+
+    def _refuse_on_an_unresolved_phase(self, outcome: RecoveryOutcome) -> None:
+        """Stop the run when an earlier phase left resources nobody could attribute.
+
+        THE HOST IS NOT TOUCHED: the refusal happens before the preflight
+        and before the first write. The journal stays as it is — it says
+        what has to be settled — and the operator is told which resources
+        are waiting for a decision.
+        """
+        if not outcome.unresolved:
+            return
+        names = ", ".join(the_name_of_a_pending_resource(r.key) for r in outcome.unresolved)
+        raise AgentAccountError(
+            f"an earlier run left resources that could not be attributed to this apply ({names}): "
+            "the host was not changed. Look at them by hand, then run the apply again"
+        )
 
     def _require_the_agent_manager(self) -> None:
         """Insist on a manager that works, and on the lingering that keeps it.

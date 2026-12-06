@@ -195,25 +195,67 @@ class Ownership(_Model):
         return self.disposition == "created"
 
 
+#: What the host holds NOW for a resource. THREE states, and the third
+#: one is not the first one: "absent" (observed to be gone), "present"
+#: (found, with the identity and the kind it carries) and "unknown" (the
+#: host could not be asked). UNKNOWN IS NEVER ABSENT: a resource nobody
+#: could look at is a resource nobody saw.
+Presence = Literal["present", "absent", "unknown"]
+
+
 @dataclass(frozen=True)
-class PendingFact:
-    """What the host holds NOW, for one resource of an unfinished phase.
+class Observation:
+    """What the host holds NOW, for one resource.
 
     The numbers are the identity: the uid of an account, the gid of a
     group. A directory carries none — it is told apart by the device and
-    the inode it holds.
+    the inode it holds, and by the fact that it IS a directory: a path that
+    took the name afterwards is somebody else's, whatever it is.
     """
 
-    exists: bool
+    presence: Presence
     uid: int | None = None
     gid: int | None = None
     device: int | None = None
     inode: int | None = None
+    #: Whether the object that was found is a DIRECTORY. None when the
+    #: question does not apply — an account and a group are not directories.
+    directory: bool | None = None
+
+    @property
+    def present(self) -> bool:
+        """Whether the resource was OBSERVED to be there."""
+        return self.presence == "present"
+
+    @property
+    def absent(self) -> bool:
+        """Whether the resource was OBSERVED to be gone."""
+        return self.presence == "absent"
+
+    @property
+    def unknown(self) -> bool:
+        """Whether the host could not be asked."""
+        return self.presence == "unknown"
 
     @property
     def number(self) -> int | None:
         """The number the resource carries: the uid of an account, the gid of a group."""
         return self.uid if self.uid is not None else self.gid
+
+
+@dataclass(frozen=True)
+class RecoveryOutcome:
+    """What settling an unfinished phase produced.
+
+    The NOTES are for the operator to read. The UNRESOLVED are for the
+    run to DECIDE on: a resource nobody could attribute to this apply is
+    not a warning to be parsed out of a sentence — it is a value that says
+    "this apply may not go on, and this rollback may not finish".
+    """
+
+    state: State
+    notes: tuple[str, ...]
+    unresolved: tuple[Ownership, ...]
 
 
 class SlotRecord(_Model):
@@ -681,6 +723,11 @@ _PENDING_NAMES = {
 }
 
 
+def the_name_of_a_pending_resource(key: str) -> str:
+    """How a resource of an unfinished phase is called to the operator."""
+    return _PENDING_NAMES.get(key, key)
+
+
 def record_pending(state: State, resources: Sequence[Ownership]) -> State:
     """Record the intents of the phase that is about to run -- ONE write.
 
@@ -688,24 +735,39 @@ def record_pending(state: State, resources: Sequence[Ownership]) -> State:
     resource would leave the record naming HALF the intents when the save
     of the third one failed -- a record that says "this phase was going to
     create these" when the phase never started.
+
+    An UNRESOLVED phase is NOT replaced by a new one. The intents that are
+    still there say what an earlier apply was going to create and could not
+    attribute to itself; overwriting them would lose the conflict, and the
+    next run would go on as if nothing had happened.
     """
+    if state.pending:
+        raise AgentAccountError(
+            "the journal already names a phase that did not finish and could not be settled "
+            f"({', '.join(resource.key for resource in state.pending)}): it is not replaced -- "
+            "resolve it by hand, or run the rollback"
+        )
     return _next_state(state, pending=list(resources))
 
 
 def resolve_pending(
-    state: State, facts: Mapping[str, PendingFact], *, finished: bool = False
-) -> tuple[State, list[str]]:
+    state: State, facts: Mapping[str, Observation], *, finished: bool = False
+) -> RecoveryOutcome:
     """Settle the phase that did not finish.
 
     THE HOST IS THE EVIDENCE. The phase is not: a phase that ran to the end
     is not a proof that it made what it was going to make, and a resource
     nobody could look at is a resource nobody saw.
 
-    So every intent is settled by what the host holds NOW:
+    So every intent is settled by what the host holds NOW, and the host
+    answers in THREE states -- "present", "absent" and "unknown":
 
     * a resource that is NOT there was not created. The absence was
       observed, so the intent is settled as "not created" and nothing is
       claimed;
+    * a resource nobody could ask about -- "unknown" -- is NOT an absent
+      resource. The intent stays, the resource is NOT touched, and the
+      operator is told: "I could not look" is not "it is not there";
     * a resource that is there and carries the number this apply RESERVED
       for it was made by this apply: the claim is confirmed, with the
       identity it carries, and a rollback may remove it;
@@ -714,12 +776,15 @@ def resolve_pending(
       number was taken over. The intent STAYS, the resource is NOT
       touched, and the operator is told to look at it;
     * a resource this apply reserved NO number for -- a directory -- is
-      settled by the phase only when the phase RAN TO THE END. A directory
-      that exists after an interrupted phase is not proof of anything:
-      nothing says this apply made it, and an authorship that cannot be
-      proven is left for the operator;
-    * a resource nobody could look at stays unresolved as well: "I could
-      not look" is not "it is not there".
+      settled by the phase only when the phase RAN TO THE END, and only
+      when the thing on the host IS a directory: a path that took the name
+      afterwards is somebody else's, whatever it is. A directory that
+      exists after an interrupted phase is not proof of anything: nothing
+      says this apply made it, and an authorship that cannot be proven is
+      left for the operator.
+
+    What stays unresolved is RETURNED, not left in a sentence: the caller
+    decides on the resources, not on the wording of a warning.
     """
     owned = _copy_owned(state.owned)
     pending: list[Ownership] = []
@@ -730,7 +795,13 @@ def resolve_pending(
             pending.append(intent)
             notes.append(_the_note_about_a_resource_that_was_not_looked_at(intent))
             continue
-        if not fact.exists:
+        if fact.unknown:
+            # The host could not be asked. That is NOT an absence: the
+            # intent stays, and nobody touches the resource.
+            pending.append(intent)
+            notes.append(_the_note_about_a_resource_that_could_not_be_checked(intent))
+            continue
+        if fact.absent:
             # The host was observed and the resource is NOT there: it was
             # not created, and nothing is claimed about it.
             continue
@@ -749,6 +820,12 @@ def resolve_pending(
                 inode=fact.inode,
             )
             continue
+        if fact.directory is False:
+            # The path is there, and it is NOT a directory: it is not the
+            # directory this apply made.
+            pending.append(intent)
+            notes.append(_the_note_about_a_path_that_is_not_a_directory(intent))
+            continue
         if not finished:
             pending.append(intent)
             notes.append(_the_note_about_a_directory_that_cannot_be_attributed(intent))
@@ -759,7 +836,11 @@ def resolve_pending(
             device=fact.device,
             inode=fact.inode,
         )
-    return _next_state(state, owned=owned, pending=pending), notes
+    return RecoveryOutcome(
+        state=_next_state(state, owned=owned, pending=pending),
+        notes=tuple(notes),
+        unresolved=tuple(pending),
+    )
 
 
 def _the_note_about_a_number_that_is_not_ours(resource: Ownership, identity: int | None) -> str:
@@ -778,6 +859,24 @@ def _the_note_about_a_resource_that_was_not_looked_at(resource: Ownership) -> st
     return (
         f"{name} could not be looked at on the host, so it is not known whether this apply "
         "made it: it was left as it is -- check it by hand"
+    )
+
+
+def _the_note_about_a_resource_that_could_not_be_checked(resource: Ownership) -> str:
+    """What the operator is told about a resource the host would not answer about."""
+    name = _PENDING_NAMES.get(resource.key, resource.key)
+    return (
+        f"{name} could not be checked on the host, so it is not known whether this apply "
+        "made it: it was left as it is -- check it by hand"
+    )
+
+
+def _the_note_about_a_path_that_is_not_a_directory(resource: Ownership) -> str:
+    """What the operator is told about a path that is not the directory this apply made."""
+    name = _PENDING_NAMES.get(resource.key, resource.key)
+    return (
+        f"{name} is on the host, but it is not a directory: it is not the directory this apply "
+        "made, so it was left as it is -- check it by hand"
     )
 
 
@@ -1181,15 +1280,17 @@ class Journal:
         self._commit(record_pending(self.state, resources))
 
     def resolve_pending(
-        self, facts: Mapping[str, PendingFact], *, finished: bool = False
-    ) -> tuple[State, list[str]]:
+        self, facts: Mapping[str, Observation], *, finished: bool = False
+    ) -> RecoveryOutcome:
         """Settle the phase that did not finish.
 
-        Returns the state it settled on and what the operator has to see.
+        Returns what the settlement produced: the state it settled on, the
+        notes the operator has to see, and the resources that stayed
+        unresolved.
         """
-        next_state, notes = resolve_pending(self.state, facts, finished=finished)
-        self._commit(next_state)
-        return next_state, notes
+        outcome = resolve_pending(self.state, facts, finished=finished)
+        self._commit(outcome.state)
+        return outcome
 
     def retirement(self, record: RetirementRecord) -> None:
         """Record the retirement that is about to close the slot files."""

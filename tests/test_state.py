@@ -15,8 +15,8 @@ from agent_isolation.runner import Result
 from agent_isolation.state import (
     GrantRecord,
     Journal,
+    Observation,
     Ownership,
-    PendingFact,
     State,
     StateStore,
     observe_member,
@@ -24,6 +24,7 @@ from agent_isolation.state import (
     record_linger,
     record_owned,
     record_passwd,
+    record_pending,
     record_removed_group,
     record_sudoers,
     record_target,
@@ -655,36 +656,46 @@ class TestThePendingPhase:
     def test_a_fact_that_could_not_be_looked_at_leaves_the_intent_pending(self):
         """"I could not look" is not "it is not there"."""
         state = self._intent(uid=4242)
-        resolved, notes = resolve_pending(state, {}, finished=False)
-        assert [resource.key for resource in resolved.pending] == ['user']
-        assert resolved.owned == {}
-        assert notes, 'the operator is not told about it'
+        outcome = resolve_pending(state, {}, finished=False)
+        assert [resource.key for resource in outcome.state.pending] == ['user']
+        assert outcome.state.owned == {}
+        assert outcome.notes, 'the operator is not told about it'
+
+    def test_a_host_that_could_not_be_asked_leaves_the_intent_pending(self):
+        """UNKNOWN is never ABSENT: a resource nobody could check is a
+        resource nobody saw, so the intent stays."""
+        state = self._intent(uid=4242)
+        outcome = resolve_pending(state, {'user': Observation('unknown')}, finished=False)
+        assert [resource.key for resource in outcome.state.pending] == ['user']
+        assert outcome.state.owned == {}
+        assert outcome.unresolved, 'the caller has to decide on it'
+        assert outcome.notes, 'the operator is not told about it'
 
     def test_a_resource_that_is_not_there_is_settled_as_not_created(self):
         """The host was observed and the resource is NOT there: it was never
         created, so the intent is over and nothing is claimed."""
         state = self._intent(uid=4242)
-        resolved, notes = resolve_pending(state, {'user': PendingFact(exists=False)}, finished=False)
-        assert resolved.pending == []
-        assert resolved.owned == {}
-        assert notes == []
+        outcome = resolve_pending(state, {'user': Observation('absent')}, finished=False)
+        assert outcome.state.pending == []
+        assert outcome.state.owned == {}
+        assert outcome.notes == ()
 
     def test_a_number_that_is_not_the_reserved_one_leaves_the_intent_pending(self):
         """The resource on the host carries somebody else's number: the
         intent stays, nothing is claimed, and the operator is told."""
         state = self._intent(uid=4242)
-        resolved, notes = resolve_pending(state, {'user': PendingFact(exists=True, uid=9999)}, finished=False)
-        assert [resource.key for resource in resolved.pending] == ['user']
-        assert resolved.owned == {}
-        assert notes, 'the operator is not told about it'
+        outcome = resolve_pending(state, {'user': Observation('present', uid=9999)}, finished=False)
+        assert [resource.key for resource in outcome.state.pending] == ['user']
+        assert outcome.state.owned == {}
+        assert outcome.notes, 'the operator is not told about it'
 
     def test_the_reserved_number_is_the_claim_and_it_carries_the_identity(self):
         """The resource carries the number this apply reserved: it IS this
         apply's, and the claim keeps the identity it was observed with."""
         state = self._intent(uid=4242)
-        resolved, _notes = resolve_pending(state, {'user': PendingFact(exists=True, uid=4242)}, finished=False)
-        assert resolved.pending == []
-        record = resolved.ownership('user')
+        outcome = resolve_pending(state, {'user': Observation('present', uid=4242)}, finished=False)
+        assert outcome.state.pending == []
+        record = outcome.state.ownership('user')
         assert record.disposition == 'created'
         assert record.uid == 4242
 
@@ -692,16 +703,39 @@ class TestThePendingPhase:
         """A directory carries no number, so nothing says this apply made it
         unless the phase that would have made it ran to the end."""
         state = self._intent(key='heavy-pool')
-        facts = {'heavy-pool': PendingFact(exists=True, device=51, inode=13963860)}
-        interrupted, notes = resolve_pending(state, facts, finished=False)
-        assert [resource.key for resource in interrupted.pending] == ['heavy-pool']
-        assert interrupted.owned == {}
-        assert notes, 'the operator is not told about it'
-        finished, _notes = resolve_pending(state, facts, finished=True)
-        assert finished.pending == []
-        record = finished.ownership('heavy-pool')
+        facts = {'heavy-pool': Observation('present', device=51, inode=13963860, directory=True)}
+        interrupted = resolve_pending(state, facts, finished=False)
+        assert [resource.key for resource in interrupted.state.pending] == ['heavy-pool']
+        assert interrupted.state.owned == {}
+        assert interrupted.notes, 'the operator is not told about it'
+        finished = resolve_pending(state, facts, finished=True)
+        assert finished.state.pending == []
+        record = finished.state.ownership('heavy-pool')
         assert record.disposition == 'created'
         assert (record.device, record.inode) == (51, 13963860)
+
+    def test_a_path_that_is_not_a_directory_is_a_conflict(self):
+        """A path that took the name is somebody else's, whatever it is: it
+        is never claimed, and the phase stays unfinished."""
+        state = self._intent(key='heavy-pool')
+        facts = {'heavy-pool': Observation('present', device=51, inode=13963860, directory=False)}
+        outcome = resolve_pending(state, facts, finished=True)
+        assert [resource.key for resource in outcome.state.pending] == ['heavy-pool']
+        assert outcome.state.owned == {}
+        assert outcome.notes, 'the operator is not told about it'
+
+    def test_the_result_names_the_resources_that_stayed_unresolved(self):
+        """The caller DECIDES on the resources, not on the wording of a note."""
+        state = self._intent(uid=4242)
+        outcome = resolve_pending(state, {'user': Observation('present', uid=9999)}, finished=False)
+        assert [resource.key for resource in outcome.unresolved] == ['user']
+
+    def test_a_new_phase_does_not_replace_an_unresolved_one(self):
+        """The intents that are still there say what an earlier apply could
+        not attribute: overwriting them would lose the conflict."""
+        state = self._intent(uid=4242)
+        with pytest.raises(AgentAccountError):
+            record_pending(state, [Ownership(key='group', disposition='intended', gid=4243)])
 
 
 class TestTheIdentityMigration:

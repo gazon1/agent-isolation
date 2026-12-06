@@ -14,19 +14,28 @@ The rules are the same in both places:
   are this tool's. The ones that do not are left alone, and the operator is
   told to look at them: a rollback that removed them would remove somebody
 else's account.
+
+The host answers in THREE states, and the third one is not the first one:
+ABSENT (observed to be gone), PRESENT (found, with the identity it
+carries) and UNKNOWN (the host could not be asked). UNKNOWN IS NEVER
+ABSENT: a resource nobody could look at is a resource nobody saw.
 """
 
 from __future__ import annotations
 
+import errno
+import stat
 from pathlib import Path
 
 from .accounts import SystemAccounts
 from .config import Config
 from .heavy import SlotFile, base_dir, pool_dir, restore_the_modes_of
-from .state import Journal, PendingFact, State, resolve_pending
+from .state import Journal, Observation, RecoveryOutcome, resolve_pending
 
 
-def collect_the_facts_of_the_pending_phase(accounts: SystemAccounts, cfg: Config) -> dict[str, PendingFact]:
+def collect_the_facts_of_the_pending_phase(
+    accounts: SystemAccounts, cfg: Config
+) -> dict[str, Observation]:
     """What the host holds NOW, for the resources an unfinished phase wanted to create.
 
     The IDENTITY of a resource is its number: the uid of an account, the gid
@@ -38,21 +47,47 @@ def collect_the_facts_of_the_pending_phase(accounts: SystemAccounts, cfg: Config
     group = accounts.group(cfg.agent_group)
     own_group = accounts.group(cfg.agent_user)
     return {
-        "user": PendingFact(account is not None, uid=account.uid if account is not None else None),
-        "group": PendingFact(group is not None, gid=group.gid if group is not None else None),
-        "own-group": PendingFact(own_group is not None, gid=own_group.gid if own_group is not None else None),
-        "heavy-base": _the_fact_of_a_directory(base_dir(cfg)),
-        "heavy-pool": _the_fact_of_a_directory(pool_dir(cfg)),
+        "user": Observation(
+            "present" if account is not None else "absent",
+            uid=account.uid if account is not None else None,
+        ),
+        "group": Observation(
+            "present" if group is not None else "absent",
+            gid=group.gid if group is not None else None,
+        ),
+        "own-group": Observation(
+            "present" if own_group is not None else "absent",
+            gid=own_group.gid if own_group is not None else None,
+        ),
+        "heavy-base": observe_a_directory(base_dir(cfg)),
+        "heavy-pool": observe_a_directory(pool_dir(cfg)),
     }
 
 
-def _the_fact_of_a_directory(path: Path) -> PendingFact:
-    """What a directory holds NOW: it is there, and it is THIS one."""
+def observe_a_directory(path: Path) -> Observation:
+    """What a path holds NOW: absent, present as a directory, or unknown.
+
+    ONLY "it is not there" is an absence, and only when the host said so
+    with ENOENT. Every other error — a permission that was refused, an I/O
+    error, a stale handle — means the question was NOT answered, and the
+    answer is UNKNOWN. An unknown is never an absence: a resource nobody
+    could look at is a resource nobody saw.
+
+    A path that is there and is NOT a directory is PRESENT, and it is not
+    the directory this tool made: the fact says so, and the caller keeps it.
+    """
     try:
         info = path.lstat()
-    except OSError:
-        return PendingFact(False)
-    return PendingFact(True, device=info.st_dev, inode=info.st_ino)
+    except OSError as error:
+        if error.errno == errno.ENOENT:
+            return Observation("absent")
+        return Observation("unknown")
+    return Observation(
+        "present",
+        device=info.st_dev,
+        inode=info.st_ino,
+        directory=stat.S_ISDIR(info.st_mode),
+    )
 
 
 def settle_the_pending_phase(
@@ -62,7 +97,7 @@ def settle_the_pending_phase(
     *,
     finished: bool = False,
     dry_run: bool = False,
-) -> tuple[State, list[str]]:
+) -> RecoveryOutcome:
     """Settle the phase that did not finish.
 
     THE PHASE THAT RAN TO THE END is settled by what it did: everything it
@@ -75,12 +110,17 @@ def settle_the_pending_phase(
     The settled state is RETURNED, and it is written only when the run is
     not a plan: a plan changes nothing, not even the journal.
 
+    The RESULT is returned as a value: the state it settled on, the notes
+    the operator reads, and the resources that stayed UNRESOLVED. A caller
+    decides on the resources — an apply that may not go on and a rollback
+    that may not finish both read that list, not the wording of a warning.
+
     Nothing is settled when no phase is unfinished: the journal is not
     written, and the run continues as it was.
     """
     state = journal.state
     if not state.pending:
-        return state, []
+        return RecoveryOutcome(state=state, notes=(), unresolved=())
     facts = collect_the_facts_of_the_pending_phase(accounts, cfg)
     if dry_run:
         return resolve_pending(state, facts, finished=finished)

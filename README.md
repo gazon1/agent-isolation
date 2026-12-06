@@ -1868,6 +1868,13 @@ it is kept, it is named, and the journal is kept until the operator has looked
 at it. A record that names no identity — a journal from before this tool kept
 one — cannot be confirmed at all, so nothing is removed on its word.
 
+An apply that was **interrupted** leaves an unfinished phase in the journal,
+and a phase that cannot be settled — a resource that carries another number,
+a path that is not a directory, a resource nobody could look at — **stops the
+next apply**: the host is not changed at all, the journal stays as it is, and
+the operator settles the conflict by hand. The next apply never replaces the
+intents of the interrupted phase with its own, so the conflict cannot be lost.
+
 | Situation | What is left on the host | What the operator does |
 |---|---|---|
 | The apply was refused before its first change | nothing: the host is as it was found | do what the refusal named, and run the apply again |
@@ -1875,6 +1882,7 @@ one — cannot be confirmed at all, so nothing is removed on its word.
 | The apply died after the identity phase, and a shared directory is there | the account, the groups, and the shared directory | a directory carries no number, so nothing says this apply made it: it is kept, the journal is kept, and the operator takes it away by hand before running the rollback again |
 | The apply died during the ACL phase | the grants it may have written | run the rollback: the targets it may have touched go back to the ACL they had before the first apply, and every other path is left alone |
 | The apply was refused by an audit | a provisioned host | remove the sudo rule the audit named, and run the rollback |
+| The apply died, and a resource could not be attributed to it | the resource itself, untouched, and the journal | the next apply refuses until the conflict is settled: look at the resource the refusal named, and run the apply again |
 | The rollback itself could not finish | the host as far as the rollback got, and the journal | the journal is kept on purpose — run the rollback again |
 
 A rollback restores only the ACLs the journal marks, and the limit of that is
@@ -1885,6 +1893,14 @@ target goes back to the state before the first apply.
 A retry **converges**, or it **refuses with a concrete reason**: what is on
 the host, and what the operator has to do about it. It never claims something
 it did not do, and it never removes a resource it did not make.
+
+The tool **trusts the host it is given**: a resource that carries the number
+this apply reserved **and** the identity the journal recorded is this tool's,
+and a rollback removes it, whatever made it. Changes made from outside this
+tool — a `useradd` that took the number, a `groupadd`, a path somebody else
+replaced — are outside the responsibility of this tool, and the tool does not
+defend against them. That is a **limitation of security**, and it is stated
+here rather than left to be discovered.
 
 The contract of every stage — what it changes, what the journal says
 afterwards, what a failure after it leaves, what a retry does — is written down

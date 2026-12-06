@@ -22,8 +22,8 @@ from agent_isolation.errors import AgentAccountError
 from agent_isolation.rollback import RollbackFacts, plan_rollback
 from agent_isolation.state import (
     GrantRecord,
+    Observation,
     Ownership,
-    PendingFact,
     RetirementRecord,
     SlotRecord,
     State,
@@ -511,7 +511,10 @@ def test_pure_state_transitions_do_not_mutate_input(state):
     states(),
     st.dictionaries(
         CLAIM_KEY,
-        st.tuples(st.booleans(), st.one_of(st.none(), st.integers(min_value=0, max_value=65535))),
+        st.tuples(
+            st.sampled_from(["present", "absent", "unknown"]),
+            st.one_of(st.none(), st.integers(min_value=0, max_value=65535)),
+        ),
         max_size=4,
     ),
     st.booleans(),
@@ -523,18 +526,25 @@ def test_an_intent_is_settled_by_the_number_it_reserved(state, drawn, finished):
     # made what it was going to make, and a resource nobody could look at is
     # a resource nobody saw.
     facts = {
-        key: PendingFact(exists=exists, uid=number, gid=number)
-        for key, (exists, number) in drawn.items()
+        key: Observation(presence=presence, uid=number, gid=number)
+        for key, (presence, number) in drawn.items()
     }
-    resolved, notes = resolve_pending(state, facts, finished=finished)
+    outcome = resolve_pending(state, facts, finished=finished)
+    resolved = outcome.state
     still_pending = {resource.key for resource in resolved.pending}
+    # What stays unresolved is RETURNED, so the caller can decide on it.
+    assert {resource.key for resource in outcome.unresolved} == still_pending
     for intent in state.pending:
         fact = facts.get(intent.key)
         if fact is None:
             # "I could not look" is not "it is not there": the intent stays.
             assert intent.key in still_pending
             assert intent.key not in resolved.owned
-        elif not fact.exists:
+        elif fact.unknown:
+            # "I could not CHECK" is not "it is not there" either.
+            assert intent.key in still_pending
+            assert intent.key not in resolved.owned
+        elif fact.absent:
             # The host was observed and the resource is NOT there: it was
             # not created, so the intent is settled as NOT created and
             # nothing is claimed about it.
@@ -555,33 +565,40 @@ def test_an_intent_is_settled_by_the_number_it_reserved(state, drawn, finished):
             assert (intent.key not in still_pending) is finished
             assert (intent.key in resolved.owned) == finished
     if still_pending:
-        assert notes
+        assert outcome.notes
 
 
 @given(
     st.booleans(),  # the phase ran to the end
     st.booleans(),  # the fact could be looked at at all
-    st.booleans(),  # the resource is on the host
+    st.sampled_from(["present", "absent", "unknown"]),  # what the host holds NOW
     st.booleans(),  # a number was reserved for it
     st.booleans(),  # the identity on the host is the reserved one
 )
 @settings(max_examples=200, suppress_health_check=[HealthCheck.too_slow])
-def test_only_an_observed_and_matching_resource_is_claimed(finished, has_fact, exists, reserved, matches):
-    # EVERY COMBINATION of the five questions the pending phase asks:
-    # did the phase finish, could the host be looked at, is the resource
-    # there, did this apply reserve a number for it, and is the number on
-    # the host the one it reserved.
+def test_only_an_observed_and_matching_resource_is_claimed(finished, has_fact, presence, reserved, matches):
+    # EVERY COMBINATION of the questions the pending phase asks: did the
+    # phase finish, could the host be looked at, what does the host hold --
+    # THERE, GONE, or UNKNOWN -- did this apply reserve a number for it, and
+    # is the number on the host the one it reserved.
     intent = Ownership(key="user", disposition="intended", uid=4242 if reserved else None)
     state = State(owned={}, pending=[intent], restore_required=[])
     facts = {}
     if has_fact:
-        facts["user"] = PendingFact(exists=exists, uid=(4242 if matches else 9999) if exists else None)
-    resolved, notes = resolve_pending(state, facts, finished=finished)
+        facts["user"] = Observation(
+            presence=presence,
+            uid=(4242 if matches else 9999) if presence == "present" else None,
+        )
+    outcome = resolve_pending(state, facts, finished=finished)
+    resolved = outcome.state
     claimed = intent.key in resolved.owned
     pending = intent.key in {resource.key for resource in resolved.pending}
     if not has_fact:
         assert not claimed and pending
-    elif not exists:
+    elif presence == "unknown":
+        # UNKNOWN IS NEVER ABSENT: nobody could look, so nobody saw.
+        assert not claimed and pending
+    elif presence == "absent":
         assert not claimed and not pending
     elif reserved and matches:
         assert claimed and not pending
@@ -592,7 +609,7 @@ def test_only_an_observed_and_matching_resource_is_claimed(finished, has_fact, e
         assert claimed is finished
         assert pending is (not finished)
     if pending:
-        assert notes
+        assert outcome.notes
 
 
 # ---------------------------------------------------------------------------
@@ -641,8 +658,13 @@ def test_plan_rollback_removes_what_this_tool_created(state):
         "owned": {"user": Ownership(key="user", disposition="created", uid=4242),
                   "group": Ownership(key="group", disposition="created", gid=4243),
                   "own-group": Ownership(key="own-group", disposition="created", gid=4244),
-                  "heavy-pool": Ownership(key="heavy-pool", disposition="created"),
-                  "heavy-base": Ownership(key="heavy-base", disposition="created")},
+                  "heavy-pool": Ownership(key="heavy-pool", disposition="created",
+                                          device=1, inode=101),
+                  "heavy-base": Ownership(key="heavy-base", disposition="created",
+                                          device=1, inode=100)},
+        # An unfinished phase would make the resources UNRESOLVED, and an
+        # unresolved resource is never removed.
+        "pending": [],
         "linger": "no",
     })
     facts = RollbackFacts(
@@ -661,6 +683,8 @@ def test_plan_rollback_removes_what_this_tool_created(state):
         sudoers_path_exists=False,
         sudoers_content=None,
         pool_paths=("/var/lib/agent-account/heavy/pool/slot-0",),
+        heavy_base=Observation("present", device=1, inode=100, directory=True),
+        heavy_pool=Observation("present", device=1, inode=101, directory=True),
     )
     plan = plan_rollback(
         state,

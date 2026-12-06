@@ -49,10 +49,16 @@ there yet. A claim of "created" for a resource the playbook never made would
 make a rollback delete somebody else's account.
 
 They are settled when the phase ends, and a phase that was interrupted is
-settled by the NEXT run, against what the host holds:
+settled by the NEXT run, against what the host holds. The host answers in
+THREE states, and the third one is not the first one: ABSENT (observed to be
+gone), PRESENT (found, with the identity and the KIND it carries) and
+UNKNOWN (the host could not be asked).
 
 - a resource that is NOT on the host was never created: the intent goes away,
   and nothing is claimed;
+- a resource the host COULD NOT BE ASKED about is NOT an absent resource:
+  the intent STAYS, the resource is NOT touched, and the operator is told.
+  "I could not look" is not "it is not there";
 - a resource that is on the host and carries the number this apply RESERVED
   for it was made by this apply: the claim is confirmed WITH THE IDENTITY the
   host carries now, and a rollback removes it;
@@ -61,7 +67,20 @@ settled by the NEXT run, against what the host holds:
   told. The journal is kept, because the phase is not settled;
 - a DIRECTORY that is on the host after an interrupted phase STAYS as well:
   it carries no number this apply reserved, and nothing says this apply made
-  it. The operator takes it away, and the journal is kept until they do.
+  it. The operator takes it away, and the journal is kept until they do;
+- a path that is on the host and is NOT a directory — a regular file, or a
+  symlink that took the name — is not the directory this apply made: the
+  intent STAYS and the path is NOT touched.
+
+Only ENOENT is an absence. Every other answer of the host — a permission
+that was refused, an I/O error, a stale handle — means the question was NOT
+answered, and the answer is UNKNOWN.
+
+The settlement returns a VALUE and not a paragraph: the state it settled on,
+the notes the operator reads, and the resources that stayed UNRESOLVED. The
+callers decide on the resources and not on the wording of a warning — an
+apply that may not go on and a rollback that may not finish both read that
+list.
 
 A phase that ran to its end is settled by what it did: everything it was
 going to create, it created, and the claim carries the identity the host
@@ -132,6 +151,15 @@ settle both of them before they change anything else.
 **The unfinished phase.** The intents are settled against what the host holds
 now, exactly as they are above.
 
+**AN UNRESOLVED PHASE STOPS THE NEXT RUN.** A resource that cannot be
+attributed to this apply is a conflict the operator has to settle. The next
+`apply` REFUSES before the preflight, before the sudoers rule and before the
+first write, so the host is not changed at all and the journal stays as it
+is. The intents of the earlier phase are NOT replaced by the intents of the
+new one: a new phase is refused while an old one is unresolved, so the
+conflict is not lost and the next run does not go on as if nothing had
+happened.
+
 **The unfinished retirement.** The modes go back before anything else
 changes. A mode that cannot be put back is a refusal that says why, and the
 record stays for the next attempt. A slot file that took the name in the
@@ -182,6 +210,8 @@ rollback afterwards:
 | after a kill, before the identity phase | converges — nothing was created, so the intents are settled as "not created" and the journal is taken away |
 | after a kill, in the middle of the identity phase | the rollback removes the account and the groups that carry the reserved numbers, and it REFUSES on the directory that cannot be attributed: that one is kept, the journal is kept, and the operator takes it away by hand |
 | after a kill, with a foreign account on the host | the rollback REFUSES: the account carries another number, so it is not this tool's — it is kept, the operator is told, and the journal is kept |
+| after a kill, with a resource nobody could look at | the next apply REFUSES before it changes anything: the resource could not be attributed, so it is not touched, the journal stays as it is, and the operator settles the conflict by hand |
+| after a kill, with a path that took the name | the same: a regular file or a symlink is not the directory this apply made, so it is neither claimed nor removed |
 
 The row "in the middle of the identity" is proved on the BOOTED GUEST only:
 there the real playbook is broken inside a task, so the account and its
@@ -219,9 +249,10 @@ What the rule does **not** claim:
 - a resource a failed phase created and never recorded **survives** a
   rollback;
 - a resource an unfinished phase was going to create and that cannot be
-  attributed to this apply **survives** a rollback: it carries a number this
-  apply did not reserve, so it is somebody else's, and the journal is kept
-  until the operator has looked at it;
+  attributed to this apply **survives** a rollback, and it is not TOUCHED at
+  all: its memberships, its primary group and its password stay as they are,
+  because they belong to somebody else's account. The journal is kept until
+  the operator has looked at it;
 - an ACL the operator changed inside a marked target does **not** survive a
   rollback — a marked target goes back to the state before the first apply.
 
@@ -264,11 +295,32 @@ same. So the rule is written in one direction only: a MATCHING number is
 enough to remove a resource, and a DIFFERING one is never enough to remove
 anything.
 
+**THIS IS THE TRUST BOUNDARY OF THE TOOL, AND IT IS A LIMITATION OF
+SECURITY.** The tool trusts the host it is given: a resource that carries the
+reserved number AND the identity the journal recorded is this tool's, and a
+rollback removes it, whatever made it. Changes made from OUTSIDE this tool —
+a `useradd` that took the number, a `groupadd`, a path somebody else
+replaced — are OUTSIDE the responsibility of this tool, and the tool does not
+defend against them. It defends against what it CAN see: a number that
+differs, a path that is not a directory, a resource nobody could look at.
+Defending against the rest would need a marker the tool writes on the host
+and checks later — a different architecture, and not a promise this contract
+makes.
+
+**An observation that could not be made is never an absence.** The tool asks
+the host what it holds, and the host may answer with an error other than "it
+is not there". Only ENOENT means the resource is gone; every other error
+means the question was NOT answered, and the resource is then UNRESOLVED: it
+is not touched, an apply refuses to go on, and a rollback leaves it alone.
+The same holds for the KIND of a path: a regular file or a symlink that took
+the name of a directory is not the directory this tool made, so it is neither
+claimed nor removed.
+
 **A directory is this tool's only when the phase that made it finished.** A
 directory carries no number this apply reserved, so after an interrupted phase
 its existence proves nothing. The intent stays, the rollback leaves the
-directory alone, and the operator removes it by hand and runs the rollback
-again.
+directory alone, and the operator removes it by hand — and the next apply
+settles the intent against the host and goes on.
 
 **A record without an identity is never removed automatically.** The journal
 keeps the identity of every resource it claims. The records written before it

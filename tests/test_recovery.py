@@ -25,6 +25,7 @@ and nothing else. An ACL the operator changed after the apply is not the
 tool's to undo -- and neither is the ACL of a path the tool never wrote.
 """
 
+import errno
 import fcntl
 import json
 import os
@@ -41,7 +42,7 @@ from agent_isolation.ansible import Ansible
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.git import Git
 from agent_isolation.heavy import Retirement
-from agent_isolation.recovery import restore_an_unfinished_retirement
+from agent_isolation.recovery import observe_a_directory, restore_an_unfinished_retirement
 from agent_isolation.runner import Result, Runner
 from agent_isolation.state import (
     Journal,
@@ -50,6 +51,7 @@ from agent_isolation.state import (
     SlotRecord,
     State,
     StateStore,
+    resolve_pending,
 )
 from support.builders import build_provisioner, build_rollback
 from support.fakes import AGENT, FakeRunner
@@ -1046,3 +1048,107 @@ class TestTheUnfinishedWorkIsRecovered:
         assert "not the file the retirement closed" in problems[0], problems
         assert stat.S_IMODE(slot.stat().st_mode) == 0o644, "the mode of somebody else's file was written"
         assert journal.state.retirement is not None, "the record was cleared although the mode was not put back"
+
+
+class _APathThatCannotBeAsked:
+    """A path the host cannot answer about."""
+
+    def __init__(self, error):
+        self.error = error
+
+    def lstat(self):
+        raise self.error
+
+
+class TestWhatTheHostHolds:
+    """THREE states, and the third one is not the first one.
+
+    An absence is an absence only when the host SAID so, and it says so with
+    ENOENT. Every other answer -- a permission that was refused, an I/O
+    error, a path that is not a directory -- means the question was NOT
+    answered, and the answer is UNKNOWN. An unknown is never an absence: a
+    resource nobody could look at is a resource nobody saw.
+    """
+
+    def test_a_path_that_is_not_there_is_an_absence(self):
+        assert observe_a_directory(_APathThatCannotBeAsked(OSError(errno.ENOENT, "no such file"))).absent
+
+    def test_a_path_that_could_not_be_asked_is_not_an_absence(self):
+        for code in (errno.EACCES, errno.EIO, errno.ENOTDIR):
+            observation = observe_a_directory(_APathThatCannotBeAsked(OSError(code, os.strerror(code))))
+            assert observation.unknown, code
+            assert not observation.absent, code
+
+    def test_a_path_that_is_not_a_directory_is_not_the_directory_this_tool_made(self, tmp_path):
+        path = tmp_path / "pool"
+        path.write_text("somebody else's file", encoding="utf-8")
+        observation = observe_a_directory(path)
+        assert observation.present
+        assert observation.directory is False
+
+
+class TestAPathThatTookTheName:
+    """A path that took the name after this apply made a directory is somebody else's.
+
+    The name is not the proof: the KIND is. A regular file or a symlink that
+    took the name of a directory is not the directory this apply made, and an
+    apply that claimed it would hand a rollback the permission to remove
+    somebody else's path.
+    """
+
+    def _an_unfinished_phase(self):
+        return State(pending=[Ownership(key="heavy-pool", disposition="intended")], restore_required=[])
+
+    def _the_claim(self, path):
+        return resolve_pending(self._an_unfinished_phase(), {"heavy-pool": observe_a_directory(path)}, finished=True)
+
+    def test_a_regular_file_where_the_directory_was_is_not_a_claim(self, tmp_path):
+        path = tmp_path / "pool"
+        path.write_text("somebody else's file", encoding="utf-8")
+        outcome = self._the_claim(path)
+        assert "heavy-pool" not in outcome.state.owned, "a file that took the name was claimed as a directory"
+        assert [resource.key for resource in outcome.unresolved] == ["heavy-pool"]
+        assert outcome.notes, "the operator is not told about it"
+
+    def test_a_symlink_where_the_directory_was_is_not_a_claim(self, tmp_path):
+        target = tmp_path / "somewhere-else"
+        target.mkdir()
+        path = tmp_path / "pool"
+        path.symlink_to(target)
+        outcome = self._the_claim(path)
+        assert "heavy-pool" not in outcome.state.owned, "a symlink that took the name was claimed as a directory"
+        assert [resource.key for resource in outcome.unresolved] == ["heavy-pool"]
+        assert outcome.notes, "the operator is not told about it"
+
+
+class TestTheUnresolvedPhaseStopsTheRun:
+    """An earlier phase that could not be attributed stops the next apply.
+
+    The conflict is the operator's to settle: a resource that cannot be
+    attributed to this apply is somebody else's until somebody says so, and
+    an apply that went on would change a host it does not understand -- and
+    would replace the intents that say so with a new set of its own.
+    """
+
+    def _store(self, tree):
+        return StateStore(tree.tmp / "state")
+
+    def test_an_unresolved_phase_stops_the_apply_before_the_host_is_touched(
+        self, tree, capsys, the_kernel_sees_every_process
+    ):
+        ctx = a_host(tree)
+        store = self._store(tree)
+        # An account on the host that carries a number this apply never
+        # reserved: somebody else's account, standing where ours would be.
+        ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 4243, 4243, str(tree.agent_home), "/bin/bash")
+        store.save(State(pending=[Ownership(key="user", disposition="intended", uid=4242)], restore_required=[]))
+        before = store.path.read_bytes()
+
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store).apply()
+
+        assert "could not be attributed" in str(caught.value), str(caught.value)
+        assert ctx.ansible.calls == [], "the playbook ran although the phase was unresolved"
+        assert not ctx.cfg.sudoers_path.exists(), "the sudoers rule was written although the phase was unresolved"
+        assert ctx.accounts.passwd(AGENT).uid == 4243, "the foreign account was changed"
+        assert store.path.read_bytes() == before, "the journal was changed although the phase was unresolved"

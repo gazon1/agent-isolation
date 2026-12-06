@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
@@ -26,9 +26,9 @@ from .ansible import Ansible
 from .config import Config
 from .errors import AgentAccountError, eprint
 from .heavy import Retirement, base_dir, pool_dir, prove_the_pool_is_free, slot_files
-from .recovery import restore_an_unfinished_retirement, settle_the_pending_phase
+from .recovery import observe_a_directory, restore_an_unfinished_retirement, settle_the_pending_phase
 from .runner import Runner
-from .state import Journal, Ownership, RetirementRecord, SlotRecord, State, StateStore, TargetRecord
+from .state import Journal, Observation, Ownership, RetirementRecord, SlotRecord, State, StateStore, TargetRecord
 from .sudoers_fs import FileIdentity, read_the_file_at, remove_the_file_at
 
 
@@ -131,10 +131,11 @@ class RollbackFacts:
     #: journal recorded, and a difference means the account on the host is
     #: not the one this tool made.
     agent_uid: int | None = None
-    #: The identity of the two shared directories -- the device and the inode
-    #: they carry -- when they are there at all.
-    heavy_base_identity: tuple[int, int] | None = None
-    heavy_pool_identity: tuple[int, int] | None = None
+    #: What the two shared directories hold NOW: absent, present with the
+    #: device and the inode they carry, or unknown -- the host could not be
+    #: asked. An unknown is never an absence.
+    heavy_base: Observation = field(default_factory=lambda: Observation("unknown"))
+    heavy_pool: Observation = field(default_factory=lambda: Observation("unknown"))
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "group_gid", _freeze_mapping(self.group_gid))
@@ -205,6 +206,7 @@ def plan_rollback(
         if state.restore_required is None or key in state.restore_required
     )
     sudoers = _plan_sudoers(state, facts, sudoers_path=sudoers_path, sudoers_rule=sudoers_rule)
+    unresolved = tuple(resource.key for resource in state.pending)
     account = _plan_account(
         state,
         facts,
@@ -214,8 +216,8 @@ def plan_rollback(
         heavy_base=heavy_base,
         heavy_pool=heavy_pool,
         dry_run=dry_run,
+        unresolved=unresolved,
     )
-    unresolved = tuple(resource.key for resource in state.pending)
     return RollbackPlan(
         agent=agent,
         group=group,
@@ -251,13 +253,32 @@ def _plan_sudoers(
     )
 
 
-def _the_identity_of(path: Path) -> tuple[int, int] | None:
-    """The device and the inode a directory carries -- or None when it is gone."""
-    try:
-        info = path.lstat()
-    except OSError:
-        return None
-    return (info.st_dev, info.st_ino)
+def _the_directory_may_be_removed(
+    record: Ownership | None, observed: Observation, what: str
+) -> tuple[bool, str | None]:
+    """Whether a shared directory may be removed, and what to say if it may not.
+
+    THREE ANSWERS, and they are not the same one: the path is GONE (there
+    is nothing to remove), the path is there and it IS the directory this
+    tool made (it may be removed), and everything else -- it could not be
+    checked, it is not a directory, it is a different one -- and none of
+    those is a permission to remove anything.
+    """
+    if observed.absent:
+        return True, None
+    if observed.unknown:
+        return False, (
+            f"kept {what}: it could not be checked on the host, so it cannot be confirmed as "
+            "this tool's -- it was left as it is"
+        )
+    if observed.directory is False:
+        return False, (
+            f"kept {what}: it is not a directory, so it is not the directory this tool made -- "
+            "it was left as it is"
+        )
+    if not _the_directory_is_confirmed(record, (observed.device, observed.inode)):
+        return False, _the_note_about_a_directory_that_is_not_confirmed(what, record)
+    return True, None
 
 
 def _is_confirmed(record: Ownership | None, observed: int | None) -> bool:
@@ -327,6 +348,7 @@ def _plan_account(
     heavy_base: str,
     heavy_pool: str,
     dry_run: bool,
+    unresolved: tuple[str, ...],
 ) -> AccountAction:
     """Decide account/group/password rollback actions from journal and facts."""
     updates: list[dict[str, object]] = []
@@ -374,27 +396,48 @@ def _plan_account(
                 )
             )
     remove_heavy_base = state.owns("heavy-base")
-    if remove_heavy_base and facts.heavy_base_identity is not None:
-        if not _the_directory_is_confirmed(state.ownership("heavy-base"), facts.heavy_base_identity):
-            remove_heavy_base = False
+    if remove_heavy_base:
+        remove_heavy_base, problem = _the_directory_may_be_removed(
+            state.ownership("heavy-base"),
+            facts.heavy_base,
+            f"the shared base directory {heavy_base}",
+        )
+        if problem is not None:
             restorable = False
-            notes.append(
-                _the_note_about_a_directory_that_is_not_confirmed(
-                    f"the shared base directory {heavy_base}", state.ownership("heavy-base")
-                )
-            )
+            notes.append(problem)
     remove_heavy_pool = state.owns("heavy-pool")
-    if remove_heavy_pool and facts.heavy_pool_identity is not None:
-        if not _the_directory_is_confirmed(state.ownership("heavy-pool"), facts.heavy_pool_identity):
-            remove_heavy_pool = False
+    if remove_heavy_pool:
+        remove_heavy_pool, problem = _the_directory_may_be_removed(
+            state.ownership("heavy-pool"),
+            facts.heavy_pool,
+            f"the shared pool {heavy_pool}",
+        )
+        if problem is not None:
             restorable = False
-            notes.append(
-                _the_note_about_a_directory_that_is_not_confirmed(
-                    f"the shared pool {heavy_pool}", state.ownership("heavy-pool")
-                )
-            )
+            notes.append(problem)
 
-    if not state.owns("user"):
+    # An UNRESOLVED resource is a THIRD state, and it is NOT the absence of
+    # an ownership: the account on the host is one this apply could not
+    # attribute to itself. A rollback that "restored" it would change
+    # somebody else's account -- its memberships, its primary group and its
+    # password -- so it is left ALONE.
+    unresolved_user = "user" in unresolved
+    unresolved_group = "group" in unresolved
+    if unresolved_user:
+        restorable = False
+        notes.append(
+            f"kept the {agent} account: an unfinished phase wanted to create it and it could not "
+            "be attributed to this apply, so it was left as it is -- with its memberships, its "
+            "primary group and its password"
+        )
+    if unresolved_group:
+        restorable = False
+        notes.append(
+            f"kept the {group} group: an unfinished phase wanted to create it and it could not be "
+            "attributed to this apply, so it was left as it is"
+        )
+
+    if not state.owns("user") and not unresolved_user:
         notes.append(f"kept the {agent} account: this script adopted it rather than created it")
         current = list(facts.supplementary_groups)
         desired = [g for g in current if g != group]
@@ -459,7 +502,7 @@ def _plan_account(
                 f"the recorded baseline ({baseline}); the rollback is incomplete"
             )
 
-    if not state.owns("group"):
+    if not state.owns("group") and not unresolved_group:
         notes.append(f"kept the {group} group: this script adopted it rather than created it")
         current = list(facts.dev_supplementary_groups)
         if group in current and not state.was_member(dev_name, group):
@@ -613,8 +656,8 @@ class Rollback:
         return RollbackFacts(
             has_record=has_record,
             agent_uid=existing.uid if existing is not None else None,
-            heavy_base_identity=_the_identity_of(base_dir(cfg)),
-            heavy_pool_identity=_the_identity_of(pool_dir(cfg)),
+            heavy_base=observe_a_directory(base_dir(cfg)),
+            heavy_pool=observe_a_directory(pool_dir(cfg)),
             agent_exists=existing is not None,
             agent_home=agent_home_dir,
             group_exists=self.accounts.group(cfg.agent_group) is not None,
@@ -813,11 +856,11 @@ class Rollback:
                     "back: " + "; ".join(problems) + ". The pool is left as it is: look at the slot "
                     "files by hand before running anything else"
                 )
-        state, notes = settle_the_pending_phase(
+        outcome = settle_the_pending_phase(
             self.journal, self.accounts, self.cfg, dry_run=cfg.dry_run
         )
-        self.state = state
-        for note in notes:
+        self.state = outcome.state
+        for note in outcome.notes:
             eprint(f"note: {note}")
 
     def _take_the_pool(self) -> None:

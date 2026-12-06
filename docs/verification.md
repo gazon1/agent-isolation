@@ -764,6 +764,30 @@ evidence is `tests/test_state.py::TestTheIdentityMigration`: an old record
 keeps its word and names no identity, so nothing can be confirmed against the
 host from it.
 
+**An unresolved phase STOPS the next apply.** The evidence is
+`tests/test_recovery.py::TestTheUnresolvedPhaseStopsTheRun::test_an_unresolved_phase_stops_the_apply_before_the_host_is_touched`:
+the playbook does not run, the sudoers rule is not written, the foreign
+account is not touched, and the journal on the disk stays byte for byte the
+one the interrupted run left.
+
+**An unknown is never an absence.** The evidence is
+`tests/test_recovery.py::TestWhatTheHostHolds`: only ENOENT is an absence,
+and EACCES, EIO and ENOTDIR are UNKNOWN — and
+`tests/test_rollback.py::TestTheObservationThePlannerReads::test_a_shared_directory_that_could_not_be_checked_is_not_removed`:
+a shared directory nobody could ask about is not removed, and the journal is
+kept.
+
+**A path that is not a directory is not this tool's.** The evidence is
+`tests/test_recovery.py::TestAPathThatTookTheName` — a regular file and a
+symlink that took the name are neither claimed nor touched — and
+`tests/test_rollback.py::TestTheObservationThePlannerReads::test_a_pool_that_is_not_the_directory_this_tool_made_is_not_removed`:
+the rollback keeps the path and the journal.
+
+**An unresolved resource is not TOUCHED by a rollback.** The evidence is
+`tests/test_rollback.py::TestAnUnresolvedResourceIsNotAdopted::test_the_memberships_the_primary_group_and_the_password_are_left_alone`:
+the account that carries another number keeps its uid, its primary group, its
+supplementary groups and its password, and no update touches it.
+
 **The retirement writes down the modes before it changes them.** The evidence
 is
 `tests/test_recovery.py::TestTheUnfinishedWorkIsRecovered::test_a_process_that_dies_after_a_slot_file_was_closed_gets_its_mode_back`

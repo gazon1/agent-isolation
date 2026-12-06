@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import time
+from dataclasses import replace
 
 import pytest
 from click.testing import CliRunner
@@ -21,6 +22,7 @@ from agent_isolation.heavy import base_dir, pool_dir
 from agent_isolation.rollback import Rollback, RollbackFacts, plan_rollback
 from agent_isolation.runner import Result
 from agent_isolation.state import (
+    Observation,
     Ownership,
     State,
     StateStore,
@@ -1250,13 +1252,23 @@ class TestRollbackPlanning:
         assert plan.destroy_journal is True
 
     def test_plan_rollback_plans_created_resources_for_removal(self):
+        # A shared directory is told apart by the device and the inode it
+        # carries, so the record names them and the host reports them.
         state = record_linger(State(
-            owned=claims(user='created', group='created', **{'own-group': 'created', 'heavy-pool': 'created', 'heavy-base': 'created'}),
+            owned={
+                **claims(user='created', group='created', **{'own-group': 'created'}),
+                'heavy-pool': Ownership(key='heavy-pool', disposition='created', device=1, inode=101),
+                'heavy-base': Ownership(key='heavy-base', disposition='created', device=1, inode=100),
+            },
             passwd='L',
         ), 'no')
         plan = plan_rollback(
             state,
-            self._facts(sudoers_path_exists=False),
+            self._facts(
+                sudoers_path_exists=False,
+                heavy_base=Observation('present', device=1, inode=100, directory=True),
+                heavy_pool=Observation('present', device=1, inode=101, directory=True),
+            ),
             agent=AGENT,
             group=SEAM,
             dev_name=DEV,
@@ -1489,3 +1501,106 @@ class TestTheCompletionOfARollback:
         assert State.from_json(store.path.read_text()).rolled_back, (
             'the record must say the rollback is over: it was written before the removal'
         )
+
+
+class TestAnUnresolvedResourceIsNotAdopted:
+    """An unfinished phase that could not attribute a resource leaves it ALONE.
+
+    An unresolved resource is a THIRD state, and it is not the absence of an
+    ownership: the account on the host is one this apply could not attribute
+    to itself. A rollback that "restored" it would change somebody else's
+    account -- its memberships, its primary group and its password -- so it
+    is left as it is, and the journal is kept.
+    """
+
+    def _a_host_with_a_foreign_account(self, tree):
+        ctx = tree.context()
+        ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 9999, 8888, str(tree.agent_home), '/bin/bash')
+        ctx.accounts.groups[SEAM] = GroupEntry(SEAM, 7777, (DEV, AGENT))
+        return ctx
+
+    def _the_journal_of_an_unfinished_phase(self, tree):
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(pending=[Ownership(key="user", disposition="intended", uid=4242)], restore_required=[]))
+        return store
+
+    def test_the_account_is_not_removed(self, tree, capsys):
+        ctx = self._a_host_with_a_foreign_account(tree)
+        store = self._the_journal_of_an_unfinished_phase(tree)
+        plan = build_rollback(ctx, store).build_plan()
+        assert plan.account.remove_user is False
+        assert plan.account.restorable is False
+        assert plan.destroy_journal is False
+        assert plan.unresolved == ("user",)
+
+    def test_the_memberships_the_primary_group_and_the_password_are_left_alone(self, tree, capsys):
+        ctx = self._a_host_with_a_foreign_account(tree)
+        store = self._the_journal_of_an_unfinished_phase(tree)
+        before = (
+            ctx.accounts.passwd(AGENT).uid,
+            ctx.accounts.passwd(AGENT).gid,
+            tuple(ctx.accounts.groups_of(AGENT)),
+        )
+
+        complete = build_rollback(ctx, store).run()
+
+        after = (
+            ctx.accounts.passwd(AGENT).uid,
+            ctx.accounts.passwd(AGENT).gid,
+            tuple(ctx.accounts.groups_of(AGENT)),
+        )
+        assert not complete, 'a rollback that could not attribute the account is not complete'
+        assert after == before, 'the foreign account was changed'
+        assert not [update for update in build_rollback(ctx, store).build_plan().account.user_updates
+                    if update.name == AGENT], (
+            'the rollback planned a change of the memberships, the primary group or the password'
+        )
+        assert not [command for command in ctx.runner.commands() if command.startswith(('usermod', 'userdel'))], (
+            ctx.runner.commands()
+        )
+        assert store.exists(), 'the journal was destroyed although the phase is not settled'
+
+
+class TestTheObservationThePlannerReads:
+    """An unknown is never an absence, in the planner either.
+
+    The shared directories are told apart by the device and the inode they
+    carry, and those are read from the host. A host that cannot be asked
+    leaves the question UNANSWERED, and an unanswered question is not a
+    permission to remove anything.
+    """
+
+    def _the_journal_of_a_made_pool(self, tree):
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={"heavy-pool": Ownership(key="heavy-pool", disposition="created", device=1, inode=2)}))
+        return store
+
+    def test_a_shared_directory_that_could_not_be_checked_is_not_removed(self, tree, capsys):
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        store = self._the_journal_of_a_made_pool(tree)
+        facts = replace(build_rollback(ctx, store).collect_facts(), heavy_pool=Observation("unknown"))
+        plan = build_rollback(ctx, store).build_plan(facts)
+        assert plan.account.remove_heavy_pool is False
+        assert plan.account.restorable is False
+        assert plan.destroy_journal is False
+
+    @pytest.mark.parametrize("substitute", ["file", "symlink"])
+    def test_a_pool_that_is_not_the_directory_this_tool_made_is_not_removed(self, tree, capsys, substitute):
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.parent.mkdir(parents=True, exist_ok=True)
+        if substitute == "file":
+            pool.write_text("somebody else's file", encoding="utf-8")
+        else:
+            target = pool.parent / "elsewhere"
+            target.mkdir()
+            pool.symlink_to(target)
+        store = self._the_journal_of_a_made_pool(tree)
+
+        plan = build_rollback(ctx, store).build_plan()
+
+        assert plan.account.remove_heavy_pool is False
+        assert plan.destroy_journal is False
+        assert pool.exists(), "somebody else's path was removed"
