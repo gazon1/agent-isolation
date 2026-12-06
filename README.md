@@ -2329,7 +2329,9 @@ started; a process that command spawned outlives it, so a case that needs the
 whole tree gone starts it in its own session and signals the group. The
 timeout ends the WAITING too: a descendant that inherited stdout keeps its
 pipe open, and the helper closes it instead of waiting for the end of a pipe
-that is not its own.
+that is not its own. A command that could not be ended at all is reported as
+such — the timeout and the cleanup are two facts, and the second one is not
+swallowed.
 
 `apply` needs root and is not covered by that suite; `check` is the verdict you run on a
 real host.

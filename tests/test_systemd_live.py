@@ -592,6 +592,13 @@ CLEANUP_TIMEOUT = 5.0
 #: transition, so this is what a command that ignores the stop gets.
 CLEANUP_KILL_AFTER = 0.5
 
+#: The room the deadline keeps for the escalation and for the transition
+#: into the agent. The deadline is the moment the command must be GONE, and
+#: GNU `timeout` sends the stop at the END of its duration and the kill one
+#: `kill-after` later: so the duration is shortened by both, and the process
+#: is dead before the deadline falls - not 0.5 s after it.
+CLEANUP_MARGIN = 0.5
+
 #: The smallest bound worth giving a cleanup command. It has to be told to
 #: stop and to die inside it, so a command with less than this left is not
 #: run at all.
@@ -607,14 +614,20 @@ CLEANUP_MIN_BOUND = 0.5
 CLEANUP_BOUND_SCRIPT = """
 import os, sys, time
 deadline = int(sys.argv[1])
-tool, after, minimum = sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
+tool = sys.argv[2]
+after, margin, minimum = float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
 remaining = (deadline - time.monotonic_ns()) / 1e9
-if remaining < minimum:
+duration = remaining - after - margin
+if duration < minimum:
     sys.exit(125)
-os.execv(tool, [tool, f'--kill-after={after}', f'{remaining:.6f}', *sys.argv[5:]])
+os.execv(tool, [tool, f'--kill-after={after}', f'{duration:.6f}', *sys.argv[6:]])
 """
 
 #: The GNU coreutils `timeout` on this host, or None when there is none.
+#:
+#: `None` is a FINAL answer only when the host was asked and answered. A host
+#: that did not answer in time is NOT remembered: it is asked again, because
+#: a host that was busy is not a host without a `timeout`.
 _GNU_TIMEOUT: str | None = None
 _GNU_TIMEOUT_ASKED = False
 
@@ -628,19 +641,33 @@ def _gnu_timeout() -> str | None:
     cannot have one. A cleanup that cannot be bounded is NOT a cleanup, so
     the command is NOT run: the cleanup says it could not do its work
     instead of running a command nobody on this side can stop.
+
+    A HOST THAT DID NOT ANSWER IS NOT A HOST WITHOUT `timeout`. The answer
+    is remembered only when the host gave one: a probe that ran out of time
+    is asked again, so a host that was busy for a moment does not cost the
+    cleanup its bound for the rest of the run.
     """
     global _GNU_TIMEOUT, _GNU_TIMEOUT_ASKED
     if _GNU_TIMEOUT_ASKED:
         return _GNU_TIMEOUT
-    _GNU_TIMEOUT_ASKED = True
     if not os.access(systemd.TIMEOUT, os.X_OK):
+        # THE HOST HAS NO `timeout` AT ALL: that is an answer, and it is
+        # remembered - the file will not appear while the suite runs.
+        _GNU_TIMEOUT_ASKED = True
         return None
     try:
         answer = subprocess.run(
             [systemd.TIMEOUT, '--version'], capture_output=True, text=True, timeout=10,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except subprocess.TimeoutExpired:
+        # NOT ANSWERED IN TIME: not remembered, so the next call asks
+        # again - a host that was busy is not a host without `timeout`.
         return None
+    except OSError:
+        # IT CANNOT BE RUN AT ALL: that is an answer, and it is remembered.
+        _GNU_TIMEOUT_ASKED = True
+        return None
+    _GNU_TIMEOUT_ASKED = True
     _GNU_TIMEOUT = (
         systemd.TIMEOUT if answer.returncode == 0 and 'coreutils' in answer.stdout else None
     )
@@ -663,11 +690,16 @@ def _bounded(argv, *, deadline: float):
     bound exists to prevent. So GNU `timeout` is put INSIDE the transition,
     around the command.
 
-    THE BOUND IS THE DEADLINE ITSELF, NOT A DURATION. `deadline` is the
-    moment the command must be dead by, and the command works out what is
-    left of it AFTER the transition has been paid for: so the cleanup's
-    whole budget is ONE budget, and the transition is spent inside it
-    instead of on top of it.
+    THE DEADLINE IS THE MOMENT THE COMMAND MUST BE GONE. `deadline` is that
+    moment, and the command works out what is left of it AFTER the
+    transition has been paid for: so the cleanup's whole budget is ONE
+    budget, and the transition is spent inside it instead of on top of it.
+
+    THE ESCALATION IS INSIDE THAT BUDGET TOO. GNU `timeout` sends the stop
+    when its duration is up and the kill one `kill-after` later: so the
+    duration it gets is shortened by the escalation AND by the margin, and
+    the command is DEAD before the deadline falls - not half a second after
+    it. A command that ignores the stop is killed inside the budget.
 
     WITHOUT GNU `timeout` THE COMMAND IS NOT RUN AT ALL. It would run as
     the agent with nobody here able to stop it, and a cleanup that leaves
@@ -682,16 +714,17 @@ def _bounded(argv, *, deadline: float):
         return None
     inner = [
         SYSTEM_PYTHON, '-c', CLEANUP_BOUND_SCRIPT,
-        str(int(deadline * 1e9)), tool, str(CLEANUP_KILL_AFTER), str(CLEANUP_MIN_BOUND),
+        str(int(deadline * 1e9)), tool,
+        str(CLEANUP_KILL_AFTER), str(CLEANUP_MARGIN), str(CLEANUP_MIN_BOUND),
         *argv,
     ]
     try:
         return subprocess.run(
-            # The backstop is the ESCALATION, not a second budget: the
-            # command is dead by the deadline, and the bound may take its
-            # kill-after on top of it before the tree is gone.
+            # The outer wait is a BACKSTOP, not the budget: the command is
+            # dead by the deadline, and this only ends the waiting if the
+            # transition itself never got that far.
             _agent_argv(inner), capture_output=True, text=True,
-            timeout=remaining + CLEANUP_KILL_AFTER + 1.0,
+            timeout=remaining + 1.0,
         )
     except (subprocess.TimeoutExpired, OSError):
         return None
@@ -718,7 +751,9 @@ def _clean_scope(unit: str) -> bool:
     manager, not the tool — and it is BOUNDED: a scope that does not go is
     reported, never waited for forever. ONE deadline bounds the WHOLE
     cleanup: every question is asked with that deadline, so the commands
-    draw on one budget and not on one budget each.
+    draw on one budget and not on one budget each. That deadline is the
+    moment the scope must be GONE: a scope that is still on the manager
+    when it is spent is a cleanup that FAILED, and says so.
     """
     deadline = time.monotonic() + CLEANUP_SECONDS
     _bounded([
@@ -788,6 +823,41 @@ def test_the_cleanup_refuses_to_run_a_command_it_cannot_bound(monkeypatch):
     assert _clean_scope('agent-session-x.scope') is False
 
 
+def test_a_host_that_did_not_answer_is_asked_again(monkeypatch):
+    """A HOST THAT DID NOT ANSWER IS NOT A HOST WITHOUT `timeout`.
+
+    The probe that asks the host runs a command, and a host that is busy can
+    make that command run out of time. Such an answer is not remembered:
+    the next call asks again, and the cleanup runs once the host answers.
+    """
+    if not os.access(systemd.TIMEOUT, os.X_OK):
+        pytest.skip(f'this host has no {systemd.TIMEOUT} to ask')
+    monkeypatch.setattr(sys.modules[__name__], '_GNU_TIMEOUT', None)
+    monkeypatch.setattr(sys.modules[__name__], '_GNU_TIMEOUT_ASKED', False)
+    asked = []
+
+    def ask(argv, **kwargs):
+        asked.append(argv)
+        if len(asked) == 1:
+            raise subprocess.TimeoutExpired(argv, 10)
+        if argv[0] == systemd.TIMEOUT:
+            return subprocess.CompletedProcess(argv, 0, 'timeout (GNU coreutils) 9.1\n', '')
+        return subprocess.CompletedProcess(argv, 0, '', '')
+
+    monkeypatch.setattr(subprocess, 'run', ask)
+    # THE FIRST ASK DID NOT ANSWER: no answer is remembered, and the
+    # cleanup has no bound yet.
+    assert _gnu_timeout() is None
+    # THE SECOND ASK IS A NEW ASK, and the host answers this time.
+    assert _gnu_timeout() == systemd.TIMEOUT
+    assert len(asked) == 2
+    # AND THE CLEANUP RUNS: the command is bounded and asked, instead of
+    # being skipped for a host that was busy for a moment.
+    answer = _bounded(['/usr/bin/true'], deadline=time.monotonic() + 5.0)
+    assert answer is not None, 'the cleanup refused to run a command it can bound'
+    assert CLEANUP_BOUND_SCRIPT in asked[-1], asked[-1]
+
+
 def _stop_process(process) -> bool:
     """Stop a workload this test started, and say whether it is really gone.
 
@@ -833,16 +903,22 @@ class TestTheCleanupBound:
 
     def test_a_hanging_cleanup_command_is_not_left_running(self):
         """A command that ignores the stop, and a descendant that ignores
-        it too, are both dead when the cleanup's bound is spent.
+        it too, are both dead BY THE DEADLINE — not merely no longer waited
+        for. The deadline is the moment the command must be gone, and the
+        escalation is inside it: the stop is sent before it and the kill
+        before it too, so a command that ignores the stop does not get to
+        live past it.
         """
         reason = TestTheProductionPath._skip_reason()
         if reason:
             pytest.skip(reason)
         marker = f'/tmp/agent-live-cleanup-{os.getpid()}.txt'
+        budget = 4.0
+        deadline = time.monotonic() + budget
         try:
             answer = _bounded(
                 [SYSTEM_PYTHON, '-c', IGNORES_THE_TERM, marker],
-                deadline=time.monotonic() + 2.0,
+                deadline=deadline,
             )
             assert answer is not None, 'the cleanup command never answered'
             leader = None
@@ -858,13 +934,21 @@ class TestTheCleanupBound:
             # AND THE COMMAND IS GONE — not merely un-waited-for: the bound
             # was given to the command itself, inside the transition, where
             # nobody on this side could have signalled it.
-            for _ in range(50):
+            for _ in range(100):
                 if not Path(f'/proc/{leader}').exists() and not Path(f'/proc/{descendant}').exists():
                     break
-                time.sleep(0.1)
+                time.sleep(0.05)
             assert not Path(f'/proc/{leader}').exists(), 'the cleanup left its command running'
             assert not Path(f'/proc/{descendant}').exists(), (
                 'the cleanup left the command\'s descendant running'
+            )
+            # AND IT WAS GONE BY THE DEADLINE: the command ignored the
+            # stop, and the bound killed it inside the budget. A cleanup
+            # that only stopped waiting would pass the assertions above
+            # and fail this one.
+            assert time.monotonic() <= deadline + 0.5, (
+                f'the cleanup command outlived its deadline by '
+                f'{time.monotonic() - deadline:.1f}s'
             )
         finally:
             _remove_files([marker])

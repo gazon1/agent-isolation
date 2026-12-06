@@ -16,7 +16,13 @@ import time
 
 import pytest
 
-from support.proc import CommandFailed, CommandTimeout, describe, run_command
+from support.proc import (
+    CommandCleanupFailed,
+    CommandFailed,
+    CommandTimeout,
+    describe,
+    run_command,
+)
 
 
 def _own_process_group() -> None:
@@ -301,3 +307,32 @@ class TestTheProcessTree:
             )
         child = int(marker.read_text().strip())
         assert not pathlib.Path(f'/proc/{child}').exists(), 'the child was left behind as a zombie'
+
+    def test_a_command_that_could_not_be_ended_is_reported(self, monkeypatch):
+        """A TIMEOUT AND A CLEANUP ARE TWO FACTS.
+
+        A command that outlives its own SIGKILL is not something a test can
+        be told nothing about: the helper says the cleanup did not finish,
+        so the test fails with that said out loud.
+        """
+
+        class Stubborn:
+            """A process that does not die, and says so."""
+
+            stdin = stdout = stderr = None
+
+            def communicate(self, input=None, timeout=None):
+                raise subprocess.TimeoutExpired('stubborn', timeout)
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired('stubborn', timeout)
+
+            def poll(self):
+                return None
+
+        monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: Stubborn())
+        with pytest.raises(CommandCleanupFailed):
+            run_command(['sh', '-c', 'sleep 5'], timeout=0.5)

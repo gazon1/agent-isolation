@@ -27,6 +27,11 @@ would sit there long after the command it started is gone. So the timeout
 ends the WAITING: the command it started is killed and reaped, the pipes are
 closed, and whatever a descendant does with them afterwards is the
 descendant's own business.
+
+AND A COMMAND THAT COULD NOT BE ENDED IS SAID SO. The timeout and the
+cleanup are two facts: a command that is still running after the helper
+finished is a leftover of the test, and the test hears about it instead of
+being told that the cleanup was done.
 """
 
 from __future__ import annotations
@@ -63,6 +68,17 @@ class CommandTimeout(Exception):
         self.stdout = stdout
         self.stderr = stderr
         super().__init__(describe(argv, None, stdout, stderr, timeout=timeout))
+
+
+class CommandCleanupFailed(CommandTimeout):
+    """The command ran out of time AND could not be ended.
+
+    A TIMEOUT is one fact: the command did not finish in time. Whether the
+    helper managed to end it is a SECOND fact, and a different one: a
+    command that is still running after the helper is done is a leftover of
+    the test, and the test has to hear about it instead of being told that
+    the cleanup finished.
+    """
 
 
 def describe(
@@ -128,8 +144,9 @@ def run_command(
     try:
         out, err = proc.communicate(input=input, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        _end_the_command(proc)
-        raise CommandTimeout(
+        ended = _end_the_command(proc)
+        failure = CommandTimeout if ended else CommandCleanupFailed
+        raise failure(
             argv,
             exc.timeout if exc.timeout is not None else timeout,
             _as_text(exc.stdout),
@@ -141,12 +158,17 @@ def run_command(
     return result
 
 
-def _end_the_command(proc: subprocess.Popen) -> None:
+def _end_the_command(proc: subprocess.Popen) -> bool:
     """End a command that ran out of time, and stop waiting for it.
+
+    Returns whether the command is really gone: `False` means the helper
+    killed it and it is still there, which the caller has to report.
 
     THE COMMAND IT STARTED IS KILLED AND REAPED. It is the command the
     helper started, so it is the command the helper ends; the child is
-    waited for, so it does not stay behind as a zombie.
+    waited for, so it does not stay behind as a zombie. A child that is
+    still there when the wait is over is REPORTED: the helper says it could
+    not end what it started, and the caller hears it.
 
     THE PIPES ARE CLOSED, NOT READ TO THE END. A descendant that inherited
     stdout keeps it open, and reading it to the end would wait for that
@@ -156,12 +178,17 @@ def _end_the_command(proc: subprocess.Popen) -> None:
     """
     with contextlib.suppress(OSError):
         proc.kill()
-    with contextlib.suppress(subprocess.TimeoutExpired):
+    try:
         proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        ended = False
+    else:
+        ended = True
     for pipe in (proc.stdin, proc.stdout, proc.stderr):
         if pipe is not None:
             with contextlib.suppress(OSError):
                 pipe.close()
+    return ended
 
 
 def _as_text(value: Any) -> str:
