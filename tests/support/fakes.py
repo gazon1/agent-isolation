@@ -7,7 +7,9 @@ production modules, not here.
 
 import os
 import stat
+from pathlib import Path
 
+from agent_isolation.accounts import GroupEntry, PasswdEntry
 from agent_isolation.acl import AclEntry, ObjectFacts, parse_getfacl
 from agent_isolation.ansible import Ansible
 from agent_isolation.errors import AgentAccountError
@@ -124,14 +126,43 @@ class FakeRunner(Runner):
 
 
 class RecordingAnsible(Ansible):
-    """The declarative half, recorded instead of played."""
+    """The declarative half, recorded instead of played.
 
-    def __init__(self, cfg, runner):
+    THE IDENTITY PHASE IS PLAYED, THOUGH. A claim about the account an apply
+    made is made only from what the host HOLDS, so the fake host has to really
+    hold the account, the groups and the pool's directories after a successful
+    apply -- with the identity the apply RESERVED for them. A check run changes
+    nothing, exactly like the playbook.
+    """
+
+    def __init__(self, cfg, runner, accounts=None):
         super().__init__(cfg, runner)
         self.calls = []
+        self.accounts = accounts
 
     def run(self, variables, check=False):
         self.calls.append({'variables': variables, 'check': check})
+        if check or self.accounts is None:
+            return
+        self._play_the_identity_phase(variables)
+
+    def _play_the_identity_phase(self, variables):
+        """What the playbook's first phase would have made on this host."""
+        accounts = self.accounts
+        cfg = self.cfg
+        own_gid = variables.get('agent_gid')
+        group_gid = variables.get('agent_group_gid')
+        if group_gid is not None and accounts.group(cfg.agent_group) is None:
+            accounts.groups[cfg.agent_group] = GroupEntry(cfg.agent_group, int(group_gid), ())
+        if own_gid is not None and accounts.group(cfg.agent_user) is None:
+            accounts.groups[cfg.agent_user] = GroupEntry(cfg.agent_user, int(own_gid), ())
+        uid = variables.get('agent_uid')
+        if uid is not None and accounts.passwd(cfg.agent_user) is None:
+            accounts.users[cfg.agent_user] = PasswdEntry(
+                cfg.agent_user, int(uid), int(own_gid), str(variables['agent_home']), '/bin/bash'
+            )
+        for entry in variables.get('agent_heavy_dirs', ()):
+            Path(entry['path']).mkdir(parents=True, exist_ok=True)
 
     @property
     def variables(self):

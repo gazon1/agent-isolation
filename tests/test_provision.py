@@ -1509,7 +1509,7 @@ class TestTheClaimsFollowTheResources:
         assert settled, 'the phase was never settled'
         assert all(calls >= 1 for _keys, calls in settled), settled
         saved = State.from_json(store.path.read_text())
-        assert saved.owned['user'] == 'created', saved.owned
+        assert saved.disposition('user') == 'created', saved.owned
         assert saved.pending == [], saved.pending
 
     def test_the_claim_about_the_pool_is_written_before_the_playbook_that_creates_it(self, tree, capsys, monkeypatch):
@@ -1921,8 +1921,8 @@ class TestTheSharedPool:
     def test_a_pool_this_tool_created_is_recorded_as_created(self, tree, capsys):
         _, store = self._apply(tree, capsys)
         saved = State.from_json(store.path.read_text())
-        assert saved.owned['heavy-pool'] == 'created'
-        assert saved.owned['heavy-base'] == 'created'
+        assert saved.disposition('heavy-pool') == 'created'
+        assert saved.disposition('heavy-base') == 'created'
 
     def test_a_pool_that_predates_apply_is_recorded_as_adopted(self, tree, capsys):
         """A pool an administrator set up belongs to the host: rollback must leave
@@ -1930,8 +1930,8 @@ class TestTheSharedPool:
         self._pool(tree).mkdir(parents=True)
         _, store = self._apply(tree, capsys)
         saved = State.from_json(store.path.read_text())
-        assert saved.owned['heavy-pool'] == 'adopted'
-        assert saved.owned['heavy-base'] == 'adopted'
+        assert saved.disposition('heavy-pool') == 'adopted'
+        assert saved.disposition('heavy-base') == 'adopted'
 
     def test_a_base_that_predates_apply_is_recorded_as_adopted(self, tree, capsys):
         """The base and the pool have separate lifetimes, so they have separate
@@ -1940,8 +1940,8 @@ class TestTheSharedPool:
         self._pool(tree).parent.mkdir(parents=True)
         _, store = self._apply(tree, capsys)
         saved = State.from_json(store.path.read_text())
-        assert saved.owned['heavy-base'] == 'adopted', 'the base predated apply'
-        assert saved.owned['heavy-pool'] == 'created', 'the pool inside it did not'
+        assert saved.disposition('heavy-base') == 'adopted', 'the base predated apply'
+        assert saved.disposition('heavy-pool') == 'created', 'the pool inside it did not'
 
     def test_an_operators_own_budget_survives_a_re_apply(self, tree, capsys):
         """`apply` declares what the host HAS, not what it would have chosen."""
@@ -2470,7 +2470,7 @@ class TestTheBaselineFollowsTheObservations:
         capsys.readouterr()
 
         saved = State.from_json(store.path.read_text())
-        assert saved.owned.get('user') == 'adopted', saved.owned
+        assert saved.disposition('user') == 'adopted', saved.owned
         rollback = build_rollback(ctx, store)
         capsys.readouterr()
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
@@ -2501,10 +2501,14 @@ class TestTheReservedUid:
         """A uid that is taken would hand the account somebody's files."""
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
-        build_provisioner(ctx, store).apply()
-        reserved = ctx.ansible.calls[0]['variables']['agent_uid']
+        reserved = the_reserved_uid(ctx.cfg, ctx.accounts)
         taken = {entry.uid for entry in ctx.accounts.all_passwd()}
         assert reserved not in taken, reserved
+        build_provisioner(ctx, store).apply()
+        # And after the apply the number belongs to the AGENT and to nobody
+        # else: it was free, and this apply took it.
+        holders = [entry.name for entry in ctx.accounts.all_passwd() if entry.uid == reserved]
+        assert holders == [AGENT], holders
 
     def test_the_reserved_uid_is_the_agent_in_the_acl_reader(self, tree):
         """A numeric ACL entry for the reserved uid is an entry for the AGENT.
@@ -2700,11 +2704,15 @@ class TestTheReservedNumbers:
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
         expected = the_reserved_gid(ctx.cfg, ctx.accounts)
+        taken = {group.gid for group in ctx.accounts.all_groups()}
+        assert expected not in taken, expected
         build_provisioner(ctx, store).apply()
         variables = ctx.ansible.calls[0]['variables']
         assert variables['agent_gid'] == expected, variables
-        taken = {group.gid for group in ctx.accounts.all_groups()}
-        assert variables['agent_gid'] not in taken, variables['agent_gid']
+        # After the apply the number belongs to the PRIVATE GROUP and to
+        # nobody else: it was free, and this apply took it.
+        holders = [group.name for group in ctx.accounts.all_groups() if group.gid == expected]
+        assert holders == [AGENT], holders
 
     def test_the_reserved_gid_is_the_private_group_in_the_acl_reader(self, tree):
         """A numeric ACL entry for the reserved gid is an entry for the GROUP.
@@ -2717,7 +2725,7 @@ class TestTheReservedNumbers:
         store = StateStore(tree.tmp / 'state')
         provisioner = Provisioner(ctx.cfg, ctx.runner, ctx.accounts, ctx.git, ctx.ansible, store)
         expected = the_reserved_gid(ctx.cfg, ctx.accounts)
-        reserved = provisioner._planned_agent_gid()
+        reserved, _seam = provisioner._planned_gids(create_own_group=True, create_group=False)
         # `apply` reserves it BEFORE the calculation; this is the same step.
         provisioner._planned_gid = reserved
         assert reserved == expected, reserved
@@ -2728,10 +2736,12 @@ class TestTheReservedNumbers:
         """The reservation is a property of the host, not a constant."""
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
+        reserved = the_reserved_uid(ctx.cfg, ctx.accounts)
+        taken_uids = {entry.uid for entry in ctx.accounts.all_passwd()}
+        assert reserved not in taken_uids, reserved
         build_provisioner(ctx, store).apply()
         variables = ctx.ansible.calls[0]['variables']
-        taken_uids = {entry.uid for entry in ctx.accounts.all_passwd()}
-        assert variables['agent_uid'] not in taken_uids, variables['agent_uid']
+        assert variables['agent_uid'] == reserved, variables['agent_uid']
 
 
 class TestThePasswordStateIsReadOnce:
@@ -3699,7 +3709,7 @@ class TestTheRecoveryOfAPartlyExecutedApply:
         again = self._context(tree, agent_exists=False)
         build_provisioner(again, store).apply()
         after = self._journal(store)
-        assert after.owned.get('user') == 'created', after.owned
+        assert after.disposition('user') == 'created', after.owned
 
     def test_the_claims_about_what_the_apply_found_are_written_after_the_playbook(self, tree, capsys, monkeypatch):
         """Stage 5: the claims about the resources this apply FOUND.
@@ -3729,7 +3739,7 @@ class TestTheRecoveryOfAPartlyExecutedApply:
         again = self._context(tree)
         build_provisioner(again, store).apply()
         after = self._journal(store)
-        assert after.owned.get('user') == 'adopted', after.owned
+        assert after.disposition('user') == 'adopted', after.owned
 
     def test_the_preflight_audit_refuses_before_the_grants_are_written(self, tree, capsys):
         """Stage 6: the agent may not hold a sudo rule of its own.
@@ -3777,7 +3787,7 @@ class TestTheRecoveryOfAPartlyExecutedApply:
 
         journal = self._journal(store)
         assert journal.grants == [], 'the journal claims grants the second phase never wrote'
-        assert journal.owned.get('user') == 'adopted', 'the claims of the earlier stages stay'
+        assert journal.disposition('user') == 'adopted', 'the claims of the earlier stages stay'
         assert journal.targets, 'the snapshots are kept'
 
         again = self._context(tree)
@@ -3807,7 +3817,7 @@ class TestTheRecoveryOfAPartlyExecutedApply:
 
         journal = self._journal(store)
         assert journal.grants == [], 'the journal claims grants it never recorded'
-        assert journal.owned.get('user') == 'adopted'
+        assert journal.disposition('user') == 'adopted'
         assert journal.targets, 'the snapshots are kept'
 
         again = self._context(tree)
@@ -3831,7 +3841,7 @@ class TestTheRecoveryOfAPartlyExecutedApply:
 
         journal = self._journal(store)
         assert journal.grants, 'the grants are recorded before the final audit'
-        assert journal.owned.get('user') == 'adopted', journal.owned
+        assert journal.disposition('user') == 'adopted', journal.owned
         assert journal.sudoers is not None
         assert len(ctx.ansible.calls) == 2, 'both phases ran'
 

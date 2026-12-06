@@ -2237,3 +2237,119 @@ class TestTheProcRaces:
             assert heavy.holds_open(os.getpid(), slot) is False
         finally:
             handle.close()
+
+
+class TestTheOneModeRestoration:
+    """ONE state machine puts a mode back, and BOTH paths use it.
+
+    The retirement holds a descriptor; a later run reopens the file by its
+    pathname. The only thing that differs is where the file comes from -- the
+    DECISION is the same one, so the two paths cannot disagree about it:
+
+    * the file carries the mode it had before the retirement: there is
+      nothing to put back;
+    * the file carries the retired mode: the mode goes back;
+    * the file carries any other mode: somebody else changed it, so it is a
+      CONFLICT -- the mode is left alone and the problem is reported;
+    * the file is not the file the retirement closed: a conflict too, and
+      the mode of somebody else's file is not this tool's to write.
+    """
+
+    @staticmethod
+    def _slots(tmp_path, count=1, mode=0o660):
+        paths = []
+        for number in range(count):
+            path = tmp_path / f'slot-{number}'
+            path.write_text('', encoding='utf-8')
+            path.chmod(mode)
+            paths.append(path)
+        return paths
+
+    def test_a_mode_that_somebody_else_changed_is_left_alone_and_reported(
+        self, tmp_path, the_kernel_sees_every_process
+    ):
+        """A file that carries a mode this retirement did not set was changed
+        by somebody else: putting the old mode back would put a mode on the
+        file that nobody asked for. So it is a CONFLICT, and it is reported."""
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        os.chmod(slots[0], 0o640)
+        problems = retirement.release()
+        assert len(problems) == 1, problems
+        assert 'somebody else' in problems[0], problems
+        assert stat.S_IMODE(slots[0].stat().st_mode) == 0o640, 'the mode of somebody else was overwritten'
+
+    def test_a_mode_a_third_party_already_restored_needs_nothing(
+        self, tmp_path, the_kernel_sees_every_process
+    ):
+        """The file carries the mode it had before the retirement: there is
+        nothing to put back, and nothing to report."""
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        os.chmod(slots[0], 0o660)
+        problems = retirement.release()
+        assert problems == (), problems
+        assert stat.S_IMODE(slots[0].stat().st_mode) == 0o660
+
+    def test_a_mode_that_could_not_be_put_back_is_reported(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A slot that stays closed to new participants is a slot the pool has
+        lost, so the failure is REPORTED and not hidden."""
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+
+        def failing(descriptor, mode):
+            raise OSError(errno.EACCES, 'the mode could not be put back')
+
+        monkeypatch.setattr(os, 'fchmod', failing)
+        problems = retirement.release()
+        assert len(problems) == 1, problems
+        assert 'could not be put back' in problems[0], problems
+
+    def test_a_file_that_took_the_name_is_not_the_file_the_retirement_closed(self, tmp_path):
+        """The path now names somebody else's file: its mode is not this
+        tool's to write."""
+        slots = self._slots(tmp_path)
+        info = slots[0].stat()
+        record = heavy.SlotFile(slots[0], 0o660, info.st_dev, info.st_ino)
+        slots[0].unlink()
+        slots[0].write_text("somebody else's file", encoding='utf-8')
+        slots[0].chmod(0o640)
+        problems = heavy.restore_the_modes_of([record])
+        assert len(problems) == 1, problems
+        assert 'not the file the retirement closed' in problems[0], problems
+        assert stat.S_IMODE(slots[0].stat().st_mode) == 0o640, "the mode of somebody else's file was written"
+
+    def test_a_file_that_disappeared_needs_nothing(self, tmp_path):
+        """There is no slot left to lose: the file is gone, so there is no
+        mode to put back and nothing to report."""
+        slots = self._slots(tmp_path)
+        info = slots[0].stat()
+        record = heavy.SlotFile(slots[0], 0o660, info.st_dev, info.st_ino)
+        slots[0].unlink()
+        assert heavy.restore_the_modes_of([record]) == ()
+
+    def test_a_descriptor_that_cannot_be_closed_is_reported(
+        self, tmp_path, the_kernel_sees_every_process
+    ):
+        """A file that cannot be let go of is a file that stays closed: the
+        problem is reported, and the other files are still released."""
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        records = retirement.prepare()
+        opened = retirement._files[0]
+
+        class AHandleThatRefusesToClose:
+            def fileno(self):
+                return opened.handle.fileno()
+
+            def close(self):
+                raise OSError(errno.EIO, 'the file could not be closed')
+
+        retirement._files[:] = [heavy._OpenedSlot(opened.path, AHandleThatRefusesToClose(), records[0])]
+        problems = retirement.release()
+        assert any('could not be closed' in problem for problem in problems), problems

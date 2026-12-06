@@ -113,7 +113,7 @@ from .runner import Runner
 from .state import (
     GrantRecord,
     Journal,
-    PendingResource,
+    Ownership,
     RemovedGroup,
     RetirementRecord,
     SlotRecord,
@@ -208,28 +208,6 @@ class Preflight(NamedTuple):
     sudoers: SudoersCheck
 
 
-#: The resources an apply can touch. Every one of them is either CREATED by
-#: the playbook or FOUND by it -- never both.
-ResourceKey = Literal["user", "group", "own-group", "heavy-base", "heavy-pool"]
-
-#: What this apply does with a resource: CREATE it, or ADOPT what is there.
-Disposition = Literal["create", "adopt"]
-
-
-@dataclass(frozen=True)
-class Resource:
-    """ONE resource this apply INTENDS to do something with."""
-
-    #: The key the journal records this resource under.
-    key: ResourceKey
-    #: Whether the playbook CREATES it, or finds it there.
-    disposition: Disposition
-    #: The uid this apply RESERVED for it, when it has one.
-    expected_uid: int | None = None
-    #: The gid this apply RESERVED for it, when it has one.
-    expected_gid: int | None = None
-
-
 @dataclass(frozen=True)
 class ResourcePlan:
     """What this apply INTENDS to do with every resource it touches -- ONE plan.
@@ -246,29 +224,26 @@ class ResourcePlan:
     journal never claims it.
     """
 
-    resources: tuple[Resource, ...]
+    resources: tuple[Ownership, ...]
 
     @property
-    def creations(self) -> tuple[Resource, ...]:
+    def creations(self) -> tuple[Ownership, ...]:
         """The resources the playbook is going to create."""
-        return tuple(resource for resource in self.resources if resource.disposition == "create")
+        return tuple(resource for resource in self.resources if resource.disposition == "intended")
 
     @property
-    def adoptions(self) -> tuple[Resource, ...]:
+    def adoptions(self) -> tuple[Ownership, ...]:
         """The resources the playbook is going to find there."""
-        return tuple(resource for resource in self.resources if resource.disposition == "adopt")
+        return tuple(resource for resource in self.resources if resource.disposition == "adopted")
 
-    def intents(self) -> tuple[PendingResource, ...]:
+    def intents(self) -> tuple[Ownership, ...]:
         """The intents of the phase that is about to run: the CREATE list.
 
         The reserved numbers go with them: a uid and a gid are the identity of
         a resource, and a resource that carries another number is somebody
         else's.
         """
-        return tuple(
-            PendingResource(key=resource.key, uid=resource.expected_uid, gid=resource.expected_gid)
-            for resource in self.creations
-        )
+        return self.creations
 
 
 def plan_the_resources(
@@ -280,6 +255,7 @@ def plan_the_resources(
     heavy_status: tuple[Status, Status],
     expected_uid: int | None = None,
     expected_gid: int | None = None,
+    expected_group_gid: int | None = None,
 ) -> ResourcePlan:
     """The ONE plan of the resources this apply touches.
 
@@ -292,21 +268,37 @@ def plan_the_resources(
     The private group is NOT in the plan when it is absent and is not
     created: this apply does not touch it, so it is neither an intent nor a
     claim.
+
+    The COLLABORATION GROUP is the case that proves the reservation: the
+    playbook creates it too, and a group this apply made is a group that
+    carries the number this apply reserved. A group created WITHOUT a
+    reserved number is a group nobody can tell apart from any other group
+    of that name -- so the number is reserved here and the playbook creates
+    the group WITH it.
     """
-    resources: list[Resource] = [
-        Resource(
-            "user",
-            "adopt" if account_exists else "create",
-            expected_uid=None if account_exists else expected_uid,
+    create_group = group_status == "absent"
+    resources: list[Ownership] = [
+        Ownership(
+            key="user",
+            disposition="adopted" if account_exists else "intended",
+            uid=None if account_exists else expected_uid,
         ),
-        Resource("group", "adopt" if group_status != "absent" else "create"),
+        Ownership(
+            key="group",
+            disposition="intended" if create_group else "adopted",
+            gid=expected_group_gid if create_group else None,
+        ),
     ]
     if own_group_status != "absent":
-        resources.append(Resource("own-group", "adopt"))
+        resources.append(Ownership(key="own-group", disposition="adopted"))
     elif create_own_group:
-        resources.append(Resource("own-group", "create", expected_gid=expected_gid))
-    resources.append(Resource("heavy-base", "create" if heavy_status[0] == "absent" else "adopt"))
-    resources.append(Resource("heavy-pool", "create" if heavy_status[1] == "absent" else "adopt"))
+        resources.append(Ownership(key="own-group", disposition="intended", gid=expected_gid))
+    resources.append(
+        Ownership(key="heavy-base", disposition="intended" if heavy_status[0] == "absent" else "adopted")
+    )
+    resources.append(
+        Ownership(key="heavy-pool", disposition="intended" if heavy_status[1] == "absent" else "adopted")
+    )
     return ResourcePlan(tuple(resources))
 
 
@@ -461,8 +453,11 @@ class Provisioner:
         # declaration is calculated for. See `_planned_agent_uid`.
         self._planned_uid: int | None = None
         # The gid the agent's OWN group will have AFTER this apply. See
-        # `_planned_agent_gid`.
+        # `_planned_gids`.
         self._planned_gid: int | None = None
+        # The gid the COLLABORATION GROUP will have after this apply. See
+        # `_planned_gids`.
+        self._planned_group_gid: int | None = None
         # The uids and gids that own files in the audited scope but are in no
         # database: the numbers a DELETED account left behind. See
         # `_stale_owner_ids`.
@@ -724,7 +719,13 @@ class Provisioner:
         # gid is reserved only when it is, and the plan of the resources says
         # the same thing.
         create_own_group = needs_own_group(own_group_status, account is None, updates)
-        self._planned_gid = self._planned_agent_gid() if create_own_group else None
+        # BOTH gids are reserved HERE, and they are reserved TOGETHER: two
+        # numbers reserved one after the other can be the same number, and
+        # two groups with one gid are two resources with one identity.
+        self._planned_gid, self._planned_group_gid = self._planned_gids(
+            create_own_group=create_own_group,
+            create_group=group_status == "absent",
+        )
         self._planned_groups = self._planned_agent_groups(account, updates)
         # The shared toolchain belongs to the HOST: the agent reads it and runs it,
         # and never writes it. A shared path the agent can write is a path it can
@@ -820,6 +821,7 @@ class Provisioner:
             heavy_status=heavy_status,
             expected_uid=self._planned_uid,
             expected_gid=self._planned_gid,
+            expected_group_gid=self._planned_group_gid,
         )
         return Preflight(
             agent_home=agent_home_dir,
@@ -898,29 +900,43 @@ class Provisioner:
         uids.add(0)
         return uids
 
-    def _planned_agent_gid(self) -> int | None:
-        """The gid the agent's OWN group will have.
+    def _planned_gids(self, *, create_own_group: bool, create_group: bool) -> tuple[int | None, int | None]:
+        """The gids this apply RESERVED: the private group's and the collaboration group's.
 
-        The private group is created BY NAME, and its gid is reserved here for
-        the same reason the uid is: a gid that is in no group database may still
-        own a directory, and a group that owns a directory opens it for every
-        member - the agent included. So the number is reserved, the playbook
-        creates the group WITH it, and the ACL reader resolves it to the
-        group's name while the group does not exist yet.
+        BOTH are reserved here, and they are reserved TOGETHER: two numbers
+        reserved one after the other can be the same number, and two groups
+        with one gid are two resources with one identity.
+
+        The groups are created BY NAME, and their gids are reserved here for
+        the same reason the uid is: a gid that is in no group database may
+        still own a directory, and a group that owns a directory opens it for
+        every member - the agent included. So the number is reserved, the
+        playbook creates the group WITH it, and the ACL reader resolves it to
+        the group's name while the group does not exist yet.
 
         A gid is TAKEN when the group database names it, when it is the PRIMARY
         gid of an account — a passwd entry may name a gid no group record
         carries, and that number still owns the account's files — when it is
         root's group, or when the files in the scope say so.
         """
-        existing = self.accounts.group(self.cfg.agent_user)
-        if existing is not None:
-            return existing.gid
-        used = self._taken_gids()
+        if not create_own_group and not create_group:
+            # A gid nobody will use is a number nobody asked for: the scan
+            # would only make this apply refuse a host over an identity that
+            # does not exist.
+            return None, None
+        taken = self._taken_gids()
         _, stale_gids = self._stale_owner_ids()
+        taken |= stale_gids
+        own = self._first_free_gid(taken) if create_own_group else None
+        group = self._first_free_gid(taken) if create_group else None
+        return own, group
+
+    def _first_free_gid(self, taken: set[int]) -> int:
+        """The first gid nobody owns — and it is TAKEN from now on."""
         candidate = FIRST_FREE_GID
-        while candidate in used or candidate in stale_gids:
+        while candidate in taken:
             candidate += 1
+        taken.add(candidate)
         return candidate
 
     def _ownership_roots(self) -> list[tuple[Path, int | None]]:
@@ -1482,6 +1498,8 @@ class Provisioner:
         """
         if self._planned_gid is not None and gid == self._planned_gid:
             return self.cfg.agent_user
+        if self._planned_group_gid is not None and gid == self._planned_group_gid:
+            return self.cfg.agent_group
         owner = self.accounts.group_by_gid(gid)
         return owner.name if owner is not None else str(gid)
 
@@ -2309,6 +2327,13 @@ class Provisioner:
             # still own a directory, and the group that owns a directory opens
             # it for every member — the agent included.
             variables["agent_gid"] = self._planned_gid
+        if self._planned_group_gid is not None:
+            # The gid the COLLABORATION GROUP is created with. It is reserved
+            # before the playbook runs, for the same reason the uid is: a
+            # group that carries the number this apply reserved is the group
+            # this apply made, and a group that carries another number is
+            # somebody else's.
+            variables["agent_group_gid"] = self._planned_group_gid
         if created:
             # The uid a NEW account is created with. It is RESERVED before the
             # grants are calculated, so the calculation and the account are the

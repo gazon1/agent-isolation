@@ -45,7 +45,7 @@ from agent_isolation.recovery import restore_an_unfinished_retirement
 from agent_isolation.runner import Result, Runner
 from agent_isolation.state import (
     Journal,
-    PendingResource,
+    Ownership,
     RetirementRecord,
     SlotRecord,
     State,
@@ -373,8 +373,8 @@ class TestTheRecoveryOnAHostThatChanges:
         assert the_paths_the_agent_reaches(ctx, ctx.ansible), "the ACL the playbook wrote is not on the host"
 
         journal = the_journal(store)
-        assert journal.owned.get("user") == "created", journal.owned
-        assert journal.owned.get("own-group") == "created", journal.owned
+        assert journal.disposition("user") == "created", journal.owned
+        assert journal.disposition("own-group") == "created", journal.owned
         assert journal.grants, "the grants were not recorded"
         assert journal.restore_required, "the write-ahead named no target"
 
@@ -434,8 +434,8 @@ class TestTheRecoveryOnAHostThatChanges:
         assert ctx.accounts.group(AGENT) is not None, "the private group was not created"
 
         journal = the_journal(store)
-        assert journal.owned.get("user") == "created", journal.owned
-        assert journal.owned.get("own-group") == "created", journal.owned
+        assert journal.disposition("user") == "created", journal.owned
+        assert journal.disposition("own-group") == "created", journal.owned
 
         assert self._rollback(ctx, store) is True
         assert ctx.accounts.passwd(AGENT) is None, "the half-made account was left behind"
@@ -562,7 +562,7 @@ class TestTheRecoveryOnAHostThatChanges:
         again = a_host(tree)
         self._apply(again, store)
         journal = the_journal(store)
-        assert journal.owned.get("user") == "created", journal.owned
+        assert journal.disposition("user") == "created", journal.owned
         assert journal.grants, "the grants were not recorded"
         assert again.accounts.passwd(AGENT) is not None, "the account was not created"
 
@@ -871,7 +871,7 @@ class TestTheUnfinishedWorkIsRecovered:
         assert ctx.accounts.passwd(AGENT) is None, "the account was created although the intents failed"
         journal = the_journal(store)
         assert journal.pending == [], journal.pending
-        assert journal.owned.get("user") != "created", journal.owned
+        assert journal.owned.get("user") is None, journal.owned
 
     def test_a_process_that_dies_before_the_playbook_leaves_an_intent_and_nothing_else(
         self, tree, capsys, the_kernel_sees_every_process
@@ -889,7 +889,7 @@ class TestTheUnfinishedWorkIsRecovered:
 
         journal = the_journal(store)
         assert journal.pending, "the intents are not on the disk"
-        assert journal.owned.get("user") != "created", (
+        assert journal.owned.get("user") is None, (
             "the journal claims the account was created although the phase never ran"
         )
 
@@ -921,7 +921,7 @@ class TestTheUnfinishedWorkIsRecovered:
 
         journal = the_journal(store)
         assert journal.pending, "the intents are not on the disk"
-        assert journal.owned.get("user") != "created", (
+        assert journal.owned.get("user") is None, (
             "the journal claims the account although the phase never finished"
         )
 
@@ -949,7 +949,7 @@ class TestTheUnfinishedWorkIsRecovered:
             AGENT, reserved + 1, reserved + 1, str(tree.agent_home), "/bin/bash"
         )
         store.save(
-            State(pending=[PendingResource(key="user", uid=reserved)], restore_required=[])
+            State(pending=[Ownership(key="user", disposition="intended", uid=reserved)], restore_required=[])
         )
 
         assert self._rollback(ctx, store) is False

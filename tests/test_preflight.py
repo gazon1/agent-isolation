@@ -81,14 +81,14 @@ class TestTheOnePlanOfTheResources:
         group as created there would make rollback delete a group this script
         never made."""
         plan = self._plan(group_status="verified")
-        assert {r.key: r.disposition for r in plan.resources}["group"] == "adopt"
+        assert {r.key: r.disposition for r in plan.resources}["group"] == "adopted"
         plan = self._plan(
             account_exists=True,
             group_status="absent",
             own_group_status="verified",
             create_own_group=False,
         )
-        assert {r.key: r.disposition for r in plan.resources}["group"] == "create"
+        assert {r.key: r.disposition for r in plan.resources}["group"] == "intended"
 
     def test_the_private_group_is_only_planned_when_the_playbook_creates_it(self):
         """The private group is created for a NEW account, and for an adopted
@@ -138,7 +138,7 @@ class TestTheOneVocabulary:
             create_own_group=False,
             heavy_status=("verified", "verified"),
         )
-        assert {r.key: r.disposition for r in plan.resources}["group"] == "adopt"
+        assert {r.key: r.disposition for r in plan.resources}["group"] == "adopted"
 
     def test_a_private_group_nobody_could_look_at_is_not_created(self):
         assert needs_own_group("unverifiable", True, ()) is False
@@ -234,8 +234,8 @@ class TestTheDecisionsAreTheSameOnEveryPath:
             heavy_status=("verified", "verified"),
         )
         expected = {
-            resource.key: ("created" if resource.disposition == "create" else "adopted")
+            resource.key: ("created" if resource.disposition == "intended" else "adopted")
             for resource in plan.resources
             if resource.key in ("user", "group", "own-group")
         }
-        assert {key: saved.owned.get(key) for key in expected} == expected
+        assert {key: saved.disposition(key) for key in expected} == expected

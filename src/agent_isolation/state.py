@@ -138,44 +138,82 @@ class GrantRecord(_Model):
         return path
 
 
-class PendingResource(_Model):
-    """One resource an unfinished phase was going to create.
+#: The resources this tool creates, adopts and removes. "sudoers" was here
+#: before version 2: it is MIGRATED into its own field, and the key is only
+#: read to do that.
+ResourceKey = Literal["user", "group", "own-group", "sudoers", "heavy-pool", "heavy-base"]
 
-    An INTENT, and not a claim: the phase that was to create it did not
-    finish, so the journal says only what the apply intended to do. A
-    rollback believes the journal, and a claim of "created" for a resource
-    the playbook never made would make it delete somebody else's account.
 
-    The uid and the gid are the identity the apply RESERVED for the
-    resource: the uid of the account and the gid of its private group are
-    decided BEFORE the playbook runs, and the account is created WITH that
-    uid. A resource that carries the reserved number is the one this apply
-    made; one that carries another number is somebody else's, and a
-    rollback keeps it and says so.
+class Ownership(_Model):
+    """What this tool knows about ONE resource, at every stage of its life.
+
+    ONE model for the whole life of a resource: the INTENT (the number this
+    apply reserved before the phase ran), the CLAIM (created or adopted) and
+    the IDENTITY the host carries now.
+
+    The identity is what makes a claim CONFIRMABLE. A record that says
+    "created" and names no number is a record from before this tool kept
+    one: the account on the host cannot be confirmed as the one this tool
+    made, and a resource it cannot confirm is a resource it does NOT
+    remove.
+
+    The number in an intent is RESERVED, not observed: it is what the
+    playbook creates the resource with. The number in a claim is OBSERVED:
+    it is what the resource carries now, and the two are compared before
+    anything is removed.
     """
 
-    key: Literal["user", "group", "own-group", "heavy-base", "heavy-pool"]
+    key: ResourceKey
+    disposition: Literal["intended", "created", "adopted"]
     uid: int | None = None
     gid: int | None = None
+    device: int | None = None
+    inode: int | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _a_word_is_a_disposition(cls, data: Any) -> Any:
+        """The word an older record used is the disposition, and nothing else.
+
+        A record written before this tool kept an identity says "created"
+        or "adopted" and nothing else. The word is kept, and NO identity is
+        invented for it: a resource this record cannot confirm is a
+        resource a rollback keeps.
+        """
+        if isinstance(data, str):
+            return {"disposition": data}
+        return data
 
     @property
     def reserved(self) -> int | None:
         """The number this apply reserved for the resource, if it reserved one."""
         return self.uid if self.uid is not None else self.gid
 
+    @property
+    def created(self) -> bool:
+        """Whether this tool made the resource."""
+        return self.disposition == "created"
+
 
 @dataclass(frozen=True)
 class PendingFact:
     """What the host holds NOW, for one resource of an unfinished phase.
 
-    The identity is the number the resource carries now: the uid of an
-    account, the gid of a group. It is None for a resource this apply
-    reserved no number for -- a directory, whose identity is not a number
-    anybody could claim.
+    The numbers are the identity: the uid of an account, the gid of a
+    group. A directory carries none — it is told apart by the device and
+    the inode it holds.
     """
 
     exists: bool
-    identity: int | None = None
+    uid: int | None = None
+    gid: int | None = None
+    device: int | None = None
+    inode: int | None = None
+
+    @property
+    def number(self) -> int | None:
+        """The number the resource carries: the uid of an account, the gid of a group."""
+        return self.uid if self.uid is not None else self.gid
 
 
 class SlotRecord(_Model):
@@ -211,14 +249,12 @@ class RetirementRecord(_Model):
 
 
 class State(_Model):
-    version: Literal[1, 2, 3, 4, 5] = 5
-    # user | group | own-group | heavy-pool | heavy-base -> created | adopted
+    version: Literal[1, 2, 3, 4, 5, 6] = 6
+    # user | group | own-group | heavy-pool | heavy-base -> the record of it:
+    # created | adopted, and the identity it carries.
     # "sudoers" was here before version 2: it is MIGRATED into its own field,
     # and the key is only read to do that.
-    owned: dict[
-        Literal["user", "group", "own-group", "sudoers", "heavy-pool", "heavy-base"],
-        Literal["created", "adopted"],
-    ] = {}
+    owned: dict[ResourceKey, Ownership] = {}
     # "subject:group" -> was the subject a member BEFORE the first apply
     observed_members: dict[str, bool] = {}
     passwd: str | None = None  # `passwd -S` state before the first lock: P | L | NP
@@ -259,7 +295,7 @@ class State(_Model):
     # create. These are INTENTS and not claims: the phase is not finished,
     # so nothing here says that this tool made them. The next apply and the
     # next rollback settle them FIRST, against what the host holds.
-    pending: list[PendingResource] = []
+    pending: list[Ownership] = []
     # The retirement that did not finish: the slot files it closed and the
     # modes they had. Written before the modes change, so a process that
     # dies in between leaves the record that says how to put them back.
@@ -320,7 +356,42 @@ class State(_Model):
             # unfinished", never "the phase finished and made nothing".
             migrated["pending"] = []
             migrated["retirement"] = None
+        if version is not None and version < 6:
+            migrated["version"] = 6
+            # A record from before the identities existed says WHO owns a
+            # resource and NOTHING about WHICH one: the numbers and the
+            # inodes are simply not there. Nothing is guessed at them — a
+            # record without an identity is a resource a rollback KEEPS, and
+            # the operator is told which one it left.
+            source = migrated["owned"] if isinstance(migrated.get("owned"), dict) else owned
+            migrated["owned"] = {
+                key: {"disposition": _the_disposition_of(value)}
+                for key, value in source.items()
+            }
         return migrated
+
+    @field_validator("owned", mode="before")
+    @classmethod
+    def _an_owned_entry_knows_its_key(cls, owned: Any) -> Any:
+        """The key a record is filed under IS the key of the resource.
+
+        An older record says only "created" or "adopted" — the word is the
+        disposition, and the key it is filed under says which resource it
+        is about.
+        """
+        if not isinstance(owned, dict):
+            return owned
+        filled: dict[Any, Any] = {}
+        for key, value in owned.items():
+            if isinstance(value, str):
+                value = {"disposition": value}
+            elif isinstance(value, Ownership):
+                value = value.model_dump()
+            elif isinstance(value, dict):
+                value = dict(value)
+            value["key"] = key
+            filled[key] = value
+        return filled
 
     @field_validator("targets")
     @classmethod
@@ -332,7 +403,17 @@ class State(_Model):
     def owns(self, key: str) -> bool:
         if key == "sudoers":
             return self.sudoers is not None and self.sudoers.ownership == "created"
-        return self.owned.get(key) == "created"
+        record = self.owned.get(key)
+        return record is not None and record.disposition == "created"
+
+    def ownership(self, key: str) -> Ownership | None:
+        """The record of a resource: the claim AND the identity it carries."""
+        return self.owned.get(key)
+
+    def disposition(self, key: str) -> str | None:
+        """What the record says about a resource: "created", "adopted" or None."""
+        record = self.owned.get(key)
+        return record.disposition if record is not None else None
 
     @property
     def linger_baseline(self) -> Literal["yes", "no", "unknown"]:
@@ -366,13 +447,8 @@ class State(_Model):
 # ---------------------------------------------------------------------------
 
 
-def _copy_owned(
-    owned: dict[str, str],
-) -> dict[
-    Literal["user", "group", "own-group", "sudoers", "heavy-pool", "heavy-base"],
-    Literal["created", "adopted"],
-]:
-    return dict(owned)
+def _copy_owned(owned: dict[str, Ownership]) -> dict[str, Ownership]:
+    return {key: record.model_copy(deep=True) for key, record in owned.items()}
 
 
 def _copy_targets(targets: dict[str, TargetRecord]) -> dict[str, TargetRecord]:
@@ -390,13 +466,13 @@ def _copy_grants(grants: list[GrantRecord]) -> list[GrantRecord]:
 def _next_state(
     state: State,
     *,
-    owned: dict[str, str] | None = None,
+    owned: dict[str, Ownership] | None = None,
     observed_members: dict[str, bool] | None = None,
     passwd: str | None = ...,  # type: ignore[assignment]
     removed_groups: list[RemovedGroup] | None = None,
     targets: dict[str, TargetRecord] | None = None,
     restore_required: list[str] | None = ...,  # type: ignore[assignment]
-    pending: list[PendingResource] | None = None,
+    pending: list[Ownership] | None = None,
     retirement: RetirementRecord | None = ...,  # type: ignore[assignment]
     grants: list[GrantRecord] | None = None,
     sudoers: SudoersRecord | None = ...,  # type: ignore[assignment]
@@ -426,12 +502,17 @@ def record_owned(state: State, key: str, how: str) -> State:
     "created" is sticky and everything else is first-write-wins: a second apply
     over an account this script made sees it as "already there", and recording
     that would make rollback keep what it created.
+
+    The record carries NO identity here: only the phase that CREATED a
+    resource knows which one it was. A claim without an identity is a claim
+    a rollback cannot confirm, and a resource it cannot confirm is a
+    resource it does not remove.
     """
     owned = _copy_owned(state.owned)
     if how == "created":
-        owned[key] = "created"
+        owned[key] = Ownership(key=key, disposition="created")
     else:
-        owned.setdefault(key, how)
+        owned.setdefault(key, Ownership(key=key, disposition=how))
     return _next_state(state, owned=owned)
 
 
@@ -446,7 +527,7 @@ def unown(state: State, key: str, previous: str | None = None) -> State:
     if previous is None:
         owned.pop(key, None)
     else:
-        owned[key] = previous
+        owned[key] = Ownership(key=key, disposition=previous)
     return _next_state(state, owned=owned)
 
 
@@ -600,7 +681,7 @@ _PENDING_NAMES = {
 }
 
 
-def record_pending(state: State, resources: Sequence[PendingResource]) -> State:
+def record_pending(state: State, resources: Sequence[Ownership]) -> State:
     """Record the intents of the phase that is about to run -- ONE write.
 
     The whole set is ONE transition: a write that saved after every
@@ -616,60 +697,72 @@ def resolve_pending(
 ) -> tuple[State, list[str]]:
     """Settle the phase that did not finish.
 
-    A resource that is NOT on the host was never created: the intent goes
-    away, and nothing is claimed.
+    THE HOST IS THE EVIDENCE. The phase is not: a phase that ran to the end
+    is not a proof that it made what it was going to make, and a resource
+    nobody could look at is a resource nobody saw.
 
-    A resource that IS on the host and carries the number this apply
-    RESERVED for it was made by this apply: the claim is confirmed, and a
-    rollback removes it.
+    So every intent is settled by what the host holds NOW:
 
-    A resource that is on the host and carries ANOTHER number was not made
-    by this apply -- the account on the host is somebody else's, or the
-    number was taken over. The intent STAYS, the resource is NOT touched,
-    and the operator is told to look at it: a rollback that removed it
-    would remove somebody else's account.
-
-    A resource this apply reserved NO number for -- a directory -- is
-    settled by what it was before: it did not exist when the intent was
-    written, this apply held the lock for the whole run, and the playbook
-    is the only thing in it that creates such a resource. A resource that
-    is there now was made by this apply.
-
-    THE PHASE THAT RAN TO THE END is settled by what it did: everything it
-    was going to create, it created. The number is still checked -- a
-    resource that carries another number is somebody else's, whoever made
-    it -- but the resource is not asked whether it is there: the phase
-    that finished is the evidence that it is.
+    * a resource that is NOT there was not created. The absence was
+      observed, so the intent is settled as "not created" and nothing is
+      claimed;
+    * a resource that is there and carries the number this apply RESERVED
+      for it was made by this apply: the claim is confirmed, with the
+      identity it carries, and a rollback may remove it;
+    * a resource that is there and carries ANOTHER number was not made by
+      this apply -- the account on the host is somebody else's, or the
+      number was taken over. The intent STAYS, the resource is NOT
+      touched, and the operator is told to look at it;
+    * a resource this apply reserved NO number for -- a directory -- is
+      settled by the phase only when the phase RAN TO THE END. A directory
+      that exists after an interrupted phase is not proof of anything:
+      nothing says this apply made it, and an authorship that cannot be
+      proven is left for the operator;
+    * a resource nobody could look at stays unresolved as well: "I could
+      not look" is not "it is not there".
     """
     owned = _copy_owned(state.owned)
-    pending: list[PendingResource] = []
+    pending: list[Ownership] = []
     notes: list[str] = []
-    for resource in state.pending:
-        fact = facts.get(resource.key)
-        if finished:
-            if (
-                fact is not None
-                and fact.exists
-                and resource.reserved is not None
-                and fact.identity != resource.reserved
-            ):
-                pending.append(resource)
-                notes.append(_the_note_about_a_number_that_is_not_ours(resource, fact.identity))
+    for intent in state.pending:
+        fact = facts.get(intent.key)
+        if fact is None:
+            pending.append(intent)
+            notes.append(_the_note_about_a_resource_that_was_not_looked_at(intent))
+            continue
+        if not fact.exists:
+            # The host was observed and the resource is NOT there: it was
+            # not created, and nothing is claimed about it.
+            continue
+        reserved = intent.reserved
+        if reserved is not None:
+            if fact.number != reserved:
+                pending.append(intent)
+                notes.append(_the_note_about_a_number_that_is_not_ours(intent, fact.number))
                 continue
-            owned[resource.key] = "created"
+            owned[intent.key] = Ownership(
+                key=intent.key,
+                disposition="created",
+                uid=fact.uid,
+                gid=fact.gid,
+                device=fact.device,
+                inode=fact.inode,
+            )
             continue
-        if fact is None or not fact.exists:
+        if not finished:
+            pending.append(intent)
+            notes.append(_the_note_about_a_directory_that_cannot_be_attributed(intent))
             continue
-        reserved = resource.reserved
-        if reserved is not None and fact.identity != reserved:
-            pending.append(resource)
-            notes.append(_the_note_about_a_number_that_is_not_ours(resource, fact.identity))
-            continue
-        owned[resource.key] = "created"
+        owned[intent.key] = Ownership(
+            key=intent.key,
+            disposition="created",
+            device=fact.device,
+            inode=fact.inode,
+        )
     return _next_state(state, owned=owned, pending=pending), notes
 
 
-def _the_note_about_a_number_that_is_not_ours(resource: PendingResource, identity: int | None) -> str:
+def _the_note_about_a_number_that_is_not_ours(resource: Ownership, identity: int | None) -> str:
     """What the operator is told about a resource that is not this apply's."""
     name = _PENDING_NAMES.get(resource.key, resource.key)
     return (
@@ -677,6 +770,36 @@ def _the_note_about_a_number_that_is_not_ours(resource: PendingResource, identit
         f"the {resource.reserved} this apply reserved: it cannot be attributed to this apply, "
         "so it was left as it is -- check it by hand"
     )
+
+
+def _the_note_about_a_resource_that_was_not_looked_at(resource: Ownership) -> str:
+    """What the operator is told about a resource nobody could look at."""
+    name = _PENDING_NAMES.get(resource.key, resource.key)
+    return (
+        f"{name} could not be looked at on the host, so it is not known whether this apply "
+        "made it: it was left as it is -- check it by hand"
+    )
+
+
+def _the_note_about_a_directory_that_cannot_be_attributed(resource: Ownership) -> str:
+    """What the operator is told about a directory that cannot be attributed."""
+    name = _PENDING_NAMES.get(resource.key, resource.key)
+    return (
+        f"{name} is on the host, but nothing says this apply made it: a directory carries no "
+        "number this apply reserved, and the phase that would have made it did not finish. "
+        "It was left as it is -- check it by hand"
+    )
+
+
+def _the_disposition_of(value: Any) -> str:
+    """The word a record of ownership carries, whatever shape it has."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Ownership):
+        return value.disposition
+    if isinstance(value, dict):
+        return value.get("disposition", "adopted")
+    return "adopted"
 
 
 def holds_nothing(state: State) -> bool:
@@ -1006,7 +1129,7 @@ class Journal:
     def unowned(self, key: str, previous: str | None = None) -> None:
         self._commit(unown(self.state, key, previous))
 
-    def previous_ownership(self, key: str) -> str | None:
+    def previous_ownership(self, key: str) -> Ownership | None:
         """What was recorded for this key BEFORE this apply.
 
         A claim that has to be taken back needs the value that was there
@@ -1053,7 +1176,7 @@ class Journal:
         """Mark the targets a rollback has to restore -- ONE write for all of them."""
         self._commit(record_restore_required(self.state, paths))
 
-    def pending(self, resources: Sequence[PendingResource]) -> None:
+    def pending(self, resources: Sequence[Ownership]) -> None:
         """Record the intents of the phase that is about to run -- ONE write."""
         self._commit(record_pending(self.state, resources))
 

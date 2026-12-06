@@ -1855,15 +1855,24 @@ An `apply` that dies half way leaves the host in a state the journal
 describes, and `rollback` undoes exactly what the journal says this tool made.
 
 A rollback is **not** "the host as it was". A resource the journal records as
-**created** is this tool's, and a rollback removes it; a resource it records as
-**adopted** is somebody else's, and a rollback keeps it; a resource a failed
-phase created and never recorded **survives** a rollback, because the journal
-does not know about it — it has to be removed by hand.
+**created** and whose identity the host still carries is this tool's, and a
+rollback removes it; a resource it records as **adopted** is somebody else's,
+and a rollback keeps it; a resource a failed phase created and never recorded
+**survives** a rollback, because the journal does not know about it — it has
+to be removed by hand.
+
+The identity is what makes a claim actable: the journal keeps the uid of an
+account, the gid of a group, and the device and the inode of a directory. A
+resource that carries **another** number is not this tool's, whoever made it:
+it is kept, it is named, and the journal is kept until the operator has looked
+at it. A record that names no identity — a journal from before this tool kept
+one — cannot be confirmed at all, so nothing is removed on its word.
 
 | Situation | What is left on the host | What the operator does |
 |---|---|---|
 | The apply was refused before its first change | nothing: the host is as it was found | do what the refusal named, and run the apply again |
 | The apply died in the middle of the identity phase | the account and the groups that are really there | run the rollback: the resources that carry the number this apply reserved are removed, and the ones that carry another number are left alone and named |
+| The apply died after the identity phase, and a shared directory is there | the account, the groups, and the shared directory | a directory carries no number, so nothing says this apply made it: it is kept, the journal is kept, and the operator takes it away by hand before running the rollback again |
 | The apply died during the ACL phase | the grants it may have written | run the rollback: the targets it may have touched go back to the ACL they had before the first apply, and every other path is left alone |
 | The apply was refused by an audit | a provisioned host | remove the sudo rule the audit named, and run the rollback |
 | The rollback itself could not finish | the host as far as the rollback got, and the journal | the journal is kept on purpose — run the rollback again |

@@ -15,8 +15,8 @@ recovery action. A stage that is **refused** stops the run; a stage that
 | 1. The retirement | the surplus slot files are closed to new participants (mode 0600); the files stay | the slots, their modes and their identities, written BEFORE the modes change | the next run puts the modes back before it changes anything else |
 | 2. The snapshots and the baseline | nothing: the ACLs are read and the dumps are written | the targets with their dumps, and the baseline facts (the password state, the groups taken back, the observed memberships, the lingering) | nothing to undo — the dumps and the baseline are facts, not claims |
 | 3. The sudoers rule | the file at the sudoers path is created — a link onto a free name — or left exactly as it is | the claim about that file: "created" with the identity of the file this apply wrote, or "adopted" | the rule this tool created is removed; an adopted one is kept |
-| 4. Phase 1, the identity | the account, its groups, its home, the private directories and the shared `heavy` pool | the INTENTS of the phase, in ONE write, before the playbook | the intents are settled against the host — see "the identity intents" |
-| 5. The ownership claims | nothing | the claims about what this apply found ("adopted") and what it made ("created") | the claims are what a rollback believes |
+| 4. Phase 1, the identity | the account, its groups, its home, the private directories and the shared `heavy` pool | the INTENTS of the phase, with the numbers reserved for it, in ONE write, before the playbook | the intents are settled against the host — see "the identity intents" |
+| 5. The ownership claims | nothing | the claims about what this apply found ("adopted") and what it made ("created"), each with the identity the host carries | the claims are what a rollback believes — and a claim is acted on only while the host still carries that identity |
 | 6. The preflight audit | nothing | nothing | the refusal stops the run; phase 2 has not run |
 | 7. Phase 2, the grants | the ACL grants on the worktrees, the shared toolchain and the SDK | the WRITE-AHEAD of the targets, in ONE write, immediately before the playbook | the marked targets are restored — see "the ACL write-ahead" |
 | 8. The grant claims | nothing | the grants this apply wrote | the next apply revokes whatever it does not write itself |
@@ -39,9 +39,9 @@ going to create this"; a CLAIM says "this is here, and it is this tool's".
 
 The identity phase writes the resources it is about to create before the
 playbook runs, in ONE write: the account, the groups and the shared
-directories, with the uid and the gid this apply RESERVED for the account and
-for its private group. A resource that carries no number — a directory — has
-no identity to carry.
+directories, with the uid and the gid this apply RESERVED for the account, for
+its private group and for the collaboration group. A resource that carries no
+number — a directory — has no identity to carry.
 
 They are INTENTS and not claims: the phase that was to create them did not
 finish, so the journal does not say "created" about a resource that is not
@@ -54,15 +54,20 @@ settled by the NEXT run, against what the host holds:
 - a resource that is NOT on the host was never created: the intent goes away,
   and nothing is claimed;
 - a resource that is on the host and carries the number this apply RESERVED
-  for it was made by this apply: the claim is confirmed, and a rollback
-  removes it;
+  for it was made by this apply: the claim is confirmed WITH THE IDENTITY the
+  host carries now, and a rollback removes it;
 - a resource that is on the host and carries ANOTHER number is somebody
   else's: the intent STAYS, the resource is NOT touched, and the operator is
-  told. The journal is kept, because the phase is not settled.
+  told. The journal is kept, because the phase is not settled;
+- a DIRECTORY that is on the host after an interrupted phase STAYS as well:
+  it carries no number this apply reserved, and nothing says this apply made
+  it. The operator takes it away, and the journal is kept until they do.
 
 A phase that ran to its end is settled by what it did: everything it was
-going to create, it created. The number is still checked — a resource that
-carries another number is somebody else's, whoever made it.
+going to create, it created, and the claim carries the identity the host
+holds now — the uid of an account, the gid of a group, the device and the
+inode of a directory. The number is still checked — a resource that carries
+another number is somebody else's, whoever made it.
 
 ## The ACL write-ahead
 
@@ -174,10 +179,15 @@ rollback afterwards:
 | during the ACL phase | converges — the grants are written again, and the ones that are no longer declared are taken back |
 | after the ACL phase, before the grants are recorded | converges — the grants are recorded, and the next apply reconciles against them |
 | during the final audit | refuses with the same concrete reason until the rule is gone, and converges after that |
+| after a kill, before the identity phase | converges — nothing was created, so the intents are settled as "not created" and the journal is taken away |
+| after a kill, in the middle of the identity phase | the rollback removes the account and the groups that carry the reserved numbers, and it REFUSES on the directory that cannot be attributed: that one is kept, the journal is kept, and the operator takes it away by hand |
+| after a kill, with a foreign account on the host | the rollback REFUSES: the account carries another number, so it is not this tool's — it is kept, the operator is told, and the journal is kept |
 
 The row "in the middle of the identity" is proved on the BOOTED GUEST only:
 there the real playbook is broken inside a task, so the account and its
-groups are really on the host when the run stops.
+groups are really on the host when the run stops. The rows about a kill are
+proved there too: the apply is really killed with SIGKILL, so the journal is
+read from the disk exactly as the next process reads it.
 
 What the rule does **not** claim:
 
@@ -196,8 +206,14 @@ What the rule does **not** claim:
 
 `rollback` undoes what the journal records, and **only** that:
 
-- a resource the journal records as "created" is this tool's, and a rollback
-  removes it;
+- a resource the journal records as "created" AND whose identity the host
+  still carries is this tool's, and a rollback removes it;
+- a resource the journal records as "created" and whose identity does NOT
+  match the host is a CONFLICT: it is kept, the operator is told, and the
+  journal is kept;
+- a resource the journal records as "created" and names NO identity — a
+  record written before this tool kept one — cannot be confirmed at all: it
+  is kept, the operator is told, and the journal is kept;
 - a resource the journal records as "adopted" is **not** this tool's, and a
   rollback keeps it;
 - a resource a failed phase created and never recorded **survives** a
@@ -238,6 +254,27 @@ need a second snapshot of the state this tool wrote, a comparison of the two,
 and a decision about which of them to put back — a different architecture of
 the recovery. A file that took the name of one this tool wrote is somebody
 else's: it is kept, and the operator is told.
+
+**A number is a proof of identity, not of provenance.** The uid and the gid
+this apply reserves make an account and a group CONFIRMABLE: the host carries
+the same number, so the resource on it is the one this apply made. That is a
+strong signal and not an absolute proof — a number that was taken over, or a
+resource somebody else made with the number this apply reserved, looks the
+same. So the rule is written in one direction only: a MATCHING number is
+enough to remove a resource, and a DIFFERING one is never enough to remove
+anything.
+
+**A directory is this tool's only when the phase that made it finished.** A
+directory carries no number this apply reserved, so after an interrupted phase
+its existence proves nothing. The intent stays, the rollback leaves the
+directory alone, and the operator removes it by hand and runs the rollback
+again.
+
+**A record without an identity is never removed automatically.** The journal
+keeps the identity of every resource it claims. The records written before it
+did carry the word "created" and nothing else, so the resource they name
+cannot be confirmed against the host: it is kept, the operator is told, and
+the journal is kept. An old record is never guessed at.
 
 **An apply is not atomic.** There is no transaction here and no undo log of
 its own: the journal **is** the record. Each stage writes what it changed as

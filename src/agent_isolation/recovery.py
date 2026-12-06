@@ -29,20 +29,30 @@ from .state import Journal, PendingFact, State, resolve_pending
 def collect_the_facts_of_the_pending_phase(accounts: SystemAccounts, cfg: Config) -> dict[str, PendingFact]:
     """What the host holds NOW, for the resources an unfinished phase wanted to create.
 
-    The number a resource carries is its identity: the uid of an account, the
-    gid of a group. A directory has none — nothing about a directory says
-    whose it is — so it is settled by whether it is there at all.
+    The IDENTITY of a resource is its number: the uid of an account, the gid
+    of a group. A directory carries none, and is told apart by the device and
+    the inode it holds — a directory that took the name after this apply made
+    one is somebody else's, and the fact says so.
     """
     account = accounts.passwd(cfg.agent_user)
     group = accounts.group(cfg.agent_group)
     own_group = accounts.group(cfg.agent_user)
     return {
-        "user": PendingFact(account is not None, account.uid if account is not None else None),
-        "group": PendingFact(group is not None, group.gid if group is not None else None),
-        "own-group": PendingFact(own_group is not None, own_group.gid if own_group is not None else None),
-        "heavy-base": PendingFact(base_dir(cfg).exists()),
-        "heavy-pool": PendingFact(pool_dir(cfg).exists()),
+        "user": PendingFact(account is not None, uid=account.uid if account is not None else None),
+        "group": PendingFact(group is not None, gid=group.gid if group is not None else None),
+        "own-group": PendingFact(own_group is not None, gid=own_group.gid if own_group is not None else None),
+        "heavy-base": _the_fact_of_a_directory(base_dir(cfg)),
+        "heavy-pool": _the_fact_of_a_directory(pool_dir(cfg)),
     }
+
+
+def _the_fact_of_a_directory(path: Path) -> PendingFact:
+    """What a directory holds NOW: it is there, and it is THIS one."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return PendingFact(False)
+    return PendingFact(True, device=info.st_dev, inode=info.st_ino)
 
 
 def settle_the_pending_phase(
@@ -56,10 +66,11 @@ def settle_the_pending_phase(
     """Settle the phase that did not finish.
 
     THE PHASE THAT RAN TO THE END is settled by what it did: everything it
-    was going to create, it created. The phase that was interrupted is
-    settled by what the HOST holds: a resource that is there and carries
-    the number this apply reserved is this apply's, and a resource that is
-    not there was never created.
+    was going to create, it created — and the claim carries the identity it
+    was observed with, so a later rollback can confirm it. The phase that was
+    interrupted is settled by what the HOST holds: a resource that is there
+    and carries the number this apply reserved is this apply's, and a
+    resource that is not there was never created.
 
     The settled state is RETURNED, and it is written only when the run is
     not a plan: a plan changes nothing, not even the journal.

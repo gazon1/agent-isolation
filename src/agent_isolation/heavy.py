@@ -1418,10 +1418,11 @@ class Retirement:
         while self._files:
             opened = self._files.pop()
             try:
-                if stat.S_IMODE(os.fstat(opened.handle.fileno()).st_mode) == RETIRED_MODE:
-                    os.fchmod(opened.handle.fileno(), opened.record.mode)
+                problem = restore_the_mode_of(opened.handle.fileno(), opened.record)
             except (OSError, ValueError) as error:
-                problems.append(f"{opened.path}: the mode could not be put back ({error})")
+                problem = f"{opened.path}: the mode could not be put back ({error})"
+            if problem is not None:
+                problems.append(problem)
             try:
                 opened.handle.close()
             except (OSError, ValueError) as error:
@@ -1451,19 +1452,67 @@ class Retirement:
         return problems
 
 
+def restore_the_mode_of(descriptor: int, slot: SlotFile) -> str | None:
+    """Put ONE mode back, and say what could not be put back.
+
+    THE STATE MACHINE, and it is the SAME one in both places a mode is put
+    back -- the descriptor a retirement holds, and the pathname a later run
+    reopens:
+
+    * the file carries the mode it had before the retirement: there is
+      nothing to put back;
+    * the file carries the RETIRED mode: the mode goes back;
+    * the file carries any other mode: somebody else changed it, so this is
+      a CONFLICT -- the mode is left alone and the caller keeps the record;
+    * the file is not the file the retirement closed: a CONFLICT too, and
+      the mode of somebody else's file is not this tool's to write.
+
+    The conflict is REPORTED and not hidden: a slot that stays closed to new
+    participants is a slot the pool has lost, and a caller that was told
+    "released" would never look for it.
+
+    Returns the problem, or None when the mode is back (or was never
+    changed).
+    """
+    try:
+        info = os.fstat(descriptor)
+    except OSError as error:
+        return f"{slot.path}: the mode could not be put back ({error.strerror or error})"
+    if not stat.S_ISREG(info.st_mode):
+        return f"{slot.path}: it is not a regular file any more, so its mode was not put back"
+    if (info.st_dev, info.st_ino) != (slot.device, slot.inode):
+        return (
+            f"{slot.path}: it is not the file the retirement closed any more, so its mode was not "
+            "put back"
+        )
+    mode = stat.S_IMODE(info.st_mode)
+    if mode == slot.mode:
+        return None
+    if mode != RETIRED_MODE:
+        return (
+            f"{slot.path}: its mode is {mode:04o} and not the retired one, so it was changed by "
+            "somebody else and was left as it is"
+        )
+    try:
+        os.fchmod(descriptor, slot.mode)
+    except OSError as error:
+        return f"{slot.path}: the mode could not be put back ({error.strerror or error})"
+    return None
+
+
 def restore_the_modes_of(slots: Sequence[SlotFile]) -> tuple[str, ...]:
     """Put back the modes a retirement changed, and say what could not be put back.
 
     A mode goes back on the FILE IT WAS TAKEN FROM: the record names the
     device and the inode, and a path that is there with another inode is
-    somebody else's file now — its mode is not this tool's to write.
+    somebody else's file now -- its mode is not this tool's to write.
 
     A file that is gone needs nothing: there is no slot left to lose.
     A file that still carries the mode the record names needs nothing either:
     the retirement never changed it.
-    A file that carries ANOTHER mode was changed by somebody else after the
-    retirement, and it is left as it is: overwriting it would put a mode on
-    a file nobody asked for.
+
+    The DECISION is the one restore_the_mode_of makes, so the two places that
+    put a mode back cannot disagree about it.
     """
     problems: list[str] = []
     for slot in slots:
@@ -1475,30 +1524,9 @@ def restore_the_modes_of(slots: Sequence[SlotFile]) -> tuple[str, ...]:
             problems.append(f"{slot.path}: the mode could not be put back ({error.strerror or error})")
             continue
         try:
-            info = os.fstat(descriptor)
-            if not stat.S_ISREG(info.st_mode):
-                problems.append(
-                    f"{slot.path}: it is not a regular file any more, so its mode was not put back"
-                )
-                continue
-            if (info.st_dev, info.st_ino) != (slot.device, slot.inode):
-                problems.append(
-                    f"{slot.path}: it is not the file the retirement closed any more, so its mode was "
-                    "not put back"
-                )
-                continue
-            mode = stat.S_IMODE(info.st_mode)
-            if mode == slot.mode:
-                continue
-            if mode != RETIRED_MODE:
-                problems.append(
-                    f"{slot.path}: its mode is {mode:04o} and not the retired one, so it was changed "
-                    "by somebody else and was left as it is"
-                )
-                continue
-            os.fchmod(descriptor, slot.mode)
-        except OSError as error:
-            problems.append(f"{slot.path}: the mode could not be put back ({error.strerror or error})")
+            problem = restore_the_mode_of(descriptor, slot)
         finally:
             os.close(descriptor)
+        if problem is not None:
+            problems.append(problem)
     return tuple(problems)

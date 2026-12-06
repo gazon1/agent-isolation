@@ -58,6 +58,9 @@ GUEST_SOURCE = f'/home/{BUILDER}/agent-isolation'
 LIB = '/usr/local/lib/agent-isolation'
 BIN = '/usr/local/bin/agent-account'
 WORKTREE = '/srv/agent-work/wt'
+#: The number a FOREIGN account carries: it is not the number this
+#: apply reserved, so the rollback has to leave it alone.
+FOREIGN_NUMBER = 61001
 #: The `heavy` the guest runs, pinned: the shared pool's semantics are the ones
 #: of THIS release, and the tests measure them.
 HEAVY_RELEASE = ('https://github.com/mokevnin/heavy/releases/download/v0.1.2/'
@@ -869,26 +872,28 @@ class TestVMInstall:
         """`kill -9` mid-provisioning: the one interruption no `finally` can see.
 
         The in-process tests can fail the playbook at a seam, and the process then
-        unwinds normally — buffers flush, temp files come back, the lock is closed
+        unwinds normally - buffers flush, temp files come back, the lock is closed
         by code. A SIGKILL does none of that, and it is the failure an operator
         actually causes (Ctrl-C twice, a dropped ssh, an OOM kill, a crash).
 
         What must survive is the ONLY thing rollback restores from: the journal. So
         this asserts that after a hard kill the state file still parses through the
-        application's own loader, still names what was created, and that `rollback`
-        can act on it and undo a half-made account.
+        application's own loader, still names what the apply was going to create,
+        and that `rollback` can act on it and undo a half-made account.
 
-        The kill is aimed DEEP: the poll waits for the journal AND for the playbook
-        to have created the account, so the interruption lands after real system
-        change. Killing on the first journal write would only prove the first few
-        lines run.
+        THE KILL LANDS AT A DEFINED POINT: the identity playbook ran to its end and
+        the process was stopped right after it. The host really carries the account
+        and the groups, and the phase was never settled - so the journal says what
+        the apply INTENDED, and NOT that it created anything. A journal that said
+        "created" here would be a claim nobody observed, and a rollback that
+        believed it would delete somebody else's account.
 
         The run is started in its own transient unit and killed through the CGROUP.
         Killing a pid is not enough and was measured to be unreliable here:
         `sudo` interposes its own process, so the pid the shell backgrounds is not
         the one running the tool, and the real work is spread across the python
         process and `ansible-playbook`. A `pkill -f` on the command line is worse
-        still — it matched the shell that issued it and SIGKILLed the test itself.
+        still - it matched the shell that issued it and SIGKILLed the test itself.
         `systemctl kill` on the unit's cgroup takes the whole tree, deterministically.
         """
         state = '/var/lib/agent-account/state.json'
@@ -898,7 +903,7 @@ class TestVMInstall:
 
         # Start from an empty journal: an earlier case may have provisioned this
         # host, and its records would make "recovered from the journal" mean
-        # nothing — the journal would be the earlier, successful one.
+        # nothing - the journal would be the earlier, successful one.
         cleared = installed_vm.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
         assert cleared.returncode == 0, cleared.stdout + cleared.stderr
         assert installed_vm.ssh('test', '-e', state, check=False).returncode != 0, (
@@ -909,13 +914,16 @@ class TestVMInstall:
             'rollback left the account behind, so the kill would land on '
             'a host that was already provisioned'
         )
+        # The shared pool is THIS apply's: it is absent before, so the apply
+        # makes it, and an interrupted phase cannot attribute it to anybody.
+        installed_vm.ssh('sudo', 'rm', '-rf', '/var/lib/agent-account/heavy')
 
         def restore_the_host():
             """Leave the host provisioned, whatever happened here.
 
             `test_uninstall_removes_code_and_leaves_the_account` observes that
             `--uninstall` keeps the account, which is only meaningful if the
-            account exists when it runs — and it provisions one itself, so this is
+            account exists when it runs - and it provisions one itself, so this is
             only about leaving the host usable.
             """
             installed_vm.ssh('sudo', 'systemctl', 'kill', '--signal=KILL', unit, check=False)
@@ -925,51 +933,14 @@ class TestVMInstall:
 
         request.addfinalizer(restore_the_host)
 
-        # A transient unit of its own, so the kill takes the whole tree: the CLI, the
-        # re-executed root half, and the `ansible-playbook` it is driving.
-        installed_vm.ssh('sudo', 'systemctl', 'reset-failed', unit, check=False)
-        installed_vm.ssh('sudo', 'systemd-run', '--unit', unit, '--collect', '--quiet',
-                    BIN, 'apply', '--dev', BUILDER, wt)
-
-        # Wait for real system change, not for the first line: a journal AND the
-        # account. Both, or the interruption is not mid-provisioning.
-        #
-        # The verdict is the EXIT CODE, not a printed word: `NEVER-REACHED` contains
-        # `REACHED`, and a substring assertion on it passed while the poll had in fact
-        # timed out — measured, and it let a run with no journal at all reach the kill
-        # and fail later with the misleading "unit not loaded".
-        script = f'''
-i=0
-while [ "$i" -lt 2400 ]; do
-    if [ -s {state} ] && getent passwd agent >/dev/null 2>&1; then
-        exit 0
-    fi
-    sleep 0.05
-    i=$((i+1))
-done
-exit 3
-'''
-        waited = installed_vm.ssh('sh', '-c', script, check=False, timeout=900)
-        assert waited.returncode == 0, (
-            'apply never reached the account-creation phase, so the kill tested '
-            'nothing (journal present: '
-            f'{installed_vm.ssh("test", "-s", state, check=False).returncode == 0}, '
-            'account present: '
-            f'{installed_vm.ssh("getent", "passwd", "agent", check=False).returncode == 0}):\n'
-            + waited.stdout + waited.stderr
+        # The kill: the identity playbook runs to its end and the process stops
+        # right after it, so the account is really there and the phase is not settled.
+        kill_the_apply_when(
+            installed_vm, unit, PLAN_STALL_AFTER_THE_IDENTITY,
+            f'[ -s {state} ] && grep -q intended {state} '
+            f'&& test -f {FAULT_DIR}/phase1-done',
+            wt,
         )
-
-        killed = installed_vm.ssh('sudo', 'systemctl', 'kill', '--signal=KILL', unit, check=False)
-        assert killed.returncode == 0, f'could not kill the unit: {killed.stderr}'
-
-        # Let the kernel finish reaping, then confirm the run really stopped.
-        deadline = 60
-        while deadline:
-            if installed_vm.ssh('systemctl', 'is-active', '--quiet', unit, check=False).returncode != 0:
-                break
-            time.sleep(1)
-            deadline -= 1
-        assert (installed_vm.ssh('systemctl', 'is-active', '--quiet', unit, check=False).returncode != 0), 'the killed unit is still running, so nothing was interrupted'
 
         # Sanity: `apply` did not reach its final line. The journal existing and the
         # account existing only says it got past the identity phase.
@@ -977,33 +948,70 @@ exit 3
         assert '=== done;' not in finished.stdout
 
         # THE ASSERTION THIS TEST EXISTS FOR: the journal survived a SIGKILL and is
-        # still loadable by the code that will read it.
+        # still loadable by the code that will read it - and it names the INTENT,
+        # not a claim: nobody has looked at the host yet.
         probe = (
             'from agent_isolation.state import StateStore; '
             's = StateStore("/var/lib/agent-account").load(); '
-            'print("user=" + str(s.owned.get("user"))); '
+            'print("user=" + str(s.disposition("user"))); '
+            'print("pending=" + str([r.key for r in s.pending])); '
             'print("sudoers=" + str(s.owns("sudoers"))); '
             'print("targets=" + str(len(s.targets)))'
         )
         journal = guest_text(installed_vm, 'sudo', f'{LIB}/agent-isolation/bin/python', '-I', '-c', probe)
-        assert 'user=created' in journal, 'the journal lost the account record across the kill: ' + journal
+        assert 'user=None' in journal, (
+            'the journal claims the account was created although nobody looked: ' + journal)
+        assert "'user'" in journal, 'the journal lost the intent across the kill: ' + journal
         assert 'sudoers=True' in journal, 'the journal lost the sudoers record across the kill: ' + journal
         assert 'targets=0' not in journal, 'the journal lost its snapshots across the kill: ' + journal
 
-        # RECOVERY: rollback acts on that journal and undoes the half-made account.
+        # The number this apply reserved for the account: the identity the
+        # rollback is allowed to act on, and the one it has to find on the host.
+        reserved_uid = the_pending_intents(installed_vm).get('user', {}).get('uid')
+        assert reserved_uid is not None, (
+            'the journal does not name the number this apply reserved for the account')
+
+        # RECOVERY: the rollback looks at the host, restores the identity of what
+        # the apply really made, and undoes the half-made account.
         rolled = installed_vm.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
-        assert rolled.returncode == 0, (
-            'rollback could not recover from the killed apply:\n'
-            + rolled.stdout + rolled.stderr
-        )
-        assert 'rolled back' in rolled.stdout
-        assert installed_vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, 'rollback left the half-created account behind'
-        assert installed_vm.ssh('test', '-e', state, check=False).returncode != 0, 'rollback left the journal behind'
+        assert installed_vm.ssh('getent', 'passwd', 'agent', check=False).returncode != 0, (
+            'the rollback left the half-created account behind:\n' + rolled.stdout + rolled.stderr)
+        assert installed_vm.ssh('getent', 'group', 'agent', check=False).returncode != 0, (
+            'the rollback left the private group behind:\n' + rolled.stdout + rolled.stderr)
+
+        # The shared pool carries no number this apply reserved, and the phase that
+        # would have made it did not finish: it cannot be attributed, so it is left
+        # alone, the journal is kept, and the operator is told.
+        assert rolled.returncode != 0, (
+            'the rollback reported success although the shared pool could not be attributed:\n'
+            + rolled.stdout + rolled.stderr)
+        assert 'nothing says this apply made it' in rolled.stderr, rolled.stderr
+        assert installed_vm.ssh('test', '-e', state, check=False).returncode == 0, (
+            'the rollback destroyed the journal although a resource could not be attributed')
+
+        # THE IDENTITY IS RESTORED: the account on the host carries the number
+        # this apply reserved, so the journal now says "created" -- and says
+        # WHICH account, by the number it carries. That claim is what a
+        # rollback may act on; a claim without a number is not a permission.
+        claim = (the_record_on_disk(installed_vm) or {}).get('owned', {}).get('user', {})
+        assert claim.get('disposition') == 'created', (
+            f'the journal does not claim the account the rollback confirmed: {claim}')
+        assert claim.get('uid') == reserved_uid, (
+            f'the claim does not carry the identity of the account: {claim}')
+
+        # THE MANUAL DECISION: the operator takes the pool away - it is the pool
+        # this apply made - and then the rollback can finish.
+        installed_vm.ssh('sudo', 'rm', '-rf', '/var/lib/agent-account/heavy')
+        again = installed_vm.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert installed_vm.ssh('test', '-e', state, check=False).returncode != 0, (
+            'the finished rollback left the journal behind')
 
         # And the host is not wedged: a clean apply still works afterwards.
         final = installed_vm.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
         assert final.returncode == 0, final.stdout + final.stderr
-        assert installed_vm.ssh('getent', 'passwd', 'agent', check=False).returncode == 0, 'the host could not be re-provisioned after the kill'
+        assert installed_vm.ssh('getent', 'passwd', 'agent', check=False).returncode == 0, (
+            'the host could not be re-provisioned after the kill')
 
     def test_uninstall_removes_code_and_leaves_the_account(self, installed_vm):
         """The account, its ACLs and its journal belong to `agent-account`, not to
@@ -2112,11 +2120,30 @@ def the_journal_says(vm) -> dict[str, str] | None:
             f'the journal at {STATE_FILE} could not be read, so what the tool owns is '
             f'unknown: {error}'
         ) from error
-    claimed = dict(journal.get('owned') or {})
+    claimed = {}
+    for key, value in (journal.get('owned') or {}).items():
+        claimed[key] = value.get('disposition') if isinstance(value, dict) else value
     sudoers = journal.get('sudoers') or {}
     claimed['sudoers'] = sudoers.get('ownership') or claimed.get('sudoers', 'none')
     claimed['passwd'] = str(journal.get('passwd'))
     return claimed
+
+
+def the_pending_intents(vm) -> dict[str, dict]:
+    """The intents the journal names, read FROM THE DISK.
+
+    While a phase runs, the journal says what it was GOING to create. A claim
+    -- a resource this tool made -- appears only after a process has looked
+    at the host and found the resource there.
+    """
+    record = the_record_on_disk(vm)
+    if record is None:
+        return {}
+    return {
+        item.get('key'): item
+        for item in (record.get('pending') or [])
+        if isinstance(item, dict)
+    }
 
 
 def assert_the_recovery_data_is_gone(vm) -> None:
@@ -2131,6 +2158,20 @@ def assert_the_recovery_data_is_gone(vm) -> None:
                   'the rollback reported success but kept the journal')
     assert_absent('the ACL snapshots', the_state_of_a_path(vm, SNAPSHOT_DIR),
                   'the rollback reported success but kept the ACL snapshots')
+
+
+def take_the_shared_pool(vm) -> None:
+    """The shared pool of the tool, gone -- and CHECKED to be gone.
+
+    The pool lives under the tool's own state directory and the pristine
+    guest does not carry it, so it is the tool's and it is ours to take
+    away. This is what the operator does by hand when a rollback says it
+    cannot attribute the pool to anybody.
+    """
+    taken = vm.ssh('sudo', 'rm', '-rf', f'{STATE_DIR}/heavy', check=False)
+    assert_absent('the shared pool', the_state_of_a_path(vm, f'{STATE_DIR}/heavy'),
+                  'the shared pool could not be taken away:\n'
+                  + taken.stdout + taken.stderr)
 
 
 def rollback_provisioning(vm, worktree_path: str, claimed: dict[str, str] | None = None) -> None:
@@ -2176,6 +2217,15 @@ def rollback_provisioning(vm, worktree_path: str, claimed: dict[str, str] | None
             + taken.stdout + taken.stderr
         )
     rolled = vm.ssh(BIN, 'rollback', '--dev', BUILDER, worktree_path, check=False, timeout=900)
+    if rolled.returncode != 0 and 'nothing says this apply made it' in rolled.stderr:
+        # THE MANUAL DECISION the contract asks for: after an interrupted
+        # phase the shared pool carries no proof that this apply made it, so
+        # the rollback leaves it alone and keeps the journal. The pool is the
+        # tool's own directory and the pristine guest does not carry it, so
+        # the fixture takes it away -- the way the operator takes it away --
+        # and the rollback runs again.
+        take_the_shared_pool(vm)
+        rolled = vm.ssh(BIN, 'rollback', '--dev', BUILDER, worktree_path, check=False, timeout=900)
     assert rolled.returncode == 0, (
         'the rollback did not finish, so the recovery data is still needed '
         'and was kept:\n' + rolled.stdout + rolled.stderr
@@ -2269,6 +2319,12 @@ def reset_disposable_guest(vm, worktree_path: str) -> None:
     recovery data of a rollback that did not finish, and the tool destroys
     them itself.
     """
+    # A fault left on the guest by a case that died would hang the rollback
+    # below for an hour, so the tool's own code is given back first: the
+    # playbook that is really the tool's, and the kill that is really the
+    # tool's.
+    undo_the_kill(vm)
+    remove_the_fault_injector(vm)
     stop_the_agent_manager(vm)
     claimed = the_journal_says(vm)
     rollback_provisioning(vm, worktree_path, claimed)
@@ -2825,8 +2881,12 @@ class TestVMHostLifecycle:
 #: counts the runs.
 PLAYBOOK_BIN = f'{LIB}/agent-isolation/bin/ansible-playbook'
 
-#: Where the fault injector keeps its count and its plan.
-FAULT_DIR = '/var/tmp/aa-fault'
+#: Where the fault injector keeps its count and its plan. It is under
+#: /var/lib and not under /var/tmp: the wrapper runs in the domain of the
+#: unit that holds the apply, and that domain may write a var_lib_t file
+#: but not a user_tmp_t one -- measured on the guest, where the files
+#: an unprivileged ssh session creates under /var/tmp are denied to it.
+FAULT_DIR = '/var/lib/aa-fault'
 
 #: The rule the injected fault gives the agent. It is what the audit exists
 #: to catch, and the case that injected it takes it away again.
@@ -2864,7 +2924,13 @@ def _alive(pid):
         os.kill(pid, 0)
     except OSError:
         return False
-    return True
+    # A zombie is dead: its process is over, only the entry in the table is
+    # left, and waiting for it would keep the fault on the guest for good.
+    try:
+        with open("/proc/%d/stat" % pid) as handle:
+            return handle.read().rsplit(")", 1)[-1].split()[0] != "Z"
+    except OSError:
+        return True
 
 
 def _restore_the_module(state):
@@ -2887,6 +2953,15 @@ def main():
         pid = _read(state, "pid")
         if pid:
             if not _alive(int(pid)):
+                break
+            # The pid is alive, but a heartbeat that stopped says the fault
+            # is not in use: a stale pid (or one the kernel gave to another
+            # process) must not keep the fault on the guest forever.
+            try:
+                beat = os.path.getmtime(os.path.join(state, "hb"))
+            except OSError:
+                beat = started
+            if time.time() - beat > idle:
                 break
         else:
             try:
@@ -2918,7 +2993,7 @@ THE_FAULT_INJECTOR = """#!/bin/sh
 # break the one the case names. The real playbook is right here, under its
 # own name, and everything else about the host stays the real thing.
 REAL=$(dirname "$0")/ansible-playbook.real
-STATE=/var/tmp/aa-fault
+STATE=/var/lib/aa-fault
 mkdir -p "$STATE"
 n=$(( $(cat "$STATE/count" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$STATE/count"
@@ -2941,7 +3016,7 @@ PLAN_BREAK_THE_IDENTITY = """if [ "$AA_N" = 1 ]; then
     for arg in "$@"; do
         case "$arg" in @*) vars="${arg#@}";; esac
     done
-    /usr/bin/python3 /var/tmp/aa-fault/break_the_identity.py "$vars"
+    /usr/bin/python3 /var/lib/aa-fault/break_the_identity.py "$vars"
 fi
 """
 
@@ -2978,7 +3053,7 @@ PLAN_BREAK_THE_GRANTS = """if [ "$AA_N" = 2 ]; then
     for arg in "$@"; do
         case "$arg" in @*) vars="${arg#@}";; esac
     done
-    /usr/bin/python3 /var/tmp/aa-fault/break_the_grants.py "$vars"
+    /usr/bin/python3 /var/lib/aa-fault/break_the_grants.py "$vars"
 fi
 """
 
@@ -3013,6 +3088,37 @@ PLAN_ESCALATE_AFTER_THE_ACL_PHASE = f"""if [ "$AA_N" = 2 ]; then
     exit $rc
 fi
 """
+
+#: The two points of the identity phase a SIGKILL may land on: BEFORE the
+#: playbook creates anything, and AFTER it created the account and the
+#: groups.
+#:
+#: The fault injector is the tool for both: the wrapper takes the playbook's
+#: place and holds the apply where the case says, so the interruption lands
+#: in the phase and nowhere else. The journal, the account and the groups
+#: are the real ones.
+PLAN_STALL_BEFORE_THE_IDENTITY = """if [ "$AA_N" = 1 ]; then
+    sleep 3600
+    exit 0
+fi
+"""
+
+#: The same, one step later: the playbook REALLY runs -- the account and the
+#: groups are made -- and the wrapper holds the apply right after it, so the
+#: phase is not settled and the journal still says what the apply INTENDED.
+#: The plan leaves a MARKER when the identity playbook has really finished, so
+#: a case waits for the PHASE and not for a proxy of it: the account is there
+#: long before the shared pool is, and a kill that lands between the two
+#: interrupts a phase that had not run yet.
+PLAN_STALL_AFTER_THE_IDENTITY = """if [ "$AA_N" = 1 ]; then
+    "$AA_REAL" "$@"
+    rc=$?
+    touch "$STATE/phase1-done"
+    sleep 3600
+    exit $rc
+fi
+"""
+
 
 #: The grant that cannot land: a path that is not there.
 BREAK_THE_GRANTS = '''"""Put a grant on the ACL list that cannot land.
@@ -3059,7 +3165,18 @@ def install_the_fault_injector(vm, plan: str) -> None:
     vm.ssh('sudo', 'mv', PLAYBOOK_BIN, f'{PLAYBOOK_BIN}.real')
     write_a_file_on_the_guest(vm, f'{FAULT_DIR}/plan', plan)
     write_a_file_on_the_guest(vm, PLAYBOOK_BIN, THE_FAULT_INJECTOR, mode=0o755)
-    vm.ssh('sudo', 'rm', '-f', f'{FAULT_DIR}/count')
+    vm.ssh('sudo', 'rm', '-f', f'{FAULT_DIR}/count', f'{FAULT_DIR}/pid', f'{FAULT_DIR}/hb',
+           f'{FAULT_DIR}/phase1-done')
+    # The wrapper runs unprivileged, so the directory has to be writable by
+    # it: its count, its pid and its heartbeat are written there.
+    vm.ssh('sudo', 'chmod', '0777', FAULT_DIR)
+    # The wrapper runs in the domain of the unit that holds the apply, and
+    # that domain may WRITE a file that is already there but may not CREATE
+    # one: so the count and the pid are made HERE, and the wrapper only
+    # writes into them.
+    vm.ssh('sudo', 'sh', '-c',
+           f'printf 0 > {FAULT_DIR}/count; : > {FAULT_DIR}/pid; '
+           f'chmod 0666 {FAULT_DIR}/count {FAULT_DIR}/pid')
     start_the_reaper(vm)
 
 
@@ -3074,6 +3191,9 @@ def start_the_reaper(vm) -> None:
                        'import uuid; print(uuid.uuid4())').strip()
     vm.ssh('sudo', 'sh', '-c',
            f'printf %s {token} > {FAULT_DIR}/token; touch {FAULT_DIR}/hb')
+    # The wrapper touches the heartbeat as an unprivileged user: the file
+    # has to be writable by it, or the reaper never sees the fault in use.
+    vm.ssh('sudo', 'chmod', '0666', f'{FAULT_DIR}/hb')
     vm.ssh('sudo', 'sh', '-c',
            f'nohup setsid /usr/bin/python3 {FAULT_DIR}/reaper.py {token} {FAULT_DIR} '
            f'{PLAYBOOK_BIN} {ESCALATION_FILE} {FAULT_IDLE_SECONDS} {FAULT_MAX_AGE_SECONDS} '
@@ -3124,6 +3244,55 @@ def wait_until_the_fault_is_gone(vm, seconds: int = 120) -> None:
         'the cleanup depends on the test process')
 
 
+def kill_the_apply_when(vm, unit: str, plan: str, condition: str, worktree_path: str) -> None:
+    """Run an apply until the host says what the case waits for, and kill it.
+
+    The run is a transient unit of its own, so the kill takes the whole tree:
+    the CLI, the re-executed root half, and the ansible-playbook it drives.
+    Killing a pid is not enough -- sudo interposes its own process, so the
+    pid the shell backgrounds is not the one running the tool -- and a
+    pkill -f is worse still: it matched the shell that issued it and
+    SIGKILLed the test itself. systemctl kill on the unit's cgroup takes the
+    whole tree, deterministically.
+
+    The apply is HELD where the case says by the fault injector: the wrapper
+    takes the playbook's place and stops there, so the host is in the state
+    the case is about when the kill lands.
+
+    The fault is taken away by the GUEST and not by this process: a test that
+    dies does not run its finally, and the host has to be clean anyway.
+    """
+    install_the_fault_injector(vm, plan)
+    vm.ssh('sudo', 'systemctl', 'reset-failed', unit, check=False)
+    vm.ssh('sudo', 'systemd-run', '--unit', unit, '--collect', '--quiet',
+           BIN, 'apply', '--dev', BUILDER, worktree_path)
+    script = (
+        'i=0\n'
+        'while [ "$i" -lt 18000 ]; do\n'
+        '    if ' + condition + '; then\n'
+        '        exit 0\n'
+        '    fi\n'
+        '    sleep 0.05\n'
+        '    i=$((i+1))\n'
+        'done\n'
+        'exit 3\n'
+    )
+    waited = vm.ssh('sh', '-c', script, check=False, timeout=900)
+    assert waited.returncode == 0, (
+        'the apply never reached the point the case waits for, so the kill tested nothing:\n'
+        + waited.stdout + waited.stderr
+    )
+    killed = vm.ssh('sudo', 'systemctl', 'kill', '--signal=KILL', unit, check=False)
+    assert killed.returncode == 0, f'could not kill the unit: {killed.stderr}'
+    deadline = 60
+    while deadline:
+        if vm.ssh('systemctl', 'is-active', '--quiet', unit, check=False).returncode != 0:
+            break
+        time.sleep(1)
+        deadline -= 1
+    assert vm.ssh('systemctl', 'is-active', '--quiet', unit, check=False).returncode != 0, (
+        'the killed unit is still running, so nothing was interrupted')
+    wait_until_the_fault_is_gone(vm)
 def the_record_on_disk(vm) -> dict | None:
     """The journal AS IT IS ON THE DISK -- read, not reported.
 
@@ -3258,9 +3427,12 @@ class TestTheRecoveryMatrixOnARealHost:
 
     THE FAILURE IS INJECTED AT ONE PLACE: the playbook run. The tool runs it
     twice -- once for the identity, once for the ACLs -- so a wrapper that
-    counts the runs can break exactly the boundary a case is about. Nothing
-    else about the host is faked: the account, the groups, the ACLs and the
-    journal are the real ones, and they are read back from the host.
+    counts the runs can break exactly the boundary a case is about. A case
+    that needs a KILL instead of a failure stalls the installed tool itself,
+    in the middle of the identity phase, so the interruption lands where the
+    case says it does. Nothing else about the host is faked: the account, the
+    groups, the ACLs and the journal are the real ones, and they are read
+    back from the host.
 
     Every case walks the same road: the host is read, the journal is read FROM
     THE DISK, the rollback runs, the host is read again, and the rollback runs
@@ -3338,7 +3510,7 @@ class TestTheRecoveryMatrixOnARealHost:
         # The journal, read from the disk: it names no target to restore.
         record = the_record_on_disk(ready)
         assert record is not None, 'the failed apply left no journal, so there is nothing to roll back from'
-        assert record.get('owned', {}).get('user') == 'created', record
+        assert record.get('owned', {}).get('user', {}).get('disposition') == 'created', record
         assert record.get('restore_required') == [], (
             'the journal names targets to restore although this apply wrote no ACL: '
             f'{record.get("restore_required")}'
@@ -3383,17 +3555,35 @@ class TestTheRecoveryMatrixOnARealHost:
         assert_present("the agent's private group", the_state_of_a_name(ready, ('getent', 'group', 'agent')),
                        'the failed apply left no private group to recover from')
 
-        # The journal, read from the disk: the intents the host supports stay.
+        # The journal, read from the disk: the claims are CLAIMS with an
+        # identity. The failed apply settled the phase against the host: the
+        # account and the groups are really there, and they carry the numbers
+        # this apply reserved for them -- so the journal says "created", and
+        # says WHICH one, by the number. A claim without a number is not a
+        # permission to remove anything.
         record = the_record_on_disk(ready)
         assert record is not None, 'the failed apply left no journal, so there is nothing to roll back from'
-        assert record.get('owned', {}).get('user') == 'created', record
-        assert record.get('owned', {}).get('own-group') == 'created', record
+        claims = record.get('owned') or {}
+        assert claims.get('user', {}).get('disposition') == 'created', claims
+        assert claims.get('own-group', {}).get('disposition') == 'created', claims
+        host_uid = the_state_of_a_name(ready, ('getent', 'passwd', 'agent')).record.split(':')[2]
+        assert str(claims.get('user', {}).get('uid')) == host_uid, (
+            f'the claim does not carry the number the account on the host carries: {claims}'
+        )
+        # The intents of the account and the groups are settled: they are
+        # claims now, and nothing is left pending.
+        intents = {item.get('key'): item for item in (record.get('pending') or [])}
+        assert 'user' not in intents, intents
+        assert 'own-group' not in intents, intents
         assert record.get('restore_required') == [], (
-            'the journal names targets to restore although the ACL phase never ran: '
+            'the journal names targets to restore although this apply wrote no ACL: '
             f'{record.get("restore_required")}'
         )
 
-        # The rollback: the account goes, and no ACL is rewritten.
+        # The rollback: it looks at the host, and the account and the private
+        # group carry the numbers this apply reserved -- so they are this
+        # apply's, and they go. The ACLs are not touched: the ACL phase never
+        # ran.
         rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
         assert rolled.returncode == 0, rolled.stdout + rolled.stderr
         after = acl_dump(ready, wt)
@@ -3409,7 +3599,169 @@ class TestTheRecoveryMatrixOnARealHost:
 
         # And the apply again: the host is clean, so it converges.
         again = ready.ssh(BIN, 'apply', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert again.returncode == 0, again.stdout + applied.stderr
+
+    def test_a_sigkill_before_the_identity_claims_nothing(self, ready, fresh_host):
+        """The apply is killed before the identity phase: nothing is claimed.
+
+        The journal names what the apply was GOING to create. The host was
+        never changed, so the next process has to read the intents, find
+        nothing on the host, and settle them as "not created" -- without
+        touching the host and without a claim anybody could act on.
+        """
+        wt = fresh_host
+        kill_the_apply_when(
+            ready, 'aa-kill-before', PLAN_STALL_BEFORE_THE_IDENTITY,
+            f'[ -s {STATE_FILE} ] && grep -q intended {STATE_FILE}',
+            wt,
+        )
+
+        # The host: the identity phase never ran, so nothing of it is there.
+        assert_absent('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
+                      'the killed apply created the account although the identity phase never ran')
+
+        # The journal: an INTENT, not a claim. Nobody looked at the host yet.
+        record = the_record_on_disk(ready)
+        assert record is not None, 'the killed apply left no journal, so there is nothing to recover from'
+        intents = the_pending_intents(ready)
+        assert intents.get('user', {}).get('disposition') == 'intended', intents
+        assert 'user' not in (record.get('owned') or {}), (
+            'the killed apply claimed the account although nobody looked at the host: '
+            f'{record.get("owned")}'
+        )
+
+        # The rollback: the intents are settled against a host that holds
+        # nothing, so they are settled as "not created" and the journal goes.
+        rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+        assert_absent('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
+                      'the rollback created the account it was meant to undo')
+        assert_the_recovery_data_is_gone(ready)
+
+    def test_a_sigkill_after_the_identity_says_which_account_it_is(self, ready, fresh_host):
+        """The apply is killed AFTER the identity phase really finished.
+
+        The account, the private group AND the shared pool are there; the
+        intents are in the journal and the host holds what they name:
+        the account and the private group carry the numbers this apply
+        reserved for them. The next process reads the host, says WHICH
+        account it is -- by the number -- and takes it back.
+        """
+        wt = fresh_host
+        kill_the_apply_when(
+            ready, 'aa-kill-after-the-identity', PLAN_STALL_AFTER_THE_IDENTITY,
+            f'[ -s {STATE_FILE} ] && grep -q intended {STATE_FILE} '
+            f'&& test -f {FAULT_DIR}/phase1-done',
+            wt,
+        )
+
+        # The host: the identity phase really ran before the kill.
+        account = the_state_of_a_name(ready, ('getent', 'passwd', 'agent'))
+        assert_present('the agent account', account,
+                       'the killed apply left no identity on the host')
+        assert_present("the agent's private group", the_state_of_a_name(ready, ('getent', 'group', 'agent')),
+                       'the killed apply left no private group on the host')
+        host_uid = account.record.split(':')[2]
+
+        # The journal: the intents are there, and nobody has looked at the
+        # host yet -- so nothing is claimed.
+        intents = the_pending_intents(ready)
+        assert intents.get('user', {}).get('disposition') == 'intended', intents
+        assert intents.get('own-group', {}).get('disposition') == 'intended', intents
+
+        # The rollback: it looks at the host. The account and the group carry
+        # the numbers this apply reserved, so they are this apply's, and the
+        # journal says WHICH ones -- by the number.
+        rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        record = the_record_on_disk(ready)
+        assert record is not None, 'the rollback took the journal away although it did not finish'
+        claims = record.get('owned') or {}
+        assert claims.get('user', {}).get('disposition') == 'created', claims
+        assert str(claims.get('user', {}).get('uid')) == host_uid, (
+            f'the claim does not carry the number the account on the host carries: {claims}'
+        )
+        assert claims.get('own-group', {}).get('disposition') == 'created', claims
+
+        # The account and the group are this apply's, so they go.
+        assert_absent('the agent account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
+                      'the rollback left an account that carries the number this apply reserved')
+        assert_absent("the agent's private group", the_state_of_a_name(ready, ('getent', 'group', 'agent')),
+                      'the rollback left a group that carries the number this apply reserved')
+
+        # The POOL is not settled: the phase that made it did not finish, so
+        # nothing says this apply made it. The rollback says so and keeps the
+        # journal -- it does not remove a directory it cannot attribute.
+        assert rolled.returncode != 0, (
+            'the rollback reported success although the pool could not be attributed:\n'
+            + rolled.stdout + rolled.stderr
+        )
+        assert 'nothing says this apply made it' in rolled.stderr, rolled.stderr
+        assert_present('the shared pool', the_state_of_a_path(ready, f'{STATE_DIR}/heavy'),
+                       'the rollback removed a directory it could not attribute')
+        left = {item.get('key') for item in (record.get('pending') or [])}
+        assert 'heavy-pool' in left, left
+
+        # THE MANUAL DECISION: the operator takes the pool away, and then
+        # the rollback can finish.
+        take_the_shared_pool(ready)
+        again = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
         assert again.returncode == 0, again.stdout + again.stderr
+        assert_the_recovery_data_is_gone(ready)
+
+    def test_a_sigkill_leaves_a_foreign_account_alone(self, ready, fresh_host):
+        """The account on the host carries ANOTHER number: it is not ours.
+
+        The apply is killed after the identity phase, so the journal names
+        the account it was going to create and the number it reserved for
+        it. Then somebody else's account takes the name -- with a number
+        this apply did not reserve. The rollback must not remove it: a
+        mismatch is a CONFLICT, not a permission to delete, and the intent
+        stays in the journal until an operator decides.
+        """
+        wt = fresh_host
+        kill_the_apply_when(
+            ready, 'aa-kill-after', PLAN_STALL_AFTER_THE_IDENTITY,
+            f'[ -s {STATE_FILE} ] && grep -q intended {STATE_FILE} '
+            f'&& test -f {FAULT_DIR}/phase1-done',
+            wt,
+        )
+        reserved = the_pending_intents(ready).get('user', {}).get('uid')
+        assert reserved is not None, 'the journal does not name the number the account was given'
+
+        # Somebody else's account takes the name, with another number. The
+        # agent's user manager is still running and the account lingers, so
+        # the manager is stopped first: an account with a running session
+        # cannot be deleted, and the group that is its primary one goes
+        # with it.
+        ready.ssh('sudo', 'loginctl', 'disable-linger', 'agent', check=False)
+        ready.ssh('sudo', 'systemctl', 'stop', f'user@{reserved}.service', check=False)
+        ready.ssh('sudo', 'userdel', '-r', 'agent', check=False)
+        ready.ssh('sudo', 'groupdel', 'agent', check=False)
+        ready.ssh('sudo', 'groupadd', '-g', str(FOREIGN_NUMBER), 'agent')
+        ready.ssh('sudo', 'useradd', '-u', str(FOREIGN_NUMBER), '-g', 'agent', '-M', 'agent')
+
+        rolled = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert rolled.returncode != 0, (
+            'the rollback reported success although the account on the host is not this apply\'s:\n'
+            + rolled.stdout + rolled.stderr)
+        assert 'cannot be attributed' in rolled.stderr, rolled.stderr
+        assert str(FOREIGN_NUMBER) in rolled.stderr, rolled.stderr
+
+        # The foreign account is still there: a conflict is not a permission.
+        assert_present('the foreign account', the_state_of_a_name(ready, ('getent', 'passwd', 'agent')),
+                       'the rollback removed an account that is not this apply\'s')
+        # And the intent is still in the journal: the operator has to decide.
+        intents = the_pending_intents(ready)
+        assert intents.get('user', {}).get('disposition') == 'intended', intents
+
+        # THE MANUAL DECISION: the operator takes the foreign account and
+        # the pool away, and then the rollback can finish.
+        ready.ssh('sudo', 'userdel', '-r', 'agent', check=False)
+        ready.ssh('sudo', 'groupdel', 'agent', check=False)
+        ready.ssh('sudo', 'rm', '-rf', '/var/lib/agent-account/heavy')
+        again = ready.ssh(BIN, 'rollback', '--dev', BUILDER, wt, check=False, timeout=900)
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert_the_recovery_data_is_gone(ready)
 
     def test_a_failure_in_the_middle_of_the_acl_phase_is_rolled_back(self, ready, fresh_host):
         """The ACL phase fails with its grants half written, and the rollback

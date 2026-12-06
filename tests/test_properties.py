@@ -22,8 +22,8 @@ from agent_isolation.errors import AgentAccountError
 from agent_isolation.rollback import RollbackFacts, plan_rollback
 from agent_isolation.state import (
     GrantRecord,
+    Ownership,
     PendingFact,
-    PendingResource,
     RetirementRecord,
     SlotRecord,
     State,
@@ -155,15 +155,18 @@ def a_path_with_its_acl(draw, shape=None):
     return entries
 
 
-def _owned_dict(keys: list[str], levels: list[str]) -> dict[str, str]:
-    return dict(zip(keys, levels, strict=True))
+def _owned_dict(keys: list[str], levels: list[str]) -> dict[str, Ownership]:
+    return {
+        key: Ownership(key=key, disposition=level)
+        for key, level in zip(keys, levels, strict=True)
+    }
 
 
 @st.composite
 def states(draw):
     owned_keys = draw(
         st.lists(
-            st.sampled_from(["user", "group", "own-group", "sudoers", "heavy-pool", "heavy-base"]),
+            st.sampled_from(["user", "group", "own-group", "heavy-pool", "heavy-base"]),
             unique=True,
             max_size=4,
         )
@@ -212,7 +215,7 @@ def states(draw):
     # FINISHED rollback: the states the domain model allows, and the ones a
     # rollback has to settle before it touches the host.
     rolled_back = draw(st.booleans())
-    pending: list[PendingResource] = []
+    pending: list[Ownership] = []
     retirement: RetirementRecord | None = None
     if not rolled_back:
         # A leftover record of a FINISHED rollback carries no unfinished work:
@@ -225,10 +228,15 @@ def states(draw):
                 max_size=2,
             )
         ):
-            number = draw(st.one_of(st.none(), st.integers(min_value=0, max_value=65535)))
-            pending.append(
-                PendingResource(key=key, uid=number) if key == "user" else PendingResource(key=key, gid=number)
-            )
+            number = draw(st.integers(min_value=0, max_value=65535))
+            if key == "user":
+                pending.append(Ownership(key=key, disposition="intended", uid=number))
+            elif key in ("group", "own-group"):
+                pending.append(Ownership(key=key, disposition="intended", gid=number))
+            else:
+                # A directory carries no number: nothing says this apply made
+                # it unless the phase that would have made it ran to the end.
+                pending.append(Ownership(key=key, disposition="intended"))
         # An intent and a claim about the SAME resource never coexist: a
         # resource the apply still intends to create is not a resource it
         # has claimed yet. A resource that already exists is ADOPTED, and
@@ -470,9 +478,9 @@ def test_a_created_record_is_sticky(state, key):
     # "created" is the strong claim: it is written whatever the state said,
     # and no later, weaker claim takes it back.
     created = record_owned(state, key, "created")
-    assert created.owned[key] == "created"
-    assert record_owned(created, key, "adopted").owned[key] == "created"
-    assert record_owned(created, key, "created").owned[key] == "created"
+    assert created.owned[key].disposition == "created"
+    assert record_owned(created, key, "adopted").owned[key].disposition == "created"
+    assert record_owned(created, key, "created").owned[key].disposition == "created"
 
 
 @given(states(), CLAIM_KEY)
@@ -482,7 +490,7 @@ def test_an_adopted_record_never_overwrites_what_is_there(state, key):
     # an adopted claim never overwrites a claim that is already there.
     before = state.owned.get(key)
     after = record_owned(state, key, "adopted").owned.get(key)
-    assert after == (before if before is not None else "adopted")
+    assert after.disposition == (before.disposition if before is not None else "adopted")
 
 @given(states())
 @settings(max_examples=120, suppress_health_check=[HealthCheck.too_slow])
@@ -510,33 +518,80 @@ def test_pure_state_transitions_do_not_mutate_input(state):
 )
 @settings(max_examples=120, suppress_health_check=[HealthCheck.too_slow])
 def test_an_intent_is_settled_by_the_number_it_reserved(state, drawn, finished):
-    # The one decision of an unfinished phase: a resource that carries the
-    # number this apply RESERVED is this apply's, and a resource that
-    # carries another number is somebody else's -- so it stays an intent, is
-    # NOT claimed, and the operator is told about it.
-    if not state.pending:
-        return
+    # THE HOST IS THE EVIDENCE. An intent is settled by what the host holds
+    # now, and by nothing else: a phase that ran to the end does not say it
+    # made what it was going to make, and a resource nobody could look at is
+    # a resource nobody saw.
     facts = {
-        key: PendingFact(exists=exists, identity=identity)
-        for key, (exists, identity) in drawn.items()
+        key: PendingFact(exists=exists, uid=number, gid=number)
+        for key, (exists, number) in drawn.items()
     }
     resolved, notes = resolve_pending(state, facts, finished=finished)
     still_pending = {resource.key for resource in resolved.pending}
-    for resource in state.pending:
-        fact = facts.get(resource.key)
-        if fact is None or not fact.exists:
-            if not finished:
-                # The phase did not run to the end: the resource is not there,
-                # so the intent goes away and nothing is claimed.
-                assert resource.key not in resolved.owned
-                assert resource.key not in still_pending
-            continue
-        if resource.reserved is not None and fact.identity != resource.reserved:
-            assert resource.key not in resolved.owned
-            assert resource.key in still_pending
+    for intent in state.pending:
+        fact = facts.get(intent.key)
+        if fact is None:
+            # "I could not look" is not "it is not there": the intent stays.
+            assert intent.key in still_pending
+            assert intent.key not in resolved.owned
+        elif not fact.exists:
+            # The host was observed and the resource is NOT there: it was
+            # not created, so the intent is settled as NOT created and
+            # nothing is claimed about it.
+            assert intent.key not in still_pending
+            assert intent.key not in resolved.owned
+        elif intent.reserved is not None:
+            if fact.number == intent.reserved:
+                assert intent.key not in still_pending
+                assert resolved.owned[intent.key].disposition == "created"
+            else:
+                # Somebody else's resource stands where ours was going to be:
+                # the intent stays, nothing is claimed, the operator is told.
+                assert intent.key in still_pending
+                assert intent.key not in resolved.owned
         else:
-            assert resolved.owned.get(resource.key) == "created"
+            # A directory carries no number, so only a phase that RAN TO THE
+            # END can attribute it. An interrupted phase leaves it pending.
+            assert (intent.key not in still_pending) is finished
+            assert (intent.key in resolved.owned) == finished
     if still_pending:
+        assert notes
+
+
+@given(
+    st.booleans(),  # the phase ran to the end
+    st.booleans(),  # the fact could be looked at at all
+    st.booleans(),  # the resource is on the host
+    st.booleans(),  # a number was reserved for it
+    st.booleans(),  # the identity on the host is the reserved one
+)
+@settings(max_examples=200, suppress_health_check=[HealthCheck.too_slow])
+def test_only_an_observed_and_matching_resource_is_claimed(finished, has_fact, exists, reserved, matches):
+    # EVERY COMBINATION of the five questions the pending phase asks:
+    # did the phase finish, could the host be looked at, is the resource
+    # there, did this apply reserve a number for it, and is the number on
+    # the host the one it reserved.
+    intent = Ownership(key="user", disposition="intended", uid=4242 if reserved else None)
+    state = State(owned={}, pending=[intent], restore_required=[])
+    facts = {}
+    if has_fact:
+        facts["user"] = PendingFact(exists=exists, uid=(4242 if matches else 9999) if exists else None)
+    resolved, notes = resolve_pending(state, facts, finished=finished)
+    claimed = intent.key in resolved.owned
+    pending = intent.key in {resource.key for resource in resolved.pending}
+    if not has_fact:
+        assert not claimed and pending
+    elif not exists:
+        assert not claimed and not pending
+    elif reserved and matches:
+        assert claimed and not pending
+    elif reserved and not matches:
+        assert not claimed and pending
+    else:
+        # A directory: only a phase that ran to the end can attribute it.
+        assert claimed is finished
+        assert pending is (not finished)
+    if pending:
         assert notes
 
 
@@ -549,8 +604,11 @@ def test_an_intent_is_settled_by_the_number_it_reserved(state, drawn, finished):
 @settings(max_examples=80, suppress_health_check=[HealthCheck.too_slow])
 def test_plan_rollback_never_deletes_adopted_resources(state, facts):
     state = state.model_copy(update={
-        "owned": {**state.owned, "user": "adopted", "group": "adopted", "own-group": "adopted",
-                  "heavy-pool": "adopted", "heavy-base": "adopted"},
+        "owned": {**state.owned, "user": Ownership(key="user", disposition="adopted"),
+                  "group": Ownership(key="group", disposition="adopted"),
+                  "own-group": Ownership(key="own-group", disposition="adopted"),
+                  "heavy-pool": Ownership(key="heavy-pool", disposition="adopted"),
+                  "heavy-base": Ownership(key="heavy-base", disposition="adopted")},
     })
     facts = facts.__class__(**{**facts.__dict__, "has_record": True})
     plan = plan_rollback(
@@ -580,8 +638,11 @@ def test_plan_rollback_removes_what_this_tool_created(state):
     # The other side of the same coin: a resource this tool created IS the
     # tool's to remove, when the host still has it.
     state = state.model_copy(update={
-        "owned": {"user": "created", "group": "created", "own-group": "created",
-                  "heavy-pool": "created", "heavy-base": "created"},
+        "owned": {"user": Ownership(key="user", disposition="created", uid=4242),
+                  "group": Ownership(key="group", disposition="created", gid=4243),
+                  "own-group": Ownership(key="own-group", disposition="created", gid=4244),
+                  "heavy-pool": Ownership(key="heavy-pool", disposition="created"),
+                  "heavy-base": Ownership(key="heavy-base", disposition="created")},
         "linger": "no",
     })
     facts = RollbackFacts(
@@ -592,7 +653,8 @@ def test_plan_rollback_removes_what_this_tool_created(state):
         own_group_exists=True,
         supplementary_groups=(),
         dev_supplementary_groups=(),
-        group_gid={},
+        group_gid={"agent-dev": 4243, "agent": 4244},
+        agent_uid=4242,
         passwd_status="L",
         target_exists={},
         dump_present={},

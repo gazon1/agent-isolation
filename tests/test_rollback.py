@@ -13,7 +13,7 @@ import pytest
 from click.testing import CliRunner
 
 from agent_isolation import bootstrap, heavy, systemd
-from agent_isolation.accounts import GroupEntry
+from agent_isolation.accounts import GroupEntry, PasswdEntry
 from agent_isolation.bootstrap import BuiltConfig, Deps
 from agent_isolation.cli import cli
 from agent_isolation.errors import AgentAccountError
@@ -21,6 +21,7 @@ from agent_isolation.heavy import base_dir, pool_dir
 from agent_isolation.rollback import Rollback, RollbackFacts, plan_rollback
 from agent_isolation.runner import Result
 from agent_isolation.state import (
+    Ownership,
     State,
     StateStore,
     SudoersRecord,
@@ -30,7 +31,7 @@ from agent_isolation.state import (
     record_rolled_back,
     record_target,
 )
-from support.builders import AGENT, DEV, SEAM, build_provisioner, build_rollback
+from support.builders import AGENT, DEV, SEAM, build_provisioner, build_rollback, claims
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -85,6 +86,22 @@ class _Entries:
 
     def __exit__(self, *exc):
         return False
+
+
+def the_pool_claims(ctx, **what):
+    """The record of the pool directories: the device and the inode they carry.
+
+    A directory carries no number, so the journal names it by the two the
+    filesystem gives it -- and a rollback removes only the directory it made.
+    """
+    paths = {'heavy-pool': pool_dir(ctx.cfg), 'heavy-base': base_dir(ctx.cfg)}
+    records = {}
+    for key, disposition in what.items():
+        status = paths[key].lstat()
+        records[key] = Ownership(
+            key=key, disposition=disposition, device=status.st_dev, inode=status.st_ino
+        )
+    return records
 
 
 class TestTheLingeringIsRestored:
@@ -157,7 +174,7 @@ class TestAnUnknownLingeringKeepsTheAccount:
         """A host with a journal that says nothing about the lingering."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(version=version, owned=owned or {'user': 'created', 'group': 'created'}))
+        store.save(State(version=version, owned=owned or claims(user='created', group='created')))
         return ctx, store
 
     def test_the_plan_refuses_to_remove_the_account(self, tree, capsys):
@@ -236,7 +253,7 @@ class TestAnUnknownLingeringKeepsTheAccount:
         behaves as it always did."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'no'))
+        store.save(record_linger(State(owned=claims(user='created', group='created')), 'no'))
         rollback = build_rollback(ctx, store)
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         capsys.readouterr()
@@ -248,12 +265,85 @@ class TestAnUnknownLingeringKeepsTheAccount:
         only the account is this tool's to remove."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'yes'))
+        store.save(record_linger(State(owned=claims(user='created', group='created')), 'yes'))
         rollback = build_rollback(ctx, store)
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         capsys.readouterr()
         assert ctx.ansible.variables['agent_remove_user']
         assert ctx.ansible.variables['agent_linger_baseline'] == 'yes'
+
+
+class TestTheIdentityIsThePermissionToRemove:
+    """A record that cannot be confirmed against the host is not a permission
+    to remove anything.
+
+    TWO CASES, and neither of them is a permission: a record that names a
+    number the host does not carry is a CONFLICT -- somebody else's account
+    stands where this tool's used to be -- and a record that names NO number
+    is a record from before this tool kept identities, which cannot be
+    confirmed at all. In both cases the resource is left as it is, the
+    operator is told, and the journal is KEPT.
+    """
+
+    def _a_host_with_a_foreign_account(self, tree):
+        """The account on the host carries a uid this tool never reserved."""
+        ctx = tree.context()
+        ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 9999, 9999, '/home/agent', '/bin/bash')
+        return ctx
+
+    def test_an_account_that_carries_another_number_is_not_removed(self, tree, capsys):
+        ctx = self._a_host_with_a_foreign_account(tree)
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_linger(State(owned=claims(user='created', group='created')), 'no'))
+        plan = build_rollback(ctx, store).build_plan()
+        assert plan.account.remove_user is False
+        assert plan.account.restorable is False
+        assert plan.destroy_journal is False
+
+    def test_the_journal_is_kept_and_the_operator_is_told(self, tree, capsys):
+        ctx = self._a_host_with_a_foreign_account(tree)
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_linger(State(owned=claims(user='created', group='created')), 'no'))
+        complete = build_rollback(ctx, store).run()
+        err = capsys.readouterr().err
+        assert not complete, 'a rollback that cannot confirm the account is not complete'
+        assert store.exists(), 'the journal was destroyed'
+        assert 'was kept' in err, err
+
+    def test_a_record_without_an_identity_is_not_removed(self, tree, capsys):
+        """A journal from before this tool kept identities names no number at
+        all: it cannot be confirmed, so nothing is removed."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'no'))
+        plan = build_rollback(ctx, store).build_plan()
+        assert plan.account.remove_user is False
+        assert plan.account.restorable is False
+        assert plan.destroy_journal is False
+
+    def test_a_group_that_carries_another_number_is_not_removed(self, tree, capsys):
+        ctx = tree.context()
+        ctx.accounts.groups[SEAM] = GroupEntry(SEAM, 7777, (DEV, AGENT))
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_linger(State(owned=claims(user='created', group='created')), 'no'))
+        plan = build_rollback(ctx, store).build_plan()
+        assert plan.account.remove_group is False
+        assert plan.destroy_journal is False
+
+    def test_a_pool_that_is_not_the_directory_this_tool_made_is_not_removed(self, tree, capsys):
+        """A directory carries no number: its identity is the device and the
+        inode it holds. A pool that took the name after this tool made one is
+        somebody else's, and it is left."""
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={
+            'heavy-pool': Ownership(key='heavy-pool', disposition='created', device=1, inode=2),
+        }))
+        plan = build_rollback(ctx, store).build_plan()
+        assert plan.account.remove_heavy_pool is False
+        assert plan.destroy_journal is False
 
 
 class TestRollback:
@@ -278,7 +368,7 @@ class TestRollback:
     def test_a_created_account_is_removed_through_the_playbook(self, tree, capsys):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'no'))
+        store.save(record_linger(State(owned=claims(user='created', group='created')), 'no'))
         rollback = build_rollback(ctx, store)
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         assert ctx.ansible.variables['agent_remove_user']
@@ -290,7 +380,7 @@ class TestRollback:
         tells the playbook which uid it is talking about."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'user': 'created', 'group': 'created'}))
+        store.save(State(owned=claims(user='created', group='created')))
         rollback = build_rollback(ctx, store)
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         capsys.readouterr()
@@ -320,7 +410,7 @@ class TestRollback:
         """
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        state = State(owned={'user': 'adopted', 'group': 'created'})
+        state = State(owned=claims(user='adopted', group='created'))
         state = record_removed_group(state, 'docker', 969, False)
         state = record_removed_group(state, 'kvm', 36, False)
         store.save(state)
@@ -339,7 +429,7 @@ class TestRollback:
         """Two updates each naming the seam is the exact shape that failed live."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        state = State(owned={'user': 'adopted', 'group': 'created'})
+        state = State(owned=claims(user='adopted', group='created'))
         state = record_removed_group(state, 'wheel', 10, False)
         store.save(state)
         ctx.accounts.groups['wheel'] = GroupEntry('wheel', 10, ())
@@ -421,7 +511,7 @@ class TestRollback:
         a supplementary membership; both have to come back, through their own facet."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        state = State(owned={'user': 'adopted', 'group': 'created'})
+        state = State(owned=claims(user='adopted', group='created'))
         state = record_removed_group(state, 'docker', 969, True)
         state = record_removed_group(state, 'wheel', 10, False)
         store.save(state)
@@ -441,7 +531,7 @@ class TestRollback:
         unchanged primary group is noise that hides a real change."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        state = State(owned={'user': 'adopted', 'group': 'created'})
+        state = State(owned=claims(user='adopted', group='created'))
         store.save(state)
         rollback = build_rollback(ctx, store)
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
@@ -459,7 +549,7 @@ class TestRollback:
         ctx = tree.context()
         ctx.runner.responses = ((('passwd', '--status'), Result(0, 'agent L 01/01/2026\n', '')),)
         store = StateStore(tree.tmp / 'state')
-        state = State(owned={'user': 'adopted', 'group': 'created'}, passwd='P')
+        state = State(owned=claims(user='adopted', group='created'), passwd='P')
         state = record_removed_group(state, 'docker', 969, True)   # was the PRIMARY gid
         state = record_removed_group(state, 'wheel', 10, False)    # was supplementary
         store.save(state)
@@ -665,7 +755,7 @@ class TestTheSharedPool:
         pool.mkdir(parents=True)
         (pool / 'slot-0').touch()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        store.save(State(owned=the_pool_claims(ctx, **{'heavy-pool': 'created', 'heavy-base': 'created'})))
         rollback = build_rollback(ctx, store)
         rollback.run()
         assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
@@ -1118,7 +1208,8 @@ class TestRollbackPlanning:
             own_group_exists=True,
             supplementary_groups=('agent-dev',),
             dev_supplementary_groups=('agent-dev',),
-            group_gid={'agent-dev': 2002, 'docker': 969},
+            group_gid={'agent-dev': 2002, 'agent': 2001, 'docker': 969},
+            agent_uid=2001,
             passwd_status='L',
             target_exists={'/a': True},
             dump_present={'/a': True},
@@ -1160,7 +1251,7 @@ class TestRollbackPlanning:
 
     def test_plan_rollback_plans_created_resources_for_removal(self):
         state = record_linger(State(
-            owned={'user': 'created', 'group': 'created', 'own-group': 'created', 'heavy-pool': 'created', 'heavy-base': 'created'},
+            owned=claims(user='created', group='created', **{'own-group': 'created', 'heavy-pool': 'created', 'heavy-base': 'created'}),
             passwd='L',
         ), 'no')
         plan = plan_rollback(
@@ -1364,7 +1455,7 @@ class TestTheCompletionOfARollback:
 
     def test_a_record_that_says_the_rollback_is_over_does_not_undo_the_host_again(self, tree, capsys):
         ctx = tree.context()
-        state = State(owned={'user': 'created', 'group': 'created'}, restore_required=['/a/b'])
+        state = State(owned=claims(user='created', group='created'), restore_required=['/a/b'])
         store = self._a_store_with_a_snapshot(tree, record_rolled_back(state))
         rollback = build_rollback(ctx, store)
         complete = rollback.run()

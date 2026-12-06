@@ -738,6 +738,29 @@ rollback removes it — and
 an account that carries ANOTHER number is left alone, the operator is told, and
 the journal is kept.
 
+**The identity is the permission to remove.** A claim carries the identity
+the host holds now — the uid of an account, the gid of a group, the device
+and the inode of a directory — and a rollback removes a resource only while
+the host still carries it. The evidence is
+`tests/test_rollback.py::TestTheIdentityIsThePermissionToRemove`: an account
+that carries another uid, a group that carries another gid, a directory that
+is not the one this tool made, and a record that names NO identity at all are
+all KEPT, the operator is told, and the journal is kept.
+
+**Only an observed and matching resource is claimed.** The evidence is
+`tests/test_properties.py::test_only_an_observed_and_matching_resource_is_claimed`
+— every combination of "the phase ran to the end", "there is a fact", "the
+resource is there", "a number was reserved" and "the number matches" — and
+`tests/test_state.py::TestThePendingPhase`: a fact nobody could look at
+leaves the intent pending, a resource that is not there is settled as "not
+created", a number that is not the reserved one leaves the intent pending,
+and a DIRECTORY is claimed only when the phase ran to the end.
+
+**A record from before this tool kept an identity is never guessed at.** The
+evidence is `tests/test_state.py::TestTheIdentityMigration`: an old record
+keeps its word and names no identity, so nothing can be confirmed against the
+host from it.
+
 **The retirement writes down the modes before it changes them.** The evidence
 is
 `tests/test_recovery.py::TestTheUnfinishedWorkIsRecovered::test_a_process_that_dies_after_a_slot_file_was_closed_gets_its_mode_back`
@@ -748,7 +771,8 @@ modes back and the pool is usable again — and
 the refusal says why.
 
 **The retry rule is a claim about the proved boundaries.** The boundaries the
-matrix breaks on purpose are the five rows of §8.1 and the seven of §8.4; the
+matrix breaks on purpose are the five rows of §8.1, the seven of §8.4 and the
+three kill cases below; the
 states they do not cover — a failure during a rollback, a failure during the
 second rollback, a resource the playbook created and the journal never
 recorded — are named in [`docs/recovery.md`](recovery.md), and none of them is
@@ -822,6 +846,24 @@ on the commit this branch points at is
 
 Every case ends the same way: the rollback runs a **second** time. A recovery
 that cannot be repeated is not a recovery.
+
+Three more cases are proved on the same guest with a REAL SIGKILL, in the
+classes `TestTheRecoveryMatrixOnARealHost` and `TestVMInstall`. The apply
+is started in a transient unit of its own and the whole cgroup is killed, so
+nothing unwinds, no `finally` runs, and the journal is read from the disk
+exactly as the next process reads it:
+
+- **before the identity phase**: the journal names the INTENT and not a claim,
+  and the next process settles it against a host that holds nothing — the
+  rollback converges and the journal is taken away;
+- **after the identity phase**: the account and the private group carry the
+  numbers this apply reserved, so the next process restores their identity
+  and removes them — and the shared directory, which carries no number, is
+  NOT removed: the rollback refuses, the journal is kept, and the operator
+  takes the directory away by hand;
+- **with a foreign account on the host**: the account carries another number,
+  so it is not this tool's — the rollback refuses, the account is not removed,
+  and the journal keeps the intent.
 
 ### 8.5 The models the property tests draw
 
