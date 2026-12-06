@@ -905,7 +905,8 @@ KILL_SETTLE_SECONDS = 2.0
 #: How often the state is asked while the killed scope is settling.
 KILL_POLL_SECONDS = 0.05
 
-#: How long the AGENT's manager may take to ANSWER the kill itself.
+#: How long the AGENT's manager may take to answer the question BEFORE
+#: the kill and the kill itself. They SHARE this one budget.
 #:
 #: The kill is one question of the manager, and a question that never comes
 #: back must not hold the verb FOREVER — so the question has a DEADLINE,
@@ -1189,8 +1190,9 @@ class Scopes:
         one did.
         """
         unit = self.unit(session)
-        # The manager gets a DEADLINE to answer the kill itself: a question
-        # that never comes back must not hold the verb FOREVER.
+        # The manager gets a DEADLINE: the question before the kill and the
+        # kill itself SHARE this one budget, so a question that never comes
+        # back cannot hold the verb FOREVER.
         deadline = time.monotonic() + KILL_COMMAND_SECONDS
         # WAS THERE ANYTHING TO KILL? A kill that FAILED is harmless only
         # when there was NOTHING there: a scope that was already gone. The

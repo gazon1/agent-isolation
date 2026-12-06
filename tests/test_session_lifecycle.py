@@ -534,23 +534,42 @@ class TestTheHardStop:
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
 
-    def test_a_kill_that_failed_on_a_scope_that_was_there_is_a_failure(self, tree):
-        """A FAILED KILL IS NOT A CLEANUP, even when the scope happens to be
-        gone afterwards. The manager was asked BEFORE the kill and the scope
-        WAS there, so the kill failed on a live scope: a permission error, a
-        transition that did not happen. The scope leaving by itself in the
-        meantime does not make the failed operation a cleanup — the answer is
-        `unknown`, and the exit code says so.
+    @pytest.mark.parametrize(
+        'before,kill_rc,after,expected',
+        (
+            # The scope WAS there and the kill FAILED: a failed operation,
+            # and never a cleanup — not even when the scope leaves by
+            # itself while the kill was failing.
+            ('there', 1, 'gone', systemd.STATE_UNKNOWN),
+            ('there', 1, 'there', systemd.STATE_UNKNOWN),
+            # The scope was ALREADY GONE: there was nothing to kill, so the
+            # failure is harmless, and the state after it decides.
+            ('gone', 1, 'gone', systemd.STATE_STOPPED),
+            # A kill that WORKED: the state after it decides, as always.
+            ('there', 0, 'gone', systemd.STATE_STOPPED),
+            ('there', 0, 'there', systemd.STATE_RUNNING),
+        ),
+    )
+    def test_what_the_scope_was_says_how_a_failed_kill_is_read(
+        self, tree, monkeypatch, before, kill_rc, after, expected,
+    ):
+        """THE TWO OBSERVATIONS, TOGETHER. The manager is asked about the
+        scope BEFORE the kill, so the question is about the scope as it WAS:
+        a kill that failed on a scope that was there is a failed operation,
+        and a scope that left by itself in the meantime does not make it a
+        cleanup. A scope that was ALREADY gone had nothing to kill, so the
+        failure is harmless and the state after it decides.
         """
+        monkeypatch.setattr(systemd, 'time', FakeClock())
         scopes, _ = self._scopes(tree, {
             tuple(show(ID)): [
-                Result(0, loaded(tasks=2), ''),
-                Result(0, GONE, ''),
+                Result(0, GONE if before == 'gone' else loaded(tasks=2), ''),
+                Result(0, GONE if after == 'gone' else loaded(tasks=2), ''),
             ],
             tuple(journal(ID)): [Result(0, REMEMBERED, '')],
-            tuple(kill(ID)): [Result(1, '', 'Failed to kill unit: Operation not permitted')],
-        })
-        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
+            tuple(kill(ID)): [Result(kill_rc, '', '')],
+        }, sticky=True)
+        assert scopes.kill(systemd.SessionId(ID)) == expected
 
     def test_a_kill_names_only_its_own_scope(self, tree):
         """A handle names ONE session: the kill names the scope of that
