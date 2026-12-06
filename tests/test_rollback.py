@@ -1848,6 +1848,34 @@ class TestAnUnresolvedResourceIsNotRemoved:
         assert plan.account.remove_group is True, 'the group is ours and the host confirms it'
         assert plan.account.remove_user is False
 
+    def test_the_collaboration_group_goes_while_the_account_with_a_foreign_private_group_stays(self, tree):
+        """THE COLLABORATION GROUP IS NOT PART OF THE ACCOUNT.
+
+        The private group could not be attributed to this apply, so the
+        account that wears it stays. The collaboration group is a resource of
+        its own: this apply created it and the host confirms it -- so it
+        goes, and a shared group left behind is the very thing the rollback
+        is there to undo.
+        """
+        ctx = self._a_host_with_a_foreign_private_group(tree)
+        ctx.accounts.groups[SEAM] = GroupEntry(SEAM, 4243, (DEV, AGENT))
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_linger(State(
+            owned={'group': Ownership(key='group', disposition='created', gid=4243)},
+            pending=[Ownership(key='own-group', disposition='intended', gid=4243)],
+            restore_required=[],
+        ), 'no'))
+
+        plan = build_rollback(ctx, store).build_plan()
+
+        assert plan.unresolved == ('own-group',)
+        assert plan.account.remove_user is False, 'the account wears a group that is not ours'
+        assert plan.account.remove_own_group is False
+        assert plan.account.remove_group is True, (
+            'the collaboration group is a resource of its own and it goes'
+        )
+        assert any(f'the {SEAM} group goes' in note for note in plan.account.notes), plan.account.notes
+
 
 class TestTheRollbackWritesWhatItConfirmed:
     """THE ROLLBACK WRITES THE IDENTITY IT CONFIRMED.

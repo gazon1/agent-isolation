@@ -1900,8 +1900,10 @@ resource that could not be attributed, the rollback does not remove what the
 journal claims. An account this apply created stays when its private group
 could not be attributed — removing the account would take that group away
 with it — and a collaboration group this apply created stays when the group
-itself could not be attributed. The journal is kept, and the operator settles
-the conflict by hand.
+itself could not be attributed. The collaboration group is a resource of its
+own: it goes when this apply created it and the host confirms it, even while
+the account that shared it stays. The journal is kept, and the operator
+settles the conflict by hand.
 
 The account takes its own group with it: the private group **is** the primary
 group of the account, and the host removes that group together with the
