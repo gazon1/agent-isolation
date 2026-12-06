@@ -807,6 +807,12 @@ gone, so the verb asks the state afterwards until the scope is — for **2 s** a
 A process that `SIGKILL` cannot end (one stuck in an uninterruptible sleep) can
 outlive even that, and the answer is then `running` (exit `3`), never `stopped`.
 
+**THE WHOLE HARD STOP IS BOUNDED.** Every question it asks the manager has a deadline: the kill
+itself gets **5 s** to be answered, and the state after it gets what is left of the **2 s**
+wait. A question that ran out of time was **not answered** — so it is never a state,
+never `stopped` — and an operation that could not finish is `unknown` (exit `3`),
+like any other failure. The `--stop` path is unchanged: it was never a bounded operation.
+
 The hard stop reaches the same tree as the graceful one and one step further: it is
 sent to the **cgroup**, so a descendant that made a POSIX session of its own (`setsid`)
 and ignored `SIGTERM` dies with it. One scope, the agent's own manager, nothing outside

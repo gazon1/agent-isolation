@@ -90,8 +90,9 @@ class Answers(FakeRunner):
         self.sticky = sticky
         self.last = {}
 
-    def _exec(self, argv, input_text, capture):
+    def _exec(self, argv, input_text, capture, timeout=None):
         self.executed.append(list(argv))
+        self.timeouts.append(timeout)
         key = tuple(argv)
         queue = self.answers.get(key)
         if queue:
@@ -102,6 +103,24 @@ class Answers(FakeRunner):
             result = Result(0, '', '')
         self.last[key] = result
         return result
+
+
+class FakeClock:
+    """A clock the test moves by hand.
+
+    The kill asks the manager questions under a deadline, and the wait for
+    the tree to go is bounded. A real clock would make the test slow and
+    flaky; this one lets the test say "the budget is spent" exactly.
+    """
+
+    def __init__(self, now: float = 1000.0):
+        self.now = now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
 
 
 class TestTheName:
@@ -433,15 +452,16 @@ class TestTheHardStop:
             (1, 'gone', systemd.STATE_STOPPED),
         ),
     )
-    def test_only_the_state_after_the_kill_decides_the_answer(self, tree, kill_rc, after, expected):
+    def test_only_the_state_after_the_kill_decides_the_answer(self, tree, monkeypatch, kill_rc, after, expected):
         """THE MATRIX of the kill, in one test. The kill's OWN exit code is
         not the answer — a scope that was already gone answers "Unit … not
         loaded" — so only the state AFTER the kill decides, and a kill that
         could not be confirmed is `unknown`, never `stopped`.
 
-        The kill is asked ONCE here (the wait is spent at once), so each
-        case is one observation and one answer.
+        The clock is the test's own, so the wait is spent in an instant
+        and each case is one observation and one answer.
         """
+        monkeypatch.setattr(systemd, 'time', FakeClock())
         after_answer = {
             'stopped': Result(0, loaded(tasks=0, active='inactive'), ''),
             'running': Result(0, loaded(tasks=2), ''),
@@ -453,7 +473,7 @@ class TestTheHardStop:
             tuple(journal(ID)): [Result(0, REMEMBERED, '')],
             tuple(kill(ID)): [Result(kill_rc, '', '')],
         }, sticky=True)
-        assert scopes.kill(systemd.SessionId(ID), timeout=0.0) == expected
+        assert scopes.kill(systemd.SessionId(ID)) == expected
 
     def test_the_tree_may_still_be_there_when_the_kill_returns(self, tree):
         """`systemctl kill` sends the signal and RETURNS: it does not wait
@@ -470,17 +490,18 @@ class TestTheHardStop:
         })
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
 
-    def test_a_tree_that_is_still_there_when_the_wait_is_spent_is_running(self, tree):
+    def test_a_tree_that_is_still_there_when_the_wait_is_spent_is_running(self, tree, monkeypatch):
         """THE WAIT IS BOUNDED. SIGKILL ends a process at once, unless it is
         stuck in an uninterruptible sleep — and then it can outlive any
         wait. A tree that is still there when the bound is spent is
         `running`: a failure, and never a cleanup.
         """
+        monkeypatch.setattr(systemd, 'time', FakeClock())
         scopes, _ = self._scopes(tree, {
             tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
             tuple(kill(ID)): [Result(0, '', '')],
         }, sticky=True)
-        assert scopes.kill(systemd.SessionId(ID), timeout=0.0) == systemd.STATE_RUNNING
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_RUNNING
 
     def test_a_kill_of_a_scope_that_is_already_gone_is_stopped(self, tree):
         """REPEATING IT IS SAFE. The kill of a scope that is not there
@@ -521,6 +542,80 @@ class TestTheHardStop:
         touched = [argv for argv in runner.executed if 'kill' in argv]
         assert touched == [kill(ID)], runner.executed
         assert all(OTHER not in ' '.join(argv) for argv in touched), runner.executed
+
+    def test_every_question_of_the_kill_has_a_deadline(self, tree, monkeypatch):
+        """THE OPERATION IS BOUNDED. A question of the manager that never
+        comes back must not hold the verb FOREVER, so every question the
+        kill asks is given what is left of the budget it was given — the
+        kill itself, and the state after it.
+        """
+        monkeypatch.setattr(systemd, 'time', FakeClock())
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, loaded(tasks=0, active='inactive'), '')],
+            tuple(kill(ID)): [Result(0, '', '')],
+        })
+        scopes.kill(systemd.SessionId(ID))
+        assert runner.timeouts, 'no question was given a deadline'
+        assert all(t is not None for t in runner.timeouts), runner.timeouts
+        assert max(runner.timeouts) <= systemd.KILL_COMMAND_SECONDS, runner.timeouts
+
+    def test_a_question_that_ran_out_of_time_is_not_a_cleanup(self, tree, monkeypatch):
+        """A question that ran out of time was NOT ANSWERED, and an
+        unanswered question is 'unknown' — never 'stopped', and never a
+        cleanup that nobody proved.
+        """
+        monkeypatch.setattr(systemd, 'time', FakeClock())
+        scopes, _ = self._scopes(tree, {
+            tuple(show(ID)): [Result(124, '', 'timed out')],
+            tuple(kill(ID)): [Result(0, '', '')],
+        }, sticky=True)
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
+
+    def test_a_wait_with_no_time_left_asks_nothing(self, tree, monkeypatch):
+        """THE BUDGET IS SPENT, so the state is not asked at all: a question
+        that is not asked cannot answer anything, and nothing was proved.
+        """
+        monkeypatch.setattr(systemd, 'time', FakeClock())
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, loaded(tasks=0, active='inactive'), '')],
+            tuple(kill(ID)): [Result(0, '', '')],
+        }, sticky=True)
+        assert scopes.kill(systemd.SessionId(ID), timeout=0.0) == systemd.STATE_UNKNOWN
+        assert runner.executed == [kill(ID)], runner.executed
+
+    def test_the_wait_is_bounded_and_the_last_thing_seen_stands(self, tree, monkeypatch):
+        """THE WAIT IS BOUNDED, and the tree is asked until the budget is
+        spent. A tree that is still there when it is spent is 'running' —
+        a failure, and never a cleanup.
+        """
+        monkeypatch.setattr(systemd, 'time', FakeClock())
+        scopes, _ = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
+            tuple(kill(ID)): [Result(0, '', '')],
+        }, sticky=True)
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_RUNNING
+
+    def test_the_stop_is_asked_as_it_always_was(self, tree):
+        """THE STOP IS UNCHANGED. It was never a bounded operation, so it
+        is asked without a deadline — the same way it was asked before.
+        """
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, loaded(tasks=0, active='inactive'), '')],
+            tuple(stop(ID)): [Result(0, '', '')],
+        })
+        scopes.stop(systemd.SessionId(ID))
+        assert runner.timeouts == [None, None], runner.timeouts
+
+    def test_the_plain_report_is_asked_without_a_deadline(self, tree):
+        """The report is not an operation with a budget: it asks the manager
+        the way it always has.
+        """
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, loaded(), '')],
+        })
+        scopes.state(systemd.SessionId(ID))
+        assert runner.timeouts == [None], runner.timeouts
+
 
 class TestTheSessionVerb:
     """The command a consumer runs: one word, and an exit code that means it."""

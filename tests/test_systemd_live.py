@@ -527,6 +527,30 @@ time.sleep(300)
 """
 
 
+#: The bit of the kernel's "ignored signals" mask that means SIGTERM.
+#:
+#: SIGTERM is signal 15, and the mask counts from signal 1, so its bit is
+#: 14. The kernel prints the mask in /proc/<pid>/status as SigIgn.
+SIGTERM_IGNORED = 1 << 14
+
+
+def _ignores_sigterm(pid: int) -> bool:
+    """Whether the process at PID has SIGTERM set to ignore.
+
+    The kernel says it itself, in the process's own status file: SigIgn is
+    the mask of the signals the process IGNORES. This reads it from there,
+    so the test does not have to take the workload's word for it.
+    """
+    try:
+        status = Path(f'/proc/{pid}/status').read_text()
+    except OSError:
+        return False
+    for line in status.splitlines():
+        if line.startswith('SigIgn:'):
+            return bool(int(line.split(':', 1)[1].strip(), 16) & SIGTERM_IGNORED)
+    return False
+
+
 class TestTheHardStop:
     """THE HARD STOP, on a REAL systemd: the escaped descendant dies, the
     scope is really gone, and the verb says so.
@@ -594,6 +618,16 @@ class TestTheHardStop:
                     break
                 time.sleep(0.05)
             assert escaped, 'the descendant did not make a session of its own'
+            # ...and it really IGNORES SIGTERM: the kernel's own mask says
+            # so, which is what makes the graceful stop wait it out and the
+            # hard stop the only quick way out.
+            ignores = False
+            for _ in range(100):
+                ignores = _ignores_sigterm(descendant)
+                if ignores:
+                    break
+                time.sleep(0.05)
+            assert ignores, 'the descendant does not ignore SIGTERM'
             # …and it is still in the scope's cgroup, which is what a scope-wide
             # kill reaches and a process-group signal would not.
             cgroup = Path(f'/proc/{descendant}/cgroup').read_text()
@@ -618,7 +652,13 @@ class TestTheHardStop:
             assert Path(f'/proc/{sentinel}').exists(), 'the kill reached a session it was not asked about'
             # AND NONE OF IT WAITED FOR THE SCOPE'S STOP TIMEOUT: the graceful
             # stop of this scope takes `TimeoutStopSec`, and this did not.
-            assert elapsed < 10, f'the kill took {elapsed:.1f}s — the scope would have taken {STOP_TIMEOUT}'
+            # AND THE WHOLE VERB IS BOUNDED: the kill gets a deadline of its
+            # own and the state after it the settling wait, so the operation
+            # cannot take longer than the two budgets together — and it took
+            # a small part of them, where the graceful stop would have taken
+            # the scope's own stop timeout.
+            bound = systemd.KILL_COMMAND_SECONDS + systemd.KILL_SETTLE_SECONDS
+            assert elapsed < bound, f'the kill took {elapsed:.1f}s, past its own bound of {bound}s'
         finally:
             # A failed test must not leave a scope with an orphan descendant on
             # the developer's manager: the scope is killed the same way.

@@ -905,6 +905,14 @@ KILL_SETTLE_SECONDS = 2.0
 #: How often the state is asked while the killed scope is settling.
 KILL_POLL_SECONDS = 0.05
 
+#: How long the AGENT's manager may take to ANSWER the kill itself.
+#:
+#: The kill is one question of the manager, and a question that never comes
+#: back must not hold the verb FOREVER — so the question has a DEADLINE,
+#: and a question that ran out of time is a question that was NOT answered:
+#: never a state, and never a cleanup.
+KILL_COMMAND_SECONDS = 5.0
+
 
 def scope_kill_argv(unit: str) -> list[str]:
     """The `systemctl` arguments that KILL the scope's whole tree, at once.
@@ -1057,11 +1065,28 @@ class Scopes:
             )
         return entry.uid
 
-    def _ask(self, argv: Sequence[str]) -> Result:
-        """Ask the agent's own user manager, from the developer's side."""
-        return self.runner.capture(*manager_argv(self._uid(), self.agent_user, argv))
+    def _ask(self, argv: Sequence[str], deadline: float | None = None) -> Result:
+        """Ask the agent's own user manager, from the developer's side.
 
-    def _existed(self, unit: str) -> bool:
+        A DEADLINE, when the caller has one, is the caller's: the question
+        is given up on when the deadline is spent, and a question that ran
+        out of time is a question that was NOT ANSWERED — so it is
+        reported as the failure it is, and never as a state.
+
+        WITHOUT a deadline the question is asked as it always was — the
+        `--stop` path and the plain report keep their own timing.
+        """
+        argv = manager_argv(self._uid(), self.agent_user, argv)
+        if deadline is None:
+            return self.runner.capture(*argv)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            # The budget is spent: the question is NOT asked at all, and
+            # an unasked question is answered by nobody.
+            return Result(124, "", "the deadline is spent")
+        return self.runner.capture(*argv, timeout=remaining)
+
+    def _existed(self, unit: str, deadline: float | None = None) -> bool:
         """Whether the AGENT's journal remembers this scope.
 
         The scope is created during the launch, so a scope that is not there
@@ -1069,20 +1094,26 @@ class Scopes:
         the two apart. The journal can: it remembers the scope that was
         started, and it remembers nothing about a name that never was.
         """
-        result = self._ask(scope_journal_argv(unit))
+        result = self._ask(scope_journal_argv(unit), deadline)
         return result.rc == 0 and bool(result.out.strip())
 
-    def state(self, session: SessionId) -> str:
-        """Whether the session is still running: running, stopped, or unknown."""
+    def state(self, session: SessionId, deadline: float | None = None) -> str:
+        """Whether the session is still running: running, stopped, or unknown.
+
+        A DEADLINE, when the caller has one, bounds the questions this
+        asks: the scope, and — for a scope that is not there — the journal
+        that says whether it ever was. A question that ran out of time
+        establishes NOTHING, so it is `unknown`: never `stopped`.
+        """
         unit = self.unit(session)
-        result = self._ask(scope_show_argv(unit))
+        result = self._ask(scope_show_argv(unit), deadline)
         if result.rc != 0:
             return STATE_UNKNOWN
         # The journal is asked about a scope that is NOT THERE, and only
         # about a scope that is not there because it was never loaded:
         # `not-found` is the one load state that says "there is no unit".
         gone = _properties(result.out).get("LoadState") == "not-found"
-        return parse_state(result.rc, result.out, existed=self._existed(unit) if gone else False)
+        return parse_state(result.rc, result.out, existed=self._existed(unit, deadline) if gone else False)
 
     def stop(self, session: SessionId) -> str:
         """Stop the session's scope, and report the state AFTER the stop.
@@ -1155,14 +1186,17 @@ class Scopes:
         one did.
         """
         unit = self.unit(session)
-        result = self._ask(scope_kill_argv(unit))
-        if result.rc != 0 and not self._is_gone(unit):
+        # The manager gets a DEADLINE to answer the kill itself: a question
+        # that never comes back must not hold the verb FOREVER.
+        deadline = time.monotonic() + KILL_COMMAND_SECONDS
+        result = self._ask(scope_kill_argv(unit), deadline)
+        if result.rc != 0 and not self._is_gone(unit, deadline):
             # The operation FAILED and the scope is still there: nothing was
             # proved, so nothing is reported but the truth.
             return STATE_UNKNOWN
         return self._settled_state(session, timeout)
 
-    def _is_gone(self, unit: str) -> bool:
+    def _is_gone(self, unit: str, deadline: float | None = None) -> bool:
         """Whether the manager still holds this scope.
 
         A kill that failed is harmless ONLY when the scope is not there: the
@@ -1170,7 +1204,7 @@ class Scopes:
         cannot be asked has not said anything, so it has not said the scope
         is gone either.
         """
-        result = self._ask(scope_show_argv(unit))
+        result = self._ask(scope_show_argv(unit), deadline)
         if result.rc != 0:
             return False
         return _properties(result.out).get("LoadState") == "not-found"
@@ -1182,13 +1216,27 @@ class Scopes:
         the tree is still leaving. `unknown` is returned as it is — a
         manager that cannot be asked is not asked again — and a tree that is
         still there when the wait is spent is `running`.
+
+        EVERY QUESTION GETS WHAT IS LEFT OF THE WAIT. The state is asked
+        through the same DEADLINE the wait is measured in, so no question
+        can outlive the budget it was given — and a question that ran out
+        of time is a question that was NOT ANSWERED, which is `unknown`
+        and never `stopped`.
+
+        THE LAST THING THAT WAS SEEN STANDS. When the wait is spent the
+        tree is not asked again, and what was seen when the budget ran
+        out is what is reported: a tree that was there is `running`, and
+        never a cleanup that nobody proved.
         """
         deadline = time.monotonic() + timeout
+        state = STATE_UNKNOWN
         while True:
-            state = self.state(session)
-            if state != STATE_RUNNING:
-                return state
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                # The wait is spent: the tree is not asked again, and the
+                # last thing that was SEEN is what is reported.
+                return state
+            state = self.state(session, deadline)
+            if state != STATE_RUNNING:
                 return state
             time.sleep(min(KILL_POLL_SECONDS, remaining))
