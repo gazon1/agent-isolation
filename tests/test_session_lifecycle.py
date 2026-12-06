@@ -770,7 +770,7 @@ class TestTheHardStop:
         when the transition is done.
         """
         clock = FakeClock()
-        monkeypatch.setattr(systemd, 'can_bound', lambda: True)
+        monkeypatch.setattr(systemd, 'can_bound', lambda budget: True)
         monkeypatch.setattr(systemd, 'time', clock)
         scopes, runner = self._scopes(tree, {
             tuple(show(ID)): [
@@ -819,7 +819,7 @@ class TestTheHardStop:
         """
         def deadline_after_a_previous_answer_that_cost(cost):
             clock = FakeClock()
-            monkeypatch.setattr(systemd, 'can_bound', lambda: True)
+            monkeypatch.setattr(systemd, 'can_bound', lambda budget: True)
             monkeypatch.setattr(systemd, 'time', clock)
 
             class Slow(Answers):
@@ -867,7 +867,7 @@ class TestTheHardStop:
         operation is `unknown`: a signal nobody confirmed is worse than
         no signal.
         """
-        monkeypatch.setattr(systemd, 'can_bound', lambda: False)
+        monkeypatch.setattr(systemd, 'can_bound', lambda budget: False)
         monkeypatch.setattr(systemd, 'time', FakeClock())
         scopes, runner = self._scopes(tree, {
             tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
@@ -888,7 +888,7 @@ class TestTheHardStop:
         command. A host that cannot bound a question is not asked it, and
         the answer is `unknown` — never `stopped`.
         """
-        monkeypatch.setattr(systemd, 'can_bound', lambda: False)
+        monkeypatch.setattr(systemd, 'can_bound', lambda budget: False)
         monkeypatch.setattr(systemd, 'time', FakeClock())
         scopes, runner = self._scopes(tree, {
             tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
@@ -922,6 +922,39 @@ class TestTheHardStop:
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
         assert [argv for argv in runner.executed if argv == kill(ID)] == [], runner.executed
 
+    def test_a_probe_that_takes_the_budget_leaves_nothing_to_send(self, tree, monkeypatch):
+        """THE PROBE IS INSIDE THE DEADLINE. Asking the host whether it
+        can bound runs two commands, and they may not take more than the
+        question they were asked for: so a probe that eats the budget
+        leaves no room for a bound — and the kill is NOT sent.
+
+        The host is asked ONCE, and the answer is kept — but the budget is
+        the caller's, and what is left of it after the probe is what the
+        bound is written in.
+        """
+        clock = FakeClock()
+        monkeypatch.setattr(systemd, 'time', clock)
+        budgets = []
+
+        def slow(budget):
+            budgets.append(budget)
+            clock.now += budget
+            return True
+
+        monkeypatch.setattr(systemd, '_can_bound', slow)
+        monkeypatch.setattr(systemd, '_CAPABILITY', None)
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
+            tuple(kill(ID)): [Result(0, '', '')],
+        })
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
+        assert budgets, 'the host was never asked'
+        assert budgets[0] <= systemd.KILL_COMMAND_SECONDS, budgets
+        # AND NOTHING WAS SENT: a probe that spent the budget leaves no
+        # room for a bound, and a destructive command without a bound is
+        # not sent.
+        assert runner.asked == [], runner.asked
+
     def test_a_destructive_question_without_a_deadline_is_not_asked(self, tree):
         """FAIL CLOSED. A destructive question with no deadline is a
         command nobody here can hold to anything — so it is not asked at
@@ -938,10 +971,10 @@ class TestTheHardStop:
         answer with an unbounded one: so a host that cannot bound refuses,
         and the question that needed the bound is not asked.
         """
-        monkeypatch.setattr(systemd, 'can_bound', lambda: False)
+        monkeypatch.setattr(systemd, 'can_bound', lambda budget: False)
         with pytest.raises(systemd.BoundRefused):
             systemd.bounded_argv(['/usr/bin/systemctl'], 1)
-        monkeypatch.setattr(systemd, 'can_bound', lambda: True)
+        monkeypatch.setattr(systemd, 'can_bound', lambda budget: True)
         argv = systemd.bounded_argv(['/usr/bin/systemctl'], 1)
         assert argv[:2] == [systemd.BOUND_PYTHON, '-c'], argv
         assert argv[4:] == ['/usr/bin/systemctl'], argv
@@ -954,7 +987,7 @@ class TestTheHardStop:
         what let a slow transition push a command past its deadline.
         """
         clock = FakeClock()
-        monkeypatch.setattr(systemd, 'can_bound', lambda: True)
+        monkeypatch.setattr(systemd, 'can_bound', lambda budget: True)
         monkeypatch.setattr(systemd, 'time', clock)
         scopes, runner = self._scopes(tree, {
             tuple(show(ID)): [
@@ -982,7 +1015,7 @@ class TestTheHardStop:
         deadline, never one that outlives it.
         """
         clock = FakeClock()
-        monkeypatch.setattr(systemd, 'can_bound', lambda: True)
+        monkeypatch.setattr(systemd, 'can_bound', lambda budget: True)
         monkeypatch.setattr(systemd, 'time', clock)
 
         class Greedy(Answers):

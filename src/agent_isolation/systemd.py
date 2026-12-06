@@ -65,7 +65,6 @@ kernel's answer back.
 
 from __future__ import annotations
 
-import functools
 import os
 import shutil
 import stat
@@ -1025,7 +1024,7 @@ BOUND_SCRIPT = (
     "f'{remaining:.6f}', *sys.argv[2:]])\n"
 )
 
-def _can_bound() -> bool:
+def _can_bound(budget: float) -> bool | None:
     """Whether this host's `timeout` can bound a command the way the bound needs.
 
     THE CHECK IS A CAPABILITY, NOT A FILE. A `timeout` that IS there is not
@@ -1034,34 +1033,48 @@ def _can_bound() -> bool:
     family (busybox, a toy) has neither. So the host is ASKED: the tool has to
     say it is coreutils', and it has to run a command with the options the
     bound uses.
+
+    AND THE ASK IS GIVEN A BUDGET. The two questions are asked with what is
+    LEFT of `budget`, and the answer is `None` when the host could not be
+    asked in time: that is neither a yes nor a no, it is a host that was NOT
+    asked — and the caller treats it as a host that cannot bound.
     """
     if not all(
         os.path.exists(tool) and os.access(tool, os.X_OK)
         for tool in (TIMEOUT, BOUND_PYTHON)
     ):
         return False
-    try:
-        version = subprocess.run(
-            [TIMEOUT, "--version"], capture_output=True, text=True, timeout=10
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
+    end = time.monotonic() + budget
+
+    def ask(argv: list[str]):
+        """One question to the host, with what is left of the budget."""
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            return subprocess.run(argv, capture_output=True, text=True, timeout=remaining)
+        except subprocess.TimeoutExpired:
+            return None
+        except OSError:
+            return False
+
+    version = ask([TIMEOUT, "--version"])
+    if version is None:
+        return None
     if version.returncode != 0 or "coreutils" not in version.stdout:
         return False
-    try:
-        probe = subprocess.run(
-            [TIMEOUT, f"--kill-after={MANAGER_KILL_AFTER}", "10", "true"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError):
+    probe = ask([TIMEOUT, f"--kill-after={MANAGER_KILL_AFTER}", "10", "true"])
+    if probe is None:
         return False
     return probe.returncode == 0
 
 
-@functools.lru_cache(maxsize=1)
-def can_bound() -> bool:
+#: What the host answered when it was asked whether it can bound a command —
+#: and NOTHING until it was asked. `None` means "not asked yet".
+_CAPABILITY: bool | None = None
+
+
+def can_bound(budget: float) -> bool:
     """Whether this host can BOUND a command: the GNU coreutils `timeout`
     the bound needs, and the python that reads the clock the bound is
     written in.
@@ -1074,10 +1087,28 @@ def can_bound() -> bool:
     bound is wanted, and KEPT: the host does not change its tools while the
     tool runs.
 
+    THE PROBE IS GIVEN THE CALLER'S BUDGET. The probe runs two commands,
+    and they are given what is LEFT of the caller's deadline: a probe that
+    spends the whole budget on the question it was to enable is a worse
+    answer than no answer at all. So a host that cannot be asked in time is
+    a host that CANNOT BOUND — the answer is `False`, nothing is sent, and
+    the operation is `unknown`.
+
     A host that cannot bound cannot be trusted with a bound: the hard stop
     is REFUSED there, predictably, and BEFORE anything is sent.
     """
-    return _can_bound()
+    global _CAPABILITY
+    if _CAPABILITY is None:
+        if budget <= 0:
+            return False
+        answer = _can_bound(budget)
+        if answer is not None:
+            # A host that ANSWERED is remembered; a host that could not be
+            # asked in time is not — it may answer the next question, with
+            # a budget of its own.
+            _CAPABILITY = answer
+        return bool(answer)
+    return _CAPABILITY
 
 
 class BoundRefused(Exception):
@@ -1115,8 +1146,9 @@ def bounded_argv(argv: Sequence[str], deadline: int) -> list[str]:
     (`BoundRefused`), because an unbounded command under the name of a
     bounded one is worse than no command.
     """
-    if not can_bound():
-        raise BoundRefused(f"this host has no usable {TIMEOUT} to bound the command with")
+    remaining = (deadline - time.monotonic_ns()) / 1e9
+    if not can_bound(remaining):
+        raise BoundRefused(f"this host cannot bound the command with {TIMEOUT}")
     return [BOUND_PYTHON, "-c", BOUND_SCRIPT, str(deadline), *argv]
 
 
@@ -1292,6 +1324,13 @@ class Scopes:
         the command. So a host that cannot bound a question is not asked it:
         the answer is `unknown`, which is never `stopped`.
 
+        THE ASK IS INSIDE THE DEADLINE. Whether the host can bound is a
+        question the host has to answer, and it is asked with what is LEFT
+        of the deadline: a probe that spends the whole budget on the
+        question it was to enable is a worse answer than no answer. So what
+        is left of the deadline is read AGAIN after the probe, and the bound
+        is written in what is left of it.
+
         A DESTRUCTIVE QUESTION IS REFUSED WHEN THERE IS NO ROOM FOR A BOUND.
         A question that asks the manager to CHANGE something (the kill)
         must not outlive the deadline, and nobody on this side of the
@@ -1314,17 +1353,26 @@ class Scopes:
                 return Result(124, "", "the destructive question has no deadline")
             # NO DEADLINE, NO BOUND: the question is asked as it always was.
             return self.runner.capture(*manager_argv(uid, self.agent_user, argv))
-        if not can_bound():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            # The budget is spent: the question is NOT asked at all, and
+            # an unasked question is answered by nobody.
+            return Result(124, "", "the deadline is spent")
+        if not can_bound(remaining):
             # This question CANNOT be given a bound: the command that
             # answers it would run as the agent with nobody here able
             # to stop it, and the caller's timeout would only end the
             # waiting for it. So it is NOT asked — an unbounded question
             # is not a question this side can hold to its deadline.
+            #
+            # THE PROBE IS GIVEN WHAT IS LEFT OF THE BUDGET: asking the
+            # host may not take more than the question it was to enable.
             return Result(124, "", "the question cannot be bounded")
+        # AND THE PROBE SPENT PART OF THE BUDGET, so what is left of it is
+        # read AGAIN: the bound is written in the caller's deadline, and
+        # nothing may be spent outside it.
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            # The budget is spent: the question is NOT asked at all, and
-            # an unasked question is answered by nobody.
             return Result(124, "", "the deadline is spent")
         if destructive and remaining < MANAGER_MIN_REMAINING:
             # There is no room for a bound: the command would have to be

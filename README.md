@@ -811,7 +811,9 @@ confirmed nothing, so the answer is `unknown` and the exit code is `3`. A scope 
 holds no processes is already stopped, and it is reported as it is **without a kill** —
 which is what makes `--kill` safe to repeat. A kill that **failed** is a failed
 operation, not a cleanup: it is `unknown` too, even when the scope happens to be gone
-afterwards.
+afterwards. The kill's exit code is not the **success** criterion — a `0` proves
+nothing, and only the state after it does — and a **failed** signal is not a success
+either: the operation that could not confirm what it did reports `unknown`.
 
 **THE HARD STOP IS BOUNDED, AND THE BOUND IS THE DEADLINE.** The question asked before
 the kill and the kill itself share one **5 s** budget. The question is asked inside
@@ -848,7 +850,10 @@ is not coreutils' cannot bound a command, and then the kill is **not sent at all
 (`unknown`, exit `3`). The python is the host's own: `install.sh` refuses to install
 the tool without `/usr/bin/python3` (it builds the venv from it), so a host that has
 the tool has it. The host is asked **when a bound is wanted**, not when the tool
-starts: a command that only prints a report asks the host nothing.
+starts: a command that only prints a report asks the host nothing. And the ask is
+given **what is left of the deadline**: the probe runs two commands, and it may not
+take more than the question it was to enable — so a host that cannot be asked in time
+is a host that cannot bound, and nothing is sent.
 
 The hard stop reaches the same tree as the graceful one and one step further: it is
 sent to the **cgroup**, so a descendant that made a POSIX session of its own (`setsid`)

@@ -132,7 +132,7 @@ def _bound_skip_reason() -> str:
     `timeout` cannot do that, and the tool refuses to send a signal it
     cannot bound. So the live hard stop cannot run there either.
     """
-    if not systemd.can_bound():
+    if not systemd.can_bound(5.0):
         return f'this host has no usable {systemd.TIMEOUT} to bound the kill with'
     return ''
 

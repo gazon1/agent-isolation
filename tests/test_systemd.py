@@ -1001,7 +1001,7 @@ class TestTheBound:
 
     def _bound_of(self, argv, seconds: float) -> list[str]:
         """The argv of a command that must be dead by now, in seconds."""
-        if not systemd.can_bound():
+        if not systemd.can_bound(5.0):
             pytest.skip('this host has no usable timeout')
         return systemd.bounded_argv(argv, int(time.monotonic_ns() + seconds * 1e9))
 
@@ -1172,7 +1172,7 @@ case "$*" in
 esac
 exit 125
 '''))
-        assert systemd._can_bound() is True
+        assert systemd._can_bound(5.0) is True
 
     def test_a_timeout_of_another_family_cannot_bound(self, tmp_path, monkeypatch):
         """A `timeout` that is there and is not coreutils' cannot bound: it
@@ -1185,7 +1185,7 @@ case "$1" in
 esac
 exit 0
 '''))
-        assert systemd._can_bound() is False
+        assert systemd._can_bound(5.0) is False
 
     def test_a_timeout_that_does_not_understand_the_options_cannot_bound(self, tmp_path, monkeypatch):
         """THE OPTIONS ARE PROBED, NOT ASSUMED. A coreutils old enough not
@@ -1201,14 +1201,14 @@ case "$*" in
 esac
 exit 0
 '''))
-        assert systemd._can_bound() is False
+        assert systemd._can_bound(5.0) is False
 
     def test_a_host_without_the_python_cannot_bound(self, tmp_path, monkeypatch):
         """The bound is written in a clock the command reads for itself: a
         host without the python that reads it cannot bound a command.
         """
         monkeypatch.setattr(systemd, 'BOUND_PYTHON', str(tmp_path / 'nowhere'))
-        assert systemd._can_bound() is False
+        assert systemd._can_bound(5.0) is False
 
     def test_the_host_is_not_asked_until_a_bound_is_wanted(self, monkeypatch):
         """THE HOST IS ASKED LAZILY. Importing the module must not run
@@ -1219,16 +1219,45 @@ exit 0
         """
         asked = []
 
-        def remember():
+        def remember(budget):
             asked.append(1)
             return True
 
         monkeypatch.setattr(systemd, '_can_bound', remember)
-        systemd.can_bound.cache_clear()
-        assert systemd.can_bound() is True
-        assert systemd.can_bound() is True
+        monkeypatch.setattr(systemd, '_CAPABILITY', None)
+        assert systemd.can_bound(5.0) is True
+        assert systemd.can_bound(5.0) is True
         assert len(asked) == 1, asked
-        systemd.can_bound.cache_clear()
+
+    def test_the_probe_is_given_the_budget_of_the_question(self, monkeypatch):
+        """THE PROBE MAY NOT TAKE MORE THAN THE QUESTION IT IS FOR. The
+        host is asked whether it can bound, and the asking runs two
+        commands: so it is given what is LEFT of the caller's deadline —
+        a probe that spends the whole budget on the question it was to
+        enable is a worse answer than no answer.
+        """
+        budgets = []
+
+        def remember(budget):
+            budgets.append(budget)
+            return True
+
+        monkeypatch.setattr(systemd, '_can_bound', remember)
+        monkeypatch.setattr(systemd, '_CAPABILITY', None)
+        assert systemd.can_bound(3.5) is True
+        assert budgets == [3.5], budgets
+
+    def test_a_host_that_cannot_be_asked_in_time_cannot_bound(self, monkeypatch):
+        """A HOST THAT COULD NOT BE ASKED IN TIME IS NOT A HOST THAT CAN
+        BOUND. The probe that ran out of time has NOT answered: so the
+        answer is `False`, nothing is sent, and the answer is not kept —
+        the next question has a budget of its own.
+        """
+        monkeypatch.setattr(systemd, '_can_bound', lambda budget: None)
+        monkeypatch.setattr(systemd, '_CAPABILITY', None)
+        assert systemd.can_bound(5.0) is False
+        assert systemd._CAPABILITY is None
+        assert systemd.can_bound(0.0) is False
 
     def test_reading_the_module_asks_the_host_nothing(self):
         """AND NOTHING IS ASKED AT IMPORT. A fresh interpreter that only
@@ -1237,9 +1266,9 @@ exit 0
         """
         code = (
             'import agent_isolation.systemd as systemd;'
-            'print(systemd.can_bound.cache_info().currsize)'
+            'print(systemd._CAPABILITY)'
         )
         answer = subprocess.run(
             [sys.executable, '-c', code], capture_output=True, text=True, check=True,
         )
-        assert answer.stdout.strip() == '0', answer.stdout
+        assert answer.stdout.strip() == 'None', answer.stdout
