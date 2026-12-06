@@ -599,6 +599,23 @@ def _clean_scope(unit: str) -> bool:
         time.sleep(0.1)
 
 
+def test_the_cleanup_gives_its_first_command_only_what_is_left(monkeypatch):
+    """THE CLEANUP'S OWN DEADLINE BOUNDS ITS FIRST COMMAND TOO. The kill
+    that starts the cleanup is a question like any other: it is given what
+    is LEFT of the deadline, not its own timeout on top of it.
+    """
+    asked = []
+
+    def remember(argv, *, timeout):
+        asked.append(timeout)
+
+    monkeypatch.setattr(sys.modules[__name__], 'bounded_run', remember)
+    monkeypatch.setattr(sys.modules[__name__], '_scope_is_gone', lambda unit, timeout=None: True)
+    assert _clean_scope('agent-session-x.scope') is True
+    assert asked, 'the cleanup asked nothing'
+    assert asked[0] <= CLEANUP_SECONDS, asked
+    assert asked[0] <= CLEANUP_TIMEOUT, asked
+
 def _stop_process(process) -> None:
     """Stop a workload this test started, without letting it hold the test."""
     with contextlib.suppress(Exception):
