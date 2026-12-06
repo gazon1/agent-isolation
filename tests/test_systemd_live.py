@@ -123,6 +123,19 @@ def _run(argv):
     return run_command(argv, check=False)
 
 
+def _bound_skip_reason() -> str:
+    """Why the hard stop cannot run here, or an empty string when it can.
+
+    The kill is only sent when the command that carries it can be BOUNDED
+    from inside the transition into the agent - a host without a usable
+    `timeout` cannot do that, and the tool refuses to send a signal it
+    cannot bound. So the live hard stop cannot run there either.
+    """
+    if not systemd.HAS_TIMEOUT:
+        return f'this host has no usable {systemd.TIMEOUT} to bound the kill with'
+    return ''
+
+
 def _kernel_hierarchy() -> str:
     """Which cgroup hierarchy this host runs in, read from the KERNEL.
 
@@ -666,7 +679,7 @@ class TestTheHardStop:
         that escaped the process group is dead, the scope is reported
         `stopped`, and the verb did not sit through the stop timeout.
         """
-        reason = TestTheProductionPath._skip_reason()
+        reason = _bound_skip_reason() or TestTheProductionPath._skip_reason()
         if reason:
             pytest.skip(reason)
         session = systemd.SessionId.mint()
@@ -809,7 +822,7 @@ class TestTheHardStop:
         may have let it go — and the second kill must say the same word the
         first one used, and must not fail.
         """
-        reason = TestTheProductionPath._skip_reason()
+        reason = _bound_skip_reason() or TestTheProductionPath._skip_reason()
         if reason:
             pytest.skip(reason)
         session = systemd.SessionId.mint()

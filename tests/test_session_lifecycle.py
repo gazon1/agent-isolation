@@ -937,6 +937,15 @@ class TestTheHardStop:
         })
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
         assert all(t is not None for t in runner.timeouts), runner.timeouts
+        # The journal is a question that merely LOOKS: it changes nothing,
+        # so it is asked as it always was - without a bound of its own. The
+        # KILL is the question that carries one.
+        journal_question = [argv for argv in runner.asked if plain(argv) == journal(ID)]
+        assert journal_question, runner.asked
+        assert all(systemd.TIMEOUT not in argv for argv in journal_question), runner.asked
+        kill_question = [argv for argv in runner.asked if plain(argv) == kill(ID)]
+        assert kill_question, runner.asked
+        assert all(systemd.TIMEOUT in argv for argv in kill_question), runner.asked
 
     def test_the_question_before_the_kill_shares_the_kill_s_budget(self, tree, monkeypatch):
         """ONE BUDGET, NOT TWO. The question asked before the kill and the

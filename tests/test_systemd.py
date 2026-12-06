@@ -1013,6 +1013,18 @@ class TestTheBound:
         # The command was killed: `timeout` reports the command's death
         # as it was - a signal, or the 124 of a command that ran out of time.
         assert result.returncode in (124, -signal.SIGKILL), result
-        assert elapsed < 10.0, elapsed
+        # The bound is SPENT, not merely passed at some point: the command is
+        # dead when the bound and its grace are spent, with a second left
+        # for the host to schedule it. The ten seconds above are the safety
+        # net of the run, not the promise of the bound.
+        spent = 1.0 - systemd.MANAGER_BOUND_MARGIN + systemd.MANAGER_KILL_AFTER
+        assert elapsed < spent + 3.0, (elapsed, spent)
         assert pidfile.exists(), pidfile
-        assert not _still_running(int(pidfile.read_text())), pidfile.read_text()
+        pid = int(pidfile.read_text())
+        # The process is killed; the kernel needs a moment to say so, so the
+        # question is asked again for a while - and it is asked about the
+        # PROCESS, not about the command that reported its death.
+        deadline = time.monotonic() + 2.0
+        while _still_running(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _still_running(pid), pid
