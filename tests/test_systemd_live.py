@@ -925,7 +925,14 @@ class TestTheBoundInsideTheTransition:
         account = _agent_account()
         marker = f'/tmp/agent-live-bound-{os.getpid()}.txt'
         budget = 6.0
-        deadline = int((time.time() + budget) * 1e9)
+        # THE DEADLINE IS IN THE CLOCK THE COMMAND READS. The bound is
+        # written in nanoseconds of CLOCK_MONOTONIC — the machine-wide
+        # monotonic clock, the one `time.monotonic_ns()` reads on this side
+        # and the one the command reads inside the transition. A wall-clock
+        # timestamp would be a number in another domain: the command would
+        # read it as a moment that is centuries away, and the bound would
+        # be no bound at all.
+        deadline = time.monotonic_ns() + int(budget * 1e9)
         argv = systemd.manager_argv(
             account.pw_uid,
             AGENT_USER,
