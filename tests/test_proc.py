@@ -254,3 +254,50 @@ class TestTheProcessTree:
         finally:
             survivors = _kill_the_group(group)
         assert not survivors, f'the cleanup left the tree running: {survivors}'
+
+    def test_a_timeout_does_not_wait_for_a_descendant_that_holds_stdout(self, tmp_path):
+        """A descendant that inherited stdout keeps the pipe open.
+
+        The timeout ends the command it started, and the helper is done at
+        that moment: it does not sit there waiting for the end of a pipe a
+        descendant is holding. The descendant keeps running - the helper
+        never hunted the tree down - so the test takes it with it when it
+        is done.
+        """
+        group = tmp_path / 'the-group.txt'
+        try:
+            started = time.monotonic()
+            with pytest.raises(CommandTimeout):
+                run_command(
+                    [
+                        'sh', '-c',
+                        f'echo $$ > {shlex.quote(str(group))}; '
+                        # this one inherits stdout and holds it open
+                        'sleep 30 & '
+                        'sleep 30',
+                    ],
+                    timeout=0.5,
+                    preexec_fn=_own_process_group,
+                )
+            elapsed = time.monotonic() - started
+            assert elapsed < 10.0, f'the helper waited {elapsed:.1f}s for a descendant\'s pipe'
+        finally:
+            survivors = _kill_the_group(group)
+        assert not survivors, f'the cleanup left the tree running: {survivors}'
+
+    def test_a_timeout_leaves_no_zombie_behind(self, tmp_path):
+        """The command the helper started is REAPED, not left as a zombie.
+
+        A child that has stopped executing but was never waited for stays in
+        the process table as a zombie: it is not running, but it is not gone
+        either. The helper waits for the child it killed, so its own child
+        does not stay behind.
+        """
+        marker = tmp_path / 'the-child.txt'
+        with pytest.raises(CommandTimeout):
+            run_command(
+                ['sh', '-c', f'echo $$ > {shlex.quote(str(marker))}; sleep 30'],
+                timeout=0.5,
+            )
+        child = int(marker.read_text().strip())
+        assert not pathlib.Path(f'/proc/{child}').exists(), 'the child was left behind as a zombie'

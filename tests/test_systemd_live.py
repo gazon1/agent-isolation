@@ -42,14 +42,17 @@ scope and the cgroup, on their own.
 import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
 from agent_isolation import systemd
+from agent_isolation.cli import cli
 from agent_isolation.policy import HostLimits
 from agent_isolation.systemd import CONTROL_FILES, expected_value, probe_command, scope_argv
 from support.proc import run_command
@@ -119,6 +122,19 @@ pytestmark = [
 def _run(argv):
     """Run ARGV and return the completed process."""
     return run_command(argv, check=False)
+
+
+def _bound_skip_reason() -> str:
+    """Why the hard stop cannot run here, or an empty string when it can.
+
+    The kill is only sent when the command that carries it can be BOUNDED
+    from inside the transition into the agent - a host without a usable
+    `timeout` cannot do that, and the tool refuses to send a signal it
+    cannot bound. So the live hard stop cannot run there either.
+    """
+    if not systemd.can_bound(5.0):
+        return f'this host has no usable {systemd.TIMEOUT} to bound the kill with'
+    return ''
 
 
 def _kernel_hierarchy() -> str:
@@ -374,20 +390,24 @@ time.sleep(300)
 """
 
 
-def _agent_scope_argv(unit, properties, command):
-    """The scope, created the way the LAUNCH creates it.
+def _agent_argv(argv):
+    """ARGV, asked of the AGENT's own manager, from the developer's side.
 
-    The transition is the launch's own: `sudo` into the agent's account, the
-    agent's runtime directory in the environment, and the scope created in the
-    manager that account owns.
+    The transition is the launch's own: `sudo` into the agent's account and
+    the agent's runtime directory in the environment — a manager answers ONE
+    user, so the question is asked inside the transition into that user.
     """
     account = _agent_account()
     directory = systemd.agent_runtime_dir(account.pw_uid)
-    scope = systemd.scope_argv(unit, properties, command)
     return [
         'sudo', '--non-interactive', f'--user={AGENT_USER}', '--',
-        '/usr/bin/env', '-i', f'XDG_RUNTIME_DIR={directory}', *scope,
+        '/usr/bin/env', '-i', f'XDG_RUNTIME_DIR={directory}', *argv,
     ]
+
+
+def _agent_scope_argv(unit, properties, command):
+    """The scope, created the way the LAUNCH creates it."""
+    return _agent_argv(systemd.scope_argv(unit, properties, command))
 
 
 class TestTheProductionPath:
@@ -488,3 +508,672 @@ class TestTheProductionPath:
             process.wait(timeout=30)
             with contextlib.suppress(OSError):
                 os.unlink(marker)
+
+#: A workload whose descendant ESCAPES the launcher's process group: it makes
+#: a POSIX session of its own (`setsid`), ignores SIGTERM, and the leader
+#: that spawned it goes away on its own. This is the workload a hard stop
+#: exists for — MEASURED on this host: the scope's GRACEFUL stop waits out
+#: its `TimeoutStopSec` (45 s by default here) before it kills what is left.
+ESCAPES_THE_GROUP = """
+import os, signal, subprocess, sys, time
+marker = sys.argv[1]
+child = subprocess.Popen([sys.executable, '-c',
+    'import os,signal,time; os.setsid(); signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)'])
+with open(marker, 'w') as held:
+    held.write(str(child.pid))
+time.sleep(0.3)
+os._exit(0)
+"""
+
+#: The scope's stop timeout, declared so the test can say what the hard stop
+#: did NOT wait for. The graceful stop of this scope takes this long; the
+#: hard stop does not take it at all.
+STOP_TIMEOUT = '30s'
+
+#: A workload that writes its OWN pid where the developer can read it and
+#: then waits. This is the SENTINEL: a session of its own, in the agent's
+#: manager, which the hard stop of ANOTHER session must not touch.
+WRITES_ITS_OWN_PID = """
+import os, sys, time
+with open(sys.argv[1], 'w') as held:
+    held.write(str(os.getpid()))
+time.sleep(300)
+"""
+
+#: A workload that IGNORES SIGTERM and leaves a child behind that does the
+#: same. This is what the bound is for: a command that is told to stop and
+#: does not, and a descendant that would outlive it if the bound only
+#: reached the leader.
+IGNORES_THE_TERM = """
+import os, signal, subprocess, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = subprocess.Popen([sys.executable, '-c',
+    'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)'])
+with open(sys.argv[1], 'w') as held:
+    held.write(f'{os.getpid()} {child.pid}')
+time.sleep(300)
+"""
+
+
+#: The bit of the kernel's "ignored signals" mask that means SIGTERM.
+#:
+#: SIGTERM is signal 15, and the mask counts from signal 1, so its bit is
+#: 14. The kernel prints the mask in /proc/<pid>/status as SigIgn.
+SIGTERM_IGNORED = 1 << 14
+
+
+def _ignores_sigterm(pid: int) -> bool:
+    """Whether the process at PID has SIGTERM set to ignore.
+
+    The kernel says it itself, in the process's own status file: SigIgn is
+    the mask of the signals the process IGNORES. This reads it from there,
+    so the test does not have to take the workload's word for it.
+    """
+    try:
+        status = Path(f'/proc/{pid}/status').read_text()
+    except OSError:
+        return False
+    for line in status.splitlines():
+        if line.startswith('SigIgn:'):
+            return bool(int(line.split(':', 1)[1].strip(), 16) & SIGTERM_IGNORED)
+    return False
+
+
+#: How long the cleanup waits for a scope to leave the manager.
+CLEANUP_SECONDS = 10.0
+
+#: How long ONE cleanup command may take. The wait above is bounded, so
+#: the commands inside it must be bounded too — a manager that does not
+#: answer must not hold the test for the suite's default timeout.
+CLEANUP_TIMEOUT = 5.0
+
+#: How long the cleanup's own bound may take after the command was told to
+#: stop, before it is killed. The bound is given to the command INSIDE the
+#: transition, so this is what a command that ignores the stop gets.
+CLEANUP_KILL_AFTER = 0.5
+
+#: The smallest bound worth giving a cleanup command. It has to be told to
+#: stop and to die inside it, so a command with less than this left is not
+#: run at all.
+CLEANUP_MIN_BOUND = 0.5
+
+#: THE BOUND THE CLEANUP GIVES ITS COMMANDS, WRITTEN BY THE CLEANUP ITSELF.
+#:
+#: It is a copy of the IDEA and not of the code: the cleanup must not clean
+#: up with the mechanism it is here to test. It reads the SAME clock the
+#: caller reads (CLOCK_MONOTONIC, in nanoseconds) and hands what is LEFT of
+#: the deadline to GNU `timeout` — so the command is dead by the deadline
+#: itself, whatever the transition into the agent cost.
+CLEANUP_BOUND_SCRIPT = """
+import os, sys, time
+deadline = int(sys.argv[1])
+tool, after, minimum = sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
+remaining = (deadline - time.monotonic_ns()) / 1e9
+if remaining < minimum:
+    sys.exit(125)
+os.execv(tool, [tool, f'--kill-after={after}', f'{remaining:.6f}', *sys.argv[5:]])
+"""
+
+#: The GNU coreutils `timeout` on this host, or None when there is none.
+_GNU_TIMEOUT: str | None = None
+_GNU_TIMEOUT_ASKED = False
+
+
+def _gnu_timeout() -> str | None:
+    """The host's GNU `timeout`, or None when the host has no usable one.
+
+    THE CLEANUP NEEDS IT, AND REFUSES WITHOUT IT. The cleanup's commands
+    run as the AGENT, where the developer cannot signal them: so the bound
+    has to be given to the command itself, and a host without GNU `timeout`
+    cannot have one. A cleanup that cannot be bounded is NOT a cleanup, so
+    the command is NOT run: the cleanup says it could not do its work
+    instead of running a command nobody on this side can stop.
+    """
+    global _GNU_TIMEOUT, _GNU_TIMEOUT_ASKED
+    if _GNU_TIMEOUT_ASKED:
+        return _GNU_TIMEOUT
+    _GNU_TIMEOUT_ASKED = True
+    if not os.access(systemd.TIMEOUT, os.X_OK):
+        return None
+    try:
+        answer = subprocess.run(
+            [systemd.TIMEOUT, '--version'], capture_output=True, text=True, timeout=10,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    _GNU_TIMEOUT = (
+        systemd.TIMEOUT if answer.returncode == 0 and 'coreutils' in answer.stdout else None
+    )
+    return _GNU_TIMEOUT
+
+
+def _bounded(argv, *, deadline: float):
+    """Run a CLEANUP command with an ABSOLUTE deadline, and carry on whatever it does.
+
+    This is the standard library, and not the suite's helper: the helper's
+    contract is "raise when the command fails", and a cleanup does not want
+    that — the scope may be gone, the marker may not be removable, and
+    neither is worth holding the suite for. So the cleanup asks the standard
+    library and takes the answer, or the lack of one.
+
+    THE BOUND IS GIVEN TO THE COMMAND, NOT TO THE TRANSITION. The command
+    runs as the AGENT, inside the transition, and the developer cannot
+    signal it: so an outer timeout that only ends the WAITING would leave
+    the command running as the agent — which is exactly what the tool's own
+    bound exists to prevent. So GNU `timeout` is put INSIDE the transition,
+    around the command.
+
+    THE BOUND IS THE DEADLINE ITSELF, NOT A DURATION. `deadline` is the
+    moment the command must be dead by, and the command works out what is
+    left of it AFTER the transition has been paid for: so the cleanup's
+    whole budget is ONE budget, and the transition is spent inside it
+    instead of on top of it.
+
+    WITHOUT GNU `timeout` THE COMMAND IS NOT RUN AT ALL. It would run as
+    the agent with nobody here able to stop it, and a cleanup that leaves
+    such a command running is not a cleanup: so the cleanup reports that it
+    could not be bounded, and the test that asked for it says so.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    tool = _gnu_timeout()
+    if tool is None:
+        return None
+    inner = [
+        SYSTEM_PYTHON, '-c', CLEANUP_BOUND_SCRIPT,
+        str(int(deadline * 1e9)), tool, str(CLEANUP_KILL_AFTER), str(CLEANUP_MIN_BOUND),
+        *argv,
+    ]
+    try:
+        return subprocess.run(
+            # The backstop is the ESCALATION, not a second budget: the
+            # command is dead by the deadline, and the bound may take its
+            # kill-after on top of it before the tree is gone.
+            _agent_argv(inner), capture_output=True, text=True,
+            timeout=remaining + CLEANUP_KILL_AFTER + 1.0,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def _scope_is_gone(unit: str, deadline: float) -> bool:
+    """Whether the AGENT's manager still holds this scope.
+
+    The MANAGER is asked, not the tool: the cleanup must not depend on the
+    mechanism under test. The question is given the cleanup's own DEADLINE,
+    so one query cannot outlive the cleanup's own budget.
+    """
+    answer = _bounded([
+        '/usr/bin/systemctl', '--user', 'show',
+        systemd.scope_name(unit), '-p', 'LoadState',
+    ], deadline=deadline)
+    return answer is not None and answer.returncode == 0 and 'LoadState=not-found' in answer.stdout
+
+
+def _clean_scope(unit: str) -> bool:
+    """Kill one scope and wait, BOUNDED, until the manager does not hold it.
+
+    The cleanup is INDEPENDENT of the mechanism under test — it asks the
+    manager, not the tool — and it is BOUNDED: a scope that does not go is
+    reported, never waited for forever. ONE deadline bounds the WHOLE
+    cleanup: every question is asked with that deadline, so the commands
+    draw on one budget and not on one budget each.
+    """
+    deadline = time.monotonic() + CLEANUP_SECONDS
+    _bounded([
+        '/usr/bin/systemctl', '--user', 'kill',
+        '--signal=SIGKILL', '--kill-whom=all', systemd.scope_name(unit),
+    ], deadline=deadline)
+    while True:
+        if _scope_is_gone(unit, deadline=deadline):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
+def test_the_cleanup_gives_its_first_command_the_same_deadline(monkeypatch):
+    """THE CLEANUP'S OWN DEADLINE BOUNDS ITS FIRST COMMAND TOO. The kill
+    that starts the cleanup is a question like any other: it is given what
+    the cleanup's own DEADLINE is, not a fresh timeout of its own — so the
+    command inside the transition works out what is left of it, and the
+    transition is spent inside the budget instead of on top of it.
+    """
+    asked = []
+
+    def remember(argv, *, deadline):
+        asked.append(deadline)
+
+    class Clock:
+        """A clock that jumps forward: the deadline is made, and the first
+        question is asked eight seconds later."""
+
+        def __init__(self, values):
+            self.values = list(values)
+
+        def monotonic(self):
+            return self.values.pop(0) if len(self.values) > 1 else self.values[0]
+
+        def sleep(self, seconds):
+            pass
+
+    monkeypatch.setattr(sys.modules[__name__], '_bounded', remember)
+    monkeypatch.setattr(sys.modules[__name__], 'time', Clock([1000.0, 1008.0]))
+    monkeypatch.setattr(
+        sys.modules[__name__], '_scope_is_gone', lambda unit, deadline=None: True,
+    )
+    assert _clean_scope('agent-session-x.scope') is True
+    assert asked, 'the cleanup asked nothing'
+    # The deadline was made at 1000.0, and the command is given THAT one:
+    # eight seconds later there are two seconds of it left, and the command
+    # inside the transition is the one that works out what is left.
+    assert asked[0] == pytest.approx(1000.0 + CLEANUP_SECONDS), asked
+
+
+def test_the_cleanup_refuses_to_run_a_command_it_cannot_bound(monkeypatch):
+    """NO GNU `timeout`, NO CLEANUP COMMAND. The command would run as the
+    agent, where nobody on this side can signal it — so it is not run at
+    all, and the cleanup says it could not do its work.
+    """
+    monkeypatch.setattr(sys.modules[__name__], '_gnu_timeout', lambda: None)
+
+    def never(argv, **kwargs):
+        raise AssertionError('the cleanup ran a command it could not bound')
+
+    monkeypatch.setattr(subprocess, 'run', never)
+    assert _bounded(['/usr/bin/true'], deadline=time.monotonic() + 5.0) is None
+    # AND THE CLEANUP SAYS SO: a scope it cannot ask about is not cleaned.
+    monkeypatch.setattr(sys.modules[__name__], 'CLEANUP_SECONDS', 0.5)
+    assert _clean_scope('agent-session-x.scope') is False
+
+
+def _stop_process(process) -> bool:
+    """Stop a workload this test started, and say whether it is really gone.
+
+    THE WORKLOAD IS THIS SIDE'S OWN, so it can be asked to stop and then
+    KILLED when it does not: a process that ignores the stop must not keep
+    the host busy after the test is over. And the answer is the answer: a
+    workload that is still there when the escalation is spent is REPORTED,
+    so the test that started it fails instead of leaving it behind quietly.
+    """
+    if process is None:
+        return True
+    with contextlib.suppress(Exception):
+        process.terminate()
+    with contextlib.suppress(Exception):
+        process.wait(timeout=5)
+    if process.poll() is not None:
+        return True
+    with contextlib.suppress(Exception):
+        process.kill()
+    with contextlib.suppress(Exception):
+        process.wait(timeout=5)
+    return process.poll() is not None
+
+
+def _remove_files(paths) -> None:
+    """Remove the markers the AGENT wrote.
+
+    /tmp is sticky, so the developer cannot unlink them — the agent removes
+    its own. And a file that will not go must not stop the others.
+    """
+    for path in paths:
+        with contextlib.suppress(Exception):
+            _bounded(['/usr/bin/rm', '-f', path], deadline=time.monotonic() + CLEANUP_TIMEOUT)
+
+
+class TestTheCleanupBound:
+    """THE CLEANUP IS BOUNDED FROM THE INSIDE. The cleanup's commands
+    run as the AGENT, inside the transition — and the developer cannot
+    signal a process of another user. So the cleanup's bound is given to
+    the COMMAND, and the command is GONE when the cleanup is over: a
+    cleanup that leaves a command running as the agent is not a cleanup.
+    """
+
+    def test_a_hanging_cleanup_command_is_not_left_running(self):
+        """A command that ignores the stop, and a descendant that ignores
+        it too, are both dead when the cleanup's bound is spent.
+        """
+        reason = TestTheProductionPath._skip_reason()
+        if reason:
+            pytest.skip(reason)
+        marker = f'/tmp/agent-live-cleanup-{os.getpid()}.txt'
+        try:
+            answer = _bounded(
+                [SYSTEM_PYTHON, '-c', IGNORES_THE_TERM, marker],
+                deadline=time.monotonic() + 2.0,
+            )
+            assert answer is not None, 'the cleanup command never answered'
+            leader = None
+            descendant = None
+            for _ in range(50):
+                try:
+                    with open(marker) as held:
+                        leader, descendant = (int(part) for part in held.read().split())
+                    break
+                except (OSError, ValueError):
+                    time.sleep(0.1)
+            assert leader and descendant, f'the cleanup command never started: {marker}'
+            # AND THE COMMAND IS GONE — not merely un-waited-for: the bound
+            # was given to the command itself, inside the transition, where
+            # nobody on this side could have signalled it.
+            for _ in range(50):
+                if not Path(f'/proc/{leader}').exists() and not Path(f'/proc/{descendant}').exists():
+                    break
+                time.sleep(0.1)
+            assert not Path(f'/proc/{leader}').exists(), 'the cleanup left its command running'
+            assert not Path(f'/proc/{descendant}').exists(), (
+                'the cleanup left the command\'s descendant running'
+            )
+        finally:
+            _remove_files([marker])
+
+
+class TestTheHardStop:
+    """THE HARD STOP, on a REAL systemd: the escaped descendant dies, the
+    scope is really gone, and the verb says so.
+
+    The other half of this suite proves that a scope stops gracefully. This
+    proves the case a graceful stop CANNOT settle quickly: a descendant that
+    left the process group and ignores SIGTERM, with the leader gone on its
+    own. The graceful path waits the scope's stop timeout for such a
+    process; the hard stop does not wait at all.
+    """
+
+    def test_the_kill_takes_the_escaped_descendant_with_it(self):
+        """The whole guarantee, on the host's own systemd: the descendant
+        that escaped the process group is dead, the scope is reported
+        `stopped`, and the verb did not sit through the stop timeout.
+        """
+        reason = _bound_skip_reason() or TestTheProductionPath._skip_reason()
+        if reason:
+            pytest.skip(reason)
+        session = systemd.SessionId.mint()
+        unit = systemd.unit_name(session)
+        marker = f'/tmp/agent-live-escaped-{os.getpid()}.txt'
+        argv = _agent_scope_argv(unit, (('TimeoutStopSec', STOP_TIMEOUT),),
+                                  [SYSTEM_PYTHON, '-c', ESCAPES_THE_GROUP, marker])
+        # THE PROCESSES ARE CREATED INSIDE THE CLEANUP. A second Popen
+        # that fails must not leave the first one running: so both are
+        # started where the cleanup that stops them is already armed.
+        process = None
+        descendant = None
+        # THE SENTINEL: another session, in the same agent's manager, which
+        # the kill of this one must not touch.
+        other = systemd.SessionId.mint()
+        other_unit = systemd.unit_name(other)
+        other_marker = f'/tmp/agent-live-sentinel-{os.getpid()}.txt'
+        other_process = None
+        sentinel = None
+        try:
+            process = subprocess.Popen(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            other_process = subprocess.Popen(
+                _agent_scope_argv(other_unit, (), [SYSTEM_PYTHON, '-c', WRITES_ITS_OWN_PID, other_marker]),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for _ in range(100):
+                try:
+                    with open(other_marker) as held:
+                        sentinel = int(held.read().strip())
+                    break
+                except (OSError, ValueError):
+                    time.sleep(0.1)
+            assert sentinel, f'the sentinel session never started: {other_marker}'
+            assert Path(f'/proc/{sentinel}').exists(), 'the sentinel is not running'
+            for _ in range(100):
+                try:
+                    with open(marker) as held:
+                        descendant = int(held.read().strip())
+                    break
+                except (OSError, ValueError):
+                    time.sleep(0.1)
+            assert descendant, f'the scope never started its descendant: {marker}'
+            # THE DESCENDANT ESCAPED: a POSIX session of its own…
+            # The workload writes the pid BEFORE the child has made its
+            # session, so the test WAITS for the escape instead of racing it.
+            escaped = False
+            for _ in range(100):
+                try:
+                    escaped = os.getsid(descendant) == descendant
+                except ProcessLookupError:
+                    escaped = False
+                if escaped:
+                    break
+                time.sleep(0.05)
+            assert escaped, 'the descendant did not make a session of its own'
+            # ...and it really IGNORES SIGTERM: the kernel's own mask says
+            # so, which is what makes the graceful stop wait it out and the
+            # hard stop the only quick way out.
+            ignores = False
+            for _ in range(100):
+                ignores = _ignores_sigterm(descendant)
+                if ignores:
+                    break
+                time.sleep(0.05)
+            assert ignores, 'the descendant does not ignore SIGTERM'
+            # AND THE LEADER IS GONE: the workload's leader leaves on its
+            # own, so the scope must hold the DESCENDANT alone before the
+            # kill — otherwise the kill could be taking the leader down and
+            # the descendant would prove nothing. The scope's own count says
+            # so: one task left, and it is the descendant.
+            alone = False
+            answer = None
+            for _ in range(100):
+                answer = _run(_agent_argv([
+                    '/usr/bin/systemctl', '--user', 'show',
+                    systemd.scope_name(unit), '-p', 'TasksCurrent',
+                ]))
+                if answer.returncode == 0 and 'TasksCurrent=1' in answer.stdout:
+                    alone = True
+                    break
+                time.sleep(0.1)
+            assert alone, f'the scope did not come down to the descendant alone: {answer.stdout}{answer.stderr}'
+            assert Path(f'/proc/{descendant}').exists(), 'the descendant is not running'
+            # …and it is still in the scope's cgroup, which is what a scope-wide
+            # kill reaches and a process-group signal would not.
+            cgroup = Path(f'/proc/{descendant}/cgroup').read_text()
+            assert f'{unit}.scope' in cgroup, cgroup
+            assert Path(f'/proc/{descendant}').exists(), 'the descendant is not running'
+
+            started = time.monotonic()
+            result = CliRunner().invoke(cli, ['session', session.value, '--kill', '--agent-user', AGENT_USER])
+            elapsed = time.monotonic() - started
+            # THE VERB, ON THE REAL MANAGER: the scope is reported gone, and
+            # the exit code says the cleanup is confirmed.
+            assert result.exit_code == 0, f'{result.output}{result.exception}'
+            assert result.output.strip() == 'stopped', result.output
+            # THE ESCAPED DESCENDANT IS GONE.
+            for _ in range(100):
+                if not Path(f'/proc/{descendant}').exists():
+                    break
+                time.sleep(0.1)
+            assert not Path(f'/proc/{descendant}').exists(), 'the descendant outlived the kill'
+            # AND THE MANAGER DOES NOT HOLD THE SCOPE ANYMORE: the hard
+            # stop is a cleanup of the UNIT, not only of the processes.
+            for _ in range(100):
+                if _scope_is_gone(unit, deadline=time.monotonic() + CLEANUP_TIMEOUT):
+                    break
+                time.sleep(0.1)
+            assert _scope_is_gone(unit, deadline=time.monotonic() + CLEANUP_TIMEOUT), (
+                'the manager still holds the scope'
+            )
+            # AND THE HARD STOP IS SAFE TO REPEAT: the scope holds nothing
+            # now, so the second kill has nothing to signal — and it says
+            # so, instead of failing on a scope that is already over.
+            again = CliRunner().invoke(cli, ['session', session.value, '--kill', '--agent-user', AGENT_USER])
+            assert again.exit_code == 0, f'{again.output}{again.exception}'
+            assert again.output.strip() == 'stopped', again.output
+            # AND THE OTHER SESSION IS STILL THERE: the kill names ONE scope,
+            # so a session of its own is untouched by it.
+            assert Path(f'/proc/{sentinel}').exists(), 'the kill reached a session it was not asked about'
+            # AND NONE OF IT WAITED FOR THE SCOPE'S STOP TIMEOUT: the graceful
+            # stop of this scope takes `TimeoutStopSec`, and this did not.
+            # AND THE WHOLE VERB IS BOUNDED: the kill gets a deadline of its
+            # own and the state after it the settling wait, so the operation
+            # cannot take longer than the two budgets together — and it took
+            # a small part of them, where the graceful stop would have taken
+            # the scope's own stop timeout.
+            bound = systemd.KILL_COMMAND_SECONDS + systemd.KILL_SETTLE_SECONDS
+            assert elapsed < bound, f'the kill took {elapsed:.1f}s, past its own bound of {bound}s'
+        finally:
+            # THE CLEANUP IS INDEPENDENT OF THE MECHANISM UNDER TEST: it
+            # asks the manager, not the tool, and it is BOUNDED. And each
+            # step stands on its OWN, so a failure cleaning the first
+            # session cannot keep the second one on the manager.
+            problems = []
+            for named in (unit, other_unit):
+                try:
+                    if not _clean_scope(named):
+                        problems.append(f'{named} is still on the manager')
+                except Exception as error:
+                    problems.append(f'{named}: {error}')
+            if not _stop_process(process):
+                problems.append('the workload of this session is still running')
+            if not _stop_process(other_process):
+                problems.append('the workload of the sentinel session is still running')
+            # The markers are written by the AGENT, and /tmp is sticky: the
+            # developer cannot unlink them, so the agent removes its own.
+            _remove_files([marker, other_marker])
+            if problems:
+                # A CLEANUP THAT DID NOT HAPPEN IS A FAILURE OF THE TEST,
+                # not a detail to swallow: a scope that is still on the
+                # manager is a process tree that is still running. And it
+                # is raised HERE, so the failure of the test itself — if
+                # there was one — is still in the traceback above it.
+                raise AssertionError('the cleanup did not finish: ' + '; '.join(problems))
+
+    def test_the_second_kill_of_a_stopped_scope_is_safe(self):
+        """REPEATING THE HARD STOP IS SAFE. The scope holds nothing after
+        the first kill — the manager may still hold it as an empty unit, or
+        may have let it go — and the second kill must say the same word the
+        first one used, and must not fail.
+        """
+        reason = _bound_skip_reason() or TestTheProductionPath._skip_reason()
+        if reason:
+            pytest.skip(reason)
+        session = systemd.SessionId.mint()
+        unit = systemd.unit_name(session)
+        marker = f'/tmp/agent-live-repeat-{os.getpid()}.txt'
+        process = subprocess.Popen(
+            _agent_scope_argv(unit, (), [SYSTEM_PYTHON, '-c', WRITES_ITS_OWN_PID, marker]),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        pid = None
+        try:
+            for _ in range(100):
+                try:
+                    with open(marker) as held:
+                        pid = int(held.read().strip())
+                    break
+                except (OSError, ValueError):
+                    time.sleep(0.1)
+            assert pid, f'the session never started: {marker}'
+            first = CliRunner().invoke(cli, ['session', session.value, '--kill', '--agent-user', AGENT_USER])
+            assert first.exit_code == 0, f'{first.output}{first.exception}'
+            assert first.output.strip() == 'stopped', first.output
+            # The manager's own answer about the scope now: it may still
+            # hold it as an empty unit, or it may have let it go. Both are
+            # stopped, and both are reported the same way.
+            answer = _run(_agent_argv([
+                '/usr/bin/systemctl', '--user', 'show', systemd.scope_name(unit),
+                '-p', 'LoadState', '-p', 'ActiveState', '-p', 'TasksCurrent',
+            ]))
+            second = CliRunner().invoke(cli, ['session', session.value, '--kill', '--agent-user', AGENT_USER])
+            assert second.exit_code == 0, f'{answer.stdout}{answer.stderr}{second.output}{second.exception}'
+            assert second.output.strip() == 'stopped', second.output
+        finally:
+            problems = []
+            try:
+                if not _clean_scope(unit):
+                    problems.append(f'{unit} is still on the manager')
+            except Exception as error:
+                problems.append(f'{unit}: {error}')
+            if not _stop_process(process):
+                problems.append('the workload of this session is still running')
+            _remove_files([marker])
+            if problems:
+                raise AssertionError('the cleanup did not finish: ' + '; '.join(problems))
+
+
+class TestTheBoundInsideTheTransition:
+    """THE BOUND, ON A REAL TRANSITION: the command the agent runs is dead
+    by the deadline, and its whole tree with it.
+
+    The unit tests prove the bound is written the right way; only a real
+    transition proves the thing the bound exists for: the command runs as
+    the AGENT, where the developer cannot signal it, and it still dies —
+    together with a descendant that ignores SIGTERM — before the deadline
+    the caller was given.
+    """
+
+    def test_the_bounded_command_is_dead_by_the_deadline(self):
+        """A command that ignores SIGTERM, and a child that does too, are
+        both gone when the bound is spent — and the bound is spent inside
+        the deadline, not after it.
+        """
+        reason = _bound_skip_reason() or TestTheProductionPath._skip_reason()
+        if reason:
+            pytest.skip(reason)
+        account = _agent_account()
+        marker = f'/tmp/agent-live-bound-{os.getpid()}.txt'
+        budget = 6.0
+        # THE DEADLINE IS IN THE CLOCK THE COMMAND READS. The bound is
+        # written in nanoseconds of CLOCK_MONOTONIC — the machine-wide
+        # monotonic clock, the one `time.monotonic_ns()` reads on this side
+        # and the one the command reads inside the transition. A wall-clock
+        # timestamp would be a number in another domain: the command would
+        # read it as a moment that is centuries away, and the bound would
+        # be no bound at all.
+        deadline = time.monotonic_ns() + int(budget * 1e9)
+        # The bound is written on the COMMAND, and the transition carries it:
+        # the command runs as the agent, and the developer cannot signal it.
+        command = systemd.bounded_argv(
+            [SYSTEM_PYTHON, '-c', IGNORES_THE_TERM, marker],
+            deadline,
+        )
+        argv = systemd.manager_argv(account.pw_uid, AGENT_USER, command)
+        process = None
+        try:
+            started = time.monotonic()
+            process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            leader = None
+            descendant = None
+            for _ in range(60):
+                try:
+                    with open(marker) as held:
+                        leader, descendant = (int(part) for part in held.read().split())
+                    break
+                except (OSError, ValueError):
+                    time.sleep(0.1)
+            assert leader and descendant, f'the bounded workload never started: {marker}'
+            assert Path(f'/proc/{leader}').exists(), 'the workload is not running'
+            assert Path(f'/proc/{descendant}').exists(), 'the descendant is not running'
+            out, err = process.communicate(timeout=budget + 10)
+            elapsed = time.monotonic() - started
+            # The bound was spent: the command was stopped and killed, and
+            # the answer says so.
+            assert process.returncode in (124, -signal.SIGKILL), (
+                f'{process.returncode} {out}{err}'
+            )
+            # AND IT WAS SPENT INSIDE THE DEADLINE: the transition is
+            # inside it, so the whole thing took no longer than the budget
+            # the caller was given (plus what the killing took).
+            assert elapsed < budget + 1.0, f'the bound took {elapsed:.1f}s, past its {budget}s'
+            # AND THE WHOLE TREE IS GONE: not only the leader the bound
+            # signalled, but the descendant that ignored SIGTERM too.
+            for _ in range(60):
+                if not Path(f'/proc/{leader}').exists() and not Path(f'/proc/{descendant}').exists():
+                    break
+                time.sleep(0.1)
+            assert not Path(f'/proc/{leader}').exists(), 'the workload outlived the bound'
+            assert not Path(f'/proc/{descendant}').exists(), 'the descendant outlived the bound'
+        finally:
+            problems = []
+            if not _stop_process(process):
+                problems.append('the bounded workload is still running')
+            _remove_files([marker])
+            if problems:
+                raise AssertionError('the cleanup did not finish: ' + '; '.join(problems))

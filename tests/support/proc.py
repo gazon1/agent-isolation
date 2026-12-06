@@ -20,10 +20,18 @@ The timeout ends the command it started, not the tree that command spawned. A
 grandchild that outlives its parent keeps running after the timeout; the helper
 does not hunt it down. A test that needs the whole tree gone has to start it
 in its own session and signal the group.
+
+THE TIMEOUT DOES NOT WAIT FOR THE TREE EITHER. A descendant that inherited
+stdout keeps the pipe open, and a helper that waited for the end of that pipe
+would sit there long after the command it started is gone. So the timeout
+ends the WAITING: the command it started is killed and reaped, the pipes are
+closed, and whatever a descendant does with them afterwards is the
+descendant's own business.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shlex
 import subprocess
@@ -107,29 +115,53 @@ def run_command(
             'input is text to write to it'
         )
     argv = [str(item) for item in argv]
+    proc = subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.PIPE if input is not None else stdin,
+        text=True,
+        cwd=cwd,
+        env=env,
+        preexec_fn=preexec_fn,
+    )
     try:
-        result = subprocess.run(
-            argv,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-            cwd=cwd,
-            env=env,
-            stdin=stdin,
-            input=input,
-            preexec_fn=preexec_fn,
-        )
+        out, err = proc.communicate(input=input, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
+        _end_the_command(proc)
         raise CommandTimeout(
             argv,
             exc.timeout if exc.timeout is not None else timeout,
             _as_text(exc.stdout),
             _as_text(exc.stderr),
         ) from exc
+    result = subprocess.CompletedProcess(argv, proc.returncode, out, err)
     if check and result.returncode != 0:
         raise CommandFailed(argv, result.returncode, result.stdout, result.stderr)
     return result
+
+
+def _end_the_command(proc: subprocess.Popen) -> None:
+    """End a command that ran out of time, and stop waiting for it.
+
+    THE COMMAND IT STARTED IS KILLED AND REAPED. It is the command the
+    helper started, so it is the command the helper ends; the child is
+    waited for, so it does not stay behind as a zombie.
+
+    THE PIPES ARE CLOSED, NOT READ TO THE END. A descendant that inherited
+    stdout keeps it open, and reading it to the end would wait for that
+    descendant instead of for the command: so the pipes are closed and the
+    helper is done. The descendant keeps running - the helper never hunted
+    the tree down, and it does not start now.
+    """
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5)
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        if pipe is not None:
+            with contextlib.suppress(OSError):
+                pipe.close()
 
 
 def _as_text(value: Any) -> str:

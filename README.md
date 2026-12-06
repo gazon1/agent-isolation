@@ -732,8 +732,8 @@ A descendant cannot climb out of that either: the agent holds no sudo rule at al
 | failure before the hand-over | `exec` failed (`sudo` missing, not executable, denied) — a refusal with exit code `2`, and **nothing** is left running |
 | the admission step | between the environment and the namespace, the launch is re-checked **as the agent** — a refusal here (exit code `2`) happens before the sandbox exists, so nothing of the session is left behind: see [The commitment is made INSIDE the transition](#the-commitment-is-made-inside-the-transition) |
 | failure after the hand-over | `sudo` is running, so its own message and exit code are the honest answer; the tool does not translate them |
-| termination | `SIGINT`/`SIGTERM` reach the **foreground process group**, so the processes in that group die with the launcher; a descendant that made a POSIX session of its own (`setsid`) is outside that group and does not — the FULL cancellation is `agent-account session <id> --stop`, which ends the scope, and the cgroup with it |
-| the process tree as a unit | the whole session is one systemd scope (`agent-session-<id>.scope`) in the **agent's own** user manager, and `agent-account session <id> --stop` terminates the tree as a unit — and reports whether the tree is really gone afterwards. A host that cannot hold a scope is refused, limits or not — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
+| termination | `SIGINT`/`SIGTERM` reach the **foreground process group**, so the processes in that group die with the launcher; a descendant that made a POSIX session of its own (`setsid`) is outside that group and does not — the FULL cancellation is `agent-account session <id> --stop` (or `--kill` for the hard stop), which ends the scope, and the cgroup with it |
+| the process tree as a unit | the whole session is one systemd scope (`agent-session-<id>.scope`) in the **agent's own** user manager, and `agent-account session <id> --stop` (or `--kill`) terminates the tree as a unit — and reports whether the tree is really gone afterwards. A host that cannot hold a scope is refused, limits or not — see [Resource limits](#resource-limits-systemd-cgroups-and-the-scope) |
 | cleanup | nothing to clean up: no state file, no lock, no daemon. `run` holds no lock and writes nothing |
 | restart | the **caller** owns the restart. The tool never respawns anything: a supervisor that wants a restart policy runs `agent-account run` again |
 
@@ -784,6 +784,7 @@ The client asks through the supported verb:
 ```console
 $ agent-account session <id>          # -> running | stopped | unknown
 $ agent-account session <id> --stop   # stops the scope, then reports the state AFTER
+$ agent-account session <id> --kill   # kills the scope outright, then reports the state AFTER
 ```
 
 `--stop` exits `0` **only** when the cleanup is confirmed: the scope is gone, so nothing
@@ -793,6 +794,72 @@ says nothing about the tree that is there now. **Only the state after the stop i
 evidence**, so that is the one the verb asks for and the one it reports. `unknown`
 (exit `3`) means the manager could not be asked, or answered something the tool cannot
 read: unknown is **never** `stopped` and never a success.
+
+**`--stop` is graceful, `--kill` is the hard stop.** `--stop` asks the scope to end: the
+processes get `SIGTERM`, and the scope's own stop timeout (`TimeoutStopSec` — the
+agent's manager default is 45 s) decides how long they may take to leave. `--kill`
+asks nothing: `SIGKILL` to **every** process in the scope at once — no signal to
+ignore, no timeout to wait for. MEASURED in one experiment on this host: the
+scope-wide kill took **0.06 s**, where the graceful stop of the same scope took the
+manager's whole **45 s** and had to end in the manager's own kill anyway. That is
+what the two experiments measured — it is not a promise about any host's timings.
+
+**THE CONFIRMATION IS THE SAME FOR BOTH, AND IT IS THE ONLY ANSWER.** The verb acts
+first and asks the scope afterwards, until it says `stopped` (or `unknown`), for **2 s**
+at most. `unknown` is never `stopped`: a manager that could not be asked has
+confirmed nothing, so the answer is `unknown` and the exit code is `3`. A scope that
+holds no processes is already stopped, and it is reported as it is **without a kill** —
+which is what makes `--kill` safe to repeat. A kill that **failed** is a failed
+operation, not a cleanup: it is `unknown` too, even when the scope happens to be gone
+afterwards. The kill's exit code is not the **success** criterion — a `0` proves
+nothing, and only the state after it does — and a **failed** signal is not a success
+either: the operation that could not confirm what it did reports `unknown`.
+
+**THE HARD STOP IS BOUNDED, AND THE BOUND IS THE DEADLINE.** The question asked before
+the kill and the kill itself share one **5 s** budget. The question is asked inside
+the transition into the agent (`sudo --user=agent -- env -i … systemctl --user …`), so
+the process that answers it runs as the **agent** — and the developer cannot signal
+it. So the command carries a bound **of its own**: the caller's **absolute deadline**,
+written in the host's monotonic clock, and the command is told to stop (`SIGTERM`) and
+then killed (`SIGKILL`) before that deadline is spent. The deadline is absolute and not
+a duration, so whatever the transition costs is spent **inside** it instead of being
+guessed at before the command is even started. A question that cannot be given a
+bound is **not asked at all**: a destructive command that nobody confirmed is worse
+than no command.
+
+**WHAT THE BOUND GUARANTEES, AND WHAT IT DOES NOT.** It guarantees that the COMMAND is
+dead by the deadline, and that the tool stops **waiting** by it. It does not promise
+that the verb returns within a wall-clock time: `subprocess` cannot interrupt the
+creation of a process, and a process stuck in an uninterruptible sleep can outlive any
+wait. And the transition itself may be slow — MEASURED on this host: 0.30 s with a cold
+PAM cache, 0.04 s when it is warm — so there are three outcomes, and only one of them
+is a cleanup:
+
+| outcome | what it means | what is reported |
+| --- | --- | --- |
+| the command was **not run** | the deadline was spent before the command started, or no bound could be given | `unknown` (exit `3`) — nothing was sent |
+| the command **ran, and was not confirmed** | the question ran out of time, or the transition itself hung | `unknown` (exit `3`) — the tool stops waiting, and the command is bound to the deadline from the inside |
+| the command **ran and the scope was checked afterwards** | the state after the operation proves the tree is gone | `stopped` (exit `0`) |
+
+**WHAT THE BOUND NEEDS FROM THE HOST.** Two things, inside the transition: **GNU
+coreutils `timeout`** — the tool that stops the command and then kills its process
+group, so a descendant goes with it — and **`/usr/bin/python3`**, which reads the
+monotonic clock the deadline is written in and hands `timeout` what is left of it. The
+host is asked whether it can do this, not whether the files are there: a `timeout` that
+is not coreutils' cannot bound a command, and then the kill is **not sent at all**
+(`unknown`, exit `3`). The python is the host's own: `install.sh` refuses to install
+the tool without `/usr/bin/python3` (it builds the venv from it), so a host that has
+the tool has it. The host is asked **when a bound is wanted**, not when the tool
+starts: a command that only prints a report asks the host nothing. And the ask is
+given **what is left of the deadline**: the probe runs two commands, and it may not
+take more than the question it was to enable — so a host that cannot be asked in time
+is a host that cannot bound, and nothing is sent.
+
+The hard stop reaches the same tree as the graceful one and one step further: it is
+sent to the **cgroup**, so a descendant that made a POSIX session of its own (`setsid`)
+and ignored `SIGTERM` dies with it. One scope, the agent's own manager, nothing outside
+that session touched. The two stops are **not** interchangeable: asking for both is
+refused (exit `2`) rather than guessed at.
 
 **THE SCOPE IS CREATED DURING THE LAUNCH**, so the first moments of a session answer
 `unknown`: the launch is running and its scope does not exist yet — MEASURED on this
@@ -1838,7 +1905,7 @@ there.
 | A mark is not a proof — what if the socket is **stale**? | The manager is **asked**, and its answer is what counts. A socket left behind by a manager that is gone looks exactly like a live one, so the mark proves nothing: `check` creates a scope in the manager it addressed, reads the cgroup back, and the scope is gone; `apply` asks the same question and **refuses** when the scope cannot be created. The socket is only the **gate** the probe waits behind — `systemd-run --user` starts a manager on demand, so a probe that started one would answer a question nobody asked. Asking is free of side effects — the scope is created, the cgroup is read, the scope is gone — and it is the same question the launcher asks |
 | What if the probe itself hangs? | **The wait is bounded, and the probe is told so.** The readiness probe runs a command on the host (`sudo`, `systemd-run`), and a command that never answers must not turn a 15-second wait into an unbounded one. Every attempt is given the time that is LEFT of the deadline, and the command itself is run with that same deadline — so a hanging `sudo` is killed when the time is up and the attempt counts as **failed** (exit `124`), not as a crash. The wait then ends at the deadline and `apply` refuses |
 | Is there a fallback to another manager? | **No.** A check that answered about a manager the launch will never reach certifies a launch that cannot start: the launch reaches the **agent's** manager, and if that one is gone the launch refuses. There is exactly one manager the launch will reach, and it is the only one the check may ask |
-| How is the scope stopped? | **As the agent.** The developer's own `systemctl --user` cannot stop it — a manager answers one user. The supported verb is `agent-account session <id> --stop`: it performs the transition the launch itself uses (as the agent, with `XDG_RUNTIME_DIR=/run/user/<uid>`), so it needs no rule of its own, and it confirms the state **after** the stop rather than trusting the stop's own exit code — it prints `stopped` and exits `0` only once the unit is really gone, and `unknown` and exits `3` otherwise. MEASURED on this host: stopping it takes the whole tree with it, descendants included |
+| How is the scope stopped? | **As the agent.** The developer's own `systemctl --user` cannot stop it — a manager answers one user. The supported verb is `agent-account session <id> --stop`: it performs the transition the launch itself uses (as the agent, with `XDG_RUNTIME_DIR=/run/user/<uid>`), so it needs no rule of its own, and it confirms the state **after** the stop rather than trusting the stop's own exit code — it prints `stopped` and exits `0` only once the unit is really gone, and `unknown` and exits `3` otherwise. MEASURED on this host: stopping it takes the whole tree with it, descendants included. The same verb with `--kill` is the hard stop — `SIGKILL` to every process in the scope, at once, no timeout to wait for — and it is confirmed by the same state-after query, so a kill that found the scope already gone is `stopped` and a kill that could not be confirmed is exit `3` |
 | Is the check's question the launcher's question? | **Yes, and it is the same predicate.** Both ask for the tool that creates the scope — at the absolute path `/usr/bin/systemd-run`, never whatever a `PATH` would resolve to — **and** the manager that would hold it. A socket on its own is not enough: a host that has the manager but no `systemd-run` cannot hold a scope, and `check` must not certify a host whose `run` refuses. The scope the check creates is created **the way the launch creates it** — as the agent, in the agent's manager, with the agent's runtime directory — and only the command inside it differs: a reader instead of the agent's work |
 
 ### The limits are not a boundary between agents
@@ -1852,6 +1919,13 @@ there.
 ## Install
 
 Prerequisites: a Linux host with ACL support, `sudo`, [`bubblewrap`](https://github.com/containers/bubblewrap) (`/usr/bin/bwrap`, for the filesystem view `run` builds), and [`uv`](https://docs.astral.sh/uv/).
+
+Two more are needed by the **hard stop** (`session <id> --kill`) and by the installer:
+`/usr/bin/python3` (the installer builds the tool's venv from it, and the bound reads
+the monotonic clock with it) and **GNU coreutils `timeout`** (`/usr/bin/timeout` — the
+tool that stops the command and then kills its process group). A host whose `timeout`
+is not coreutils' cannot bound a command, and the kill is then **not sent at all**:
+the verb reports `unknown` (exit `3`).
 
 ```console
 $ sudo ./install.sh
@@ -2132,7 +2206,7 @@ agent-account [OPTIONS] check    [ROOTS...]
 agent-account [OPTIONS] plan --project DIR
 agent-account [OPTIONS] run -- COMMAND [ARGS...]
 agent-account [OPTIONS] heavy -- COMMAND [ARGS...]
-agent-account [OPTIONS] session ID [--stop]
+agent-account [OPTIONS] session ID [--stop | --kill]
 agent-account [OPTIONS] rollback [ROOTS...]
 ```
 
@@ -2160,7 +2234,10 @@ prints ONE word — `running`, `stopped` or `unknown` — and
 `unknown` is never `stopped`, so the verb exits `3` when it could not tell — which includes
 the first moments of a launch, whose scope is created during it. With `--stop` it
 stops the scope FIRST and reports the state **after** the stop, so the exit code is `0` only
-when the cleanup is confirmed. The contract it keeps is written down in
+when the cleanup is confirmed; with `--kill` it kills the whole scope outright —
+`SIGKILL` to every process in it, no signal it can ignore and no timeout to wait for —
+and confirms the cleanup the same way. The two are different operations and asking for
+both is refused (exit `2`). The contract it keeps is written down in
 [The external process-runner contract](#the-external-process-runner-contract).
 
 `check` needs no root, but reading another user's sudo rules does. Run unprivileged, it
@@ -2244,6 +2321,21 @@ $ AGENT_ISOLATION_CONTAINER_TEST=1 uv run pytest -m container -v
 $ AGENT_ISOLATION_VM_TEST=1 uv run pytest -m vm -v
 ```
 
+The **systemd live suite** is opt-in in the same way, and for the same reason — it puts
+a real transient scope on a real user manager:
+
+```console
+$ AGENT_ISOLATION_SYSTEMD_TEST=1 uv run pytest tests/test_systemd_live.py -v
+```
+
+It needs the provisioned `agent` account, its own systemd user manager
+(`/run/user/<uid>`) and the `sudo` rule the tool writes, so it runs on a disposable
+host and **not** in the ordinary CI: the GitHub runner has neither a user manager for
+the runner's account nor the `agent` account, and the suite would skip there rather
+than prove anything. The hard stop (`--kill`) is therefore proved on a real host by
+that suite, and by the process-tree tests in `tests/test_systemd.py`, which need no
+manager at all.
+
 For a diagnosis, pytest itself answers — no extra plugin is needed:
 
 ```console
@@ -2267,7 +2359,10 @@ that cannot be switched off, and a failure that says what ran, how it ended and
 what it said. A command that timed out and a command that refused are different
 exceptions, so the two are never confused. The timeout ends the command it
 started; a process that command spawned outlives it, so a case that needs the
-whole tree gone starts it in its own session and signals the group.
+whole tree gone starts it in its own session and signals the group. The
+timeout ends the WAITING too: a descendant that inherited stdout keeps its
+pipe open, and the helper closes it instead of waiting for the end of a pipe
+that is not its own.
 
 `apply` needs root and is not covered by that suite; `check` is the verdict you run on a
 real host.

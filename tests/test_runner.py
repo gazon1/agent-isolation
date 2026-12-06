@@ -4,11 +4,14 @@ import errno
 import os
 import pathlib
 import pwd
+import signal
 import sys
 import tempfile
+import time
 
 import pytest
 
+from agent_isolation import runner as runner_module
 from agent_isolation.accounts import PRIVILEGED_GROUPS, GroupEntry, PasswdEntry
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.launcher import bin_dirs
@@ -893,6 +896,101 @@ class TestADeadlineIsAQuestionWithAnAnswer:
         result = runner.capture(sys.executable, '-c', 'print("here")', timeout=30)
         assert result.rc == 0, result
         assert result.out.strip() == 'here', result.out
+
+    def test_a_descendant_that_holds_the_pipes_does_not_hold_the_tool(self):
+        """THE DEADLINE ENDS THE WAITING, NOT ONLY THE COMMAND. A
+        descendant that inherited the pipes keeps them open long after the
+        child is gone — so the tool must not read them to the end: it stops
+        waiting and reports the timeout.
+
+        This is the shape of a manager question that hangs: the answer is
+        not coming, and the tool has a deadline for exactly that.
+        """
+        runner = Runner()
+        started = time.monotonic()
+        result = runner.capture(
+            sys.executable, '-c',
+            'import subprocess, sys, time; '
+            'subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]); '
+            'time.sleep(30)',
+            timeout=1.0,
+        )
+        elapsed = time.monotonic() - started
+        assert result.rc == 124, result
+        # The tool did not sit through the descendant: the deadline is a
+        # budget of waiting, and it was spent.
+        assert elapsed < 10.0, elapsed
+
+    def test_the_deadline_is_spent_once(self, monkeypatch):
+        """THE DEADLINE IS NOT SPENT TWICE. There is no grace period AFTER
+        the timeout: a wait for a process this user cannot signal would push
+        the answer past the caller's deadline, and the deadline is the
+        moment the tool stops waiting.
+        """
+        real_kill = os.kill
+
+        def refuse(pid, sig):
+            if sig == signal.SIGKILL:
+                raise PermissionError(1, 'Operation not permitted')
+            return real_kill(pid, sig)
+
+        monkeypatch.setattr(os, 'kill', refuse)
+        runner = Runner()
+        started = time.monotonic()
+        result = runner.capture(sys.executable, '-c', 'import time; time.sleep(3)', timeout=0.2)
+        elapsed = time.monotonic() - started
+        assert result.rc == 124, result
+        assert elapsed < 0.5, f'the tool waited {elapsed:.2f}s for a deadline of 0.2s'
+
+    def test_a_command_this_user_cannot_signal_is_still_a_failed_command(self, monkeypatch):
+        """A sudo THAT CHANGED THE UID IS ROOT'S, and the signal to it is
+        refused (MEASURED on this host). The deadline is still reported as a
+        deadline — a refused signal is not a traceback, and the command is
+        left to die on its own.
+
+        AND IT IS LEFT ALIVE. The child outlives the deadline — it is five
+        seconds long — because nobody here could signal it, and the tool
+        says so in its answer instead of pretending the command is over.
+        The child is taken down and REAPED here, so the test leaves no
+        zombie behind it.
+        """
+        real_kill = os.kill
+        refused = []
+
+        def refuse(pid, sig):
+            if sig == signal.SIGKILL:
+                refused.append(pid)
+                raise PermissionError(1, 'Operation not permitted')
+            return real_kill(pid, sig)
+
+        monkeypatch.setattr(os, 'kill', refuse)
+        runner = Runner()
+        started = time.monotonic()
+        result = runner.capture(sys.executable, '-c', 'import time; time.sleep(5)', timeout=0.2)
+        elapsed = time.monotonic() - started
+        assert result.rc == 124, result
+        assert 'timed out' in result.err, result.err
+        assert elapsed < 0.5, f'the tool waited {elapsed:.2f}s for a deadline of 0.2s'
+        # THE COMMAND IS STILL THERE: the signal was refused, so the tool
+        # did not pretend the command was finished.
+        assert refused, 'the tool never tried to stop the command'
+        pid = refused[-1]
+        assert pathlib.Path(f'/proc/{pid}').exists(), 'the command was stopped after all'
+        # AND IT IS KEPT, WITH THE EXIT CODE IT REALLY HAS — which is none
+        # yet: the tool does not invent one to make the child look finished.
+        abandoned = [proc for proc in runner_module._ABANDONED if proc.pid == pid]
+        assert abandoned, runner_module._ABANDONED
+        assert abandoned[0].returncode is None, 'the exit code was invented'
+        # AND THE TEST LEAVES NO ZOMBIE: the signal is allowed again, the
+        # child is taken down, and it is reaped.
+        monkeypatch.undo()
+        real_kill(pid, signal.SIGKILL)
+        for _ in range(50):
+            if abandoned[0].poll() is not None:
+                break
+            time.sleep(0.05)
+        assert abandoned[0].poll() is not None, 'the child was not reaped'
+        assert not pathlib.Path(f'/proc/{pid}').exists(), 'the child is still there'
 
 class TestTheIdentityOfDescendants:
     """The acceptance criterion for the launcher work is the identity of the

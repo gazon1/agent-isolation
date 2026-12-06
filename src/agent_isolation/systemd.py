@@ -68,6 +68,7 @@ from __future__ import annotations
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import time
 import uuid
@@ -891,8 +892,279 @@ def scope_stop_argv(unit: str) -> list[str]:
     """
     return [SYSTEMCTL, "--user", "stop", scope_name(unit)]
 
+#: How long the HARD stop waits for the killed scope to be GONE, and how
+#: often it asks in the meantime.
+#:
+#: `systemctl kill` sends the signal and RETURNS — it does not wait for the
+#: signalled processes to die — so the state asked right after it can still see
+#: a tree that is on its way out. SIGKILL ends a process at once, unless it is
+#: stuck in an uninterruptible sleep, and then it can outlive any wait: so the
+#: wait is BOUNDED, and a tree that is still there when the bound is spent
+#: stays `running` — a failure, and never a cleanup.
+KILL_SETTLE_SECONDS = 2.0
 
-def manager_argv(uid: int, agent_user: str, argv: Sequence[str]) -> list[str]:
+#: How often the state is asked while the killed scope is settling.
+KILL_POLL_SECONDS = 0.05
+
+#: How long the AGENT's manager may take to answer the question BEFORE
+#: the kill and the kill itself. They SHARE this one budget.
+#:
+#: The kill is one question of the manager, and a question that never comes
+#: back must not hold the verb FOREVER — so the question has a DEADLINE,
+#: and a question that ran out of time is a question that was NOT answered:
+#: never a state, and never a cleanup.
+KILL_COMMAND_SECONDS = 5.0
+
+
+def scope_kill_argv(unit: str) -> list[str]:
+    """The `systemctl` arguments that KILL the scope's whole tree, at once.
+
+    `--stop` asks the unit to stop: systemd sends SIGTERM and waits for
+    the tree to go, and falls back to SIGKILL only when the stop TIMES OUT —
+    so a process that ignores SIGTERM holds the whole stop for that timeout
+    (MEASURED on this host: the graceful stop of a scope holding such a
+    process waits out the manager's `TimeoutStopSec` before the process
+    dies). This is the stop without the wait: SIGKILL to EVERY process the
+    unit holds, in one operation, and no timeout to sit through.
+
+    `--kill-whom=all` is what makes it SCOPE-WIDE: it names every process
+    the unit holds and not only its main one — and the cgroup is what holds
+    a descendant that made a POSIX session of its own (`setsid`) or that
+    ignores SIGTERM.
+
+    The kill is NOT a cleanup on its own: a scope that is already gone
+    answers "Unit … not loaded", so the state after it is what says whether
+    anything died — and a kill that failed for any OTHER reason is a failure
+    of the operation, not a cleanup.
+    """
+    return [
+        SYSTEMCTL, "--user", "kill",
+        "--signal=SIGKILL", "--kill-whom=all",
+        scope_name(unit),
+    ]
+
+
+#: The host's own `timeout`. It is what bounds a command INSIDE the
+#: transition into the agent: the process that answers the question runs as
+#: the AGENT, and the developer cannot signal it — MEASURED on this host: a
+#: signal to a process of the agent's user is refused, so a timeout that
+#: stopped only the `sudo` in front of it would leave the agent's own
+#: `systemctl` running.
+TIMEOUT = "/usr/bin/timeout"
+
+#: The python that reads the clock inside the transition. The path is
+#: absolute: the command runs with an empty environment (`env -i`), so
+#: nothing can be found by name.
+#:
+#: The interpreter is the host's own: `install.sh` refuses to install the
+#: tool without `/usr/bin/python3` (it builds the venv from it), so a host
+#: that has the tool has this one — and this one reads the monotonic clock.
+BOUND_PYTHON = "/usr/bin/python3"
+
+#: How long after it was told to stop the command may take to die.
+MANAGER_KILL_AFTER = 0.1
+
+#: The margin between the caller's deadline and the bound written inside the
+#: transition. The bound is told to stop a moment before the deadline and is
+#: killed after that, so it is written this much BEFORE the deadline the
+#: caller waits for.
+MANAGER_BOUND_MARGIN = 0.25
+
+#: What the bound itself refuses: a command that has less than half a second
+#: left is not run at all. `timeout 0` means NO timeout, so a bound that
+#: rounded to zero would unbind the very command the bound was for.
+BOUND_MIN_SECONDS = 0.5
+
+#: The smallest budget a destructive question may be asked with: the bound
+#: needs the margin and the smallest bound worth giving — the SAME smallest
+#: bound the bound itself enforces — and a budget smaller than that cannot
+#: hold one. There is ONE smallest bound, and it is `BOUND_MIN_SECONDS`.
+MANAGER_MIN_REMAINING = MANAGER_BOUND_MARGIN + BOUND_MIN_SECONDS
+
+#: The script that bounds a command inside the transition.
+#:
+#: IT IS AN ABSOLUTE DEADLINE, NOT A DURATION — and that is the whole point.
+#: The command runs as the AGENT, inside the transition, and nobody on this
+#: side of the transition can signal it: so the bound has to be given to the
+#: command itself. A DURATION would start counting when the transition is
+#: done — and the transition is not free (MEASURED on this host: 0.30 s with
+#: a cold PAM cache and 0.04 s when it is warm), so a duration would be a
+#: guess about a cost nobody can bound from here, and a guess that is wrong
+#: outlives the deadline it was written for. An ABSOLUTE DEADLINE does not
+#: care how long the transition took: the deadline is the same moment for
+#: the caller and for the command, and the time the transition spent is spent
+#: INSIDE it.
+#:
+#: So the script reads the clock, works out what is LEFT of the deadline, and
+#: hands that to `timeout`. And when there is nothing left — the transition
+#: ate the whole deadline — it refuses: 125, and the command is NOT run. A
+#: destructive command that cannot be bounded is not sent.
+#:
+#: The clock it reads is the CALLER'S clock: CLOCK_MONOTONIC, in
+#: nanoseconds, the same machine-wide clock `time.monotonic()` reads on this
+#: side. So the deadline is not translated into another domain and back —
+#: it is the same number, and the command works out what is left of it in
+#: the only clock that cannot jump under its feet.
+#:
+#: `timeout` still does the stopping: the script hands it the duration and
+#: replaces itself with it, so the escalation (SIGTERM, then SIGKILL) and
+#: the process group are coreutils' and not ours.
+BOUND_SCRIPT = (
+    "import os, sys, time\n"
+    "deadline = int(sys.argv[1])\n"
+    "remaining = (deadline - time.monotonic_ns()) / 1e9\n"
+    # Half a second is the least a command can be given: it has to be told
+    # to stop and to die, and `timeout 0` means NO timeout at all.
+    f"if remaining < {BOUND_MIN_SECONDS}: sys.exit(125)\n"
+    f"os.execv({TIMEOUT!r}, [{TIMEOUT!r}, '--kill-after={MANAGER_KILL_AFTER}', "
+    "f'{remaining:.6f}', *sys.argv[2:]])\n"
+)
+
+def _can_bound(budget: float) -> bool | None:
+    """Whether this host's `timeout` can bound a command the way the bound needs.
+
+    THE CHECK IS A CAPABILITY, NOT A FILE. A `timeout` that IS there is not
+    enough: the bound needs the GNU semantics — the process group that takes
+    the descendants with it, and `--kill-after` — and a `timeout` of another
+    family (busybox, a toy) has neither. So the host is ASKED: the tool has to
+    say it is coreutils', and it has to run a command with the options the
+    bound uses.
+
+    AND THE ASK IS GIVEN A BUDGET. The two questions are asked with what is
+    LEFT of `budget`, and the answer is `None` when the host could not be
+    asked in time: that is neither a yes nor a no, it is a host that was NOT
+    asked — and the caller treats it as a host that cannot bound.
+    """
+    if not all(
+        os.path.exists(tool) and os.access(tool, os.X_OK)
+        for tool in (TIMEOUT, BOUND_PYTHON)
+    ):
+        return False
+    end = time.monotonic() + budget
+
+    def ask(argv: list[str]):
+        """One question to the host, with what is left of the budget."""
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            return subprocess.run(argv, capture_output=True, text=True, timeout=remaining)
+        except subprocess.TimeoutExpired:
+            return None
+
+    try:
+        version = ask([TIMEOUT, "--version"])
+    except OSError:
+        # The tool could not be RUN at all: this host has no usable
+        # `timeout`, and that is an answer, not a question that went
+        # unanswered.
+        return False
+    if version is None:
+        # The host did not answer in time: it is not a host that cannot
+        # bound, it is a host that was NOT ASKED — and it is not
+        # remembered, so the next question may ask it again.
+        return None
+    if version.returncode != 0 or "coreutils" not in version.stdout:
+        return False
+    try:
+        probe = ask([TIMEOUT, f"--kill-after={MANAGER_KILL_AFTER}", "10", "true"])
+    except OSError:
+        return False
+    if probe is None:
+        # NOT ANSWERED IN TIME — the same as above: not remembered, and the
+        # caller treats it as a host it cannot ask.
+        return None
+    return probe.returncode == 0
+
+
+#: What the host answered when it was asked whether it can bound a command —
+#: and NOTHING until it was asked. `None` means "not asked yet".
+_CAPABILITY: bool | None = None
+
+
+def can_bound(budget: float) -> bool:
+    """Whether this host can BOUND a command: the GNU coreutils `timeout`
+    the bound needs, and the python that reads the clock the bound is
+    written in.
+
+    THE HOST IS ASKED WHEN IT IS NEEDED, NOT WHEN THE MODULE IS READ. A
+    command that only asks the manager what it can see does not need a
+    bound, and importing this module must not run anything: the probe asks
+    the host two questions with two processes, and a CLI that only prints a
+    report must not pay for them. So the answer is asked the first time a
+    bound is wanted, and KEPT: the host does not change its tools while the
+    tool runs.
+
+    THE PROBE IS GIVEN THE CALLER'S BUDGET. The probe runs two commands,
+    and they are given what is LEFT of the caller's deadline: a probe that
+    spends the whole budget on the question it was to enable is a worse
+    answer than no answer at all. So a host that cannot be asked in time is
+    a host that CANNOT BOUND — the answer is `False`, nothing is sent, and
+    the operation is `unknown`.
+
+    A host that cannot bound cannot be trusted with a bound: the hard stop
+    is REFUSED there, predictably, and BEFORE anything is sent.
+    """
+    global _CAPABILITY
+    if _CAPABILITY is None:
+        if budget <= 0:
+            return False
+        answer = _can_bound(budget)
+        if answer is not None:
+            # A host that ANSWERED is remembered; a host that could not be
+            # asked in time is not — it may answer the next question, with
+            # a budget of its own.
+            _CAPABILITY = answer
+        return bool(answer)
+    return _CAPABILITY
+
+
+class BoundRefused(Exception):
+    """A command that could not be given a bound, so it is not run at all.
+
+    IT FAILS CLOSED. A function that promises bounded execution must not
+    answer with an unbounded command: a caller that asked for a bound and
+    got a plain one back would be running a destructive command with no
+    bound at all, and would not know it.
+    """
+
+
+def bounded_argv(argv: Sequence[str], deadline: int) -> list[str]:
+    """The argv of a command that cannot outlive the deadline it was given.
+
+    THE COMMAND IS BOUNDED FROM THE INSIDE. The question is asked inside the
+    transition into the agent, and the process that answers it runs as the
+    AGENT — and the developer cannot signal it. So the bound has to be given
+    to the command itself: it is told to stop (SIGTERM) and then killed
+    (SIGKILL) BEFORE the caller's deadline is spent, and the caller's own
+    timeout is the last resort, not the plan.
+
+    THE DEADLINE IS ABSOLUTE, AND IT IS IN THE CALLER'S OWN CLOCK. `deadline`
+    is the moment the command must be dead by, in nanoseconds of
+    CLOCK_MONOTONIC — the machine-wide clock `time.monotonic()` reads, so the
+    command inside the transition reads the SAME numbers and the deadline is
+    not translated into another clock and back. It is the SAME moment the
+    caller's deadline falls on, not a duration that starts when the
+    transition is done: whatever the transition costs is spent inside the
+    deadline, instead of being guessed at before the command is even
+    started.
+
+    A HOST THAT CANNOT BOUND SAYS SO. There is no plain argv to fall back
+    on: a command that was promised a bound and cannot have one is refused
+    (`BoundRefused`), because an unbounded command under the name of a
+    bounded one is worse than no command.
+    """
+    remaining = (deadline - time.monotonic_ns()) / 1e9
+    if not can_bound(remaining):
+        raise BoundRefused(f"this host cannot bound the command with {TIMEOUT}")
+    return [BOUND_PYTHON, "-c", BOUND_SCRIPT, str(deadline), *argv]
+
+
+def manager_argv(
+    uid: int,
+    agent_user: str,
+    argv: Sequence[str],
+) -> list[str]:
     """The argv that asks the AGENT's own user manager, from the developer's side.
 
     A manager answers ONE user, so the question has to be asked INSIDE the
@@ -900,6 +1172,13 @@ def manager_argv(uid: int, agent_user: str, argv: Sequence[str]) -> list[str]:
     XDG_RUNTIME_DIR=/run/user/<uid> systemctl --user ...`. The runtime
     directory is where that manager's bus is, and `env -i` keeps the caller's
     environment out of the question.
+
+    THE TRANSITION IS BUILT HERE, AND NOTHING ELSE. The bound is not part of
+    it: the bound belongs to the COMMAND, and the command is what the
+    transition carries — so the caller builds the command (bounded or not)
+    and hands it over. One question, one place: there is no second way to
+    ask the manager, and no way to tell a bounded question from an unbounded
+    one by looking at the arguments afterwards.
     """
     return [
         "sudo", "--non-interactive", f"--user={agent_user}", "--",
@@ -907,6 +1186,7 @@ def manager_argv(uid: int, agent_user: str, argv: Sequence[str]) -> list[str]:
         f"XDG_RUNTIME_DIR={agent_runtime_dir(uid)}",
         *argv,
     ]
+
 
 
 def _properties(out: str) -> dict[str, str]:
@@ -1015,11 +1295,119 @@ class Scopes:
             )
         return entry.uid
 
-    def _ask(self, argv: Sequence[str]) -> Result:
-        """Ask the agent's own user manager, from the developer's side."""
-        return self.runner.capture(*manager_argv(self._uid(), self.agent_user, argv))
+    def _ask(
+        self,
+        argv: Sequence[str],
+        deadline: float | None = None,
+        destructive: bool = False,
+    ) -> Result:
+        """Ask the agent's own user manager, from the developer's side.
 
-    def _existed(self, unit: str) -> bool:
+        A DEADLINE, when the caller has one, is the caller's: the question
+        is given up on when the deadline is spent, and a question that ran
+        out of time is a question that was NOT ANSWERED — so it is
+        reported as the failure it is, and never as a state.
+
+        THE QUESTION IS ASKED BOUNDED OR UNBOUNDED, AND THE CALLER SAYS
+        WHICH. A question with no deadline is asked as it always was. A
+        question with a deadline is asked BOUNDED: the command runs as the
+        agent, and the developer cannot signal it — so the bound is given to
+        the command itself, by the ABSOLUTE deadline the caller was given:
+        the time the transition spent is spent inside that deadline, and not
+        guessed at before the command is even started. The caller's own
+        timeout is the last resort, not the plan.
+
+        THE QUESTIONS THAT MERELY LOOK ARE BOUNDED THE SAME WAY. They change
+        nothing, so a command that outlived the caller's timeout would harm
+        nothing either — but a command that outlives it while holding the
+        pipes open would hold the TOOL with it, and the tool must not wait
+        for a question that ran out of time. So every question that has a
+        deadline is bounded inside the transition.
+
+        A QUESTION THAT CANNOT BE BOUNDED IS NOT ASKED AT ALL. The bound is
+        what makes the question safe: the command that answers it runs as
+        the AGENT, and nobody on this side can signal it — so a question
+        that is asked without a bound is a question this side cannot stop,
+        and the caller's own timeout would only end the WAITING for it, not
+        the command. So a host that cannot bound a question is not asked it:
+        the answer is `unknown`, which is never `stopped`.
+
+        THE ASK IS INSIDE THE DEADLINE. Whether the host can bound is a
+        question the host has to answer, and it is asked with what is LEFT
+        of the deadline: a probe that spends the whole budget on the
+        question it was to enable is a worse answer than no answer. So what
+        is left of the deadline is read AGAIN after the probe, and the bound
+        is written in what is left of it.
+
+        A DESTRUCTIVE QUESTION IS REFUSED WHEN THERE IS NO ROOM FOR A BOUND.
+        A question that asks the manager to CHANGE something (the kill)
+        must not outlive the deadline, and nobody on this side of the
+        transition can stop it: so when what is left of the deadline cannot
+        hold a bound worth giving — the command has to be told to stop and to
+        die inside it — the question is NOT asked at all. A destructive
+        command that nobody confirmed is worse than no command. A question
+        that merely LOOKS is asked anyway: it changes nothing, and the only
+        thing it may cost is the wait.
+
+        WITHOUT a deadline the question is asked as it always was — the
+        `--stop` path and the plain report keep their own timing.
+        """
+        uid = self._uid()
+        if deadline is None:
+            if destructive:
+                # A DESTRUCTIVE QUESTION WITHOUT A DEADLINE IS NOT ASKED. It
+                # would be a command nobody here can hold to anything, and a
+                # signal nobody confirmed is worse than no signal.
+                return Result(124, "", "the destructive question has no deadline")
+            # NO DEADLINE, NO BOUND: the question is asked as it always was.
+            return self.runner.capture(*manager_argv(uid, self.agent_user, argv))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            # The budget is spent: the question is NOT asked at all, and
+            # an unasked question is answered by nobody.
+            return Result(124, "", "the deadline is spent")
+        if not can_bound(remaining):
+            # This question CANNOT be given a bound: the command that
+            # answers it would run as the agent with nobody here able
+            # to stop it, and the caller's timeout would only end the
+            # waiting for it. So it is NOT asked — an unbounded question
+            # is not a question this side can hold to its deadline.
+            #
+            # THE PROBE IS GIVEN WHAT IS LEFT OF THE BUDGET: asking the
+            # host may not take more than the question it was to enable.
+            return Result(124, "", "the question cannot be bounded")
+        # AND THE PROBE SPENT PART OF THE BUDGET, so what is left of it is
+        # read AGAIN: the bound is written in the caller's deadline, and
+        # nothing may be spent outside it.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return Result(124, "", "the deadline is spent")
+        if destructive and remaining < MANAGER_MIN_REMAINING:
+            # There is no room for a bound: the command would have to be
+            # told to stop and to die inside what is left, and what is
+            # left is not enough for that. So it is NOT asked — a
+            # destructive command that outlives the deadline is a signal
+            # nobody confirmed.
+            return Result(124, "", "the question cannot be bounded")
+        # THE BOUND IS THE CALLER'S DEADLINE, IN ABSOLUTE TIME. The command
+        # inside the transition reads the same clock and works out what is
+        # left of it for itself — so the transition is INSIDE the deadline
+        # instead of being a guess about a cost nobody can bound from here.
+        # THE DEADLINE IS IN THE CLOCK THE COMMAND READS. CLOCK_MONOTONIC
+        # is the machine's own monotonic clock: every process on the
+        # machine reads the same numbers and the clock never steps. The
+        # wall clock would not do — it can jump, and a jump between this
+        # reading and the command's reading would move the deadline the
+        # command sees and not the one the caller waits for.
+        inner = time.monotonic_ns() + int(remaining * 1e9) - int(MANAGER_BOUND_MARGIN * 1e9)
+        try:
+            command = bounded_argv(argv, inner)
+        except BoundRefused as error:
+            # The question could not be given a bound: so it is NOT asked.
+            return Result(124, "", str(error))
+        return self.runner.capture(*manager_argv(uid, self.agent_user, command), timeout=remaining)
+
+    def _existed(self, unit: str, deadline: float | None = None) -> bool:
         """Whether the AGENT's journal remembers this scope.
 
         The scope is created during the launch, so a scope that is not there
@@ -1027,20 +1415,26 @@ class Scopes:
         the two apart. The journal can: it remembers the scope that was
         started, and it remembers nothing about a name that never was.
         """
-        result = self._ask(scope_journal_argv(unit))
+        result = self._ask(scope_journal_argv(unit), deadline)
         return result.rc == 0 and bool(result.out.strip())
 
-    def state(self, session: SessionId) -> str:
-        """Whether the session is still running: running, stopped, or unknown."""
+    def state(self, session: SessionId, deadline: float | None = None) -> str:
+        """Whether the session is still running: running, stopped, or unknown.
+
+        A DEADLINE, when the caller has one, bounds the questions this
+        asks: the scope, and — for a scope that is not there — the journal
+        that says whether it ever was. A question that ran out of time
+        establishes NOTHING, so it is `unknown`: never `stopped`.
+        """
         unit = self.unit(session)
-        result = self._ask(scope_show_argv(unit))
+        result = self._ask(scope_show_argv(unit), deadline)
         if result.rc != 0:
             return STATE_UNKNOWN
         # The journal is asked about a scope that is NOT THERE, and only
         # about a scope that is not there because it was never loaded:
         # `not-found` is the one load state that says "there is no unit".
         gone = _properties(result.out).get("LoadState") == "not-found"
-        return parse_state(result.rc, result.out, existed=self._existed(unit) if gone else False)
+        return parse_state(result.rc, result.out, existed=self._existed(unit, deadline) if gone else False)
 
     def stop(self, session: SessionId) -> str:
         """Stop the session's scope, and report the state AFTER the stop.
@@ -1059,3 +1453,99 @@ class Scopes:
         unit = self.unit(session)
         self._ask(scope_stop_argv(unit))
         return self.state(session)
+
+    def kill(self, session: SessionId, timeout: float = KILL_SETTLE_SECONDS) -> str:
+        """Kill the session's scope outright, and report the state AFTER.
+
+        THE SAME RULE AS THE STOP, AND THE SAME ONE WORD. The kill's own
+        exit code is not the answer — a scope that was killed answers "0",
+        and a scope that could not be killed answers something else — so
+        only the state AFTER the kill is evidence, and `unknown` is never
+        `stopped`. A kill that could not be confirmed is not a cleanup.
+
+        THE STATE BEFORE THE KILL DECIDES WHETHER THERE IS ANYTHING TO
+        KILL. A scope that holds no processes is ALREADY STOPPED, and a
+        signal to it is a signal to nothing: so the scope is asked first,
+        and a scope that is already stopped is reported as it is, WITHOUT a
+        kill that could only fail. A scope that holds a tree is killed, and
+        a scope whose state cannot be read is killed CONSERVATIVELY — but
+        never reported as cleaned up without a confirmation that comes
+        AFTER the kill.
+
+        A KILL THAT FAILED IS A FAILED OPERATION. An unsuccessful signal
+        proves nothing: not that the tree is gone, and not that it is
+        still there. So a kill that failed is `unknown` — even when the
+        scope happens to be gone afterwards, and even when the scope was
+        already gone BEFORE the kill (a scope the journal does not
+        remember is `unknown`, not `stopped`).
+
+        THE KILL IS NOT FINISHED WHEN THE COMMAND RETURNS. `systemctl
+        kill` sends the signal and returns; it does not wait for the
+        signalled processes to die, so the state asked right after it can
+        still see a tree that is on its way out. The state is therefore
+        asked until it says `stopped` (or `unknown`), and a tree that is
+        still there when the wait is spent stays `running`: a failure, and
+        never a cleanup.
+
+        REPEATING IT IS SAFE. The kill names a scope, not a process, and a
+        scope that is already stopped is not signalled at all — so a second
+        `--kill` on a session that is already over reports the same thing
+        the first one did.
+        """
+        unit = self.unit(session)
+        # The manager gets a DEADLINE: the question before the kill and the
+        # kill itself SHARE this one budget, so a question that never comes
+        # back cannot hold the verb FOREVER.
+        deadline = time.monotonic() + KILL_COMMAND_SECONDS
+        # WAS THERE ANYTHING TO KILL? The scope is asked BEFORE the kill,
+        # so the question is about the scope as it WAS. The answer is read
+        # with the ONE rule the plain report uses: a scope that holds no
+        # processes is stopped, a scope that holds a tree is running, and
+        # an answer that cannot be read is unknown.
+        before = self.state(session, deadline)
+        if before == STATE_STOPPED:
+            # NOTHING TO KILL: the scope holds no processes, so a signal
+            # to it could only fail — and a failed signal is a failed
+            # operation. The operation is not started at all.
+            return STATE_STOPPED
+        # The kill is a BOUNDED question: it must not outlive the deadline,
+        # and nobody on this side of the transition can stop it.
+        result = self._ask(scope_kill_argv(unit), deadline, destructive=True)
+        if result.rc != 0:
+            # The signal FAILED: nothing was proved, so nothing is
+            # reported but the truth — not even when the scope happens to
+            # be gone afterwards.
+            return STATE_UNKNOWN
+        return self._settled_state(session, timeout)
+
+    def _settled_state(self, session: SessionId, timeout: float) -> str:
+        """The state AFTER the kill, once the tree has had its moment to go.
+
+        The kill is confirmed by the state, and the state can be asked while
+        the tree is still leaving. `unknown` is returned as it is — a
+        manager that cannot be asked is not asked again — and a tree that is
+        still there when the wait is spent is `running`.
+
+        EVERY QUESTION GETS WHAT IS LEFT OF THE WAIT. The state is asked
+        through the same DEADLINE the wait is measured in, so no question
+        can outlive the budget it was given — and a question that ran out
+        of time is a question that was NOT ANSWERED, which is `unknown`
+        and never `stopped`.
+
+        THE LAST THING THAT WAS SEEN STANDS. When the wait is spent the
+        tree is not asked again, and what was seen when the budget ran
+        out is what is reported: a tree that was there is `running`, and
+        never a cleanup that nobody proved.
+        """
+        deadline = time.monotonic() + timeout
+        state = STATE_UNKNOWN
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # The wait is spent: the tree is not asked again, and the
+                # last thing that was SEEN is what is reported.
+                return state
+            state = self.state(session, deadline)
+            if state != STATE_RUNNING:
+                return state
+            time.sleep(min(KILL_POLL_SECONDS, remaining))
