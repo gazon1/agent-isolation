@@ -1923,9 +1923,14 @@ Prerequisites: a Linux host with ACL support, `sudo`, [`bubblewrap`](https://git
 Two more are needed by the **hard stop** (`session <id> --kill`) and by the installer:
 `/usr/bin/python3` (the installer builds the tool's venv from it, and the bound reads
 the monotonic clock with it) and **GNU coreutils `timeout`** (`/usr/bin/timeout` — the
-tool that stops the command and then kills its process group). A host whose `timeout`
+tool that stops the command, and kills it if it does not stop). A host whose `timeout`
 is not coreutils' cannot bound a command, and the kill is then **not sent at all**:
 the verb reports `unknown` (exit `3`).
+
+The bound is about the **command**, not about a tree: GNU `timeout` escalates to the
+kill only while the command it watches is still running, so a descendant that ignores
+the stop can outlive the bound. Ending a whole tree is the **scope**'s job —
+`systemctl kill --kill-whom=all` reaches every process of the unit, descendant or not.
 
 ```console
 $ sudo ./install.sh

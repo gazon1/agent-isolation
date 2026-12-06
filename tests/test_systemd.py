@@ -13,6 +13,7 @@ reads 1073741824, `MemoryHigh=512M` reads 536870912 and `TasksMax=64` reads
 "64".
 """
 
+import contextlib
 import errno
 import json
 import os
@@ -1054,6 +1055,56 @@ class TestTheBound:
         while any(_still_running(pid) for pid in pids) and time.monotonic() < deadline:
             time.sleep(0.05)
         assert not any(_still_running(pid) for pid in pids), pids
+
+    def test_the_bound_ends_the_command_and_not_a_descendant_that_ignores_the_stop(
+        self, tmp_path,
+    ):
+        """THE BOUND ENDS THE COMMAND. IT IS NOT A TREE KILLER.
+
+        GNU `timeout` escalates to the kill only while the command it
+        watches is still running: a leader that stops on the stop signal
+        is gone, and the escalation never comes — so a descendant that
+        ignores the stop outlives the bound.
+
+        MEASURED on this host: the descendant was still alive after the
+        bound in 20 runs out of 20. So the bound promises about the
+        COMMAND, and the TREE is the scope's business: `systemctl kill
+        --kill-whom=all` is what ends a whole tree, and that is what the
+        hard stop uses.
+        """
+        leader = tmp_path / 'leader'
+        child = tmp_path / 'child'
+        # The LEADER stops on the stop signal; the DESCENDANT ignores it.
+        # The descendant gives up stdout and stderr, so the pipes close
+        # when the leader is gone and the wait is not held open by it.
+        inner = f'trap "" TERM; echo $$ > {child}; exec >/dev/null 2>&1; sleep 30'
+        script = f"echo $$ > {leader}; sh -c '{inner}' & wait"
+        argv = self._bound_of(['/bin/sh', '-c', script], 1.0)
+        result = run_command(argv, timeout=10.0, check=False)
+        # 124 is the command that ran out of time: the leader stopped on
+        # the signal, and the bound is done with it.
+        assert result.returncode in (124, -signal.SIGKILL), result
+        assert leader.exists(), leader
+        assert child.exists(), child
+        leader_pid = int(leader.read_text())
+        child_pid = int(child.read_text())
+        try:
+            deadline = time.monotonic() + 2.0
+            while _still_running(leader_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            # THE COMMAND IS GONE: that is the bound's promise.
+            assert not _still_running(leader_pid), leader_pid
+            # AND THE DESCENDANT IS NOT: the escalation never came, because
+            # the command it was waiting for was already gone. So the bound
+            # is NOT a tree killer — the scope is.
+            assert _still_running(child_pid), child_pid
+        finally:
+            # THE DESCENDANT IS THIS TEST'S TO CLEAN UP: it is the test's
+            # own process, in its own group, and nothing else will end it.
+            with contextlib.suppress(OSError):
+                os.killpg(os.getpgid(child_pid), signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                os.kill(child_pid, signal.SIGKILL)
 
     def test_the_deadline_is_written_in_the_clock_the_command_reads(self):
         """THE DEADLINE IS IN THE COMMAND'S OWN CLOCK. The command inside

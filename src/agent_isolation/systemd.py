@@ -1009,6 +1009,11 @@ MANAGER_MIN_REMAINING = MANAGER_BOUND_MARGIN + BOUND_MIN_SECONDS
 #: `timeout` still does the stopping: the script hands it the duration and
 #: replaces itself with it, so the escalation (SIGTERM, then SIGKILL) and
 #: the process group are coreutils' and not ours.
+#:
+#: What the escalation reaches is the COMMAND, not a tree: coreutils sends
+#: the kill only while the command it watches is still running, so a
+#: descendant that ignores the stop outlives the bound. Ending a whole tree
+#: is the scope's job (`systemctl kill --kill-whom=all`), not `timeout`'s.
 BOUND_SCRIPT = (
     "import os, sys, time\n"
     "deadline = int(sys.argv[1])\n"
@@ -1024,8 +1029,8 @@ def _can_bound(budget: float) -> bool | None:
     """Whether this host's `timeout` can bound a command the way the bound needs.
 
     THE CHECK IS A CAPABILITY, NOT A FILE. A `timeout` that IS there is not
-    enough: the bound needs the GNU semantics — the process group that takes
-    the descendants with it, and `--kill-after` — and a `timeout` of another
+    enough: the bound needs the GNU semantics — the stop, the kill and the
+    `--kill-after` that makes the escalation — and a `timeout` of another
     family (busybox, a toy) has neither. So the host is ASKED: the tool has to
     say it is coreutils', and it has to run a command with the options the
     bound uses.

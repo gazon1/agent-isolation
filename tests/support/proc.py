@@ -28,6 +28,12 @@ ends the WAITING: the command it started is killed and reaped, the pipes are
 closed, and whatever a descendant does with them afterwards is the
 descendant's own business.
 
+THE TIMEOUT AND THE CLEANUP ARE TWO CLOCKS. The timeout is the deadline of
+the COMMAND: when it falls, the helper stops waiting for the command. Ending
+the command takes a moment more, and that moment is bounded by its own
+grace (CLEANUP_GRACE), so a command that ignores the kill is not waited for
+forever either: the helper gives up and says so.
+
 AND A COMMAND THAT COULD NOT BE ENDED IS SAID SO. The timeout and the
 cleanup are two facts: a command that is still running after the helper
 finished is a leftover of the test, and the test hears about it instead of
@@ -46,6 +52,13 @@ from typing import Any
 #: Long enough for the slow fragments (an install runs for minutes), short
 #: enough that a hung command does not hold the suite forever.
 DEFAULT_TIMEOUT = 300.0
+
+#: How long the helper waits for a command it has to end to really be gone.
+#: It is SEPARATE from the command's timeout on purpose: the timeout says
+#: when to stop waiting for the command, and this says how long the ending
+#: itself may take. So a call may take its timeout PLUS this grace, and
+#: never longer.
+CLEANUP_GRACE = 5.0
 
 
 class CommandFailed(Exception):
@@ -122,6 +135,12 @@ def run_command(
 
     The timeout is mandatory. A command that never ends would hang the suite,
     so timeout=None is refused instead of quietly disabling the deadline.
+
+    The timeout is the deadline of the COMMAND. When it falls the helper
+    ends what it started, and that ending may take up to CLEANUP_GRACE more:
+    a call may therefore take its timeout plus that grace. A command that
+    could not be ended says so with CommandCleanupFailed, which is a
+    CommandTimeout with the second fact attached.
     """
     if timeout is None:
         raise TypeError('the timeout is mandatory: pass a number of seconds, not None')
@@ -179,7 +198,7 @@ def _end_the_command(proc: subprocess.Popen) -> bool:
     with contextlib.suppress(OSError):
         proc.kill()
     try:
-        proc.wait(timeout=5)
+        proc.wait(timeout=CLEANUP_GRACE)
     except subprocess.TimeoutExpired:
         ended = False
     else:

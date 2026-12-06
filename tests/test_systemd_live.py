@@ -632,7 +632,7 @@ _GNU_TIMEOUT: str | None = None
 _GNU_TIMEOUT_ASKED = False
 
 
-def _gnu_timeout() -> str | None:
+def _gnu_timeout(budget: float = 10.0) -> str | None:
     """The host's GNU `timeout`, or None when the host has no usable one.
 
     THE CLEANUP NEEDS IT, AND REFUSES WITHOUT IT. The cleanup's commands
@@ -646,6 +646,12 @@ def _gnu_timeout() -> str | None:
     is remembered only when the host gave one: a probe that ran out of time
     is asked again, so a host that was busy for a moment does not cost the
     cleanup its bound for the rest of the run.
+
+    THE ASK IS GIVEN WHAT IS LEFT OF THE BUDGET. The probe runs a command,
+    and the cleanup's budget is its deadline: so the probe may not take
+    more than what is left of it, and a probe that ran out of time is not
+    an answer - the cleanup command is NOT run, and the host is asked again
+    the next time.
     """
     global _GNU_TIMEOUT, _GNU_TIMEOUT_ASKED
     if _GNU_TIMEOUT_ASKED:
@@ -655,9 +661,11 @@ def _gnu_timeout() -> str | None:
         # remembered - the file will not appear while the suite runs.
         _GNU_TIMEOUT_ASKED = True
         return None
+    if budget <= 0:
+        return None
     try:
         answer = subprocess.run(
-            [systemd.TIMEOUT, '--version'], capture_output=True, text=True, timeout=10,
+            [systemd.TIMEOUT, '--version'], capture_output=True, text=True, timeout=budget,
         )
     except subprocess.TimeoutExpired:
         # NOT ANSWERED IN TIME: not remembered, so the next call asks
@@ -709,8 +717,16 @@ def _bounded(argv, *, deadline: float):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return None
-    tool = _gnu_timeout()
+    # THE PROBE IS SPENT INSIDE THE BUDGET TOO. Asking the host whether
+    # it has a GNU `timeout` runs a command: so the ask may not take more
+    # than what is left of the deadline, and a host that did not answer
+    # gets no command run under it.
+    tool = _gnu_timeout(remaining)
     if tool is None:
+        return None
+    # THE ASK COST TIME: what is left of the budget is smaller now.
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
         return None
     inner = [
         SYSTEM_PYTHON, '-c', CLEANUP_BOUND_SCRIPT,
@@ -811,7 +827,7 @@ def test_the_cleanup_refuses_to_run_a_command_it_cannot_bound(monkeypatch):
     agent, where nobody on this side can signal it — so it is not run at
     all, and the cleanup says it could not do its work.
     """
-    monkeypatch.setattr(sys.modules[__name__], '_gnu_timeout', lambda: None)
+    monkeypatch.setattr(sys.modules[__name__], '_gnu_timeout', lambda *a, **k: None)
 
     def never(argv, **kwargs):
         raise AssertionError('the cleanup ran a command it could not bound')
@@ -856,6 +872,47 @@ def test_a_host_that_did_not_answer_is_asked_again(monkeypatch):
     answer = _bounded(['/usr/bin/true'], deadline=time.monotonic() + 5.0)
     assert answer is not None, 'the cleanup refused to run a command it can bound'
     assert CLEANUP_BOUND_SCRIPT in asked[-1], asked[-1]
+
+
+def test_the_probe_is_given_the_budget_that_is_left(monkeypatch):
+    """THE PROBE IS SPENT INSIDE THE CLEANUP'S BUDGET.
+
+    The ask runs a command, and the cleanup's budget is its deadline: so
+    the ask may not take more than what is left of it, and a host that did
+    not answer gets no command run under it.
+    """
+    if not os.access(systemd.TIMEOUT, os.X_OK):
+        pytest.skip(f'this host has no {systemd.TIMEOUT} to ask')
+    monkeypatch.setattr(sys.modules[__name__], '_GNU_TIMEOUT', None)
+    monkeypatch.setattr(sys.modules[__name__], '_GNU_TIMEOUT_ASKED', False)
+    asked = []
+
+    def ask(argv, **kwargs):
+        asked.append((argv, kwargs.get('timeout')))
+        if argv[0] == systemd.TIMEOUT:
+            return subprocess.CompletedProcess(argv, 0, 'timeout (GNU coreutils) 9.1\n', '')
+        return subprocess.CompletedProcess(argv, 0, '', '')
+
+    monkeypatch.setattr(subprocess, 'run', ask)
+    # THE ASK GETS WHAT IS LEFT: the budget it is given, not a fresh ten
+    # seconds of its own.
+    assert _gnu_timeout(1.5) == systemd.TIMEOUT
+    assert asked[0][1] == 1.5, asked
+    # AND A HOST THAT DID NOT ANSWER GETS NO COMMAND: the cleanup cannot
+    # bound a command without a `timeout`, so it does not run one.
+    monkeypatch.setattr(sys.modules[__name__], '_GNU_TIMEOUT', None)
+    monkeypatch.setattr(sys.modules[__name__], '_GNU_TIMEOUT_ASKED', False)
+
+    def silent(argv, **kwargs):
+        asked.append((argv, kwargs.get('timeout')))
+        raise subprocess.TimeoutExpired(argv, kwargs.get('timeout'))
+
+    monkeypatch.setattr(subprocess, 'run', silent)
+    asked.clear()
+    assert _bounded(['/usr/bin/true'], deadline=time.monotonic() + 5.0) is None
+    # Only the probe ran: the command itself was never asked.
+    assert len(asked) == 1, asked
+    assert asked[0][0][0] == systemd.TIMEOUT, asked
 
 
 def _stop_process(process) -> bool:
@@ -1077,11 +1134,15 @@ class TestTheHardStop:
             assert not Path(f'/proc/{descendant}').exists(), 'the descendant outlived the kill'
             # AND THE MANAGER DOES NOT HOLD THE SCOPE ANYMORE: the hard
             # stop is a cleanup of the UNIT, not only of the processes.
+            # ONE DEADLINE FOR THE WHOLE WAIT: every check gets what is
+            # left of the SAME budget, so a scope that does not go cannot
+            # buy itself a fresh five seconds per check.
+            settle = time.monotonic() + CLEANUP_TIMEOUT
             for _ in range(100):
-                if _scope_is_gone(unit, deadline=time.monotonic() + CLEANUP_TIMEOUT):
+                if _scope_is_gone(unit, deadline=settle):
                     break
                 time.sleep(0.1)
-            assert _scope_is_gone(unit, deadline=time.monotonic() + CLEANUP_TIMEOUT), (
+            assert _scope_is_gone(unit, deadline=settle), (
                 'the manager still holds the scope'
             )
             # AND THE HARD STOP IS SAFE TO REPEAT: the scope holds nothing
