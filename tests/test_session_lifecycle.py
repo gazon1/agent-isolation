@@ -448,6 +448,7 @@ class TestTheHardStop:
             'contradiction': Result(0, loaded(tasks=0, active='active'), ''),
             'gone': Result(0, GONE, ''),
             'unreadable': Result(1, '', 'Failed to connect to bus'),
+            'timeout': Result(124, '', 'timed out after 5.0s'),
         }[kind]
 
     def test_the_kill_signals_every_process_in_the_scope(self, tree):
@@ -523,6 +524,9 @@ class TestTheHardStop:
             ('running', 0, 'stopped', True, systemd.STATE_STOPPED, True),
             ('running', 0, 'running', True, systemd.STATE_RUNNING, True),
             ('running', 0, 'unreadable', True, systemd.STATE_UNKNOWN, True),
+            # A state that ran out of time was NOT ANSWERED, so a kill
+            # that worked is still not a confirmed cleanup.
+            ('running', 0, 'timeout', True, systemd.STATE_UNKNOWN, True),
             # A kill that WORKED, and the scope the manager has already
             # let go of: the journal still remembers it, so it is stopped.
             ('running', 0, 'gone', True, systemd.STATE_STOPPED, True),
@@ -895,6 +899,21 @@ class TestTheSessionVerb:
         result = self._invoke(tree, {
             tuple(show(ID)): [Result(0, loaded(), '')],
             tuple(kill(ID)): [Result(1, '', 'Failed to kill unit: Operation not permitted')],
+        }, ID, '--kill', sticky=True)
+        assert result.exit_code == 3, result.output
+        assert result.output.strip() == 'unknown', result.output
+
+    def test_a_kill_whose_state_after_it_ran_out_of_time_exits_three(self, tree):
+        """THE STATE AFTER THE KILL RAN OUT OF TIME. It was NOT answered,
+        so the kill is not a confirmed cleanup: the word is `unknown` and
+        the exit code says so, even though the kill itself worked.
+        """
+        result = self._invoke(tree, {
+            tuple(show(ID)): [
+                Result(0, loaded(tasks=2), ''),
+                Result(124, '', 'timed out after 5.0s'),
+            ],
+            tuple(kill(ID)): [Result(0, '', '')],
         }, ID, '--kill', sticky=True)
         assert result.exit_code == 3, result.output
         assert result.output.strip() == 'unknown', result.output
