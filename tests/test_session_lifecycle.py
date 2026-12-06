@@ -523,6 +523,9 @@ class TestTheHardStop:
             ('running', 0, 'stopped', True, systemd.STATE_STOPPED, True),
             ('running', 0, 'running', True, systemd.STATE_RUNNING, True),
             ('running', 0, 'unreadable', True, systemd.STATE_UNKNOWN, True),
+            # A kill that WORKED, and the scope the manager has already
+            # let go of: the journal still remembers it, so it is stopped.
+            ('running', 0, 'gone', True, systemd.STATE_STOPPED, True),
             # A kill that FAILED is a failed operation, however the scope
             # looks afterwards — not even a scope that left by itself.
             ('running', 1, 'stopped', True, systemd.STATE_UNKNOWN, True),

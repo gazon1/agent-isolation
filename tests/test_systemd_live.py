@@ -554,6 +554,23 @@ def _ignores_sigterm(pid: int) -> bool:
 #: How long the cleanup waits for a scope to leave the manager.
 CLEANUP_SECONDS = 10.0
 
+#: How long ONE cleanup command may take. The wait above is bounded, so
+#: the commands inside it must be bounded too — a manager that does not
+#: answer must not hold the test for the suite's default timeout.
+CLEANUP_TIMEOUT = 5.0
+
+
+def _cleanup_run(argv):
+    """Run ARGV for the CLEANUP, BOUNDED, and never raise.
+
+    The cleanup is best effort: a command that does not finish, or does not
+    exist, is not a reason to keep the suite waiting.
+    """
+    try:
+        return run_command(argv, check=False, timeout=CLEANUP_TIMEOUT)
+    except Exception:
+        return None
+
 
 def _scope_is_gone(unit: str) -> bool:
     """Whether the AGENT's manager still holds this scope.
@@ -561,11 +578,11 @@ def _scope_is_gone(unit: str) -> bool:
     The MANAGER is asked, not the tool: the cleanup must not depend on the
     mechanism under test.
     """
-    answer = _run(_agent_argv([
+    answer = _cleanup_run(_agent_argv([
         '/usr/bin/systemctl', '--user', 'show',
         systemd.scope_name(unit), '-p', 'LoadState',
     ]))
-    return answer.returncode == 0 and 'LoadState=not-found' in answer.stdout
+    return answer is not None and answer.returncode == 0 and 'LoadState=not-found' in answer.stdout
 
 
 def _clean_scope(unit: str) -> bool:
@@ -575,7 +592,7 @@ def _clean_scope(unit: str) -> bool:
     manager, not the tool — and it is BOUNDED: a scope that does not go is
     reported, never waited for forever.
     """
-    _run(_agent_argv([
+    _cleanup_run(_agent_argv([
         '/usr/bin/systemctl', '--user', 'kill',
         '--signal=SIGKILL', '--kill-whom=all', systemd.scope_name(unit),
     ]))
@@ -603,7 +620,7 @@ def _remove_files(paths) -> None:
     """
     for path in paths:
         with contextlib.suppress(Exception):
-            _run(_agent_argv(['/usr/bin/rm', '-f', path]))
+            _cleanup_run(_agent_argv(['/usr/bin/rm', '-f', path]))
 
 
 class TestTheHardStop:
