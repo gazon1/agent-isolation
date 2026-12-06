@@ -94,18 +94,21 @@ def observe_a_path(path: Path) -> Observation:
     """What a path holds NOW: absent, present, or unknown.
 
     THE SAME THREE STATES a directory is observed in, for a path of any
-    kind: the file at the sudoers path, the directory a snapshot was taken
-    of. Only ENOENT is an absence: every other error -- a permission that
-    was refused, an I/O error, a stale handle -- means the question was NOT
-    answered, and the answer is UNKNOWN. An unknown is never an absence: a
-    path nobody could look at is a path nobody saw.
+    kind: the file at the sudoers path. Only ENOENT is an absence: every
+    other error -- a permission that was refused, an I/O error, a stale
+    handle -- means the question was NOT answered, and the answer is
+    UNKNOWN. An unknown is never an absence: a path nobody could look at
+    is a path nobody saw.
 
-    The link is FOLLOWED here, the way Path.exists() follows it: these
-    paths are asked about the thing they name, and a link that is broken is
-    a path that is not there.
+    THE NAME IS ASKED ABOUT, NOT WHAT A LINK POINTS AT. A link is an
+    entry of its own, and a link that is BROKEN is an entry all the same:
+    the name is taken, and the file this tool wrote is not there any more.
+    Following the link would call that an absence -- and an absence is what
+    ends a rollback and takes the journal with it. So the entry is looked
+    at AS ITSELF: a link is PRESENT, and it is not a file this tool wrote.
     """
     try:
-        info = path.stat()
+        info = path.lstat()
     except OSError as error:
         if error.errno == errno.ENOENT:
             return Observation("absent")

@@ -1578,6 +1578,31 @@ class TestTheSudoersFileIsRemovedOnlyWhenItIsOurs:
         assert path.exists(), 'a file that could not be confirmed was removed'
         assert 'cannot confirm which file it created' in err, err
 
+    def test_a_broken_link_in_the_place_of_our_rule_keeps_the_journal(self, tree, capsys):
+        """A LINK THAT POINTS NOWHERE IS AN ENTRY ALL THE SAME.
+
+        The name of the rule is taken by a link whose target is gone: the
+        file this tool wrote is not there any more, and the name is not free
+        either. The rollback cannot confirm that the rule is gone, so the
+        journal is kept -- and the name is not called an absence.
+        """
+        ctx, store = self._installed(tree, capsys)
+        path = ctx.cfg.sudoers_path
+        path.unlink()
+        path.symlink_to(path.parent / 'nowhere')
+
+        rollback = build_rollback(ctx, store)
+        plan = rollback.build_plan(rollback.collect_facts())
+
+        assert plan.sudoers is not None, 'a name that is taken was called an absence'
+        assert plan.sudoers_unverified is True, 'the rule was called gone without a proof'
+        assert plan.destroy_journal is False
+
+        complete = rollback.run()
+
+        assert not complete, 'a rollback that could not confirm the rule is not complete'
+        assert store.exists(), 'the journal was destroyed although the rule was not confirmed gone'
+
 
 class TestTheCompletionOfARollback:
     """A rollback is over when its record says so -- and the record says so
@@ -1875,6 +1900,50 @@ class TestAnUnresolvedResourceIsNotRemoved:
             'the collaboration group is a resource of its own and it goes'
         )
         assert any(f'the {SEAM} group goes' in note for note in plan.account.notes), plan.account.notes
+
+    def test_the_private_group_of_an_account_that_is_not_ours_is_not_removed(self, tree):
+        """THE GROUP THE ACCOUNT WEARS BELONGS TO THE ACCOUNT.
+
+        The account on the host carries a number this apply never reserved,
+        and the phase that was going to create it could not attribute it: the
+        account is not this tool's. The private group carries the number this
+        apply reserved, so the group IS this tool's -- and it is also the
+        group of an account that is not ours, and the account is a member of
+        it. So the group stays, the account keeps its membership of it, and
+        the operator is told why.
+        """
+        ctx = self._a_host_with_a_foreign_account(tree)
+        ctx.accounts.groups[AGENT] = GroupEntry(AGENT, 4243, (DEV, AGENT))
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_linger(State(
+            owned={'own-group': Ownership(key='own-group', disposition='created', gid=4243)},
+            pending=[Ownership(key='user', disposition='intended', uid=4242)],
+            restore_required=[],
+        ), 'no'))
+
+        rollback = build_rollback(ctx, store)
+        plan = rollback.build_plan()
+
+        assert plan.unresolved == ('user',)
+        assert plan.account.remove_user is False
+        assert plan.account.remove_own_group is False, (
+            'the private group was taken from an account that is not this tool\'s'
+        )
+        assert not [update for update in plan.account.user_updates if update.name == AGENT], (
+            'the memberships of a foreign account were changed'
+        )
+        assert any(f'kept the private group {AGENT}' in note for note in plan.account.notes), (
+            plan.account.notes
+        )
+
+        complete = rollback.run()
+
+        assert not complete, 'a rollback that could not attribute a resource is not complete'
+        assert ctx.ansible.variables['agent_remove_user'] is False
+        assert ctx.ansible.variables['agent_remove_own_group'] is False, (
+            'the private group was removed although the account that wears it is not ours'
+        )
+        assert store.exists(), 'the journal was destroyed although a resource stayed unresolved'
 
 
 class TestTheRollbackWritesWhatItConfirmed:

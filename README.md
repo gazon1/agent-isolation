@@ -1905,6 +1905,12 @@ own: it goes when this apply created it and the host confirms it, even while
 the account that shared it stays. The journal is kept, and the operator
 settles the conflict by hand.
 
+The shared group is the one thing that changes for an account that stays:
+removing it takes the membership of it away from every account that wears
+it, and the account that stays is one of them. The private group of an
+account that stays is always kept — it is the account's own — and the
+membership in the shared group this apply introduced goes with the group.
+
 The account takes its own group with it: the private group **is** the primary
 group of the account, and the host removes that group together with the
 account — whether or not the removal asked for the home directory as well.
@@ -1913,6 +1919,11 @@ group that **predates the apply**, or one that carries **another** number, is
 not this tool's to take away — and the account that wears it stays, with its
 memberships, its primary group and its password. The journal is kept, and
 the operator removes the account by hand.
+
+An account that is **not this tool's** — one that carries another number, or
+one that an unfinished phase could not attribute — keeps that group even when
+the group itself is this tool's own: the private group is the account's, and
+taking it away would change somebody else's account.
 
 A rollback leaves alone what it could not ask about: a recorded target, or
 the sudoers file, that the host did not answer for stays exactly as it is,
@@ -1925,12 +1936,23 @@ content is not what this tool wrote, and a removal the host refused are one
 and the same thing: the rule may still be in force. Nothing is removed on a
 guess, the journal is kept, and the operator is told what was left alone.
 
+The **name** of that rule is asked about, and not what a link points at: a
+link that points nowhere is an entry all the same. The file this tool wrote
+is not there any more, and the name is taken by somebody else — so the rule
+is not confirmed as gone, the journal is kept, and the operator is told.
+
 Every recorded target is a **directory** this tool granted an ACL on, and the
 ACL belongs to the inode the path named. A path that took the name — a file,
 or a link — is somebody else's: the snapshot is not put onto it, the ACL of
 that path is not touched (`setfacl --recursive -x` follows a link and would
 take the entry off somebody else's directory), and the journal that carries
 the snapshot is kept.
+
+A **directory** that took the name is accepted as the target: the journal
+keeps the path and the snapshot, and not the inode of the directory that was
+there before, so the tool cannot tell the two apart. That is a deliberate
+assumption — the operator decides which directory occupies the recorded path,
+and the rollback then treats it as the target.
 
 The **pool** is closed and taken away only when the directory on the host is
 the one this tool made: a pool that was replaced — by a link to somebody
@@ -1953,6 +1975,8 @@ kept, and the operator settles that one by hand.
 | The apply died, and a resource could not be attributed to it | the resource itself, untouched, and the journal | the next apply refuses until the conflict is settled: look at the resource the refusal named, and run the apply again — a pool that was half retired stays half retired until then |
 | The identity phase left a resource that could not be attributed | the account and the groups the phase really made, and the journal with the intents | the apply stopped before the audit and the ACL phase: settle the conflict the refusal named by hand, and run the apply again — the same intents are settled against the host once more |
 | The private group of the account is not this tool's | the account, with its memberships, its primary group and its password | the rollback kept the account, because removing it would take that group away with it: remove the account by hand, and decide about that group first |
+| The account on the host carries another number | the account, the private group it wears, and its memberships | the rollback kept the account and its group: the identity is in conflict, so the group is not taken away from it — settle the conflict by hand, and run the rollback again |
+| The path of the sudoers rule is taken by a broken link | the link, and the journal | the rule was not confirmed as gone: look at the path the rollback named, and run the rollback again |
 | The rollback itself could not finish | the host as far as the rollback got, and the journal | the journal is kept on purpose — run the rollback again |
 | The sudoers rule could not be confirmed as gone | the rule, and the file it is in | the rollback kept the journal: the rule may still be in force — look at the file the rollback named, and run the rollback again |
 | A recorded target is no longer a directory | the path as it is now, and the journal | the snapshot was not put onto somebody else's path: look at that path, settle it, and run the rollback again |

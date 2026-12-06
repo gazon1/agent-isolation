@@ -598,6 +598,9 @@ is the run of the eleventh review round, on the commit the tag
 [`2026-12-06-round12.md`](verification-records/2026-12-06-round12.md)
 is the run of the twelfth review round, on the commit the tag
 `review12-verified` points at;
+[`2026-12-06-round13.md`](verification-records/2026-12-06-round13.md)
+is the run of the thirteenth review round, on the commit the tag
+`review13-verified` points at;
 [`2026-12-06-round8.md`](verification-records/2026-12-06-round8.md)
 is the run of the eighth review round, on the commit the tag `review8-verified`
 points at;
@@ -1073,3 +1076,26 @@ stays because its private group could not be attributed. The evidence is the
 variables the playbook is asked with — `agent_remove_group: true` next to
 `agent_remove_user: false` — and not a note in the plan: `unit`:
 `tests/test_rollback.py::TestAnUnresolvedResourceIsNotRemoved`.
+
+### 8.10 What an account that is not ours keeps, and what a broken link keeps
+
+Two rules of the thirteenth round are proved by the cases that would break them.
+
+**THE PRIVATE GROUP OF AN ACCOUNT THAT IS NOT OURS IS KEPT.** The private
+group is the account's own group — its primary group, and the owner of its
+files — so it is not taken away from an account this tool cannot attribute:
+an account that carries another number, and an account that an unfinished
+phase could not attribute, keep the group they wear, with the membership of
+it. The group itself may be this tool's own — and it is still the account's.
+The evidence is the variables the playbook is asked with —
+`agent_remove_own_group: false` next to `agent_remove_user: false` — and
+not a note in the plan: `unit`:
+`tests/test_rollback.py::TestAnUnresolvedResourceIsNotRemoved`.
+
+**A BROKEN LINK AT THE PATH OF THE RULE IS NOT AN ABSENCE.** The name of the
+rule is asked about, and not what a link points at: a link that points
+nowhere is an entry all the same. The file this tool wrote is not there any
+more, and the name is taken by somebody else — so the rule is not confirmed
+as gone, the journal is KEPT, and the rollback says that it is incomplete.
+The evidence is the journal on the disk after the rollback: `unit`:
+`tests/test_rollback.py::TestTheSudoersFileIsRemovedOnlyWhenItIsOurs`.
