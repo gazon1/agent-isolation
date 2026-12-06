@@ -123,6 +123,24 @@ class FakeClock:
         self.now += seconds
 
 
+class TickingAnswers(Answers):
+    """A runner whose clock moves on every question.
+
+    It is what makes a SHARED budget visible: the question asked before the
+    kill and the kill itself are given what is LEFT of one budget, so the
+    second question is given less than the first.
+    """
+
+    def __init__(self, clock, answers=None, sticky=False):
+        super().__init__(answers, sticky=sticky)
+        self.clock = clock
+
+    def _exec(self, argv, input_text, capture, timeout=None):
+        result = super()._exec(argv, input_text, capture, timeout)
+        self.clock.now += 0.25
+        return result
+
+
 class TestTheName:
     """The name of a session: practically unique, and never a process id."""
 
@@ -640,6 +658,28 @@ class TestTheHardStop:
         })
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
         assert all(t is not None for t in runner.timeouts), runner.timeouts
+
+    def test_the_question_before_the_kill_shares_the_kill_s_budget(self, tree, monkeypatch):
+        """ONE BUDGET, NOT TWO. The question asked before the kill and the
+        kill itself are given what is LEFT of the same five seconds, so the
+        second one is given less than the first — and the settling wait
+        after them has a budget of its own.
+        """
+        clock = FakeClock()
+        monkeypatch.setattr(systemd, 'time', clock)
+        runner = TickingAnswers(clock, {
+            tuple(show(ID)): [
+                Result(0, loaded(tasks=0, active='inactive'), ''),
+                Result(0, loaded(tasks=0, active='inactive'), ''),
+            ],
+            tuple(kill(ID)): [Result(0, '', '')],
+        })
+        scopes = systemd.Scopes('agent', tree.context().accounts, runner)
+        scopes.kill(systemd.SessionId(ID))
+        asked = [t for t in runner.timeouts if t is not None]
+        assert asked[0] == pytest.approx(systemd.KILL_COMMAND_SECONDS), asked
+        assert asked[1] == pytest.approx(systemd.KILL_COMMAND_SECONDS - 0.25), asked
+        assert asked[2] <= systemd.KILL_SETTLE_SECONDS, asked
 
     def test_a_wait_with_no_time_left_asks_nothing(self, tree, monkeypatch):
         """THE BUDGET IS SPENT, so the state is not asked at all: a question
