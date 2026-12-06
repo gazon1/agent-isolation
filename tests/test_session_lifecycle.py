@@ -800,9 +800,14 @@ class TestTheHardStop:
         ]
         assert len(bounds) == 1, runner.asked
         # The kill is given what is LEFT: the clock moved by the answer to
-        # the question before it, so the bound is smaller by exactly that.
+        # the question before it, and what that question cost is reserved
+        # AGAIN - the transition into the agent is paid BEFORE the bound
+        # starts counting, and the question before already paid it.
         assert bounds[0] == pytest.approx(
-            systemd.KILL_COMMAND_SECONDS - 0.25 - systemd.MANAGER_BOUND_MARGIN
+            systemd.KILL_COMMAND_SECONDS
+            - 0.25
+            - 0.25
+            - systemd.MANAGER_BOUND_MARGIN
         ), bounds
 
     def test_a_host_that_cannot_bound_the_kill_does_not_kill(self, tree, monkeypatch):
@@ -868,9 +873,9 @@ class TestTheHardStop:
 
     def test_the_bound_dies_before_the_deadline_even_when_it_is_short(self, tree, monkeypatch):
         """THE BOUND IS DEAD BEFORE THE DEADLINE, WHATEVER IT IS. The
-        budget can be almost spent when the kill is asked; the command
-        still gets a bound that ends BEFORE the deadline, never one that
-        outlives it.
+        question before the kill was slow, so the budget is short and the
+        bound with it; the command still gets a bound that ends BEFORE the
+        deadline, never one that outlives it.
         """
         clock = FakeClock()
         monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
@@ -881,7 +886,7 @@ class TestTheHardStop:
 
             def _exec(self, argv, input_text, capture, timeout=None):
                 result = super()._exec(argv, input_text, capture, timeout)
-                clock.now += systemd.KILL_COMMAND_SECONDS - 0.3
+                clock.now += 2.0
                 return result
 
         runner = Greedy({

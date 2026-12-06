@@ -1114,6 +1114,10 @@ class Scopes:
         self.agent_user = agent_user
         self.accounts = accounts
         self.runner = runner
+        #: What the LAST question cost, wall-clock. The transition into
+        #: the agent is part of that cost, and the next question pays it
+        #: again - so it is what is reserved before the next bound.
+        self._cost = 0.0
 
     def unit(self, session: SessionId) -> str:
         """The scope this session runs in."""
@@ -1170,21 +1174,36 @@ class Scopes:
                 # The budget is spent: the question is NOT asked at all, and
                 # an unasked question is answered by nobody.
                 return Result(124, "", "the deadline is spent")
-        if bounded and (
-            not HAS_TIMEOUT
-            or remaining is None
-            or remaining < MANAGER_BOUND_MARGIN + MANAGER_MIN_BOUND
-        ):
-            # This question CANNOT be given a bound that dies before the
-            # deadline: so it is NOT asked — a destructive command that
-            # outlives the deadline is a signal nobody confirmed.
-            return Result(124, "", "the question cannot be bounded")
+        available = remaining
+        if bounded:
+            # THE TRANSITION IS PAID BEFORE THE COMMAND STARTS. The bound
+            # lives INSIDE the transition, so it starts counting when the
+            # transition is done — and the transition is not free:
+            # MEASURED on this host, 0.30 s with a cold PAM cache and
+            # 0.04 s when it is warm. The question BEFORE this one paid
+            # that transition already, so what it cost is what is
+            # reserved now: the bound is what is left of the deadline
+            # AFTER the cost of the transition, and it is dead before
+            # the deadline even when the transition is slow.
+            if not HAS_TIMEOUT or remaining is None:
+                # This question CANNOT be given a bound that dies before
+                # the deadline: so it is NOT asked — a destructive
+                # command that outlives the deadline is a signal nobody
+                # confirmed.
+                return Result(124, "", "the question cannot be bounded")
+            available = remaining - self._cost
+            if available < MANAGER_BOUND_MARGIN + MANAGER_MIN_BOUND:
+                return Result(124, "", "the question cannot be bounded")
         # The bound goes to the DESTRUCTIVE question only: the questions
         # that merely look keep the timing they always had.
-        argv = manager_argv(uid, self.agent_user, argv, remaining if bounded else None)
-        if remaining is None:
-            return self.runner.capture(*argv)
-        return self.runner.capture(*argv, timeout=remaining)
+        argv = manager_argv(uid, self.agent_user, argv, available if bounded else None)
+        started = time.monotonic()
+        try:
+            if remaining is None:
+                return self.runner.capture(*argv)
+            return self.runner.capture(*argv, timeout=remaining)
+        finally:
+            self._cost = time.monotonic() - started
 
     def _existed(self, unit: str, deadline: float | None = None) -> bool:
         """Whether the AGENT's journal remembers this scope.
