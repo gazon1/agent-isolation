@@ -3,16 +3,18 @@
 import fcntl
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import sys
 import time
+from dataclasses import replace
 
 import pytest
 from click.testing import CliRunner
 
-from agent_isolation import bootstrap, heavy, systemd
-from agent_isolation.accounts import GroupEntry
+from agent_isolation import bootstrap, heavy, rollback, systemd
+from agent_isolation.accounts import GroupEntry, PasswdEntry
 from agent_isolation.bootstrap import BuiltConfig, Deps
 from agent_isolation.cli import cli
 from agent_isolation.errors import AgentAccountError
@@ -20,15 +22,18 @@ from agent_isolation.heavy import base_dir, pool_dir
 from agent_isolation.rollback import Rollback, RollbackFacts, plan_rollback
 from agent_isolation.runner import Result
 from agent_isolation.state import (
+    Observation,
+    Ownership,
     State,
     StateStore,
     SudoersRecord,
     TargetRecord,
     record_linger,
     record_removed_group,
+    record_rolled_back,
     record_target,
 )
-from support.builders import AGENT, DEV, SEAM, build_provisioner, build_rollback
+from support.builders import AGENT, DEV, SEAM, build_provisioner, build_rollback, claims
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -83,6 +88,22 @@ class _Entries:
 
     def __exit__(self, *exc):
         return False
+
+
+def the_pool_claims(ctx, **what):
+    """The record of the pool directories: the device and the inode they carry.
+
+    A directory carries no number, so the journal names it by the two the
+    filesystem gives it -- and a rollback removes only the directory it made.
+    """
+    paths = {'heavy-pool': pool_dir(ctx.cfg), 'heavy-base': base_dir(ctx.cfg)}
+    records = {}
+    for key, disposition in what.items():
+        status = paths[key].lstat()
+        records[key] = Ownership(
+            key=key, disposition=disposition, device=status.st_dev, inode=status.st_ino
+        )
+    return records
 
 
 class TestTheLingeringIsRestored:
@@ -155,7 +176,7 @@ class TestAnUnknownLingeringKeepsTheAccount:
         """A host with a journal that says nothing about the lingering."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(version=version, owned=owned or {'user': 'created', 'group': 'created'}))
+        store.save(State(version=version, owned=owned or claims(user='created', group='created')))
         return ctx, store
 
     def test_the_plan_refuses_to_remove_the_account(self, tree, capsys):
@@ -234,7 +255,7 @@ class TestAnUnknownLingeringKeepsTheAccount:
         behaves as it always did."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'no'))
+        store.save(record_linger(State(owned=claims(user='created', group='created')), 'no'))
         rollback = build_rollback(ctx, store)
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         capsys.readouterr()
@@ -246,12 +267,85 @@ class TestAnUnknownLingeringKeepsTheAccount:
         only the account is this tool's to remove."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'yes'))
+        store.save(record_linger(State(owned=claims(user='created', group='created')), 'yes'))
         rollback = build_rollback(ctx, store)
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         capsys.readouterr()
         assert ctx.ansible.variables['agent_remove_user']
         assert ctx.ansible.variables['agent_linger_baseline'] == 'yes'
+
+
+class TestTheIdentityIsThePermissionToRemove:
+    """A record that cannot be confirmed against the host is not a permission
+    to remove anything.
+
+    TWO CASES, and neither of them is a permission: a record that names a
+    number the host does not carry is a CONFLICT -- somebody else's account
+    stands where this tool's used to be -- and a record that names NO number
+    is a record from before this tool kept identities, which cannot be
+    confirmed at all. In both cases the resource is left as it is, the
+    operator is told, and the journal is KEPT.
+    """
+
+    def _a_host_with_a_foreign_account(self, tree):
+        """The account on the host carries a uid this tool never reserved."""
+        ctx = tree.context()
+        ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 9999, 9999, '/home/agent', '/bin/bash')
+        return ctx
+
+    def test_an_account_that_carries_another_number_is_not_removed(self, tree, capsys):
+        ctx = self._a_host_with_a_foreign_account(tree)
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_linger(State(owned=claims(user='created', group='created')), 'no'))
+        plan = build_rollback(ctx, store).build_plan()
+        assert plan.account.remove_user is False
+        assert plan.account.restorable is False
+        assert plan.destroy_journal is False
+
+    def test_the_journal_is_kept_and_the_operator_is_told(self, tree, capsys):
+        ctx = self._a_host_with_a_foreign_account(tree)
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_linger(State(owned=claims(user='created', group='created')), 'no'))
+        complete = build_rollback(ctx, store).run()
+        err = capsys.readouterr().err
+        assert not complete, 'a rollback that cannot confirm the account is not complete'
+        assert store.exists(), 'the journal was destroyed'
+        assert 'was kept' in err, err
+
+    def test_a_record_without_an_identity_is_not_removed(self, tree, capsys):
+        """A journal from before this tool kept identities names no number at
+        all: it cannot be confirmed, so nothing is removed."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'no'))
+        plan = build_rollback(ctx, store).build_plan()
+        assert plan.account.remove_user is False
+        assert plan.account.restorable is False
+        assert plan.destroy_journal is False
+
+    def test_a_group_that_carries_another_number_is_not_removed(self, tree, capsys):
+        ctx = tree.context()
+        ctx.accounts.groups[SEAM] = GroupEntry(SEAM, 7777, (DEV, AGENT))
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_linger(State(owned=claims(user='created', group='created')), 'no'))
+        plan = build_rollback(ctx, store).build_plan()
+        assert plan.account.remove_group is False
+        assert plan.destroy_journal is False
+
+    def test_a_pool_that_is_not_the_directory_this_tool_made_is_not_removed(self, tree, capsys):
+        """A directory carries no number: its identity is the device and the
+        inode it holds. A pool that took the name after this tool made one is
+        somebody else's, and it is left."""
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={
+            'heavy-pool': Ownership(key='heavy-pool', disposition='created', device=1, inode=2),
+        }))
+        plan = build_rollback(ctx, store).build_plan()
+        assert plan.account.remove_heavy_pool is False
+        assert plan.destroy_journal is False
 
 
 class TestRollback:
@@ -276,7 +370,7 @@ class TestRollback:
     def test_a_created_account_is_removed_through_the_playbook(self, tree, capsys):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(record_linger(State(owned={'user': 'created', 'group': 'created'}), 'no'))
+        store.save(record_linger(State(owned=claims(user='created', group='created')), 'no'))
         rollback = build_rollback(ctx, store)
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         assert ctx.ansible.variables['agent_remove_user']
@@ -288,7 +382,7 @@ class TestRollback:
         tells the playbook which uid it is talking about."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'user': 'created', 'group': 'created'}))
+        store.save(State(owned=claims(user='created', group='created')))
         rollback = build_rollback(ctx, store)
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         capsys.readouterr()
@@ -318,7 +412,7 @@ class TestRollback:
         """
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        state = State(owned={'user': 'adopted', 'group': 'created'})
+        state = State(owned=claims(user='adopted', group='created'))
         state = record_removed_group(state, 'docker', 969, False)
         state = record_removed_group(state, 'kvm', 36, False)
         store.save(state)
@@ -337,7 +431,7 @@ class TestRollback:
         """Two updates each naming the seam is the exact shape that failed live."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        state = State(owned={'user': 'adopted', 'group': 'created'})
+        state = State(owned=claims(user='adopted', group='created'))
         state = record_removed_group(state, 'wheel', 10, False)
         store.save(state)
         ctx.accounts.groups['wheel'] = GroupEntry('wheel', 10, ())
@@ -419,7 +513,7 @@ class TestRollback:
         a supplementary membership; both have to come back, through their own facet."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        state = State(owned={'user': 'adopted', 'group': 'created'})
+        state = State(owned=claims(user='adopted', group='created'))
         state = record_removed_group(state, 'docker', 969, True)
         state = record_removed_group(state, 'wheel', 10, False)
         store.save(state)
@@ -439,7 +533,7 @@ class TestRollback:
         unchanged primary group is noise that hides a real change."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        state = State(owned={'user': 'adopted', 'group': 'created'})
+        state = State(owned=claims(user='adopted', group='created'))
         store.save(state)
         rollback = build_rollback(ctx, store)
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
@@ -457,7 +551,7 @@ class TestRollback:
         ctx = tree.context()
         ctx.runner.responses = ((('passwd', '--status'), Result(0, 'agent L 01/01/2026\n', '')),)
         store = StateStore(tree.tmp / 'state')
-        state = State(owned={'user': 'adopted', 'group': 'created'}, passwd='P')
+        state = State(owned=claims(user='adopted', group='created'), passwd='P')
         state = record_removed_group(state, 'docker', 969, True)   # was the PRIMARY gid
         state = record_removed_group(state, 'wheel', 10, False)    # was supplementary
         store.save(state)
@@ -642,7 +736,7 @@ class TestTheSharedPool:
         slot = pool / 'slot-0'
         slot.touch()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        store.save(State(owned=the_pool_claims(ctx, **{'heavy-pool': 'created', 'heavy-base': 'created'})))
         handle = open(slot, 'r+')  # noqa: SIM115
         try:
             fcntl.flock(handle, fcntl.LOCK_EX)
@@ -663,7 +757,7 @@ class TestTheSharedPool:
         pool.mkdir(parents=True)
         (pool / 'slot-0').touch()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        store.save(State(owned=the_pool_claims(ctx, **{'heavy-pool': 'created', 'heavy-base': 'created'})))
         rollback = build_rollback(ctx, store)
         rollback.run()
         assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
@@ -684,7 +778,7 @@ class TestTheSharedPool:
         pool.mkdir(parents=True)
         (pool / 'slot-0').touch()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        store.save(State(owned=the_pool_claims(ctx, **{'heavy-pool': 'created', 'heavy-base': 'created'})))
         seen = {}
         inner = ctx.ansible.run
 
@@ -707,7 +801,7 @@ class TestTheSharedPool:
         pool.mkdir(parents=True)
         (pool / 'slot-0').touch()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        store.save(State(owned=the_pool_claims(ctx, **{'heavy-pool': 'created', 'heavy-base': 'created'})))
         rollback = build_rollback(ctx, store)
         with pytest.raises(AgentAccountError) as caught:
             rollback.run()
@@ -738,7 +832,7 @@ class TestTheSharedPool:
                 time.sleep(0.1)
             _only_this_process(monkeypatch, holder.pid)
             store = StateStore(tree.tmp / 'state')
-            store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+            store.save(State(owned=the_pool_claims(ctx, **{'heavy-pool': 'created', 'heavy-base': 'created'})))
             rollback = build_rollback(ctx, store)
             with pytest.raises(AgentAccountError) as caught:
                 rollback.run()
@@ -768,7 +862,7 @@ class TestTheSharedPool:
                 time.sleep(0.1)
             _only_this_process(monkeypatch, holder.pid)
             store = StateStore(tree.tmp / 'state')
-            store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+            store.save(State(owned=the_pool_claims(ctx, **{'heavy-pool': 'created', 'heavy-base': 'created'})))
             rollback = build_rollback(ctx, store)
             with pytest.raises(AgentAccountError) as caught:
                 rollback.run()
@@ -788,7 +882,7 @@ class TestTheSharedPool:
         pool.mkdir(parents=True)
         (pool / 'slot-0').touch()
         store = StateStore(tree.tmp / 'state')
-        state = State(owned={'heavy-pool': 'created', 'heavy-base': 'created'})
+        state = State(owned=the_pool_claims(ctx, **{'heavy-pool': 'created', 'heavy-base': 'created'}))
         target = tree.tmp / 'worktree'
         target.mkdir()
         state = record_target(state, str(target), 'tree', None)
@@ -804,6 +898,66 @@ class TestTheSharedPool:
         rollback = build_rollback(ctx, store)
         rollback.run()
         assert seen.get('mode') == 0o600, seen
+
+
+class TestThePoolIsTakenOnlyWhenItIsConfirmed:
+    """THE POOL IS TAKEN FROM A CONFIRMED CLAIM, NOT FROM A CLAIM ALONE.
+
+    The pool is closed to participants before it is removed, and closing it
+    changes the mode of the slot files. So it may only be closed when the
+    directory on the host is the one this tool made: a pool that was
+    replaced -- by a link to somebody else's directory, or by another
+    directory -- is somebody else's, and its slot files are not this tool's
+    to change.
+    """
+
+    @pytest.mark.parametrize("substitute", ["symlink", "directory"])
+    def test_a_pool_that_is_not_the_directory_this_tool_made_is_not_taken(
+        self, tree, capsys, the_kernel_sees_every_process, substitute
+    ):
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.parent.mkdir(parents=True, exist_ok=True)
+        pool.mkdir()
+        status = pool.lstat()
+        claim = Ownership(
+            key='heavy-pool', disposition='created', device=status.st_dev, inode=status.st_ino
+        )
+        foreign = pool.parent / 'elsewhere'
+        foreign.mkdir()
+        (foreign / 'slot-0').touch()
+        (foreign / 'slot-0').chmod(0o640)
+        pool.rmdir()
+        if substitute == 'symlink':
+            pool.symlink_to(foreign)
+        else:
+            # The directory that took the name is somebody else's.
+            foreign.rename(pool)
+        slot = pool / 'slot-0'
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_linger(State(owned={'heavy-pool': claim}), 'no'))
+        seen = {}
+        inner = ctx.ansible.run
+
+        def watched(variables, check=False):
+            # The mode WHILE the playbook runs: the retirement closes the
+            # slot files before the removal, and puts them back afterwards.
+            seen.setdefault('mode', stat.S_IMODE(slot.stat().st_mode))
+            inner(variables, check=check)
+
+        ctx.ansible.run = watched
+
+        build_rollback(ctx, store).run()
+
+        assert seen.get('mode') == 0o640, (
+            "the mode of somebody else's slot file was changed"
+        )
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o640, (
+            "the mode of somebody else's slot file was changed"
+        )
+        assert ctx.ansible.variables['agent_heavy_remove_pool'] is False, (
+            "somebody else's pool was removed"
+        )
 
 
 class TestTheRunningAgent:
@@ -1116,11 +1270,12 @@ class TestRollbackPlanning:
             own_group_exists=True,
             supplementary_groups=('agent-dev',),
             dev_supplementary_groups=('agent-dev',),
-            group_gid={'agent-dev': 2002, 'docker': 969},
+            group_gid={'agent-dev': 2002, 'agent': 2001, 'docker': 969},
+            agent_uid=2001,
             passwd_status='L',
-            target_exists={'/a': True},
+            target_observation={'/a': Observation('present', device=1, inode=2)},
             dump_present={'/a': True},
-            sudoers_path_exists=True,
+            sudoers_observation=Observation('present', device=1, inode=3),
             sudoers_content='agent ALL=(devel) NOPASSWD: /usr/bin/true',
             pool_paths=('/var/lib/agent-account/heavy/pool/slot-0',),
         )
@@ -1157,13 +1312,23 @@ class TestRollbackPlanning:
         assert plan.destroy_journal is True
 
     def test_plan_rollback_plans_created_resources_for_removal(self):
+        # A shared directory is told apart by the device and the inode it
+        # carries, so the record names them and the host reports them.
         state = record_linger(State(
-            owned={'user': 'created', 'group': 'created', 'own-group': 'created', 'heavy-pool': 'created', 'heavy-base': 'created'},
+            owned={
+                **claims(user='created', group='created', **{'own-group': 'created'}),
+                'heavy-pool': Ownership(key='heavy-pool', disposition='created', device=1, inode=101),
+                'heavy-base': Ownership(key='heavy-base', disposition='created', device=1, inode=100),
+            },
             passwd='L',
         ), 'no')
         plan = plan_rollback(
             state,
-            self._facts(sudoers_path_exists=False),
+            self._facts(
+                sudoers_observation=Observation('absent'),
+                heavy_base=Observation('present', device=1, inode=100, directory=True),
+                heavy_pool=Observation('present', device=1, inode=101, directory=True),
+            ),
             agent=AGENT,
             group=SEAM,
             dev_name=DEV,
@@ -1342,3 +1507,453 @@ class TestTheSudoersFileIsRemovedOnlyWhenItIsOurs:
         err = self._rolled_back(ctx, store, capsys)
         assert path.exists(), 'a file that could not be confirmed was removed'
         assert 'cannot confirm which file it created' in err, err
+
+
+class TestTheCompletionOfARollback:
+    """A rollback is over when its record says so -- and the record says so
+    BEFORE it is removed.
+
+    A power cut between the end of the rollback and the removal of the
+    record can bring the record back. A record that comes back says the
+    rollback is over, so the next run removes the leftover and does not undo
+    the host a second time.
+    """
+
+    def _a_store_with_a_snapshot(self, tree, state):
+        store = StateStore(tree.tmp / 'state')
+        store.save(state)
+        store.write_dump('/a/b', 'getfacl output')
+        return store
+
+    def test_a_record_that_says_the_rollback_is_over_does_not_undo_the_host_again(self, tree, capsys):
+        ctx = tree.context()
+        state = State(owned=claims(user='created', group='created'), restore_required=['/a/b'])
+        store = self._a_store_with_a_snapshot(tree, record_rolled_back(state))
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+        captured = capsys.readouterr()
+        assert complete, 'the leftover record is removed'
+        assert not any('setfacl' in command for command in ctx.runner.commands()), ctx.runner.commands()
+        assert not ctx.ansible.calls, 'the host must not be changed a second time'
+        assert not store.exists(), 'the leftover record must be gone'
+        assert 'the rollback had already completed' in captured.out, captured.out
+
+    def test_a_record_that_could_not_be_removed_keeps_the_rollback_incomplete(self, tree, capsys, monkeypatch):
+        ctx = tree.context(agent_exists=False)
+        state = State(owned={'user': 'adopted', 'group': 'adopted'}, restore_required=['/a/b'])
+        state = record_target(state, '/a/b', 'tree', StateStore.dump_name('/a/b'))
+        store = self._a_store_with_a_snapshot(tree, state)
+        real = shutil.rmtree
+
+        def refuse(path, *args, **kwargs):
+            if pathlib.Path(path) == store.acl_dir:
+                raise OSError(13, 'Permission denied')
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, 'rmtree', refuse)
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+        captured = capsys.readouterr()
+        assert not complete, 'a rollback whose record could not be removed is not complete'
+        assert '=== rolled back' not in captured.out, captured.out
+        assert 'could not be removed' in (captured.out + captured.err), captured.out + captured.err
+        assert store.exists(), 'the record must stay'
+        assert State.from_json(store.path.read_text()).rolled_back, (
+            'the record must say the rollback is over: it was written before the removal'
+        )
+
+
+class TestAnUnresolvedResourceIsNotAdopted:
+    """An unfinished phase that could not attribute a resource leaves it ALONE.
+
+    An unresolved resource is a THIRD state, and it is not the absence of an
+    ownership: the account on the host is one this apply could not attribute
+    to itself. A rollback that "restored" it would change somebody else's
+    account -- its memberships, its primary group and its password -- so it
+    is left as it is, and the journal is kept.
+    """
+
+    def _a_host_with_a_foreign_account(self, tree):
+        ctx = tree.context()
+        ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 9999, 8888, str(tree.agent_home), '/bin/bash')
+        ctx.accounts.groups[SEAM] = GroupEntry(SEAM, 7777, (DEV, AGENT))
+        return ctx
+
+    def _the_journal_of_an_unfinished_phase(self, tree):
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(pending=[Ownership(key="user", disposition="intended", uid=4242)], restore_required=[]))
+        return store
+
+    def test_the_account_is_not_removed(self, tree, capsys):
+        ctx = self._a_host_with_a_foreign_account(tree)
+        store = self._the_journal_of_an_unfinished_phase(tree)
+        plan = build_rollback(ctx, store).build_plan()
+        assert plan.account.remove_user is False
+        assert plan.account.restorable is False
+        assert plan.destroy_journal is False
+        assert plan.unresolved == ("user",)
+
+    def test_the_memberships_the_primary_group_and_the_password_are_left_alone(self, tree, capsys):
+        ctx = self._a_host_with_a_foreign_account(tree)
+        store = self._the_journal_of_an_unfinished_phase(tree)
+        before = (
+            ctx.accounts.passwd(AGENT).uid,
+            ctx.accounts.passwd(AGENT).gid,
+            tuple(ctx.accounts.groups_of(AGENT)),
+        )
+
+        complete = build_rollback(ctx, store).run()
+
+        after = (
+            ctx.accounts.passwd(AGENT).uid,
+            ctx.accounts.passwd(AGENT).gid,
+            tuple(ctx.accounts.groups_of(AGENT)),
+        )
+        assert not complete, 'a rollback that could not attribute the account is not complete'
+        assert after == before, 'the foreign account was changed'
+        assert not [update for update in build_rollback(ctx, store).build_plan().account.user_updates
+                    if update.name == AGENT], (
+            'the rollback planned a change of the memberships, the primary group or the password'
+        )
+        assert not [command for command in ctx.runner.commands() if command.startswith(('usermod', 'userdel'))], (
+            ctx.runner.commands()
+        )
+        assert store.exists(), 'the journal was destroyed although the phase is not settled'
+
+    def _the_journal_of_an_unfinished_private_group(self, tree):
+        """An intent for the account's OWN group that could not be attributed."""
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(
+            pending=[Ownership(key="own-group", disposition="intended", gid=4243)],
+            restore_required=[],
+        ))
+        return store
+
+    def _a_host_with_a_foreign_private_group(self, tree):
+        """A group named after the agent, carrying a number this apply never reserved."""
+        ctx = self._a_host_with_a_foreign_account(tree)
+        ctx.accounts.groups[AGENT] = GroupEntry(AGENT, 7777, (DEV,))
+        return ctx
+
+    def test_an_unresolved_private_group_is_not_adopted(self, tree, capsys):
+        """THE PRIVATE GROUP IS THE ACCOUNT'S OWN GROUP.
+
+        It is the primary group of the account and the owner of its files,
+        so a private group that could not be attributed is a group somebody
+        else may own -- and the account that wears it is not touched either:
+        its memberships, its primary group and its password stay as they are.
+        """
+        ctx = self._a_host_with_a_foreign_private_group(tree)
+        store = self._the_journal_of_an_unfinished_private_group(tree)
+
+        plan = build_rollback(ctx, store).build_plan()
+
+        assert plan.unresolved == ("own-group",)
+        assert plan.account.restorable is False
+        assert plan.destroy_journal is False
+        assert plan.account.remove_user is False
+        assert not [update for update in plan.account.user_updates if update.name == AGENT], (
+            'the rollback planned a change of the memberships, the primary group or the password'
+        )
+
+    def test_the_account_of_an_unresolved_private_group_is_left_alone(self, tree, capsys):
+        """The same thing on the host: nothing about the account is changed."""
+        ctx = self._a_host_with_a_foreign_private_group(tree)
+        store = self._the_journal_of_an_unfinished_private_group(tree)
+        before = (
+            ctx.accounts.passwd(AGENT).uid,
+            ctx.accounts.passwd(AGENT).gid,
+            tuple(ctx.accounts.groups_of(AGENT)),
+        )
+
+        complete = build_rollback(ctx, store).run()
+
+        after = (
+            ctx.accounts.passwd(AGENT).uid,
+            ctx.accounts.passwd(AGENT).gid,
+            tuple(ctx.accounts.groups_of(AGENT)),
+        )
+        assert not complete, 'a rollback that could not attribute the private group is not complete'
+        assert after == before, 'the account that wears the foreign group was changed'
+        assert not [command for command in ctx.runner.commands() if command.startswith(('usermod', 'userdel'))], (
+            ctx.runner.commands()
+        )
+        assert store.exists(), 'the journal was destroyed although the phase is not settled'
+
+
+class TestAnUnresolvedResourceIsNotRemoved:
+    """AN UNRESOLVED RESOURCE IS AUTHORITATIVE: it says the host is not ours.
+
+    The account this apply created may carry the number this apply reserved,
+    and it may still not be removed: the private group it wears could not be
+    attributed to this apply, and `userdel --remove` takes that group away
+    with the account -- a group that belongs to somebody else.
+    """
+
+    def _a_host_with_our_own_account(self, tree):
+        """The account on the host carries the number this apply reserved."""
+        ctx = tree.context()
+        ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 4242, 8888, str(tree.agent_home), '/bin/bash')
+        return ctx
+
+    def _a_host_with_a_foreign_account(self, tree):
+        """The account on the host carries a number this apply never reserved."""
+        ctx = tree.context()
+        ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 9999, 8888, str(tree.agent_home), '/bin/bash')
+        return ctx
+
+    def _a_host_with_a_foreign_private_group(self, tree):
+        """A group named after the agent, carrying a number this apply never reserved."""
+        ctx = self._a_host_with_our_own_account(tree)
+        ctx.accounts.groups[AGENT] = GroupEntry(AGENT, 7777, (DEV,))
+        return ctx
+
+    def test_the_account_of_an_unresolved_private_group_is_not_removed(self, tree, capsys):
+        """THE CLAIM IS NOT THE PERMISSION: THE INTENT IS.
+
+        The account carries the uid this apply reserved, so the claim about
+        it is confirmed -- and the private group it wears could not be
+        attributed to this apply at all. The account stays: `userdel --remove`
+        would take that group away with it, and the group is not ours.
+        """
+        ctx = self._a_host_with_a_foreign_private_group(tree)
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_linger(State(
+            owned={'user': Ownership(key='user', disposition='created', uid=4242)},
+            pending=[Ownership(key='own-group', disposition='intended', gid=4243)],
+            restore_required=[],
+        ), 'no'))
+
+        complete = build_rollback(ctx, store).run()
+
+        assert not complete, 'a rollback that could not attribute a resource is not complete'
+        assert ctx.ansible.variables['agent_remove_user'] is False, (
+            'the account was removed although the private group it wears is not ours'
+        )
+        assert ctx.ansible.variables['agent_remove_own_group'] is False, (
+            'the private group was removed although it could not be attributed'
+        )
+        assert store.exists(), 'the journal was destroyed although a resource stayed unresolved'
+
+    def test_an_unresolved_intent_keeps_the_account_the_claim_names(self, tree, capsys):
+        """A STICKY CLAIM AND AN UNSETTLED INTENT: the account stays.
+
+        The journal still claims the account, and the phase that was going to
+        create it could not attribute it to this apply -- so the account on
+        the host is not this tool's to remove.
+        """
+        ctx = self._a_host_with_our_own_account(tree)
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_linger(State(
+            owned={'user': Ownership(key='user', disposition='created', uid=4242)},
+            pending=[Ownership(key='user', disposition='intended', uid=4242)],
+            restore_required=[],
+        ), 'no'))
+
+        plan = build_rollback(ctx, store).build_plan()
+
+        assert plan.unresolved == ('user',)
+        assert plan.account.remove_user is False, (
+            'the account was removed although the phase that created it is unresolved'
+        )
+
+    def test_the_collaboration_group_of_a_confirmed_claim_goes_all_the_same(self, tree, capsys):
+        """THE INTENT SPEAKS ABOUT THE ACCOUNT, NOT ABOUT THE GROUP.
+
+        The collaboration group is this tool's and the host still carries the
+        number it reserved, so it goes -- and the account the intent could
+        not attribute stays.
+        """
+        ctx = self._a_host_with_a_foreign_account(tree)
+        ctx.accounts.groups[SEAM] = GroupEntry(SEAM, 4243, (DEV, AGENT))
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_linger(State(
+            owned={'group': Ownership(key='group', disposition='created', gid=4243)},
+            pending=[Ownership(key='user', disposition='intended', uid=4242)],
+            restore_required=[],
+        ), 'no'))
+
+        plan = build_rollback(ctx, store).build_plan()
+
+        assert plan.account.remove_group is True, 'the group is ours and the host confirms it'
+        assert plan.account.remove_user is False
+
+
+class TestTheRollbackWritesWhatItConfirmed:
+    """THE ROLLBACK WRITES THE IDENTITY IT CONFIRMED.
+
+    An apply that refuses writes nothing at all -- not the host, and not the
+    journal. A rollback is different: the identity it confirmed against the
+    host is what allows it to remove the resource, and that claim belongs in
+    the journal. So it writes the partial settlement: the account it
+    confirmed is claimed, and the resource it could not attribute stays an
+    intent.
+    """
+
+    def _the_journal_of_a_phase_with_a_pool(self, tree):
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(
+            pending=[
+                Ownership(key='user', disposition='intended', uid=4242),
+                Ownership(key='heavy-pool', disposition='intended'),
+            ],
+            linger='no',
+            restore_required=[],
+        ))
+        return store
+
+    def _a_host_with_our_own_account(self, tree):
+        """The account on the host carries the number this apply reserved."""
+        ctx = tree.context()
+        ctx.accounts.users[AGENT] = PasswdEntry(AGENT, 4242, 8888, str(tree.agent_home), '/bin/bash')
+        return ctx
+
+    def test_the_journal_claims_the_account_the_rollback_confirmed(self, tree):
+        ctx = self._a_host_with_our_own_account(tree)
+        store = self._the_journal_of_a_phase_with_a_pool(tree)
+        pool_dir(ctx.cfg).mkdir(parents=True)
+
+        complete = build_rollback(ctx, store).run()
+
+        assert not complete, 'a rollback that could not attribute the pool is not complete'
+        record = store.load()
+        claim = record.ownership('user')
+        assert claim.disposition == 'created', record.owned
+        assert claim.uid == 4242, record.owned
+        assert [resource.key for resource in record.pending] == ['heavy-pool'], (
+            'the pool that could not be attributed was settled anyway'
+        )
+        assert store.exists(), 'the journal was destroyed although a resource stayed unresolved'
+
+    def test_the_account_it_confirmed_is_taken_back(self, tree):
+        """The claim is not a piece of bookkeeping: it is the permission."""
+        ctx = self._a_host_with_our_own_account(tree)
+        store = self._the_journal_of_a_phase_with_a_pool(tree)
+        pool_dir(ctx.cfg).mkdir(parents=True)
+
+        build_rollback(ctx, store).run()
+
+        calls = [call for call in ctx.ansible.calls if 'agent_remove_user' in call['variables']]
+        assert calls, ctx.ansible.calls
+        assert calls[-1]['variables']['agent_remove_user'] is True, (
+            'the account the rollback confirmed was not taken back'
+        )
+
+
+class TestTheObservationThePlannerReads:
+    """An unknown is never an absence, in the planner either.
+
+    The shared directories are told apart by the device and the inode they
+    carry, and those are read from the host. A host that cannot be asked
+    leaves the question UNANSWERED, and an unanswered question is not a
+    permission to remove anything.
+    """
+
+    def _the_journal_of_a_made_pool(self, tree):
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={"heavy-pool": Ownership(key="heavy-pool", disposition="created", device=1, inode=2)}))
+        return store
+
+    def test_a_shared_directory_that_could_not_be_checked_is_not_removed(self, tree, capsys):
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        store = self._the_journal_of_a_made_pool(tree)
+        facts = replace(build_rollback(ctx, store).collect_facts(), heavy_pool=Observation("unknown"))
+        plan = build_rollback(ctx, store).build_plan(facts)
+        assert plan.account.remove_heavy_pool is False
+        assert plan.account.restorable is False
+        assert plan.destroy_journal is False
+
+    @pytest.mark.parametrize("substitute", ["file", "symlink"])
+    def test_a_pool_that_is_not_the_directory_this_tool_made_is_not_removed(self, tree, capsys, substitute):
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.parent.mkdir(parents=True, exist_ok=True)
+        if substitute == "file":
+            pool.write_text("somebody else's file", encoding="utf-8")
+        else:
+            target = pool.parent / "elsewhere"
+            target.mkdir()
+            pool.symlink_to(target)
+        store = self._the_journal_of_a_made_pool(tree)
+
+        plan = build_rollback(ctx, store).build_plan()
+
+        assert plan.account.remove_heavy_pool is False
+        assert plan.destroy_journal is False
+        assert pool.exists(), "somebody else's path was removed"
+
+
+class TestTheHostThatCouldNotBeAsked:
+    """A target or the sudoers file the host would not answer about is left as it is.
+
+    UNKNOWN IS NEVER ABSENT: a path nobody could look at is a path nobody saw.
+    So the rollback leaves it alone, keeps the journal -- the snapshot and the
+    rule may still be there, and a later rollback may put them back -- and says
+    the rollback is incomplete.
+    """
+
+    def _a_journal_with_a_target(self, tree, target):
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(
+            owned={'user': 'adopted'},
+            targets={str(target): {'kind': 'tree', 'dump': None}},
+            restore_required=[str(target)],
+        ))
+        return store
+
+    def _the_host_answers_for(self, monkeypatch, path, answer):
+        """The host cannot be asked about ONE path, and answers for the rest."""
+        real = rollback.observe_a_path
+
+        def observed(the_path):
+            if str(the_path) == str(path):
+                return answer
+            return real(the_path)
+
+        monkeypatch.setattr(rollback, 'observe_a_path', observed)
+
+    def test_a_target_the_host_would_not_answer_about_is_not_an_absence(self, tree):
+        ctx = tree.context()
+        store = self._a_journal_with_a_target(tree, '/a')
+        facts = replace(
+            build_rollback(ctx, store).collect_facts(),
+            target_observation={'/a': Observation('unknown')},
+        )
+
+        plan = build_rollback(ctx, store).build_plan(facts)
+
+        assert plan.targets[0].path_observation.unknown
+        assert plan.inspection_failed is True
+        assert plan.destroy_journal is False
+
+    def test_the_target_the_host_would_not_answer_about_is_left_as_it_is(self, tree, capsys, monkeypatch):
+        ctx = tree.context()
+        target = tree.tmp / 'target'
+        target.mkdir()
+        store = self._a_journal_with_a_target(tree, target)
+        self._the_host_answers_for(monkeypatch, target, Observation('unknown'))
+
+        complete = build_rollback(ctx, store).run()
+
+        assert not complete, 'a rollback that could not ask the host is not complete'
+        assert store.exists(), 'the journal was destroyed although the host could not be asked'
+        assert not [command for command in ctx.runner.commands() if command.startswith('setfacl')], (
+            'the ACL of a target nobody could check was changed'
+        )
+
+    def test_the_rule_the_host_would_not_answer_about_is_left_as_it_is(self, tree, capsys, monkeypatch):
+        ctx = tree.context()
+        path = ctx.cfg.sudoers_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(ctx.cfg.sudoers_rule + '\n', encoding='utf-8')
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'user': 'adopted'}, sudoers=SudoersRecord(ownership='created')))
+        self._the_host_answers_for(monkeypatch, path, Observation('unknown'))
+
+        complete = build_rollback(ctx, store).run()
+
+        assert not complete, 'a rollback that could not ask the host is not complete'
+        assert path.exists(), 'the rule was removed although the host could not be asked'
+        assert store.exists(), 'the journal was destroyed although the host could not be asked'

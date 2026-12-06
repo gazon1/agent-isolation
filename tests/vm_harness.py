@@ -165,6 +165,19 @@ def _image_path() -> pathlib.Path:
     return path
 
 
+
+
+def _says_the_guest_is_configured(status: str) -> bool:
+    """Whether cloud-init says the guest is configured, warnings and all.
+
+    The long status prints one field per line: the status, the errors and
+    the recoverable errors. A guest that is DONE and has NO errors is
+    configured, whatever a module left in the warnings.
+    """
+    lines = [line.strip() for line in status.splitlines()]
+    return 'status: done' in lines and 'errors: []' in lines
+
+
 class VM:
     """One booted guest. Use `start()`, then `ssh()`; `stop()` on teardown."""
 
@@ -458,6 +471,11 @@ class VM:
             f'      - {public}\n'
             'ssh_pwauth: false\n'
             'disable_root: true\n'
+            # The hostname of the guest is not what the suite is about, and
+            # setting it races the system bus at boot: cloud-init then calls
+            # the guest degraded and the harness reads that as a broken
+            # guest. The name in the seed is enough.
+            'preserve_hostname: true\n'
             + ('' if os.environ.get('AA_VM_NO_RESIZE') else
                'growpart:\n'
                '  mode: auto\n'
@@ -524,6 +542,13 @@ class VM:
         except CommandTimeout as timeout:
             raise VMFailure(f'cloud-init did not finish within {timeout.timeout}s in the guest') from timeout
         if configured.returncode == 0:
+            return
+        # A guest that finished and left a recoverable warning behind is not
+        # a broken guest: cloud-init calls that degraded and exits 2. What
+        # matters is whether the guest is CONFIGURED, and the long status
+        # says so: done, with no errors.
+        detail = _run(self._ssh_argv() + ['sudo', 'cloud-init', 'status', '--long'], timeout=120)
+        if _says_the_guest_is_configured(detail.stdout):
             return
         raise VMFailure(
             f'cloud-init failed in the guest (exit code {configured.returncode})\n'

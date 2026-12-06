@@ -33,7 +33,7 @@ from agent_isolation.rollback import Rollback
 from agent_isolation.runner import Result
 from agent_isolation.state import State, StateStore, SudoersRecord, record_linger, record_target
 from agent_isolation.sudoers_fs import read_the_file_at
-from support.builders import Host, Tree
+from support.builders import Host, Tree, claims
 
 FOREIGN_TEXT = "not ours\n"
 
@@ -113,7 +113,7 @@ def _after_the_journal(tree: Tree) -> Setup:
     """`apply` died right after the journal: the group is ours, the account never was."""
     ctx = tree.context(agent_exists=False)
     store = StateStore(tree.tmp / "state")
-    store.save(State(owned={"group": "created"}))
+    store.save(State(owned=claims(group='created')))
     return Setup(ctx, store, _foreign_file(tree))
 
 
@@ -128,7 +128,7 @@ def _after_the_account(tree: Tree) -> Setup:
     """`apply` died after the account was created."""
     ctx = tree.context()
     store = StateStore(tree.tmp / "state")
-    store.save(_a_journal_that_may_be_undone(State(owned={"user": "created", "group": "created"}, passwd="P")))
+    store.save(_a_journal_that_may_be_undone(State(owned=claims(user='created', group='created'), passwd="P")))
     return Setup(ctx, store, _foreign_file(tree))
 
 
@@ -142,7 +142,7 @@ def _after_the_acl(tree: Tree) -> Setup:
     """`apply` died after the ACL was granted: the entry is ours to take back."""
     ctx = tree.context()
     store = StateStore(tree.tmp / "state")
-    state = _a_journal_that_may_be_undone(State(owned={"user": "created", "group": "created"}, passwd="P"))
+    state = _a_journal_that_may_be_undone(State(owned=claims(user='created', group='created'), passwd="P"))
     state = record_target(state, str(tree.wt), "tree", None)
     store.save(state)
     return Setup(ctx, store, _foreign_file(tree))
@@ -163,7 +163,7 @@ def _with_the_rule_installed(tree: Tree) -> Setup:
     store.save(
         _a_journal_that_may_be_undone(
             State(
-                owned={"user": "created", "group": "created"},
+                owned=claims(user='created', group='created'),
                 passwd="P",
                 sudoers=SudoersRecord(
                     ownership="created",
@@ -207,7 +207,7 @@ def _a_partial_restore(tree: Tree) -> Setup:
     broken.mkdir()
     good = store.write_dump(str(restored), f"# file: {restored}\n")
     bad = store.write_dump(str(broken), f"# file: {broken}\n")
-    state = _a_journal_that_may_be_undone(State(owned={"user": "created", "group": "created"}, passwd="P"))
+    state = _a_journal_that_may_be_undone(State(owned=claims(user='created', group='created'), passwd="P"))
     state = record_target(state, str(restored), "tree", good)
     state = record_target(state, str(broken), "tree", bad)
     store.save(state)
