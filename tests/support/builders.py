@@ -30,6 +30,7 @@ from agent_isolation.launcher import Launcher
 from agent_isolation.provision import FIRST_FREE_GID, FIRST_FREE_UID, Provisioner
 from agent_isolation.rollback import Rollback
 from agent_isolation.runner import Result
+from agent_isolation.state import Ownership
 from support.fakes import AGENT, DEV, SEAM, FakeAccounts, FakeAclReader, FakeRunner, RecordingAnsible
 
 
@@ -123,7 +124,7 @@ def make_context(
         runner,
         accounts,
         Git(runner, accounts=accounts, agent_user=AGENT),
-        RecordingAnsible(cfg, runner),
+        RecordingAnsible(cfg, runner, accounts),
     )
 
 
@@ -334,6 +335,38 @@ def the_numbers_the_scope_owns(cfg):
                 except OSError:
                     continue
     return uids, gids
+
+
+# The identity the fake host carries: the account is uid 2001 with the private
+# group of the same number, and the collaboration group is gid 2002.
+FAKE_IDENTITY = {
+    "user": {"uid": 2001},
+    "group": {"gid": 2002},
+    "own-group": {"gid": 2001},
+}
+
+
+def claims(**what: str) -> dict[str, Ownership]:
+    """A record of resources this tool made, with the identity they carry.
+
+    A claim that names no number cannot be confirmed against the host, so a
+    rollback keeps it. A test that wants the resource removed says what it
+    made, and this names the numbers the fake host carries.
+    """
+    return {
+        key: Ownership(
+            key=key,
+            disposition=disposition,
+            **(FAKE_IDENTITY.get(key, {}) if disposition == "created" else {}),
+        )
+        for key, disposition in what.items()
+    }
+
+
+def directory_claim(key: str, path, how: str = "created") -> dict[str, Ownership]:
+    """A record of a directory this tool made, named by device and inode."""
+    status = os.lstat(path)
+    return {key: Ownership(key=key, disposition=how, device=status.st_dev, inode=status.st_ino)}
 
 
 def the_taken_numbers(cfg, accounts):

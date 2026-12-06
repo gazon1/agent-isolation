@@ -15,7 +15,7 @@ from agent_isolation.errors import AgentAccountError
 from agent_isolation.heavy import base_dir, budget_path, pool_dir
 from agent_isolation.provision import Provisioner
 from agent_isolation.runner import Result
-from agent_isolation.state import State, StateStore
+from agent_isolation.state import State, StateStore, record_rolled_back
 from support.builders import (
     AGENT,
     DEV,
@@ -1292,14 +1292,16 @@ class TestInterruptedApply:
         # The claim about an account this apply CREATES is an INTENT: it is
         # written BEFORE the playbook, because a kill cannot be survived
         # otherwise — the account would be on the host and the journal would
-        # know nothing about it. It is taken back when the playbook fails,
-        # which is the next test.
-        intents = [state for _index, state in observed if state.owned.get('user') == 'created']
+        # know nothing about it. It is an intent and not a claim: the journal
+        # says what the phase was GOING to create, and the phase settles it
+        # against the host when it is over — which is the next test.
+        intents = [state for _index, state in observed if any(r.key == 'user' for r in state.pending)]
         assert intents, 'no intent about the account was written before the playbook'
         saved = State.from_json(store.path.read_text())
         assert saved.owned.get('user') is None, (
             'the intent about the account outlived the failed playbook'
         )
+        assert saved.pending == [], 'the phase that did not finish was not settled'
 
     def test_a_failure_in_the_identity_phase_leaves_no_claim_about_the_account(self, tree, capsys):
         """The playbook that creates the account failed: nothing is claimed.
@@ -1402,12 +1404,14 @@ class TestTheClaimsFollowTheResources:
 
     `rollback` believes the journal: a claim of "created" for an account this
     script never made makes a later rollback delete somebody else's account.
-    So the claims about the resources this apply creates are written BEFORE
+    So the INTENT about the resources this apply creates is written BEFORE
     the playbook — a kill in the middle of it cannot be survived otherwise —
-    and an intent the playbook did not carry out is taken back. The claims
-    about the resources it found are written after it: a resource that was
-    there BEFORE this apply cannot be ours, and a claim about it cannot be
-    wrong.
+    and it is an intent and not a claim: the phase that was to create them
+    did not finish, so nothing says yet that they are there. The claim of
+    "created" follows the playbook, when the phase is settled against what
+    the host holds. The claims about the resources it found are written after
+    it: a resource that was there BEFORE this apply cannot be ours, and a
+    claim about it cannot be wrong.
     """
 
     def _failing_playbook(self, ctx, fail_on_call: int):
@@ -1450,56 +1454,99 @@ class TestTheClaimsFollowTheResources:
     def test_the_intent_about_an_account_this_apply_creates_is_written_before_the_playbook(self, tree, capsys, monkeypatch):
         """A kill cannot be survived otherwise.
 
-        The account is created by the playbook, and the claim about it is
-        written BEFORE it — an intent, taken back when the playbook does not
-        carry it out. A journal that only learns about the account after the
-        playbook returned says nothing about an apply that was killed in the
-        middle of it, and the rollback that follows would have nothing to
-        undo.
+        The account is created by the playbook, and the INTENT about it is
+        written BEFORE it — an intent, and not a claim: the phase that was
+        to create the account did not finish, so the journal says what the
+        apply was going to do and not that it did it. A journal that only
+        learns about the account after the playbook returned says nothing
+        about an apply that was killed in the middle of it, and the rollback
+        that follows would have nothing to undo.
+
+        The claim of "created" comes AFTER the playbook, when the phase is
+        settled against what the host holds.
         """
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
-        seen = []
-        original = provisioner.journal.owned
+        # The fake does not play the playbook: the account it made is put into
+        # the passwd database by hand, with the number the apply reserved for
+        # it -- so the phase can be settled against a host that holds it.
+        real_run = ctx.ansible.run
 
-        def spy(key, how):
-            seen.append((key, how, len(ctx.ansible.calls)))
-            original(key, how)
+        def run(variables, check=False):
+            result = real_run(variables, check=check)
+            if variables.get('agent_uid'):
+                ctx.accounts.users[ctx.cfg.agent_user] = PasswdEntry(
+                    ctx.cfg.agent_user,
+                    int(variables['agent_uid']),
+                    int(variables.get('agent_gid') or 2001),
+                    '/home/' + ctx.cfg.agent_user,
+                    '/bin/bash',
+                )
+            return result
 
-        monkeypatch.setattr(provisioner.journal, 'owned', spy)
+        ctx.ansible.run = run
+        intents = []
+        settled = []
+        original_pending = provisioner.journal.pending
+        original_resolve = provisioner.journal.resolve_pending
+
+        def spy_pending(resources):
+            # How many playbook runs had happened when the intent was written.
+            intents.append((tuple(resource.key for resource in resources), len(ctx.ansible.calls)))
+            original_pending(resources)
+
+        def spy_resolve(facts, **kwargs):
+            settled.append((tuple(facts), len(ctx.ansible.calls)))
+            return original_resolve(facts, **kwargs)
+
+        monkeypatch.setattr(provisioner.journal, 'pending', spy_pending)
+        monkeypatch.setattr(provisioner.journal, 'resolve_pending', spy_resolve)
         provisioner.apply()
-        claims = [entry for entry in seen if entry[0] == 'user']
-        assert claims, 'the account was never claimed'
-        assert all(calls == 0 for _key, _how, calls in claims), claims
+        assert intents, 'the intent was never written'
+        assert all(calls == 0 for _keys, calls in intents), intents
+        assert 'user' in intents[0][0], intents
+        assert settled, 'the phase was never settled'
+        assert all(calls >= 1 for _keys, calls in settled), settled
         saved = State.from_json(store.path.read_text())
-        assert saved.owned['user'] == 'created', saved.owned
+        assert saved.disposition('user') == 'created', saved.owned
+        assert saved.pending == [], saved.pending
 
     def test_the_claim_about_the_pool_is_written_before_the_playbook_that_creates_it(self, tree, capsys, monkeypatch):
         """The pool directories are created by the playbook, and the claim about
         them is an INTENT.
 
         The pool that is there after the playbook ran would look like a pool
-        somebody else made — so the claim is asked about the moment BEFORE.
+        somebody else made — so the intent is asked about the moment BEFORE.
         And it is written BEFORE the playbook, because a kill in the middle of
         it would leave the pool on the host with nothing in the journal to
-        undo it.
+        undo it. It is an intent and not a claim: the claim follows the
+        playbook, when the phase is settled.
         """
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
         provisioner = build_provisioner(ctx, store)
-        seen = []
-        original = provisioner.journal.owned
+        intents = []
+        settled = []
+        original_pending = provisioner.journal.pending
+        original_resolve = provisioner.journal.resolve_pending
 
-        def spy(key, how):
-            seen.append((key, how, len(ctx.ansible.calls)))
-            original(key, how)
+        def spy_pending(resources):
+            intents.append((tuple(resource.key for resource in resources), len(ctx.ansible.calls)))
+            original_pending(resources)
 
-        monkeypatch.setattr(provisioner.journal, 'owned', spy)
+        def spy_resolve(facts, **kwargs):
+            settled.append((tuple(facts), len(ctx.ansible.calls)))
+            return original_resolve(facts, **kwargs)
+
+        monkeypatch.setattr(provisioner.journal, 'pending', spy_pending)
+        monkeypatch.setattr(provisioner.journal, 'resolve_pending', spy_resolve)
         provisioner.apply()
-        claims = [entry for entry in seen if entry[0] == 'heavy-pool']
-        assert claims, 'the pool was never claimed'
-        assert all(calls == 0 for _key, _how, calls in claims), claims
+        assert intents, 'the intent was never written'
+        assert all(calls == 0 for _keys, calls in intents), intents
+        assert 'heavy-pool' in intents[0][0], intents
+        assert settled, 'the phase was never settled'
+        assert all(calls >= 1 for _keys, calls in settled), settled
 
     def test_an_intent_about_a_resource_that_is_not_there_is_taken_back(self, tree, capsys):
         """The intent is taken back when the playbook did not make the resource.
@@ -1874,8 +1921,8 @@ class TestTheSharedPool:
     def test_a_pool_this_tool_created_is_recorded_as_created(self, tree, capsys):
         _, store = self._apply(tree, capsys)
         saved = State.from_json(store.path.read_text())
-        assert saved.owned['heavy-pool'] == 'created'
-        assert saved.owned['heavy-base'] == 'created'
+        assert saved.disposition('heavy-pool') == 'created'
+        assert saved.disposition('heavy-base') == 'created'
 
     def test_a_pool_that_predates_apply_is_recorded_as_adopted(self, tree, capsys):
         """A pool an administrator set up belongs to the host: rollback must leave
@@ -1883,8 +1930,8 @@ class TestTheSharedPool:
         self._pool(tree).mkdir(parents=True)
         _, store = self._apply(tree, capsys)
         saved = State.from_json(store.path.read_text())
-        assert saved.owned['heavy-pool'] == 'adopted'
-        assert saved.owned['heavy-base'] == 'adopted'
+        assert saved.disposition('heavy-pool') == 'adopted'
+        assert saved.disposition('heavy-base') == 'adopted'
 
     def test_a_base_that_predates_apply_is_recorded_as_adopted(self, tree, capsys):
         """The base and the pool have separate lifetimes, so they have separate
@@ -1893,8 +1940,8 @@ class TestTheSharedPool:
         self._pool(tree).parent.mkdir(parents=True)
         _, store = self._apply(tree, capsys)
         saved = State.from_json(store.path.read_text())
-        assert saved.owned['heavy-base'] == 'adopted', 'the base predated apply'
-        assert saved.owned['heavy-pool'] == 'created', 'the pool inside it did not'
+        assert saved.disposition('heavy-base') == 'adopted', 'the base predated apply'
+        assert saved.disposition('heavy-pool') == 'created', 'the pool inside it did not'
 
     def test_an_operators_own_budget_survives_a_re_apply(self, tree, capsys):
         """`apply` declares what the host HAS, not what it would have chosen."""
@@ -2423,7 +2470,7 @@ class TestTheBaselineFollowsTheObservations:
         capsys.readouterr()
 
         saved = State.from_json(store.path.read_text())
-        assert saved.owned.get('user') == 'adopted', saved.owned
+        assert saved.disposition('user') == 'adopted', saved.owned
         rollback = build_rollback(ctx, store)
         capsys.readouterr()
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
@@ -2454,10 +2501,14 @@ class TestTheReservedUid:
         """A uid that is taken would hand the account somebody's files."""
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
-        build_provisioner(ctx, store).apply()
-        reserved = ctx.ansible.calls[0]['variables']['agent_uid']
+        reserved = the_reserved_uid(ctx.cfg, ctx.accounts)
         taken = {entry.uid for entry in ctx.accounts.all_passwd()}
         assert reserved not in taken, reserved
+        build_provisioner(ctx, store).apply()
+        # And after the apply the number belongs to the AGENT and to nobody
+        # else: it was free, and this apply took it.
+        holders = [entry.name for entry in ctx.accounts.all_passwd() if entry.uid == reserved]
+        assert holders == [AGENT], holders
 
     def test_the_reserved_uid_is_the_agent_in_the_acl_reader(self, tree):
         """A numeric ACL entry for the reserved uid is an entry for the AGENT.
@@ -2653,11 +2704,15 @@ class TestTheReservedNumbers:
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
         expected = the_reserved_gid(ctx.cfg, ctx.accounts)
+        taken = {group.gid for group in ctx.accounts.all_groups()}
+        assert expected not in taken, expected
         build_provisioner(ctx, store).apply()
         variables = ctx.ansible.calls[0]['variables']
         assert variables['agent_gid'] == expected, variables
-        taken = {group.gid for group in ctx.accounts.all_groups()}
-        assert variables['agent_gid'] not in taken, variables['agent_gid']
+        # After the apply the number belongs to the PRIVATE GROUP and to
+        # nobody else: it was free, and this apply took it.
+        holders = [group.name for group in ctx.accounts.all_groups() if group.gid == expected]
+        assert holders == [AGENT], holders
 
     def test_the_reserved_gid_is_the_private_group_in_the_acl_reader(self, tree):
         """A numeric ACL entry for the reserved gid is an entry for the GROUP.
@@ -2670,7 +2725,7 @@ class TestTheReservedNumbers:
         store = StateStore(tree.tmp / 'state')
         provisioner = Provisioner(ctx.cfg, ctx.runner, ctx.accounts, ctx.git, ctx.ansible, store)
         expected = the_reserved_gid(ctx.cfg, ctx.accounts)
-        reserved = provisioner._planned_agent_gid()
+        reserved, _seam = provisioner._planned_gids(create_own_group=True, create_group=False)
         # `apply` reserves it BEFORE the calculation; this is the same step.
         provisioner._planned_gid = reserved
         assert reserved == expected, reserved
@@ -2681,10 +2736,12 @@ class TestTheReservedNumbers:
         """The reservation is a property of the host, not a constant."""
         ctx = tree.context(roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
+        reserved = the_reserved_uid(ctx.cfg, ctx.accounts)
+        taken_uids = {entry.uid for entry in ctx.accounts.all_passwd()}
+        assert reserved not in taken_uids, reserved
         build_provisioner(ctx, store).apply()
         variables = ctx.ansible.calls[0]['variables']
-        taken_uids = {entry.uid for entry in ctx.accounts.all_passwd()}
-        assert variables['agent_uid'] not in taken_uids, variables['agent_uid']
+        assert variables['agent_uid'] == reserved, variables['agent_uid']
 
 
 class TestThePasswordStateIsReadOnce:
@@ -3231,6 +3288,10 @@ class TestTheSudoersIsJournaledBeforeTheDirectorySync:
     def test_a_failed_directory_sync_leaves_no_unjournaled_file(self, tree, capsys, monkeypatch):
         ctx = tree.context(roots=(tree.wt,))
         store = StateStore(tree.tmp / 'state')
+        # The journal's own directory is made BEFORE the run: the failure is
+        # injected into the sync of the directory the RULE lives in, and the
+        # journal lives in another one.
+        store.directory.mkdir(parents=True, exist_ok=True)
         real_fsync = os.fsync
 
         def failing_fsync(fd):
@@ -3455,3 +3516,406 @@ class TestTheManagerIsPartOfTheApply:
         build_provisioner(ctx, store).apply()
         out = capsys.readouterr().out
         assert '=== done' in out, out
+
+
+class TestTheRecoveryOfAPartlyExecutedApply:
+    """A partly executed apply has a CONTRACT, and this is where it is tested.
+
+    `apply` is a sequence of stages, and every stage says what it changes, what
+    the journal says after it, what a failure after it leaves, and what a retry
+    does. Those four answers are written down in `docs/recovery.md`; these
+    tests break ONE stage at a time and read three
+    things: the host, the journal, and what the retry does.
+
+    The journal is read from the FILE, not from the object in memory: the file
+    is what a later `rollback` believes, and a claim that only lives in the
+    memory of a failed run is a claim nobody has.
+    """
+
+    #: The listing `sudo -l` prints when the agent holds a rule of its own.
+    A_SUDO_RULE = "User agent may run the following commands:\n    (ALL) NOPASSWD: ALL\n"
+
+    def _context(self, tree, **kwargs):
+        """A host that answers every ACL read with one ACL."""
+        ctx = tree.context(roots=(tree.wt,), **kwargs)
+        ctx.runner.responses = ((('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),)
+        return ctx
+
+    def _journal(self, store):
+        """The record as a later `rollback` would read it."""
+        return State.from_json(store.path.read_text())
+
+    def _fail_the_playbook(self, ctx, fail_on_call: int):
+        """Fail the Nth playbook run, which is one phase of `apply`."""
+        calls = {'n': 0}
+        real = ctx.ansible.run
+
+        def run(variables, check=False):
+            calls['n'] += 1
+            if calls['n'] == fail_on_call:
+                raise AgentAccountError(f'playbook failed on call {calls["n"]}')
+            return real(variables, check=check)
+
+        ctx.ansible.run = run
+
+    def _sudo_answers(self, ctx, answers):
+        """Answer the `sudo -l` audit with the given answers, one per call.
+
+        An adopted account is audited twice — once before anything is written
+        and once at the end — and the two answers are what tells the two
+        stages apart.
+        """
+        pending = list(answers)
+        real = ctx.runner.capture
+
+        def capture(*argv, **kwargs):
+            if argv and argv[0] == 'sudo':
+                return Result(0, pending.pop(0) if pending else '', '')
+            return real(*argv, **kwargs)
+
+        ctx.runner.capture = capture
+
+    def _pool_of_four_with_a_budget_of_two(self, tree):
+        """A pool with more slot files than the budget covers."""
+        pool = tree.tmp / 'state' / 'heavy' / 'default'
+        pool.mkdir(parents=True)
+        for number in range(4):
+            (pool / f'slot-{number}').touch()
+        (pool / 'slots').write_text('2\n', encoding='utf-8')
+        return pool
+
+    def test_the_retirement_refuses_and_the_retry_converges(self, tree, capsys, the_kernel_sees_every_process):
+        """Stage 1: the retirement can REFUSE, and the refusal comes first.
+
+        A participant holds a slot, so the pool cannot shrink: the run stops
+        before the first write, the host is untouched and the journal is not
+        there at all. The retry, once the reason is gone, converges.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        handle = open(pool / 'slot-2', 'r+')  # noqa: SIM115
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            ctx = self._context(tree)
+            store = StateStore(tree.tmp / 'state')
+            with pytest.raises(AgentAccountError) as caught:
+                build_provisioner(ctx, store).apply()
+            assert 'cannot shrink' in str(caught.value), str(caught.value)
+            assert ctx.ansible.calls == [], 'nothing was played: the host is untouched'
+            assert not store.exists(), 'a refused host was left with a journal'
+            for number in range(4):
+                slot = pool / f'slot-{number}'
+                assert slot.exists(), 'the refusal removed nothing'
+                assert stat.S_IMODE(slot.stat().st_mode) == 0o644, 'the refusal changed no mode'
+        finally:
+            handle.close()
+
+        ctx = self._context(tree)
+        store = StateStore(tree.tmp / 'state')
+        build_provisioner(ctx, store).apply()
+        assert ctx.ansible.calls, 'the retry did not play'
+        assert ctx.ansible.variables['agent_heavy_budget']['content'] == '2'
+
+    def test_the_snapshots_that_were_taken_stay_and_the_retry_keeps_the_first_one(self, tree, capsys, monkeypatch):
+        """Stage 2: the snapshots are read, and a failure in the middle of them
+        keeps the ones that were taken.
+
+        The dump taken before the FIRST apply is the one a rollback restores
+        from, so the retry must not replace it with the state the failed apply
+        left behind — and it must not claim a target it never snapshotted.
+        """
+        ctx = self._context(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        calls = {'n': 0}
+        real = provisioner._snapshot
+
+        def failing(target, kind):
+            calls['n'] += 1
+            if calls['n'] == 2:
+                raise AgentAccountError('the snapshot failed')
+            return real(target, kind)
+
+        monkeypatch.setattr(provisioner, '_snapshot', failing)
+        with pytest.raises(AgentAccountError) as caught:
+            provisioner.apply()
+        assert 'the snapshot failed' in str(caught.value), str(caught.value)
+
+        journal = self._journal(store)
+        first = str(tree.home)
+        assert first in journal.targets, journal.targets
+        assert journal.targets[first].dump is not None
+        assert store.dump_exists(journal.targets[first].dump)
+        assert str(tree.wt) not in journal.targets, 'a target that was never read is claimed'
+        assert journal.sudoers is None, 'the rule is installed after the snapshots'
+        assert journal.owned == {}, 'no claim about a resource the playbook never made'
+        assert not ctx.cfg.sudoers_path.exists(), 'the rule landed although the run failed'
+
+        again = self._context(tree)
+        build_provisioner(again, store).apply()
+        after = self._journal(store)
+        assert after.targets[first].dump == journal.targets[first].dump, 'the first dump was replaced'
+        assert str(tree.wt) in after.targets, 'the retry did not snapshot the rest'
+
+    def test_the_rule_is_taken_back_when_its_claim_cannot_be_written(self, tree, capsys, monkeypatch):
+        """Stage 3: the file and the claim are ONE operation.
+
+        A claim that cannot be written must not leave a rule on the host that
+        the journal knows nothing about: `rollback` keeps what it does not
+        claim, so a rule nobody owns is a rule nobody removes.
+        """
+        ctx = self._context(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+
+        def failing_claim(ownership, identity):
+            raise AgentAccountError('the claim could not be written')
+
+        monkeypatch.setattr(provisioner.journal, 'record_sudoers', failing_claim)
+        with pytest.raises(AgentAccountError):
+            provisioner.apply()
+
+        journal = self._journal(store)
+        assert journal.sudoers is None, 'the journal claims a file that is not there'
+        assert not ctx.cfg.sudoers_path.exists(), 'the rule was left behind'
+        assert ctx.ansible.calls == [], 'nothing was played'
+        assert journal.targets, 'the snapshots are kept'
+
+        again = self._context(tree)
+        build_provisioner(again, store).apply()
+        after = self._journal(store)
+        assert after.sudoers is not None and after.sudoers.ownership == 'created', after.sudoers
+        assert again.cfg.sudoers_path.exists(), 'the retry did not install the rule'
+
+    def test_a_failed_identity_phase_leaves_no_claim_about_the_account(self, tree, capsys):
+        """Stage 4: an intent the playbook did not carry out is taken back.
+
+        A claim the journal does not deserve is worse than no claim: a
+        rollback believes it, and it would delete an account this script
+        never made. The retry, on a host where the account is still not there,
+        creates it and claims it.
+        """
+        ctx = self._context(tree, agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        self._fail_the_playbook(ctx, 1)
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        journal = self._journal(store)
+        assert journal.owned.get('user') is None, 'a claim about an account that was never created'
+        assert journal.owned.get('own-group') is None, 'a claim about a group that was never created'
+        assert journal.targets, 'the snapshots are kept'
+        assert journal.sudoers is not None and journal.sudoers.ownership == 'created'
+
+        again = self._context(tree, agent_exists=False)
+        build_provisioner(again, store).apply()
+        after = self._journal(store)
+        assert after.disposition('user') == 'created', after.owned
+
+    def test_the_claims_about_what_the_apply_found_are_written_after_the_playbook(self, tree, capsys, monkeypatch):
+        """Stage 5: the claims about the resources this apply FOUND.
+
+        A failure here leaves the snapshots and the rule, and NO claim about
+        the account: a claim is written only when it is true, and the retry
+        writes it.
+        """
+        ctx = self._context(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+
+        def failing_record(resources):
+            raise AgentAccountError('the ownership record failed')
+
+        monkeypatch.setattr(provisioner, '_record_the_adopted', failing_record)
+        with pytest.raises(AgentAccountError) as caught:
+            provisioner.apply()
+        assert 'the ownership record failed' in str(caught.value), str(caught.value)
+
+        journal = self._journal(store)
+        assert journal.owned.get('user') is None, 'the claim was written anyway'
+        assert journal.sudoers is not None, 'the rule was installed before this stage'
+        assert journal.targets, 'the snapshots are kept'
+        assert journal.grants == [], 'the grants are recorded after the second phase'
+
+        again = self._context(tree)
+        build_provisioner(again, store).apply()
+        after = self._journal(store)
+        assert after.disposition('user') == 'adopted', after.owned
+
+    def test_the_preflight_audit_refuses_before_the_grants_are_written(self, tree, capsys):
+        """Stage 6: the agent may not hold a sudo rule of its own.
+
+        The refusal stops the run BEFORE the worktree grants are written, and
+        it says why. The retry refuses with the same reason until the rule is
+        gone: a retry does not paper over a reason.
+        """
+        ctx = self._context(tree, agent_exists=False)
+        ctx.runner.responses = (
+            (('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),
+            (('sudo',), Result(0, self.A_SUDO_RULE, '')),
+        )
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store).apply()
+        assert 'holds a sudo rule' in str(caught.value), str(caught.value)
+
+        journal = self._journal(store)
+        assert journal.grants == [], 'the grants were written although the audit refused'
+        assert journal.targets, 'the snapshots are kept'
+        assert len(ctx.ansible.calls) == 1, 'the second phase ran although the audit refused'
+
+        again = self._context(tree, agent_exists=False)
+        again.runner.responses = (
+            (('getfacl',), Result(0, '# file: /x\nuser::rwx\n', '')),
+            (('sudo',), Result(0, self.A_SUDO_RULE, '')),
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(again, store).apply()
+        assert 'holds a sudo rule' in str(caught.value), str(caught.value)
+
+    def test_the_second_phase_fails_and_the_journal_does_not_claim_the_grants(self, tree, capsys):
+        """Stage 7: the grants are written by the playbook and RECORDED after it.
+
+        A failure in that phase leaves the journal without the grants: the
+        record is written after the write, so a failed apply never claims a
+        grant it did not write. The retry converges and records them.
+        """
+        ctx = self._context(tree)
+        store = StateStore(tree.tmp / 'state')
+        self._fail_the_playbook(ctx, 2)
+        with pytest.raises(AgentAccountError):
+            build_provisioner(ctx, store).apply()
+
+        journal = self._journal(store)
+        assert journal.grants == [], 'the journal claims grants the second phase never wrote'
+        assert journal.disposition('user') == 'adopted', 'the claims of the earlier stages stay'
+        assert journal.targets, 'the snapshots are kept'
+
+        again = self._context(tree)
+        build_provisioner(again, store).apply()
+        after = self._journal(store)
+        assert after.grants, 'the retry did not record the grants'
+
+    def test_the_grants_are_on_the_host_and_the_journal_does_not_know(self, tree, capsys, monkeypatch):
+        """Stage 8: the grant claims are written after the playbook.
+
+        A failure here leaves the grants on the host and the journal without
+        them: the record is what a rollback reads, and a record that names a
+        grant nobody wrote is worse than a record that names none. The retry
+        converges and writes the record.
+        """
+        ctx = self._context(tree)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+
+        def failing_record():
+            raise AgentAccountError('the grant record failed')
+
+        monkeypatch.setattr(provisioner, '_record_grants', failing_record)
+        with pytest.raises(AgentAccountError) as caught:
+            provisioner.apply()
+        assert 'the grant record failed' in str(caught.value), str(caught.value)
+
+        journal = self._journal(store)
+        assert journal.grants == [], 'the journal claims grants it never recorded'
+        assert journal.disposition('user') == 'adopted'
+        assert journal.targets, 'the snapshots are kept'
+
+        again = self._context(tree)
+        build_provisioner(again, store).apply()
+        after = self._journal(store)
+        assert after.grants, 'the retry did not record the grants'
+
+    def test_the_final_audit_refuses_a_provisioned_host(self, tree, capsys):
+        """Stage 9: the same question, asked at the end.
+
+        The host is fully provisioned and the journal is complete; the run ends
+        with the refusal and the reason. The retry refuses with the same
+        reason.
+        """
+        ctx = self._context(tree)
+        self._sudo_answers(ctx, ['', self.A_SUDO_RULE])
+        store = StateStore(tree.tmp / 'state')
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(ctx, store).apply()
+        assert 'holds a sudo rule' in str(caught.value), str(caught.value)
+
+        journal = self._journal(store)
+        assert journal.grants, 'the grants are recorded before the final audit'
+        assert journal.disposition('user') == 'adopted', journal.owned
+        assert journal.sudoers is not None
+        assert len(ctx.ansible.calls) == 2, 'both phases ran'
+
+        again = self._context(tree)
+        self._sudo_answers(again, ['', self.A_SUDO_RULE])
+        with pytest.raises(AgentAccountError) as caught:
+            build_provisioner(again, store).apply()
+        assert 'holds a sudo rule' in str(caught.value), str(caught.value)
+
+
+class TestTheCleanupThatFails:
+    """The cleanup must not REPLACE the error that got us here.
+
+    `apply` lets go of the retired slots when it is done, and that release
+    can fail: a slot that stayed closed to new participants is a slot the
+    pool has lost. The error the operator has to see is the one that got us
+    here -- so a cleanup that failed is REPORTED next to it, not in place of
+    it. And a cleanup that failed after a GOOD apply is an error of its own:
+    the apply says the host is provisioned, and a pool that lost a slot is
+    not provisioned.
+    """
+
+    class _AFailedRelease:
+        """A retirement whose release reports what it could not release."""
+
+        def __init__(self, problem):
+            self.problem = problem
+
+        def release(self):
+            return (self.problem,)
+
+    def _provisioner(self, tree):
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        return build_provisioner(ctx, store)
+
+    def test_the_apply_error_is_the_one_that_is_raised(self, tree, capsys, monkeypatch):
+        """The playbook failed, and that is the failure the operator reads."""
+        provisioner = self._provisioner(tree)
+
+        def failing():
+            raise AgentAccountError("the playbook failed")
+
+        monkeypatch.setattr(provisioner, '_apply', failing)
+        provisioner._retirement = self._AFailedRelease('the slot could not be put back')
+        with pytest.raises(AgentAccountError) as caught:
+            provisioner.apply()
+        assert 'the playbook failed' in str(caught.value), str(caught.value)
+        err = capsys.readouterr().err
+        assert 'could not be put back' in err, err
+
+    def test_a_cleanup_that_failed_after_a_good_apply_is_an_error_of_its_own(self, tree, capsys, monkeypatch):
+        """The apply was fine -- but the pool lost a slot, and that is a refusal."""
+        provisioner = self._provisioner(tree)
+        monkeypatch.setattr(provisioner, '_apply', lambda: None)
+        provisioner._retirement = self._AFailedRelease('the slot could not be put back')
+        with pytest.raises(AgentAccountError) as caught:
+            provisioner.apply()
+        assert 'could not be put back' in str(caught.value), str(caught.value)
+
+
+class TestTheLeftoverOfARollback:
+    """A record that says the rollback is over is leftover data.
+
+    It is not the record of an apply: it claims an account this apply never
+    made, and a claim the rollback believes is a claim about somebody
+    else's account.
+    """
+
+    def test_an_apply_does_not_believe_a_record_that_says_the_rollback_is_over(self, tree):
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        store.save(record_rolled_back(State(owned={'user': 'created', 'group': 'created'})))
+        provisioner = build_provisioner(ctx, store)
+        assert provisioner.journal.state.owned == {}, 'the leftover record must not be believed'
+        assert provisioner.journal.state.targets == {}, 'the leftover record must not be believed'
+        assert not store.exists(), 'the leftover record must be removed'

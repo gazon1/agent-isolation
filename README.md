@@ -1849,6 +1849,48 @@ there.
 | **the scope is not a sandbox** | it bounds resources and tracks the process tree; it grants no permission of its own. What the agent may *reach* is still the ACL layer's business, and what it may *see* is still Bubblewrap's |
 | **the developer's own work is not capped** | the scope covers the agent's session. The developer's own builds are bounded by the **pool**, not by a cgroup |
 
+## Recovery of a partly executed apply
+
+An `apply` that dies half way leaves the host in a state the journal
+describes, and `rollback` undoes exactly what the journal says this tool made.
+
+A rollback is **not** "the host as it was". A resource the journal records as
+**created** and whose identity the host still carries is this tool's, and a
+rollback removes it; a resource it records as **adopted** is somebody else's,
+and a rollback keeps it; a resource a failed phase created and never recorded
+**survives** a rollback, because the journal does not know about it — it has
+to be removed by hand.
+
+The identity is what makes a claim actable: the journal keeps the uid of an
+account, the gid of a group, and the device and the inode of a directory. A
+resource that carries **another** number is not this tool's, whoever made it:
+it is kept, it is named, and the journal is kept until the operator has looked
+at it. A record that names no identity — a journal from before this tool kept
+one — cannot be confirmed at all, so nothing is removed on its word.
+
+| Situation | What is left on the host | What the operator does |
+|---|---|---|
+| The apply was refused before its first change | nothing: the host is as it was found | do what the refusal named, and run the apply again |
+| The apply died in the middle of the identity phase | the account and the groups that are really there | run the rollback: the resources that carry the number this apply reserved are removed, and the ones that carry another number are left alone and named |
+| The apply died after the identity phase, and a shared directory is there | the account, the groups, and the shared directory | a directory carries no number, so nothing says this apply made it: it is kept, the journal is kept, and the operator takes it away by hand before running the rollback again |
+| The apply died during the ACL phase | the grants it may have written | run the rollback: the targets it may have touched go back to the ACL they had before the first apply, and every other path is left alone |
+| The apply was refused by an audit | a provisioned host | remove the sudo rule the audit named, and run the rollback |
+| The rollback itself could not finish | the host as far as the rollback got, and the journal | the journal is kept on purpose — run the rollback again |
+
+A rollback restores only the ACLs the journal marks, and the limit of that is
+worth stating: a change the operator made **outside** the marked targets
+survives, and a change made **inside** one of them does **not** — a marked
+target goes back to the state before the first apply.
+
+A retry **converges**, or it **refuses with a concrete reason**: what is on
+the host, and what the operator has to do about it. It never claims something
+it did not do, and it never removes a resource it did not make.
+
+The contract of every stage — what it changes, what the journal says
+afterwards, what a failure after it leaves, what a retry does — is written down
+in [`docs/recovery.md`](docs/recovery.md). How each of those lines is proven
+is in [`docs/verification.md`](docs/verification.md).
+
 ## Install
 
 Prerequisites: a Linux host with ACL support, `sudo`, [`bubblewrap`](https://github.com/containers/bubblewrap) (`/usr/bin/bwrap`, for the filesystem view `run` builds), and [`uv`](https://docs.astral.sh/uv/).
@@ -2219,6 +2261,28 @@ whole tree gone starts it in its own session and signals the group.
 `apply` needs root and is not covered by that suite; `check` is the verdict you run on a
 real host.
 
+### Writing tests here
+
+A test depends on the behavior it needs, and on nothing else. That is the whole rule, and
+the ways it is broken are specific:
+
+- **Ask for what the test needs, not what the fixture has.** The shared builders
+  (`make_context()`, `Host`) are used by many tests, so a field added to them for one test
+  becomes a field every test carries. A test that needs one more thing on the host builds
+  that thing itself, or asks for a narrow helper of its own.
+- **Do not grow a shared fixture for a one-off convenience.** A field nobody else reads is
+  a field nobody else has to understand, and a test that depends on it is a test that
+  cannot be read on its own. The exception is a fact about the HOST that every test of
+  that host needs.
+- **Simplify the helpers a test touches.** When a test has to work around a shared
+  helper, the helper is usually the thing to fix — but only for the tests that touch it.
+  The others are left alone.
+- **A test does not migrate the suite.** The rule is about the test being written now.
+  Rewriting every other test to match it is a campaign, and a campaign nobody asked for is
+  a change nobody can review.
+- **`Host` and `make_context()` stay.** They are the shared language of the suite. The
+  rule is about what a new test adds to them, not about removing them.
+
 ### The launcher, on a real host
 
 `tests/test_launcher_live.py` answers the one question the fast suite cannot: does the argv
@@ -2402,6 +2466,7 @@ tests/test_check.py           check, and the three-outcome Report
 tests/test_config.py          Config and the validated path/name types
 tests/test_policy.py          the group and account naming policy
 tests/test_provision.py       apply
+tests/test_recovery.py        the recovery matrix on a host that really changes
 tests/test_runner.py          Result and Runner
 tests/test_rollback.py        rollback
 tests/test_rollback_matrix.py  the failure boundaries of a rollback, and what each must leave
@@ -2417,6 +2482,9 @@ tests/test_launcher_live.py   the production launcher's hand-off on a real host 
 tests/vm_harness.py           the cloud-init/KVM harness that suite uses
 tests/test_release_evidence.py  the release records in docs/releases, checked
 tests/support/release_evidence.py  the release record model, the three checks, and the one entry point
+docs/recovery.md             the recovery contract of a partly executed apply: what every
+                              stage changes, what the journal says afterwards, what a
+                              failure after it leaves, and what a retry does
 docs/verification.md          how the claims are proven on a host: the evidence labels, the
                               procedure, the phase matrix and the recorded evidence
 docs/verification-records/    the dated record of a run: the environment, the observed verdicts

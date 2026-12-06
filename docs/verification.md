@@ -555,11 +555,14 @@ lives.
 | Phase | What changes on the host | What the journal holds | Failed on purpose | Verdict | Recovery data left behind | Evidence |
 |---|---|---|---|---|---|---|
 | Preflight | nothing | nothing | a refused precondition (a worktree in the home, a world-writable shared root) | exit 2, the host is untouched | none needed | `unit`: `test_provision.py::test_a_refused_apply_leaves_the_host_untouched` |
+| Retirement | the surplus slot files are closed to new participants | nothing — it comes before the journal is written | a participant holds a slot | exit 2, before the first write | none needed | `unit`: `test_provision.py::TestTheRecoveryOfAPartlyExecutedApply::test_the_retirement_refuses_and_the_retry_converges` |
 | Snapshot | nothing yet | one `getfacl` dump per target | `getfacl` fails | exit 2, no grant was written | the dumps taken so far | `unit`: `test_provision.py::test_a_failed_getfacl_stops_the_run` |
 | Baseline | nothing yet | the password state, the memberships, the heavy pool ownership | — | — | the baseline | `unit`: `test_state.py` |
 | Sudoers promotion | `/etc/sudoers.d/50-agent-account` | `owns(sudoers)` and the identity of the file | the drop-in is owned by somebody else | exit 2, before the account exists | the journal and the baseline | `unit`: `test_sudoers.py` |
 | Identity phase (playbook 1) | group, account, home, memberships | the ownership claims, written AFTER the playbook | the playbook fails | exit 2, and NO claim about the account | the journal without the account claim | `unit`: `test_provision.py::test_a_failure_in_the_identity_phase_leaves_no_claim_about_the_account` |
+| Ownership record | nothing | the claims about what the apply FOUND | the record cannot be written | exit 2, and the journal holds no claim about the account | the snapshots and the rule | `unit`: `test_provision.py::TestTheRecoveryOfAPartlyExecutedApply::test_the_claims_about_what_the_apply_found_are_written_after_the_playbook` |
 | ACL phase (playbook 2) | the grants on the roots and the shared tree | the grants, recorded after the playbook | the object store is made immutable | exit 2 | the snapshots and the ownership claims | `unit`: `test_provision.py::test_a_failure_in_the_acl_phase_still_leaves_the_snapshots` — `VM`: `test_a_failure_at_the_acl_phase_leaves_a_journal_a_rollback_can_use` |
+| Grant record | nothing | the grants, recorded after the playbook | the record cannot be written | exit 2, and the journal names no grant | the snapshots and the claims | `unit`: `test_provision.py::TestTheRecoveryOfAPartlyExecutedApply::test_the_grants_are_on_the_host_and_the_journal_does_not_know` |
 | Post-apply verification | nothing | — | the sudo rules cannot be read | `apply` prints a note; `check` exits 3 — never a success | the journal is intact | `unit`: `test_provision.py::test_an_unverifiable_FINAL_audit_is_only_a_warning`, `test_check.py` — `VM`: `test_a_verdict_that_cannot_be_taken_is_not_a_verdict` |
 | Rollback | the snapshots are restored, what the record says it created is removed | destroyed LAST | the restore fails (the granted path was made immutable) | exit non-zero, and the journal is KEPT | the journal and the snapshots | `unit`: `test_rollback.py` — `VM`: `test_a_rollback_that_cannot_finish_keeps_the_journal` |
 | Retry after a partial rollback | the same, now finishing | destroyed when the last step succeeded | — | exit 0, the host is back to the baseline | — | `VM`: `test_a_rollback_that_cannot_finish_keeps_the_journal` |
@@ -577,8 +580,18 @@ an empty table is an unverified procedure.
 
 A record is a DATED FILE of its own, in `docs/verification-records/` — so
 this file stays the procedure, and the record stays the record of ONE
-environment, ONE image and ONE commit. The latest record is
-[`2026-12-04.md`](verification-records/2026-12-04.md).
+environment, ONE image and ONE commit. The latest record of the whole
+procedure is [`2026-12-04.md`](verification-records/2026-12-04.md). The
+recovery matrix of [8.4](#84-the-same-matrix-on-a-booted-guest) has a record of
+its own: [`2026-12-06-round6.md`](verification-records/2026-12-06-round6.md)
+is the run of the sixth review round, on the commit the tag `review6-verified`
+points at;
+[`2026-12-05-round5.md`](verification-records/2026-12-05-round5.md) is the
+run of the round before it, on the commit `e46f10d`;
+[`2026-12-05-matrix.md`](verification-records/2026-12-05-matrix.md) is the
+run of the round before that, and
+[`2026-12-05.md`](verification-records/2026-12-05.md) is the history of an
+earlier one.
 
 A record holds:
 
@@ -638,3 +651,247 @@ $ AGENT_ISOLATION_VM_TEST=1 pytest tests/test_vm_install.py -k TestVMHostLifecyc
   `src/agent_isolation/accounts.py`, and they are verified by the unit
   suite and by the guest suite — not by a document path that was never there.
 
+
+## 8. The recovery contract of a partly executed apply
+
+The CONTRACT — what each stage changes, what the journal says afterwards, what
+a failure after it leaves, what a retry does — is written down in
+[`docs/recovery.md`](recovery.md). That page is the authority; this section is
+the EVIDENCE that it holds: one row per stage, and the test that breaks that
+stage on purpose.
+
+A row is evidence when the test asserts three things: the HOST, the JOURNAL
+(read from the file, because that is what a later `rollback` believes), and the
+RETRY. A test that asserts only that the run raised is not evidence for this
+contract: every stage raises, and what matters is what is left behind.
+
+| Stage | The test that breaks it on purpose |
+|---|---|
+| Retirement | `unit`: `test_provision.py::TestTheRecoveryOfAPartlyExecutedApply::test_the_retirement_refuses_and_the_retry_converges` |
+| Snapshot and baseline | `unit`: `test_provision.py::TestTheRecoveryOfAPartlyExecutedApply::test_the_snapshots_that_were_taken_stay_and_the_retry_keeps_the_first_one` |
+| Sudoers install | `unit`: `test_provision.py::TestTheRecoveryOfAPartlyExecutedApply::test_the_rule_is_taken_back_when_its_claim_cannot_be_written` |
+| Phase 1 | `unit`: `test_provision.py::TestTheRecoveryOfAPartlyExecutedApply::test_a_failed_identity_phase_leaves_no_claim_about_the_account` |
+| Ownership record | `unit`: `test_provision.py::TestTheRecoveryOfAPartlyExecutedApply::test_the_claims_about_what_the_apply_found_are_written_after_the_playbook` |
+| Preflight audit | `unit`: `test_provision.py::TestTheRecoveryOfAPartlyExecutedApply::test_the_preflight_audit_refuses_before_the_grants_are_written` |
+| Phase 2 | `unit`: `test_provision.py::TestTheRecoveryOfAPartlyExecutedApply::test_the_second_phase_fails_and_the_journal_does_not_claim_the_grants` |
+| Grant record | `unit`: `test_provision.py::TestTheRecoveryOfAPartlyExecutedApply::test_the_grants_are_on_the_host_and_the_journal_does_not_know` |
+| Final audit | `unit`: `test_provision.py::TestTheRecoveryOfAPartlyExecutedApply::test_the_final_audit_refuses_a_provisioned_host` |
+
+### 8.1 The recovery matrix on a host that really changes
+
+The table above proves the DECISIONS with the tool's own seams replaced. The
+matrix in [`tests/test_recovery.py`](../tests/test_recovery.py) proves them on a
+host that really changes: the fake Ansible creates the groups, the account, the
+directories and the ACLs with `getfacl`/`setfacl`, and the test reads the
+journal back from the disk before it rolls back.
+
+| Case | What is broken on purpose | What the test asserts |
+|---|---|---|
+| before the first mutation | the playbook fails on its first task | the host is untouched, the journal names nothing, and the rollback rewrites no ACL |
+| after the identity | the playbook fails after the account and its groups exist | the journal names the account, the rollback removes it, and a second apply converges |
+| during the ACL phase | the playbook fails while the grants are written | the marked targets are restored and the ones outside the write-ahead are not |
+| after the ACL phase, before the grants are recorded | the playbook fails after the grants and before the record | the grants are on the host, the journal does not name them, and the rollback restores the ACLs |
+| during the final audit | the audit refuses | the host is fully provisioned, the record is complete, and the run ends with the refusal |
+
+### 8.2 The two rules the matrix exists for
+
+**No failure path claims "created" for a resource that is not there.** The
+claim is written before the playbook as an INTENT, and it is taken back when
+the playbook did not carry it out: a claim that survives a failed run is a
+claim about a resource the host has.
+
+**A rollback restores only what this apply may have written.** The write-ahead
+in the journal marks the targets the ACL phase may touch, and the rollback
+restores those and no others. The evidence is the case that fails BEFORE the
+ACL phase — the rollback rewrites no ACL — and the case that fails DURING it:
+a marked target goes back to the snapshot, and a change the operator made
+OUTSIDE the marked targets survives.
+
+**The limit of that is stated, not hidden.** A change the operator made INSIDE
+a marked target does NOT survive: the snapshot is the state before the first
+apply, and the rollback puts the target back to it. Keeping it would need a
+second snapshot of the state this tool wrote and a comparison of the two — a
+different architecture of the recovery. The evidence is
+`tests/test_recovery.py::TestTheRecoveryOnAHostThatChanges::test_the_change_the_operator_made_inside_a_marked_target_is_lost_by_the_rollback`
+and its other half,
+`tests/test_recovery.py::TestTheRecoveryOnAHostThatChanges::test_the_change_the_operator_made_outside_the_marked_targets_survives_the_rollback`.
+
+**The write-ahead is ONE write.** The marks are written in one update of the
+journal, immediately before the ACL phase, so a journal never names half of the
+targets of a phase that never ran. The evidence is
+`tests/test_recovery.py::TestTheRecoveryOnAHostThatChanges::test_the_write_ahead_is_one_write_and_a_failure_in_it_never_starts_the_acl_phase`:
+the write fails, the ACL phase does not start, the file on the disk is still a
+journal that names no target, and the rollback has nothing to restore.
+
+**The intents of an unfinished phase are not claims.** The identity phase
+writes its intents in ONE update of the journal, before the playbook, and they
+are not "created" claims: the phase they belong to did not finish. The
+evidence is
+`tests/test_recovery.py::TestTheUnfinishedWorkIsRecovered::test_a_failed_write_of_the_intents_leaves_the_journal_exactly_as_it_was`
+— a write that failed leaves the file on the disk exactly as it was — and
+`tests/test_recovery.py::TestTheUnfinishedWorkIsRecovered::test_a_process_that_dies_before_the_playbook_leaves_an_intent_and_nothing_else`
+— a process that is killed before the playbook leaves the intents and no claim.
+
+**A killed process is settled against the host, by the next run.** The
+evidence is
+`tests/test_recovery.py::TestTheUnfinishedWorkIsRecovered::test_a_process_that_dies_inside_the_playbook_claims_the_account_it_reserved`:
+the account the playbook made carries the number this apply reserved, so the
+rollback removes it — and
+`tests/test_recovery.py::TestTheUnfinishedWorkIsRecovered::test_an_account_that_carries_another_number_is_not_removed_and_the_journal_is_kept`:
+an account that carries ANOTHER number is left alone, the operator is told, and
+the journal is kept.
+
+**The identity is the permission to remove.** A claim carries the identity
+the host holds now — the uid of an account, the gid of a group, the device
+and the inode of a directory — and a rollback removes a resource only while
+the host still carries it. The evidence is
+`tests/test_rollback.py::TestTheIdentityIsThePermissionToRemove`: an account
+that carries another uid, a group that carries another gid, a directory that
+is not the one this tool made, and a record that names NO identity at all are
+all KEPT, the operator is told, and the journal is kept.
+
+**Only an observed and matching resource is claimed.** The evidence is
+`tests/test_properties.py::test_only_an_observed_and_matching_resource_is_claimed`
+— every combination of "the phase ran to the end", "there is a fact", "the
+resource is there", "a number was reserved" and "the number matches" — and
+`tests/test_state.py::TestThePendingPhase`: a fact nobody could look at
+leaves the intent pending, a resource that is not there is settled as "not
+created", a number that is not the reserved one leaves the intent pending,
+and a DIRECTORY is claimed only when the phase ran to the end.
+
+**A record from before this tool kept an identity is never guessed at.** The
+evidence is `tests/test_state.py::TestTheIdentityMigration`: an old record
+keeps its word and names no identity, so nothing can be confirmed against the
+host from it.
+
+**The retirement writes down the modes before it changes them.** The evidence
+is
+`tests/test_recovery.py::TestTheUnfinishedWorkIsRecovered::test_a_process_that_dies_after_a_slot_file_was_closed_gets_its_mode_back`
+— a process that is killed right after the change; the next process puts the
+modes back and the pool is usable again — and
+`tests/test_recovery.py::TestTheUnfinishedWorkIsRecovered::test_a_slot_file_that_is_another_file_now_does_not_get_a_mode_back`
+— a file that took the name is somebody else's: its mode is not put back, and
+the refusal says why.
+
+**The retry rule is a claim about the proved boundaries.** The boundaries the
+matrix breaks on purpose are the five rows of §8.1, the seven of §8.4 and the
+three kill cases below; the
+states they do not cover — a failure during a rollback, a failure during the
+second rollback, a resource the playbook created and the journal never
+recorded — are named in [`docs/recovery.md`](recovery.md), and none of them is
+promised here.
+
+### 8.3 What the journal survives
+
+The journal is written with a rename, and the directory that holds the new name
+is synced afterwards. The promise is that the journal survives the death of the
+process that wrote it AND a power cut after it was written.
+
+What was NOT proved: a machine that really lost power. The evidence is the
+write path — the temporary file is written and synced, it replaces the old
+name, and the directory is synced afterwards — and the test that shows a failed
+write leaves the old file exactly as it was:
+`tests/test_recovery.py::TestTheUnfinishedWorkIsRecovered::test_a_failed_write_of_the_intents_leaves_the_journal_exactly_as_it_was`.
+
+### 8.4 The same matrix on a booted guest
+
+The matrix above runs against a host this repository builds: the fake Ansible
+creates the groups, the account, the directories and the ACLs. The matrix
+below runs on a **Fedora guest** with the real playbook, the real kernel ACLs
+and the real journal on the real disk — the thing only a real host can answer.
+
+The failure is injected in TWO places, and both of them are the tool's own
+code. The PLAYBOOK RUN is broken by a wrapper: the tool runs the playbook
+twice — once for the identity, once for the ACLs — so a wrapper that counts
+the runs can break exactly the boundary a case is about, and everything else
+about the host stays the real thing. The wrapper is the tool's own playbook
+with the plan of the case in front of it; the real playbook is right there,
+under its own name.
+
+The second place is INSIDE the installed tool: one case kills the process
+right after the retirement closed the slot files. The modes the retirement
+took off them live nowhere but in that process, so a kill there is exactly
+the case the durable record of the retirement exists for. The kill is a line
+in the installed module, and it dies with `os._exit`, so nothing unwinds:
+no cleanup, no journal rewrite, no `finally`.
+
+The injected fault must not leave the test's own code on the guest, and the
+cleanup cannot live in the test process: the process that is killed never runs
+its `finally`, and a test that dies leaves its cleanup undone too. So the
+cleanup lives ON THE GUEST: a detached reaper restores the installed playbook,
+restores the patched module from the copy it made, removes the injected sudo
+rule and removes the fault directory. The case waits for that to be done
+BEFORE it ends, so a guest that still carries the test's code fails the case
+instead of being cleaned up by the next one. The killed process puts its own
+module back before it dies, and the reaper of a LATER fault takes over only
+while its token still matches, so a stale reaper cannot undo a newer fault.
+
+Like every suite that needs a guest, it is opt-in:
+
+    AGENT_ISOLATION_VM_TEST=1 pytest tests/test_vm_install.py -k TestTheRecoveryMatrixOnARealHost -v
+
+The run of 2026-12-05 is recorded in
+[`verification-records/2026-12-05.md`](verification-records/2026-12-05.md):
+6 selected, 49 deselected, 6 passed. It was made on an EARLIER commit of this
+branch, so it is the history and not the proof of the current HEAD: the run
+on the commit this branch points at is
+[`verification-records/2026-12-06-round6.md`](verification-records/2026-12-06-round6.md).
+
+| Case | What is broken on purpose | What the test asserts |
+|---|---|---|
+| before the first mutation | the preflight refuses a toolchain that is not there | the host is untouched, there is no journal, and the rollback says there is nothing to roll back |
+| after the identity | the agent is given a sudo rule right after the identity phase, and the audit before the ACL phase catches it | the account is there, the journal names **no** target to restore, and the rollback removes the account **without rewriting an ACL** |
+| in the middle of the identity | one of the private directories of the agent cannot be made, so the task fails after the group, the account and the home are there | the account and the private group are really there, the journal names the account created and names NO target to restore, and the rollback takes them away without rewriting an ACL |
+| during the ACL phase | one grant of the ACL task cannot land, so the task fails with the grants before it written | the ACL state is the one from before the apply, and the rollback restores it |
+| after the ACL phase, before the record | the journal cannot be written once the phase is through | the grants are on the host and **not** in the journal, and the rollback restores the ACLs anyway |
+| during the final audit | the agent is given a sudo rule right after the ACL phase | the grants are on the host and in the journal, and the rollback restores the ACLs and takes the account away |
+| right after the slot files were closed | the process is killed inside the installed tool, right after the retirement closed the slot files | the slots are closed (mode 0600) and a participant cannot open them; the journal names the files and the modes they had; the next run puts the modes back, and the pool is usable again |
+
+Every case ends the same way: the rollback runs a **second** time. A recovery
+that cannot be repeated is not a recovery.
+
+Three more cases are proved on the same guest with a REAL SIGKILL, in the
+classes `TestTheRecoveryMatrixOnARealHost` and `TestVMInstall`. The apply
+is started in a transient unit of its own and the whole cgroup is killed, so
+nothing unwinds, no `finally` runs, and the journal is read from the disk
+exactly as the next process reads it:
+
+- **before the identity phase**: the journal names the INTENT and not a claim,
+  and the next process settles it against a host that holds nothing — the
+  rollback converges and the journal is taken away;
+- **after the identity phase**: the account and the private group carry the
+  numbers this apply reserved, so the next process restores their identity
+  and removes them — and the shared directory, which carries no number, is
+  NOT removed: the rollback refuses, the journal is kept, and the operator
+  takes the directory away by hand;
+- **with a foreign account on the host**: the account carries another number,
+  so it is not this tool's — the rollback refuses, the account is not removed,
+  and the journal keeps the intent.
+
+### 8.5 The models the property tests draw
+
+The property tests do not draw the models that are easiest to draw. The ACL of
+a path is drawn in the THREE shapes the domain allows: MASKED (a mask caps
+the group class, and the effective bits of an entry under it are its own bits
+capped by that mask), UNMASKED (no mask at all — nothing caps the group class,
+so a mask appearing later can only CAP an entry) and INCONSISTENT (a mask is
+there, but the REPORTED effective bits are not what that mask implies — a
+stale snapshot, or a report that came from somewhere else).
+
+The third shape is not decoration: it is what the policy has to survive. The
+comparison of "what somebody has now" with "what somebody would have" is made
+over the KERNEL's own bits — the entry's bits capped by the mask — and not
+over the bits a report claims are effective. With the reported bits, an
+inconsistent model can make a narrowing look like a widening, and a third
+party can gain a bit in silence. The two shape-agnostic properties FAIL
+against the old comparison and PASS against the new one: that is the evidence
+that the models reach the code and not only the generator.
+
+The state the property tests draw is the state the domain allows: an
+unfinished phase with ONE intent per resource, an unfinished retirement with
+the files it closed, and the record of a FINISHED rollback. An intent and a
+claim about the same resource never coexist, because a resource the apply
+still intends to create is not a resource it has claimed yet. And the intent
+is settled by the number it RESERVED: a resource on the host that carries
+another number is somebody else's, so it stays an intent, is not claimed, and
+is reported to the operator.
