@@ -842,6 +842,16 @@ command that follows is dead by it all the same. If the transition is so slow th
 nothing is left, the command is **not run at all** — there was no room for a bound,
 and a destructive command that cannot be bounded is not sent.
 
+**THE DEADLINE IS IN THE CLOCK BOTH SIDES READ.** The deadline is written in
+**CLOCK_MONOTONIC** — the machine-wide monotonic clock, in nanoseconds — and the
+command inside the transition reads that same clock for itself. It is not translated
+into another clock and back, and it is not the wall clock: a wall clock can jump
+(NTP, an administrator, a resumed machine), and a jump between the caller's reading
+and the command's reading would move the deadline the command sees without moving
+the one the caller waits for — the bound would then outlive the very deadline it was
+written for. The monotonic clock never steps, so the two readings are the same
+numbers and the bound is inside the deadline by construction.
+
 **A QUESTION THAT CANNOT BE BOUND IS NOT ASKED.** The bound is what keeps the
 agent's own command from outliving the deadline, and it is the KILL that
 cannot be asked without it: the kill changes something, and nobody on this
@@ -864,10 +874,13 @@ stops asking, and reports the truth it has. What it guarantees about the COMMAND
 narrower, and is about the command's own life: it is told to stop and then killed
 before the deadline, and its whole process group goes with it.
 
-**WHAT THE BOUND NEEDS FROM THE HOST.** GNU coreutils, inside the transition:
-`timeout`, which stops the command and then kills its process group — so a
-descendant goes with it — and `date`, which reads the clock the deadline is
-written in. Without them the kill is not sent at all.
+**WHAT THE BOUND NEEDS FROM THE HOST.** Two things, inside the transition:
+GNU coreutils `timeout`, which stops the command and then kills its process group
+— so a descendant goes with it — and `/usr/bin/python3`, which reads the monotonic
+clock the deadline is written in and hands `timeout` what is left of it. The python
+is the host's own: `install.sh` refuses to install the tool without
+`/usr/bin/python3` (it builds the venv from it), so a host that has the tool has it.
+Without them the kill is not sent at all.
 
 The hard stop reaches the same tree as the graceful one and one step further: it is
 sent to the **cgroup**, so a descendant that made a POSIX session of its own (`setsid`)

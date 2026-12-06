@@ -50,7 +50,7 @@ def plain(argv) -> list[str]:
 
 def bound_of(argv) -> int:
     """The bound a question was given, as the absolute deadline it carries."""
-    return int(argv[systemd.MANAGER_ARGV + 4])
+    return int(argv[systemd.MANAGER_ARGV + 3])
 
 
 def show(session_id: str) -> list[str]:
@@ -136,8 +136,8 @@ class FakeClock:
     def monotonic(self) -> float:
         return self.now
 
-    def time_ns(self) -> int:
-        """The wall clock the bound is written in — the same clock, here."""
+    def monotonic_ns(self) -> int:
+        """The monotonic clock the bound is written in — the same clock, here."""
         return int(self.now * 1e9)
 
     def sleep(self, seconds: float) -> None:
@@ -761,11 +761,10 @@ class TestTheHardStop:
         # The bound is INSIDE the transition: the sudo that changes the
         # user, the clean environment, and only then the bound, and the
         # manager's own command is what it bounds.
-        assert asked[systemd.MANAGER_ARGV] == systemd.BOUND_SHELL, asked
+        assert asked[systemd.MANAGER_ARGV] == systemd.BOUND_PYTHON, asked
         assert asked[systemd.MANAGER_ARGV + 1] == '-c', asked
         assert asked[systemd.MANAGER_ARGV + 2] == systemd.BOUND_SCRIPT, asked
-        assert asked[systemd.MANAGER_ARGV + 3] == systemd.BOUND_NAME, asked
-        assert asked[systemd.MANAGER_ARGV + 5:] == systemd.scope_kill_argv(
+        assert asked[systemd.MANAGER_ARGV + 4:] == systemd.scope_kill_argv(
             systemd.unit_name(systemd.SessionId(ID))
         ), asked
         # THE BOUND IS THE CALLER'S DEADLINE, less the margin that lets the

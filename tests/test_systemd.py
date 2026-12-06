@@ -1002,7 +1002,7 @@ class TestTheBound:
         """The argv of a command that must be dead by now, in seconds."""
         if not systemd.HAS_TIMEOUT:
             pytest.skip('this host has no usable timeout')
-        return systemd.bounded_argv(argv, int(time.time_ns() + seconds * 1e9))
+        return systemd.bounded_argv(argv, int(time.monotonic_ns() + seconds * 1e9))
 
     def test_the_bound_kills_the_whole_tree(self, tmp_path):
         """THE BOUND ESCALATES, AND THE WHOLE TREE IS GONE. The command is
@@ -1053,6 +1053,26 @@ class TestTheBound:
         while any(_still_running(pid) for pid in pids) and time.monotonic() < deadline:
             time.sleep(0.05)
         assert not any(_still_running(pid) for pid in pids), pids
+
+    def test_the_deadline_is_written_in_the_clock_the_command_reads(self):
+        """THE DEADLINE IS IN THE COMMAND'S OWN CLOCK. The command inside
+        the transition reads CLOCK_MONOTONIC — the machine-wide monotonic
+        clock, which never steps — so the deadline it is handed is a
+        MONOTONIC reading and not a wall-clock timestamp.
+
+        A wall-clock deadline would be a number in another domain: a clock
+        that can jump (NTP, an administrator, a resumed machine) would move
+        the deadline the command sees and not the one the caller waits for,
+        and the bound would outlive the very deadline it was written for.
+        """
+        argv = self._bound_of(['/bin/sh', '-c', 'true'], 5.0)
+        deadline = int(argv[3])
+        # It is in the future, in the monotonic clock…
+        assert deadline > time.monotonic_ns(), deadline
+        # …and it is NOT an epoch timestamp: the wall clock is an order of
+        # magnitude larger, and a deadline in that domain would be a
+        # different moment entirely.
+        assert deadline < time.time_ns(), deadline
 
     def test_the_bound_is_a_deadline_and_not_a_duration(self, tmp_path):
         """THE BOUND IS A DEADLINE, SO A SLOW TRANSITION CANNOT OUTLIVE IT.

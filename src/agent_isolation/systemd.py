@@ -951,15 +951,14 @@ def scope_kill_argv(unit: str) -> list[str]:
 #: `systemctl` running.
 TIMEOUT = "/usr/bin/timeout"
 
-#: The shell that runs the bounded command inside the transition, and the
-#: clock it reads there. Both are absolute paths: the command runs with an
-#: empty environment (`env -i`), so nothing can be found by name — and the
-#: clock is the host's own, the same one the caller read.
-BOUND_SHELL = "/bin/sh"
-BOUND_DATE = "/usr/bin/date"
-
-#: The name the bounded script sees as its own name (`$0`).
-BOUND_NAME = "agent-isolation-bound"
+#: The python that reads the clock inside the transition. The path is
+#: absolute: the command runs with an empty environment (`env -i`), so
+#: nothing can be found by name.
+#:
+#: The interpreter is the host's own: `install.sh` refuses to install the
+#: tool without `/usr/bin/python3` (it builds the venv from it), so a host
+#: that has the tool has this one — and this one reads the monotonic clock.
+BOUND_PYTHON = "/usr/bin/python3"
 
 #: How long after it was told to stop the command may take to die.
 MANAGER_KILL_AFTER = 0.1
@@ -978,7 +977,7 @@ MANAGER_MIN_BOUND = 1.0
 #: What the bound itself refuses: a command that has less than half a second
 #: left is not run at all. `timeout 0` means NO timeout, so a bound that
 #: rounded to zero would unbind the very command the bound was for.
-BOUND_MIN_NANOSECONDS = 500000000
+BOUND_MIN_SECONDS = 0.5
 
 #: The smallest budget a destructive question may be asked with: the bound
 #: needs the margin and a second of its own, and a budget smaller than that
@@ -1003,15 +1002,25 @@ MANAGER_MIN_REMAINING = MANAGER_BOUND_MARGIN + MANAGER_MIN_BOUND
 #: hands that to `timeout`. And when there is nothing left — the transition
 #: ate the whole deadline — it refuses: 125, and the command is NOT run. A
 #: destructive command that cannot be bounded is not sent.
+#:
+#: The clock it reads is the CALLER'S clock: CLOCK_MONOTONIC, in
+#: nanoseconds, the same machine-wide clock `time.monotonic()` reads on this
+#: side. So the deadline is not translated into another domain and back —
+#: it is the same number, and the command works out what is left of it in
+#: the only clock that cannot jump under its feet.
+#:
+#: `timeout` still does the stopping: the script hands it the duration and
+#: replaces itself with it, so the escalation (SIGTERM, then SIGKILL) and
+#: the process group are coreutils' and not ours.
 BOUND_SCRIPT = (
-    "d=$1; shift; "
-    f"n=$({BOUND_DATE} +%s%N); "
-    "t=$(( d - n )); "
+    "import os, sys, time\n"
+    "deadline = int(sys.argv[1])\n"
+    "remaining = (deadline - time.monotonic_ns()) / 1e9\n"
     # Half a second is the least a command can be given: it has to be told
     # to stop and to die, and `timeout 0` means NO timeout at all.
-    f"if [ \"$t\" -lt {BOUND_MIN_NANOSECONDS} ]; then exit 125; fi; "
-    f"exec {TIMEOUT} --kill-after={MANAGER_KILL_AFTER} "
-    "\"$(printf '%d.%09d' $(( t / 1000000000 )) $(( t % 1000000000 )))\" \"$@\""
+    f"if remaining < {BOUND_MIN_SECONDS}: sys.exit(125)\n"
+    f"os.execv({TIMEOUT!r}, [{TIMEOUT!r}, '--kill-after={MANAGER_KILL_AFTER}', "
+    "f'{remaining:.6f}', *sys.argv[2:]])\n"
 )
 
 #: How many arguments the transition itself takes, before the command it
@@ -1019,16 +1028,17 @@ BOUND_SCRIPT = (
 MANAGER_ARGV = 7
 
 #: How many arguments the bound puts in front of the command it bounds: the
-#: shell, the script it runs, the name the script sees, and the deadline.
-BOUND_ARGV = 5
+#: python, the flag that says the script is the next argument, the script
+#: itself, and the deadline.
+BOUND_ARGV = 4
 
-#: Whether this host has a USABLE `timeout` — and the shell and the clock
-#: the bound is written with. A host without them can only ask the questions
-#: that merely LOOK — a destructive one is not asked at all, because it
-#: could not be given a bound.
+#: Whether this host has a USABLE `timeout` — and the python that reads the
+#: clock the bound is written in. A host without them can only ask the
+#: questions that merely LOOK — a destructive one is not asked at all,
+#: because it could not be given a bound.
 HAS_TIMEOUT = all(
     os.path.exists(tool) and os.access(tool, os.X_OK)
-    for tool in (TIMEOUT, BOUND_SHELL, BOUND_DATE)
+    for tool in (TIMEOUT, BOUND_PYTHON)
 )
 
 
@@ -1052,12 +1062,15 @@ def bounded_argv(argv: Sequence[str], deadline: int) -> list[str]:
     (SIGKILL) BEFORE the caller's deadline is spent, and the caller's own
     timeout is the last resort, not the plan.
 
-    THE DEADLINE IS ABSOLUTE. `deadline` is the moment the command must be
-    dead by, in nanoseconds since the epoch — the SAME moment the caller's
-    deadline falls on, not a duration that starts when the transition is
-    done. That is what makes the bound a bound: whatever the transition
-    costs is spent inside the deadline, instead of being guessed at before
-    the command is even started.
+    THE DEADLINE IS ABSOLUTE, AND IT IS IN THE CALLER'S OWN CLOCK. `deadline`
+    is the moment the command must be dead by, in nanoseconds of
+    CLOCK_MONOTONIC — the machine-wide clock `time.monotonic()` reads, so the
+    command inside the transition reads the SAME numbers and the deadline is
+    not translated into another clock and back. It is the SAME moment the
+    caller's deadline falls on, not a duration that starts when the
+    transition is done: whatever the transition costs is spent inside the
+    deadline, instead of being guessed at before the command is even
+    started.
 
     A HOST THAT CANNOT BOUND SAYS SO. There is no plain argv to fall back
     on: a command that was promised a bound and cannot have one is refused
@@ -1066,7 +1079,7 @@ def bounded_argv(argv: Sequence[str], deadline: int) -> list[str]:
     """
     if not HAS_TIMEOUT:
         raise BoundRefused(f"this host has no usable {TIMEOUT} to bound the command with")
-    return [BOUND_SHELL, "-c", BOUND_SCRIPT, BOUND_NAME, str(deadline), *argv]
+    return [BOUND_PYTHON, "-c", BOUND_SCRIPT, str(deadline), *argv]
 
 
 def unbounded_argv(argv: Sequence[str]) -> list[str]:
@@ -1077,8 +1090,8 @@ def unbounded_argv(argv: Sequence[str]) -> list[str]:
     """
     argv = list(argv)
     if is_bounded(argv):
-        # The bound is [shell, -c, script, name, deadline] in front of the
-        # command it bounds.
+        # The bound is [python, -c, script, deadline] in front of the command
+        # it bounds.
         start = argv.index(BOUND_SCRIPT) - 2
         return argv[:start] + argv[start + BOUND_ARGV:]
     return argv
@@ -1288,7 +1301,13 @@ class Scopes:
         # instead of being a guess about a cost nobody can bound from here.
         inner = None
         if remaining is not None and HAS_TIMEOUT:
-            inner = time.time_ns() + int(remaining * 1e9) - int(MANAGER_BOUND_MARGIN * 1e9)
+            # THE DEADLINE IS IN THE CLOCK THE COMMAND READS. CLOCK_MONOTONIC
+            # is the machine's own monotonic clock: every process on the
+            # machine reads the same numbers and the clock never steps. The
+            # wall clock would not do — it can jump, and a jump between this
+            # reading and the command's reading would move the deadline the
+            # command sees and not the one the caller waits for.
+            inner = time.monotonic_ns() + int(remaining * 1e9) - int(MANAGER_BOUND_MARGIN * 1e9)
         try:
             argv = manager_argv(uid, self.agent_user, argv, inner)
         except BoundRefused as error:
