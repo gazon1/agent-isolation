@@ -628,6 +628,24 @@ class TestTheHardStop:
                     break
                 time.sleep(0.05)
             assert ignores, 'the descendant does not ignore SIGTERM'
+            # AND THE LEADER IS GONE: the workload's leader leaves on its
+            # own, so the scope must hold the DESCENDANT alone before the
+            # kill — otherwise the kill could be taking the leader down and
+            # the descendant would prove nothing. The scope's own count says
+            # so: one task left, and it is the descendant.
+            alone = False
+            answer = None
+            for _ in range(100):
+                answer = _run(_agent_argv([
+                    '/usr/bin/systemctl', '--user', 'show',
+                    systemd.scope_name(unit), '-p', 'TasksCurrent',
+                ]))
+                if answer.returncode == 0 and 'TasksCurrent=1' in answer.stdout:
+                    alone = True
+                    break
+                time.sleep(0.1)
+            assert alone, f'the scope did not come down to the descendant alone: {answer.stdout}{answer.stderr}'
+            assert Path(f'/proc/{descendant}').exists(), 'the descendant is not running'
             # …and it is still in the scope's cgroup, which is what a scope-wide
             # kill reaches and a process-group signal would not.
             cgroup = Path(f'/proc/{descendant}/cgroup').read_text()
