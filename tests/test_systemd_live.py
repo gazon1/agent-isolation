@@ -560,14 +560,14 @@ CLEANUP_SECONDS = 10.0
 CLEANUP_TIMEOUT = 5.0
 
 
-def _cleanup_run(argv):
+def _cleanup_run(argv, timeout: float = CLEANUP_TIMEOUT):
     """Run ARGV for the CLEANUP, BOUNDED, and never raise.
 
     The cleanup is best effort: a command that does not finish, or does not
     exist, is not a reason to keep the suite waiting.
     """
     try:
-        return run_command(argv, check=False, timeout=CLEANUP_TIMEOUT)
+        return run_command(argv, check=False, timeout=timeout)
     except Exception:
         return None
 
@@ -621,6 +621,18 @@ def _remove_files(paths) -> None:
     for path in paths:
         with contextlib.suppress(Exception):
             _cleanup_run(_agent_argv(['/usr/bin/rm', '-f', path]))
+
+
+def test_the_cleanup_command_is_bounded():
+    """THE CLEANUP'S OWN COMMANDS ARE BOUNDED. A command that does not
+    finish is not a reason to keep the suite waiting: the cleanup gives it
+    up, and it says so by answering nothing at all.
+    """
+    started = time.monotonic()
+    answer = _cleanup_run([sys.executable, '-c', 'import time; time.sleep(30)'], timeout=0.5)
+    elapsed = time.monotonic() - started
+    assert answer is None, 'the cleanup waited for a command that never ends'
+    assert elapsed < 10, f'the cleanup held the suite for {elapsed:.1f}s'
 
 
 class TestTheHardStop:
