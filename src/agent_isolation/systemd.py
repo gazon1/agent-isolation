@@ -943,7 +943,52 @@ def scope_kill_argv(unit: str) -> list[str]:
     ]
 
 
-def manager_argv(uid: int, agent_user: str, argv: Sequence[str]) -> list[str]:
+#: The host's own `timeout`. It is what bounds a command INSIDE the
+#: transition into the agent: the process that answers the question runs as
+#: the AGENT, and the developer cannot signal it — MEASURED on this host: a
+#: signal to a process of the agent's user is refused, so a timeout that
+#: stopped only the `sudo` in front of it would leave the agent's own
+#: `systemctl` running.
+TIMEOUT = "/usr/bin/timeout"
+
+#: Whether this host has that `timeout`. A host without it asks the question
+#: without the bound — the old way, and no worse.
+HAS_TIMEOUT = os.path.exists(TIMEOUT)
+
+#: How much of the deadline is left to the command itself, and how long after
+#: the term it may take to die. The bound is what is LEFT of the deadline, so
+#: the command is dead BEFORE the deadline is spent.
+MANAGER_BOUND_MARGIN = 0.25
+MANAGER_KILL_AFTER = 0.1
+
+
+def bounded_argv(argv: Sequence[str], seconds: float) -> list[str]:
+    """The argv of a command that cannot outlive the deadline it was given.
+
+    THE COMMAND IS BOUNDED FROM THE INSIDE. The question is asked inside the
+    transition into the agent, and the process that answers it runs as the
+    AGENT — and the developer cannot signal it. So the bound has to be given
+    to the command itself: it is told to stop (SIGTERM) and then killed
+    (SIGKILL) BEFORE the caller's deadline is spent, and the caller's own
+    timeout is the last resort, not the plan.
+
+    THE BOUND IS WHAT IS LEFT OF THE DEADLINE. The command gets the time the
+    caller meant to give it, and the margin is what the caller's deadline
+    still has when the command is dead.
+    """
+    if not HAS_TIMEOUT:
+        return list(argv)
+    bound = max(0.01, seconds - MANAGER_BOUND_MARGIN)
+    kill_after = max(0.01, min(MANAGER_KILL_AFTER, seconds - bound - 0.01))
+    return [TIMEOUT, f'--kill-after={kill_after:.3f}', f'{bound:.3f}', *argv]
+
+
+def manager_argv(
+    uid: int,
+    agent_user: str,
+    argv: Sequence[str],
+    bound: float | None = None,
+) -> list[str]:
     """The argv that asks the AGENT's own user manager, from the developer's side.
 
     A manager answers ONE user, so the question has to be asked INSIDE the
@@ -951,12 +996,17 @@ def manager_argv(uid: int, agent_user: str, argv: Sequence[str]) -> list[str]:
     XDG_RUNTIME_DIR=/run/user/<uid> systemctl --user ...`. The runtime
     directory is where that manager's bus is, and `env -i` keeps the caller's
     environment out of the question.
+
+    A BOUND, when the caller has one, is given to the command inside that
+    transition: the command that answers the question runs as the agent, and
+    nobody on this side of the transition can signal it.
     """
+    command = list(argv) if bound is None else bounded_argv(argv, bound)
     return [
         "sudo", "--non-interactive", f"--user={agent_user}", "--",
         SUDO_COMMAND, "-i",
         f"XDG_RUNTIME_DIR={agent_runtime_dir(uid)}",
-        *argv,
+        *command,
     ]
 
 
@@ -1074,17 +1124,26 @@ class Scopes:
         out of time is a question that was NOT ANSWERED — so it is
         reported as the failure it is, and never as a state.
 
+        THE BOUND GOES WITH IT. What is left of the deadline is given to the
+        command INSIDE the transition as well: the command runs as the agent,
+        and the developer cannot signal it — so the command is stopped and
+        killed by the agent's own side, before the deadline is spent, and
+        the caller's timeout is only the last resort.
+
         WITHOUT a deadline the question is asked as it always was — the
         `--stop` path and the plain report keep their own timing.
         """
-        argv = manager_argv(self._uid(), self.agent_user, argv)
-        if deadline is None:
+        uid = self._uid()
+        remaining = None
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # The budget is spent: the question is NOT asked at all, and
+                # an unasked question is answered by nobody.
+                return Result(124, "", "the deadline is spent")
+        argv = manager_argv(uid, self.agent_user, argv, remaining)
+        if remaining is None:
             return self.runner.capture(*argv)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            # The budget is spent: the question is NOT asked at all, and
-            # an unasked question is answered by nobody.
-            return Result(124, "", "the deadline is spent")
         return self.runner.capture(*argv, timeout=remaining)
 
     def _existed(self, unit: str, deadline: float | None = None) -> bool:

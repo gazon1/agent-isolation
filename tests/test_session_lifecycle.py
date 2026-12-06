@@ -39,6 +39,29 @@ def _unit(session_id: str) -> str:
     return systemd.unit_name(systemd.SessionId(session_id))
 
 
+def plain(argv) -> list[str]:
+    """The argv of a question WITHOUT the bound the manager gives it.
+
+    The bound is a number taken from the deadline, so it is different every
+    time — the tests key on the QUESTION, not on the number.
+    """
+    argv = list(argv)
+    if systemd.TIMEOUT in argv:
+        index = argv.index(systemd.TIMEOUT)
+        return argv[:index] + argv[index + 3:]
+    return argv
+
+
+def bound_of(argv) -> float:
+    """The bound a question was given, as the number it carries."""
+    return float(argv[argv.index(systemd.TIMEOUT) + 2])
+
+
+def kill_after_of(argv) -> float:
+    """How long the command may take to die after it was told to stop."""
+    return float(argv[argv.index(systemd.TIMEOUT) + 1].split("=")[1])
+
+
 def show(session_id: str) -> list[str]:
     """The argv that asks the agent's manager about one session's scope."""
     return systemd.manager_argv(AGENT_UID, 'agent', systemd.scope_show_argv(_unit(session_id)))
@@ -83,6 +106,8 @@ class Answers(FakeRunner):
 
     def __init__(self, answers=None, sticky=False):
         super().__init__()
+        #: The argv AS IT WAS ASKED — with the bound the manager gave it.
+        self.asked = []
         self.answers = {tuple(argv): list(results) for argv, results in (answers or {}).items()}
         #: A STICKY answer is the LAST one given for that argv, repeated for
         #: every later call: a tree that is still there answers the same way
@@ -91,9 +116,10 @@ class Answers(FakeRunner):
         self.last = {}
 
     def _exec(self, argv, input_text, capture, timeout=None):
-        self.executed.append(list(argv))
+        self.asked.append(list(argv))
+        self.executed.append(plain(argv))
         self.timeouts.append(timeout)
-        key = tuple(argv)
+        key = tuple(plain(argv))
         queue = self.answers.get(key)
         if queue:
             result = queue.pop(0)
@@ -705,6 +731,102 @@ class TestTheHardStop:
         }, sticky=True)
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
         assert all(t is not None for t in runner.timeouts), runner.timeouts
+
+    def test_the_question_is_bounded_inside_the_transition(self, tree, monkeypatch):
+        """THE COMMAND IS BOUNDED FROM THE INSIDE. The question is asked
+        inside the transition into the agent, and the process that answers
+        it runs as the AGENT: the developer cannot signal it, so a timeout
+        that stopped only the `sudo` in front of it would leave the agent's
+        own `systemctl` running — and the tool would report "timed out"
+        about a command that is still going.
+
+        So the command is given a bound of its OWN, and that bound is
+        SMALLER than the deadline it was given: the command is told to stop
+        and then killed before the deadline is spent.
+        """
+        monkeypatch.setattr(systemd, 'time', FakeClock())
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [
+                Result(0, loaded(tasks=2), ''),
+                Result(0, loaded(tasks=0, active='inactive'), ''),
+            ],
+            tuple(kill(ID)): [Result(0, '', '')],
+        })
+        scopes.kill(systemd.SessionId(ID))
+        asked = runner.asked[0]
+        assert systemd.TIMEOUT in asked, asked
+        bound = bound_of(asked)
+        assert 0 < bound < runner.timeouts[0], (asked, runner.timeouts)
+        # The command is DEAD before the deadline is spent: the term comes
+        # first, and the kill follows it.
+        assert bound + kill_after_of(asked) < runner.timeouts[0], (asked, runner.timeouts)
+
+    def test_the_bound_is_what_is_left_of_the_deadline(self, tree, monkeypatch):
+        """THE BOUND IS THE TIME THAT IS LEFT. The question before the kill
+        and the kill itself get what is left of one budget, and so does the
+        bound each command carries — the second one is given less.
+        """
+        clock = FakeClock()
+        monkeypatch.setattr(systemd, 'time', clock)
+        runner = TickingAnswers(clock, {
+            tuple(show(ID)): [
+                Result(0, loaded(tasks=2), ''),
+                Result(0, loaded(tasks=0, active='inactive'), ''),
+            ],
+            tuple(kill(ID)): [Result(0, '', '')],
+        })
+        scopes = systemd.Scopes('agent', tree.context().accounts, runner)
+        scopes.kill(systemd.SessionId(ID))
+        bounds = [bound_of(argv) for argv in runner.asked]
+        assert bounds[0] == pytest.approx(
+            systemd.KILL_COMMAND_SECONDS - systemd.MANAGER_BOUND_MARGIN
+        ), bounds
+        assert bounds[1] < bounds[0], bounds
+
+    def test_a_host_without_a_timeout_asks_the_question_as_it_was(self, tree, monkeypatch):
+        """A HOST WITHOUT `timeout` IS NOT A HOST WITHOUT A QUESTION. The
+        bound is what keeps the agent's own command from outliving the
+        deadline; a host that has no `timeout` cannot be given one — so the
+        question is asked the old way, which is no worse than before.
+        """
+        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', False)
+        monkeypatch.setattr(systemd, 'time', FakeClock())
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [
+                Result(0, loaded(tasks=2), ''),
+                Result(0, loaded(tasks=0, active='inactive'), ''),
+            ],
+            tuple(kill(ID)): [Result(0, '', '')],
+        })
+        scopes.kill(systemd.SessionId(ID))
+        assert systemd.TIMEOUT not in runner.asked[0], runner.asked[0]
+
+    def test_a_deadline_that_is_spent_before_the_kill_asks_nothing(self, tree, monkeypatch):
+        """THE DEADLINE WENT BEFORE THE COMMAND. The question before the
+        kill spent the whole budget, so the kill is NOT asked at all — an
+        unasked question is answered by nobody, and the operation is
+        `unknown`: never a cleanup that nobody proved.
+        """
+        clock = FakeClock()
+        monkeypatch.setattr(systemd, 'time', clock)
+
+        class Greedy(Answers):
+            """A manager whose first answer takes the whole budget."""
+
+            def _exec(self, argv, input_text, capture, timeout=None):
+                result = super()._exec(argv, input_text, capture, timeout)
+                clock.now += systemd.KILL_COMMAND_SECONDS + 1.0
+                return result
+
+        runner = Greedy({
+            tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
+            tuple(kill(ID)): [Result(0, '', '')],
+        })
+        scopes = systemd.Scopes('agent', tree.context().accounts, runner)
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
+        # …and the kill was NOT asked: a command that is not asked cannot
+        # answer, and an operation that was never started is not a cleanup.
+        assert [argv for argv in runner.executed if argv == kill(ID)] == [], runner.executed
 
     def test_the_journal_is_asked_with_a_deadline_too(self, tree):
         """EVERY QUESTION IS BOUNDED, the journal included: it is a question

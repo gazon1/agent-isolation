@@ -816,6 +816,15 @@ state after it gets a settling wait of its own, **2 s**. A question that ran out
 never `stopped` — and an operation that could not finish is `unknown` (exit `3`),
 like any other failure. The `--stop` path is unchanged: it was never a bounded operation.
 
+**THE BOUND IS GIVEN TO THE COMMAND INSIDE THE TRANSITION.** A question is asked
+inside the transition into the agent (`sudo --user=agent -- env -i … systemctl
+--user …`), so the process that answers it runs as the **agent** — and the developer
+cannot signal it: MEASURED on this host, a signal to a process of the agent's user is
+refused. So the deadline is not the only bound: the command carries a bound of its own,
+what is LEFT of that deadline, and it is told to stop (`SIGTERM`) and then killed
+(`SIGKILL`) **before** the deadline is spent. The caller's own timeout is the last
+resort, not the plan — a timeout that reported the end of a command while that command
+was still running would be a lie about the host.
 **THE BOUND IS A BUDGET, NOT A CLOCK.** The 5 s and the 2 s are what the tool WAITS
 FOR: a question that runs out of its budget is given up on, and the operation ends as
 `unknown`. They are not a promise that the verb returns within 7 s of wall-clock time.
