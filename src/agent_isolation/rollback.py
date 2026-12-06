@@ -558,6 +558,19 @@ def _plan_account(
     # that wears it is not touched either -- its memberships, its primary
     # group and its password stay as they are.
     unresolved_own_group = "own-group" in unresolved
+    # THE COLLABORATION GROUP IS A RESOURCE OF ITS OWN. The unresolved
+    # resource speaks about the resource it names, and about the account
+    # that wears a private group -- and it says nothing about the resources
+    # it does not name. This apply created the collaboration group and the
+    # host confirms it, so the group goes even when the account that shared
+    # it stays: leaving a shared group behind is the very thing the rollback
+    # is there to undo.
+    remove_group = (
+        state.owns("group")
+        and facts.group_exists
+        and confirmed_group
+        and not unresolved_group
+    )
     if unresolved_user:
         restorable = False
         notes.append(
@@ -582,6 +595,11 @@ def _plan_account(
                 f"kept the {agent} account: the private group {agent} could not be attributed to "
                 "this apply, so the account was left as it is -- with its memberships, its primary "
                 "group and its password"
+            )
+        if remove_group:
+            notes.append(
+                f"the {group} group goes: it is a resource of its own and this tool's -- the private "
+                "group that could not be attributed does not keep it on the host"
             )
 
     if not state.owns("user") and not unresolved_user and not unresolved_own_group:
@@ -738,12 +756,7 @@ def _plan_account(
             # A GROUP THAT IS NOT OURS IS NOT TAKEN AWAY WITH THE ACCOUNT.
             and own_group_may_be_removed
         ),
-        remove_group=(
-            state.owns("group")
-            and facts.group_exists
-            and confirmed_group
-            and not unresolved_group
-        ),
+        remove_group=remove_group,
         # The account's OWN group belongs to the account: an account that stays
         # keeps the private group it was given, or it is left without the group
         # its files are owned by.

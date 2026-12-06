@@ -172,7 +172,9 @@ def _says_the_guest_is_configured(status: str) -> bool:
 
     The long status prints one field per line: the status, the errors and
     the recoverable errors. A guest that is DONE and has NO errors is
-    configured, whatever a module left in the warnings.
+    configured, whatever a module left in the warnings. A RECOVERABLE error
+    is not an error: cloud-init could not make it fatal, and the guest
+    finished the modules it ran.
     """
     lines = [line.strip() for line in status.splitlines()]
     return 'status: done' in lines and 'errors: []' in lines
@@ -472,9 +474,10 @@ class VM:
             'ssh_pwauth: false\n'
             'disable_root: true\n'
             # The hostname of the guest is not what the suite is about, and
-            # setting it races the system bus at boot: cloud-init then calls
-            # the guest degraded and the harness reads that as a broken
-            # guest. The name in the seed is enough.
+            # cloud-init setting it races the system bus at boot: cloud-init
+            # then calls the guest degraded and the harness reads that as a
+            # broken guest. So the guest keeps the hostname of the image: the
+            # name in the seed is not applied, and no test reads it.
             'preserve_hostname: true\n'
             + ('' if os.environ.get('AA_VM_NO_RESIZE') else
                'growpart:\n'

@@ -1056,3 +1056,17 @@ directory: a path that is not a directory, and a path the host did not
 describe at all, are both conflicts, and the intent stays. The evidence is
 the resources the outcome names as unresolved: `unit`:
 `tests/test_state.py::TestThePendingPhase`.
+
+### 8.9 What the collaboration group does while the account stays
+
+One rule of the twelfth round is proved by the case that would break it.
+
+**THE COLLABORATION GROUP GOES WHILE THE ACCOUNT STAYS.** The unresolved
+resource speaks about the resource it names, and about the account that wears
+a private group — and it says nothing about the resources it does not name.
+The collaboration group is an ownership unit of its own: this apply created
+it, the host confirms it, and it goes even when the account that shared it
+stays because its private group could not be attributed. The evidence is the
+variables the playbook is asked with — `agent_remove_group: true` next to
+`agent_remove_user: false` — and not a note in the plan: `unit`:
+`tests/test_rollback.py::TestAnUnresolvedResourceIsNotRemoved`.

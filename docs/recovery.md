@@ -194,6 +194,16 @@ away with it, and that group is somebody else's — and a collaboration group
 that could not be attributed stays as well. The intent speaks about the
 resource it names, and about the account that wears a private group.
 
+**THE COLLABORATION GROUP IS NOT PART OF THE ACCOUNT.** The unresolved
+resource speaks about the resource it names, and about the account that wears
+a private group — and it says nothing about the resources it does not name.
+The collaboration group is an ownership unit of its own: this apply created
+it, the host confirms it, and it goes even when the account that shared it
+stays. Leaving it behind would keep a shared group on the host that this
+apply introduced, and that is the very thing the rollback is there to undo.
+The journal is kept either way, and the operator settles the conflict by
+hand.
+
 **AN UNRESOLVED PHASE STOPS THE NEXT RUN, BEFORE THE HOST IS TOUCHED.** A
 resource that cannot be attributed to this apply is a conflict the operator
 has to settle. The next `apply` REFUSES before the preflight, before the
