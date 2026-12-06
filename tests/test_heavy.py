@@ -2415,6 +2415,33 @@ class TestTheCloseThatFailed:
         assert not any('could not be closed' in problem for _, problem in problems), problems
         assert any('could not be looked at' in problem for _, problem in problems), problems
 
+    def test_an_interrupted_release_keeps_what_it_found_and_lets_go_of_the_directory(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """AN INTERRUPT IS NOT SWALLOWED, AND IT LOSES NOTHING.
+
+        The release is interrupted while it lets go of the pool. The
+        interrupt goes on its way -- it is not a cleanup failure and it is
+        not the tool's to swallow -- but the problems that were found
+        before it are kept, and the directory is closed all the same.
+        """
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        pool_descriptor = retirement._pool
+        real_flock = fcntl.flock
+
+        def failing_flock(descriptor, operation):
+            if operation & fcntl.LOCK_UN:
+                raise KeyboardInterrupt('the operator interrupted the run')
+            return real_flock(descriptor, operation)
+
+        monkeypatch.setattr(fcntl, 'flock', failing_flock)
+        with pytest.raises(KeyboardInterrupt):
+            retirement.release()
+
+        assert the_descriptor_is_gone(pool_descriptor), 'the directory was not closed'
+
     def test_a_pool_whose_lock_could_not_be_released_is_not_called_locked(
         self, tmp_path, monkeypatch, the_kernel_sees_every_process
     ):
@@ -2443,6 +2470,7 @@ class TestTheCloseThatFailed:
         assert any('could not be released explicitly' in problem for _, problem in problems), problems
         assert not any('is still held' in problem for _, problem in problems), problems
         assert any('lets go of it' in problem for _, problem in problems), problems
+        assert the_descriptor_is_gone(pool_descriptor), 'the directory was not let go of'
 
     def test_a_slot_that_cannot_be_put_back_and_cannot_be_closed_says_both(
         self, tmp_path, monkeypatch, the_kernel_sees_every_process

@@ -721,6 +721,29 @@ class TestTheClosedSlotIsRestored:
         finally:
             os.close(other)
 
+    def test_a_slot_whose_close_fails_in_another_way_is_reported(self, tree, capsys, monkeypatch):
+        """A CLOSE THAT FAILS IN ANOTHER WAY IS REPORTED TOO.
+
+        The close of the descriptor the rollback opens again to put a mode
+        back is caught for `OSError` and for `ValueError`: a close that
+        fails in any other way must not escape the reporting and the
+        record-keeping, and the mode that was put back stays put back.
+        """
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+
+        closer = CloseThatReleasesAndFails(
+            path=slot,
+            error=ValueError('the descriptor was not a descriptor any more'),
+        ).install(monkeypatch)
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert 'could not be closed' in err, err
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o644, 'the mode was not put back'
+        assert complete is False, 'the rollback said it was finished while a close had failed'
+        assert closer.calls == 1, f'the close was tried {closer.calls} times'
+
     def test_a_slot_whose_parent_is_not_a_directory_needs_nothing(self, tree, capsys):
         """A FILE THAT CANNOT BE THERE IS A FILE THAT IS GONE.
 

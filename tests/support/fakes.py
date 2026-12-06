@@ -47,6 +47,7 @@ class CloseThatReleasesAndFails:
         path=None,
         message='the file could not be closed',
         target=None,
+        error=None,
     ):
         self.descriptor = descriptor
         self.path = path
@@ -55,6 +56,10 @@ class CloseThatReleasesAndFails:
         #: asked while the code runs, so it may look at a number the test
         #: only learns while the code is running.
         self.target = target
+        #: The error to report instead of the usual `OSError`. A close that
+        #: fails in another way is still a close that failed, and the code
+        #: has to report it the same way.
+        self.error = error
         #: How many times a close of THIS descriptor was tried.
         self.calls = 0
         #: Every descriptor this fake was asked to close, in order.
@@ -78,6 +83,8 @@ class CloseThatReleasesAndFails:
         self.calls += 1
         self.seen.append(descriptor)
         self._real_close(descriptor)
+        if self.error is not None:
+            raise self.error
         raise OSError(errno.EIO, self.message)
 
     def install(self, monkeypatch):
