@@ -81,16 +81,27 @@ class Answers(FakeRunner):
     per argv, and answers from the front of it.
     """
 
-    def __init__(self, answers=None):
+    def __init__(self, answers=None, sticky=False):
         super().__init__()
         self.answers = {tuple(argv): list(results) for argv, results in (answers or {}).items()}
+        #: A STICKY answer is the LAST one given for that argv, repeated for
+        #: every later call: a tree that is still there answers the same way
+        #: every time it is asked.
+        self.sticky = sticky
+        self.last = {}
 
     def _exec(self, argv, input_text, capture):
         self.executed.append(list(argv))
-        queue = self.answers.get(tuple(argv))
+        key = tuple(argv)
+        queue = self.answers.get(key)
         if queue:
-            return queue.pop(0)
-        return Result(0, '', '')
+            result = queue.pop(0)
+        elif self.sticky and key in self.last:
+            result = self.last[key]
+        else:
+            result = Result(0, '', '')
+        self.last[key] = result
+        return result
 
 
 class TestTheName:
@@ -385,9 +396,9 @@ class TestTheHardStop:
     stop keeps: only the state AFTER the operation is the evidence.
     """
 
-    def _scopes(self, tree, answers=None):
+    def _scopes(self, tree, answers=None, sticky=False):
         ctx = tree.context()
-        runner = Answers(answers)
+        runner = Answers(answers, sticky=sticky)
         return systemd.Scopes('agent', ctx.accounts, runner), runner
 
     def test_the_kill_signals_every_process_in_the_scope(self, tree):
@@ -396,7 +407,9 @@ class TestTheHardStop:
         session of its own and ignores SIGTERM dies with it. The scope is
         named, so a kill can only ever reach the session that was asked for.
         """
-        scopes, runner = self._scopes(tree, {tuple(show(ID)): [Result(0, loaded(), '')]})
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, loaded(tasks=0, active='inactive'), '')],
+        })
         scopes.kill(systemd.SessionId(ID))
         assert runner.executed == [kill(ID), show(ID)], runner.executed
         assert kill(ID)[-6:] == [
@@ -412,6 +425,12 @@ class TestTheHardStop:
             (0, 'running', systemd.STATE_RUNNING),
             (0, 'unknown', systemd.STATE_UNKNOWN),
             (1, 'unknown', systemd.STATE_UNKNOWN),
+            # A kill that FAILED while the scope was still there is a failed
+            # operation, and a failed operation is never a cleanup.
+            (1, 'stopped', systemd.STATE_UNKNOWN),
+            # The one harmless failure: the scope is not there, so there was
+            # nothing to kill and nothing is left running.
+            (1, 'gone', systemd.STATE_STOPPED),
         ),
     )
     def test_only_the_state_after_the_kill_decides_the_answer(self, tree, kill_rc, after, expected):
@@ -419,17 +438,49 @@ class TestTheHardStop:
         not the answer — a scope that was already gone answers "Unit … not
         loaded" — so only the state AFTER the kill decides, and a kill that
         could not be confirmed is `unknown`, never `stopped`.
+
+        The kill is asked ONCE here (the wait is spent at once), so each
+        case is one observation and one answer.
         """
         after_answer = {
             'stopped': Result(0, loaded(tasks=0, active='inactive'), ''),
             'running': Result(0, loaded(tasks=2), ''),
             'unknown': Result(1, '', 'Failed to connect to bus'),
+            'gone': Result(0, GONE, ''),
         }[after]
         scopes, _ = self._scopes(tree, {
             tuple(show(ID)): [after_answer],
+            tuple(journal(ID)): [Result(0, REMEMBERED, '')],
             tuple(kill(ID)): [Result(kill_rc, '', '')],
+        }, sticky=True)
+        assert scopes.kill(systemd.SessionId(ID), timeout=0.0) == expected
+
+    def test_the_tree_may_still_be_there_when_the_kill_returns(self, tree):
+        """`systemctl kill` sends the signal and RETURNS: it does not wait
+        for the signalled processes to die, so the state asked right after it
+        can still see a tree that is on its way out. The kill is confirmed by
+        the state, so the state is asked until it says the tree is gone.
+        """
+        scopes, _ = self._scopes(tree, {
+            tuple(show(ID)): [
+                Result(0, loaded(tasks=2), ''),
+                Result(0, loaded(tasks=0, active='inactive'), ''),
+            ],
+            tuple(kill(ID)): [Result(0, '', '')],
         })
-        assert scopes.kill(systemd.SessionId(ID)) == expected
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
+
+    def test_a_tree_that_is_still_there_when_the_wait_is_spent_is_running(self, tree):
+        """THE WAIT IS BOUNDED. SIGKILL ends a process at once, unless it is
+        stuck in an uninterruptible sleep — and then it can outlive any
+        wait. A tree that is still there when the bound is spent is
+        `running`: a failure, and never a cleanup.
+        """
+        scopes, _ = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
+            tuple(kill(ID)): [Result(0, '', '')],
+        }, sticky=True)
+        assert scopes.kill(systemd.SessionId(ID), timeout=0.0) == systemd.STATE_RUNNING
 
     def test_a_kill_of_a_scope_that_is_already_gone_is_stopped(self, tree):
         """REPEATING IT IS SAFE. The kill of a scope that is not there
@@ -441,7 +492,21 @@ class TestTheHardStop:
             tuple(show(ID)): [Result(0, GONE, '')],
             tuple(journal(ID)): [Result(0, REMEMBERED, '')],
             tuple(kill(ID)): [Result(1, '', f'Unit agent-session-{ID}.scope not loaded.')],
-        })
+        }, sticky=True)
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
+
+    def test_two_kills_of_a_session_that_is_already_gone_are_safe(self, tree):
+        """REPEATING IT IS SAFE, twice over: the scope is not there, the kill
+        refuses it, and the state after it still says `stopped` — so a
+        second `--kill` on a session that is already stopped reports the
+        same thing the first one did.
+        """
+        scopes, _ = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, GONE, '')],
+            tuple(journal(ID)): [Result(0, REMEMBERED, '')],
+            tuple(kill(ID)): [Result(1, '', f'Unit agent-session-{ID}.scope not loaded.')],
+        }, sticky=True)
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
 
     def test_a_kill_names_only_its_own_scope(self, tree):
@@ -460,9 +525,9 @@ class TestTheHardStop:
 class TestTheSessionVerb:
     """The command a consumer runs: one word, and an exit code that means it."""
 
-    def _invoke(self, tree, answers=None, *argv):
+    def _invoke(self, tree, answers=None, *argv, sticky=False):
         ctx = tree.context()
-        runner = Answers(answers)
+        runner = Answers(answers, sticky=sticky)
         deps = Deps(accounts=ctx.accounts, runner_factory=lambda dry_run: runner)
         return CliRunner().invoke(cli, ['session', *argv], obj=deps)
 
@@ -537,9 +602,19 @@ class TestTheSessionVerb:
         result = self._invoke(tree, {
             tuple(show(ID)): [Result(0, loaded(), '')],
             tuple(kill(ID)): [Result(0, '', '')],
-        }, ID, '--kill')
+        }, ID, '--kill', sticky=True)
         assert result.exit_code == 3, result.output
         assert result.output.strip() == 'running', result.output
+
+    def test_a_kill_that_failed_exits_three(self, tree):
+        """A kill that FAILED is a failed operation: it is never turned into
+        a successful cleanup, not even when the scope is still there."""
+        result = self._invoke(tree, {
+            tuple(show(ID)): [Result(0, loaded(), '')],
+            tuple(kill(ID)): [Result(1, '', 'Failed to kill unit: Operation not permitted')],
+        }, ID, '--kill', sticky=True)
+        assert result.exit_code == 3, result.output
+        assert result.output.strip() == 'unknown', result.output
 
     def test_a_kill_that_cannot_be_confirmed_exits_three(self, tree):
         """A cleanup that could not be confirmed is not a cleanup: the word

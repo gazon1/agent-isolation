@@ -802,7 +802,10 @@ manager kills what is left. That is the verb for a session that should end clean
 **`--kill` asks nothing**: `SIGKILL` to **every** process in the scope at once — no
 signal to ignore, no timeout to wait for. MEASURED on this host: the scope-wide kill
 was done in **0.06 s**, where the graceful stop of the same scope took **45 s** and had
-to end in the manager's own kill anyway.
+to end in the manager's own kill anyway. The command returns before the processes are
+gone, so the verb asks the state afterwards until the scope is — for **2 s** at most.
+A process that `SIGKILL` cannot end (one stuck in an uninterruptible sleep) can
+outlive even that, and the answer is then `running` (exit `3`), never `stopped`.
 
 The hard stop reaches the same tree as the graceful one and one step further: it is
 sent to the **cgroup**, so a descendant that made a POSIX session of its own (`setsid`)
@@ -815,6 +818,11 @@ state **after** the kill says `stopped`, read by the same independent query `--s
 uses: `running` or `unknown` after a kill is a failure (exit `3`), never a success. A
 kill that found the scope already gone is `stopped` — the scope is gone, which is the
 whole point — so `--kill` is safe to repeat, and safe on a session that is already over.
+
+**A KILL THAT FAILED IS A FAILED OPERATION, and it is never turned into a cleanup.** It
+is harmless in one case only: the scope is not there, so there was nothing to kill and
+nothing is left running. Any other failure — a manager that refused, a transition that
+did not happen — is `unknown` (exit `3`), even when the scope happens to be gone.
 
 **THE SCOPE IS CREATED DURING THE LAUNCH**, so the first moments of a session answer
 `unknown`: the launch is running and its scope does not exist yet — MEASURED on this

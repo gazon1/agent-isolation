@@ -891,6 +891,21 @@ def scope_stop_argv(unit: str) -> list[str]:
     """
     return [SYSTEMCTL, "--user", "stop", scope_name(unit)]
 
+#: How long the HARD stop waits for the killed scope to be GONE, and how
+#: often it asks in the meantime.
+#:
+#: `systemctl kill` sends the signal and RETURNS — it does not wait for the
+#: signalled processes to die — so the state asked right after it can still see
+#: a tree that is on its way out. SIGKILL ends a process at once, unless it is
+#: stuck in an uninterruptible sleep, and then it can outlive any wait: so the
+#: wait is BOUNDED, and a tree that is still there when the bound is spent
+#: stays `running` — a failure, and never a cleanup.
+KILL_SETTLE_SECONDS = 2.0
+
+#: How often the state is asked while the killed scope is settling.
+KILL_POLL_SECONDS = 0.05
+
+
 def scope_kill_argv(unit: str) -> list[str]:
     """The `systemctl` arguments that KILL the scope's whole tree, at once.
 
@@ -909,7 +924,8 @@ def scope_kill_argv(unit: str) -> list[str]:
 
     The kill is NOT a cleanup on its own: a scope that is already gone
     answers "Unit … not loaded", so the state after it is what says whether
-    anything died.
+    anything died — and a kill that failed for any OTHER reason is a failure
+    of the operation, not a cleanup.
     """
     return [
         SYSTEMCTL, "--user", "kill",
@@ -1108,7 +1124,7 @@ class Scopes:
             return self.stop(session)
         return self.state(session)
 
-    def kill(self, session: SessionId) -> str:
+    def kill(self, session: SessionId, timeout: float = KILL_SETTLE_SECONDS) -> str:
         """Kill the session's scope outright, and report the state AFTER.
 
         THE SAME RULE AS THE STOP, AND THE SAME ONE WORD. The kill's own
@@ -1117,6 +1133,21 @@ class Scopes:
         only the state AFTER the kill is evidence, and `unknown` is never
         `stopped`. A kill that could not be confirmed is not a cleanup.
 
+        A KILL THAT FAILED IS A FAILED OPERATION. It is harmless in ONE
+        case only: the scope is not there, so there was nothing to kill and
+        nothing is left running. Any other failure — a manager that
+        refused, a transition that did not happen — is reported `unknown`,
+        because an unsuccessful signal is never turned into a successful
+        cleanup.
+
+        THE KILL IS NOT FINISHED WHEN THE COMMAND RETURNS. `systemctl
+        kill` sends the signal and returns; it does not wait for the
+        signalled processes to die, so the state asked right after it can
+        still see a tree that is on its way out. The state is therefore
+        asked until it says `stopped` (or `unknown`), and a tree that is
+        still there when the wait is spent stays `running`: a failure, and
+        never a cleanup.
+
         REPEATING IT IS SAFE. The kill names a scope, not a process: a
         scope that is already gone answers the kill with a refusal, and the
         state after it still says `stopped` — so a second `--kill` on a
@@ -1124,5 +1155,40 @@ class Scopes:
         one did.
         """
         unit = self.unit(session)
-        self._ask(scope_kill_argv(unit))
-        return self.state(session)
+        result = self._ask(scope_kill_argv(unit))
+        if result.rc != 0 and not self._is_gone(unit):
+            # The operation FAILED and the scope is still there: nothing was
+            # proved, so nothing is reported but the truth.
+            return STATE_UNKNOWN
+        return self._settled_state(session, timeout)
+
+    def _is_gone(self, unit: str) -> bool:
+        """Whether the manager still holds this scope.
+
+        A kill that failed is harmless ONLY when the scope is not there: the
+        manager refused to kill a unit it does not have. A manager that
+        cannot be asked has not said anything, so it has not said the scope
+        is gone either.
+        """
+        result = self._ask(scope_show_argv(unit))
+        if result.rc != 0:
+            return False
+        return _properties(result.out).get("LoadState") == "not-found"
+
+    def _settled_state(self, session: SessionId, timeout: float) -> str:
+        """The state AFTER the kill, once the tree has had its moment to go.
+
+        The kill is confirmed by the state, and the state can be asked while
+        the tree is still leaving. `unknown` is returned as it is — a
+        manager that cannot be asked is not asked again — and a tree that is
+        still there when the wait is spent is `running`.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            state = self.state(session)
+            if state != STATE_RUNNING:
+                return state
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return state
+            time.sleep(min(KILL_POLL_SECONDS, remaining))

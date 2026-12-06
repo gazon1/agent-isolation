@@ -516,6 +516,16 @@ os._exit(0)
 #: hard stop does not take it at all.
 STOP_TIMEOUT = '30s'
 
+#: A workload that writes its OWN pid where the developer can read it and
+#: then waits. This is the SENTINEL: a session of its own, in the agent's
+#: manager, which the hard stop of ANOTHER session must not touch.
+WRITES_ITS_OWN_PID = """
+import os, sys, time
+with open(sys.argv[1], 'w') as held:
+    held.write(str(os.getpid()))
+time.sleep(300)
+"""
+
 
 class TestTheHardStop:
     """THE HARD STOP, on a REAL systemd: the escaped descendant dies, the
@@ -543,7 +553,26 @@ class TestTheHardStop:
                                   [SYSTEM_PYTHON, '-c', ESCAPES_THE_GROUP, marker])
         process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         descendant = None
+        # THE SENTINEL: another session, in the same agent's manager, which
+        # the kill of this one must not touch.
+        other = systemd.SessionId.mint()
+        other_unit = systemd.unit_name(other)
+        other_marker = f'/tmp/agent-live-sentinel-{os.getpid()}.txt'
+        other_process = subprocess.Popen(
+            _agent_scope_argv(other_unit, (), [SYSTEM_PYTHON, '-c', WRITES_ITS_OWN_PID, other_marker]),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        sentinel = None
         try:
+            for _ in range(100):
+                try:
+                    with open(other_marker) as held:
+                        sentinel = int(held.read().strip())
+                    break
+                except (OSError, ValueError):
+                    time.sleep(0.1)
+            assert sentinel, f'the sentinel session never started: {other_marker}'
+            assert Path(f'/proc/{sentinel}').exists(), 'the sentinel is not running'
             for _ in range(100):
                 try:
                     with open(marker) as held:
@@ -553,7 +582,18 @@ class TestTheHardStop:
                     time.sleep(0.1)
             assert descendant, f'the scope never started its descendant: {marker}'
             # THE DESCENDANT ESCAPED: a POSIX session of its own…
-            assert os.getsid(descendant) == descendant, 'the descendant did not make a session of its own'
+            # The workload writes the pid BEFORE the child has made its
+            # session, so the test WAITS for the escape instead of racing it.
+            escaped = False
+            for _ in range(100):
+                try:
+                    escaped = os.getsid(descendant) == descendant
+                except ProcessLookupError:
+                    escaped = False
+                if escaped:
+                    break
+                time.sleep(0.05)
+            assert escaped, 'the descendant did not make a session of its own'
             # …and it is still in the scope's cgroup, which is what a scope-wide
             # kill reaches and a process-group signal would not.
             cgroup = Path(f'/proc/{descendant}/cgroup').read_text()
@@ -561,7 +601,7 @@ class TestTheHardStop:
             assert Path(f'/proc/{descendant}').exists(), 'the descendant is not running'
 
             started = time.monotonic()
-            result = CliRunner().invoke(cli, ['session', session.value, '--kill'])
+            result = CliRunner().invoke(cli, ['session', session.value, '--kill', '--agent-user', AGENT_USER])
             elapsed = time.monotonic() - started
             # THE VERB, ON THE REAL MANAGER: the scope is reported gone, and
             # the exit code says the cleanup is confirmed.
@@ -573,17 +613,24 @@ class TestTheHardStop:
                     break
                 time.sleep(0.1)
             assert not Path(f'/proc/{descendant}').exists(), 'the descendant outlived the kill'
+            # AND THE OTHER SESSION IS STILL THERE: the kill names ONE scope,
+            # so a session of its own is untouched by it.
+            assert Path(f'/proc/{sentinel}').exists(), 'the kill reached a session it was not asked about'
             # AND NONE OF IT WAITED FOR THE SCOPE'S STOP TIMEOUT: the graceful
             # stop of this scope takes `TimeoutStopSec`, and this did not.
             assert elapsed < 10, f'the kill took {elapsed:.1f}s — the scope would have taken {STOP_TIMEOUT}'
         finally:
             # A failed test must not leave a scope with an orphan descendant on
             # the developer's manager: the scope is killed the same way.
-            _run(_agent_argv([
-                '/usr/bin/systemctl', '--user', 'kill',
-                '--signal=SIGKILL', '--kill-whom=all', f'{unit}.scope',
-            ]))
+            for named in (unit, other_unit):
+                _run(_agent_argv([
+                    '/usr/bin/systemctl', '--user', 'kill',
+                    '--signal=SIGKILL', '--kill-whom=all', f'{named}.scope',
+                ]))
             process.terminate()
             process.wait(timeout=30)
-            with contextlib.suppress(OSError):
-                os.unlink(marker)
+            other_process.terminate()
+            other_process.wait(timeout=30)
+            # The markers are written by the AGENT, and /tmp is sticky: the
+            # developer cannot unlink them, so the agent removes its own.
+            _run(_agent_argv(['/usr/bin/rm', '-f', marker, other_marker]))
