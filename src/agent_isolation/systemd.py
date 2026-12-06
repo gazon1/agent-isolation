@@ -65,6 +65,7 @@ kernel's answer back.
 
 from __future__ import annotations
 
+import functools
 import os
 import shutil
 import stat
@@ -1024,16 +1025,6 @@ BOUND_SCRIPT = (
     "f'{remaining:.6f}', *sys.argv[2:]])\n"
 )
 
-#: How many arguments the transition itself takes, before the command it
-#: asks: `sudo --non-interactive --user=<agent> -- env -i XDG_RUNTIME_DIR=…`.
-MANAGER_ARGV = 7
-
-#: How many arguments the bound puts in front of the command it bounds: the
-#: python, the flag that says the script is the next argument, the script
-#: itself, and the deadline.
-BOUND_ARGV = 4
-
-
 def _can_bound() -> bool:
     """Whether this host's `timeout` can bound a command the way the bound needs.
 
@@ -1069,14 +1060,24 @@ def _can_bound() -> bool:
     return probe.returncode == 0
 
 
-#: Whether this host can BOUND a command: the GNU coreutils `timeout` the
-#: bound needs, and the python that reads the clock the bound is written in.
-#: A host without them can only ask the questions that merely LOOK — a
-#: destructive one is not asked at all, because it could not be given a bound.
-#:
-#: A host that cannot bound cannot be trusted with a bound: the hard stop is
-#: REFUSED there, predictably, and BEFORE anything is sent.
-HAS_TIMEOUT = _can_bound()
+@functools.lru_cache(maxsize=1)
+def can_bound() -> bool:
+    """Whether this host can BOUND a command: the GNU coreutils `timeout`
+    the bound needs, and the python that reads the clock the bound is
+    written in.
+
+    THE HOST IS ASKED WHEN IT IS NEEDED, NOT WHEN THE MODULE IS READ. A
+    command that only asks the manager what it can see does not need a
+    bound, and importing this module must not run anything: the probe asks
+    the host two questions with two processes, and a CLI that only prints a
+    report must not pay for them. So the answer is asked the first time a
+    bound is wanted, and KEPT: the host does not change its tools while the
+    tool runs.
+
+    A host that cannot bound cannot be trusted with a bound: the hard stop
+    is REFUSED there, predictably, and BEFORE anything is sent.
+    """
+    return _can_bound()
 
 
 class BoundRefused(Exception):
@@ -1114,7 +1115,7 @@ def bounded_argv(argv: Sequence[str], deadline: int) -> list[str]:
     (`BoundRefused`), because an unbounded command under the name of a
     bounded one is worse than no command.
     """
-    if not HAS_TIMEOUT:
+    if not can_bound():
         raise BoundRefused(f"this host has no usable {TIMEOUT} to bound the command with")
     return [BOUND_PYTHON, "-c", BOUND_SCRIPT, str(deadline), *argv]
 
@@ -1313,7 +1314,7 @@ class Scopes:
                 return Result(124, "", "the destructive question has no deadline")
             # NO DEADLINE, NO BOUND: the question is asked as it always was.
             return self.runner.capture(*manager_argv(uid, self.agent_user, argv))
-        if not HAS_TIMEOUT:
+        if not can_bound():
             # This question CANNOT be given a bound: the command that
             # answers it would run as the agent with nobody here able
             # to stop it, and the caller's timeout would only end the

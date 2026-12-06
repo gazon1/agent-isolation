@@ -43,25 +43,42 @@ def plain(argv) -> list[str]:
     """The argv of a question WITHOUT the bound the manager gives it.
 
     The bound is a deadline taken from the clock, so it is different every
-    time — the tests key on the QUESTION, not on the number. The bound sits
-    between the transition and the question, and it is exactly BOUND_ARGV
-    arguments long: this helper knows that layout, and the production code
-    does not have to.
+    time — the tests key on the QUESTION, not on the number.
     """
     argv = list(argv)
-    if argv[systemd.MANAGER_ARGV] == systemd.BOUND_PYTHON:
-        return argv[:systemd.MANAGER_ARGV] + argv[systemd.MANAGER_ARGV + systemd.BOUND_ARGV:]
+    span = _bound_span(argv)
+    if span is not None:
+        start, end = span
+        return argv[:start] + argv[end:]
     return argv
 
 
 def bounded(argv) -> bool:
     """Whether the question was asked with the bound around it."""
-    return list(argv)[systemd.MANAGER_ARGV] == systemd.BOUND_PYTHON
+    return _bound_span(argv) is not None
 
 
 def bound_of(argv) -> int:
     """The bound a question was given, as the absolute deadline it carries."""
-    return int(argv[systemd.MANAGER_ARGV + 3])
+    span = _bound_span(argv)
+    assert span is not None, argv
+    return int(argv[span[0] + 3])
+
+
+def _bound_span(argv) -> tuple[int, int] | None:
+    """Where the bound sits in ARGV, as (start, end), or None.
+
+    The bound is ONE THING — the python, the script flag, the script and
+    the deadline it carries — and it is found by the script itself, not by
+    a position: the layout of the transition is not the contract, and a
+    test that pins a position breaks when the wrapper moves without the
+    behaviour changing.
+    """
+    argv = list(argv)
+    for index, item in enumerate(argv):
+        if item == systemd.BOUND_SCRIPT:
+            return index - 2, index + 2
+    return None
 
 
 def show(session_id: str) -> list[str]:
@@ -753,7 +770,7 @@ class TestTheHardStop:
         when the transition is done.
         """
         clock = FakeClock()
-        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
+        monkeypatch.setattr(systemd, 'can_bound', lambda: True)
         monkeypatch.setattr(systemd, 'time', clock)
         scopes, runner = self._scopes(tree, {
             tuple(show(ID)): [
@@ -772,12 +789,14 @@ class TestTheHardStop:
         # The bound is INSIDE the transition: the sudo that changes the
         # user, the clean environment, and only then the bound, and the
         # manager's own command is what it bounds.
-        assert asked[systemd.MANAGER_ARGV] == systemd.BOUND_PYTHON, asked
-        assert asked[systemd.MANAGER_ARGV + 1] == '-c', asked
-        assert asked[systemd.MANAGER_ARGV + 2] == systemd.BOUND_SCRIPT, asked
-        assert asked[systemd.MANAGER_ARGV + 4:] == systemd.scope_kill_argv(
-            systemd.unit_name(systemd.SessionId(ID))
-        ), asked
+        assert asked[:2] == ['sudo', '--non-interactive'], asked
+        assert '--user=agent' in asked, asked
+        assert '/usr/bin/env' in asked and '-i' in asked, asked
+        assert bounded(asked), asked
+        # AND THE MANAGER'S OWN COMMAND IS WHAT IT BOUNDS: the kill is the
+        # last thing in the argv, and the bound is in front of it.
+        kill_argv = systemd.scope_kill_argv(systemd.unit_name(systemd.SessionId(ID)))
+        assert asked[-len(kill_argv):] == kill_argv, asked
         # THE BOUND IS THE CALLER'S DEADLINE, less the margin that lets the
         # command be told to stop and to die before it. It is not a
         # duration, and it is not a guess about the transition: it is the
@@ -800,7 +819,7 @@ class TestTheHardStop:
         """
         def deadline_after_a_previous_answer_that_cost(cost):
             clock = FakeClock()
-            monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
+            monkeypatch.setattr(systemd, 'can_bound', lambda: True)
             monkeypatch.setattr(systemd, 'time', clock)
 
             class Slow(Answers):
@@ -848,7 +867,7 @@ class TestTheHardStop:
         operation is `unknown`: a signal nobody confirmed is worse than
         no signal.
         """
-        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', False)
+        monkeypatch.setattr(systemd, 'can_bound', lambda: False)
         monkeypatch.setattr(systemd, 'time', FakeClock())
         scopes, runner = self._scopes(tree, {
             tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
@@ -869,7 +888,7 @@ class TestTheHardStop:
         command. A host that cannot bound a question is not asked it, and
         the answer is `unknown` — never `stopped`.
         """
-        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', False)
+        monkeypatch.setattr(systemd, 'can_bound', lambda: False)
         monkeypatch.setattr(systemd, 'time', FakeClock())
         scopes, runner = self._scopes(tree, {
             tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
@@ -919,10 +938,10 @@ class TestTheHardStop:
         answer with an unbounded one: so a host that cannot bound refuses,
         and the question that needed the bound is not asked.
         """
-        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', False)
+        monkeypatch.setattr(systemd, 'can_bound', lambda: False)
         with pytest.raises(systemd.BoundRefused):
             systemd.bounded_argv(['/usr/bin/systemctl'], 1)
-        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
+        monkeypatch.setattr(systemd, 'can_bound', lambda: True)
         argv = systemd.bounded_argv(['/usr/bin/systemctl'], 1)
         assert argv[:2] == [systemd.BOUND_PYTHON, '-c'], argv
         assert argv[4:] == ['/usr/bin/systemctl'], argv
@@ -935,7 +954,7 @@ class TestTheHardStop:
         what let a slow transition push a command past its deadline.
         """
         clock = FakeClock()
-        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
+        monkeypatch.setattr(systemd, 'can_bound', lambda: True)
         monkeypatch.setattr(systemd, 'time', clock)
         scopes, runner = self._scopes(tree, {
             tuple(show(ID)): [
@@ -963,7 +982,7 @@ class TestTheHardStop:
         deadline, never one that outlives it.
         """
         clock = FakeClock()
-        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
+        monkeypatch.setattr(systemd, 'can_bound', lambda: True)
         monkeypatch.setattr(systemd, 'time', clock)
 
         class Greedy(Answers):

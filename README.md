@@ -847,7 +847,8 @@ host is asked whether it can do this, not whether the files are there: a `timeou
 is not coreutils' cannot bound a command, and then the kill is **not sent at all**
 (`unknown`, exit `3`). The python is the host's own: `install.sh` refuses to install
 the tool without `/usr/bin/python3` (it builds the venv from it), so a host that has
-the tool has it.
+the tool has it. The host is asked **when a bound is wanted**, not when the tool
+starts: a command that only prints a report asks the host nothing.
 
 The hard stop reaches the same tree as the graceful one and one step further: it is
 sent to the **cgroup**, so a descendant that made a POSIX session of its own (`setsid`)

@@ -132,7 +132,7 @@ def _bound_skip_reason() -> str:
     `timeout` cannot do that, and the tool refuses to send a signal it
     cannot bound. So the live hard stop cannot run there either.
     """
-    if not systemd.HAS_TIMEOUT:
+    if not systemd.can_bound():
         return f'this host has no usable {systemd.TIMEOUT} to bound the kill with'
     return ''
 
@@ -587,6 +587,11 @@ CLEANUP_SECONDS = 10.0
 #: answer must not hold the test for the suite's default timeout.
 CLEANUP_TIMEOUT = 5.0
 
+#: How long the cleanup's own bound may take after the command was told to
+#: stop, before it is killed. The bound is given to the command INSIDE the
+#: transition, so this is what a command that ignores the stop gets.
+CLEANUP_KILL_AFTER = 0.5
+
 
 def _bounded(argv, *, timeout: float):
     """Run a CLEANUP command with a deadline, and carry on whatever it does.
@@ -596,9 +601,24 @@ def _bounded(argv, *, timeout: float):
     that — the scope may be gone, the marker may not be removable, and
     neither is worth holding the suite for. So the cleanup asks the standard
     library and takes the answer, or the lack of one.
+
+    THE BOUND IS GIVEN TO THE COMMAND, NOT TO THE TRANSITION. The command
+    runs as the AGENT, inside the transition, and the developer cannot
+    signal it: so an outer timeout that only ends the WAITING would leave
+    the command running as the agent — which is exactly what the tool's own
+    bound exists to prevent. So GNU `timeout` is put INSIDE the transition,
+    around the command, and the outer timeout is only a backstop for a
+    transition that never got that far.
     """
+    inner = list(argv)
+    if os.access(systemd.TIMEOUT, os.X_OK):
+        inner = [
+            systemd.TIMEOUT, f'--kill-after={CLEANUP_KILL_AFTER}', f'{timeout:.3f}', *inner,
+        ]
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(
+            _agent_argv(inner), capture_output=True, text=True, timeout=timeout + 2,
+        )
     except (subprocess.TimeoutExpired, OSError):
         return None
 
@@ -610,10 +630,10 @@ def _scope_is_gone(unit: str, timeout: float = CLEANUP_TIMEOUT) -> bool:
     mechanism under test. The question is given the time that is LEFT, so
     one query cannot outlive the cleanup's own deadline.
     """
-    answer = _bounded(_agent_argv([
+    answer = _bounded([
         '/usr/bin/systemctl', '--user', 'show',
         systemd.scope_name(unit), '-p', 'LoadState',
-    ]), timeout=timeout)
+    ], timeout=timeout)
     return answer is not None and answer.returncode == 0 and 'LoadState=not-found' in answer.stdout
 
 
@@ -629,10 +649,10 @@ def _clean_scope(unit: str) -> bool:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return False
-    _bounded(_agent_argv([
+    _bounded([
         '/usr/bin/systemctl', '--user', 'kill',
         '--signal=SIGKILL', '--kill-whom=all', systemd.scope_name(unit),
-    ]), timeout=min(CLEANUP_TIMEOUT, remaining))
+    ], timeout=min(CLEANUP_TIMEOUT, remaining))
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -692,7 +712,53 @@ def _remove_files(paths) -> None:
     """
     for path in paths:
         with contextlib.suppress(Exception):
-            _bounded(_agent_argv(['/usr/bin/rm', '-f', path]), timeout=CLEANUP_TIMEOUT)
+            _bounded(['/usr/bin/rm', '-f', path], timeout=CLEANUP_TIMEOUT)
+
+
+class TestTheCleanupBound:
+    """THE CLEANUP IS BOUNDED FROM THE INSIDE. The cleanup's commands
+    run as the AGENT, inside the transition — and the developer cannot
+    signal a process of another user. So the cleanup's bound is given to
+    the COMMAND, and the command is GONE when the cleanup is over: a
+    cleanup that leaves a command running as the agent is not a cleanup.
+    """
+
+    def test_a_hanging_cleanup_command_is_not_left_running(self):
+        """A command that ignores the stop, and a descendant that ignores
+        it too, are both dead when the cleanup's bound is spent.
+        """
+        reason = TestTheProductionPath._skip_reason()
+        if reason:
+            pytest.skip(reason)
+        marker = f'/tmp/agent-live-cleanup-{os.getpid()}.txt'
+        try:
+            answer = _bounded(
+                [SYSTEM_PYTHON, '-c', IGNORES_THE_TERM, marker], timeout=2.0,
+            )
+            assert answer is not None, 'the cleanup command never answered'
+            leader = None
+            descendant = None
+            for _ in range(50):
+                try:
+                    with open(marker) as held:
+                        leader, descendant = (int(part) for part in held.read().split())
+                    break
+                except (OSError, ValueError):
+                    time.sleep(0.1)
+            assert leader and descendant, f'the cleanup command never started: {marker}'
+            # AND THE COMMAND IS GONE — not merely un-waited-for: the bound
+            # was given to the command itself, inside the transition, where
+            # nobody on this side could have signalled it.
+            for _ in range(50):
+                if not Path(f'/proc/{leader}').exists() and not Path(f'/proc/{descendant}').exists():
+                    break
+                time.sleep(0.1)
+            assert not Path(f'/proc/{leader}').exists(), 'the cleanup left its command running'
+            assert not Path(f'/proc/{descendant}').exists(), (
+                'the cleanup left the command\'s descendant running'
+            )
+        finally:
+            _remove_files([marker])
 
 
 class TestTheHardStop:
@@ -948,12 +1014,13 @@ class TestTheBoundInsideTheTransition:
         # read it as a moment that is centuries away, and the bound would
         # be no bound at all.
         deadline = time.monotonic_ns() + int(budget * 1e9)
-        argv = systemd.manager_argv(
-            account.pw_uid,
-            AGENT_USER,
+        # The bound is written on the COMMAND, and the transition carries it:
+        # the command runs as the agent, and the developer cannot signal it.
+        command = systemd.bounded_argv(
             [SYSTEM_PYTHON, '-c', IGNORES_THE_TERM, marker],
             deadline,
         )
+        argv = systemd.manager_argv(account.pw_uid, AGENT_USER, command)
         process = None
         try:
             started = time.monotonic()

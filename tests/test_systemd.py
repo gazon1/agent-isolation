@@ -19,6 +19,7 @@ import os
 import signal
 import socket
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -1000,7 +1001,7 @@ class TestTheBound:
 
     def _bound_of(self, argv, seconds: float) -> list[str]:
         """The argv of a command that must be dead by now, in seconds."""
-        if not systemd.HAS_TIMEOUT:
+        if not systemd.can_bound():
             pytest.skip('this host has no usable timeout')
         return systemd.bounded_argv(argv, int(time.monotonic_ns() + seconds * 1e9))
 
@@ -1208,3 +1209,37 @@ exit 0
         """
         monkeypatch.setattr(systemd, 'BOUND_PYTHON', str(tmp_path / 'nowhere'))
         assert systemd._can_bound() is False
+
+    def test_the_host_is_not_asked_until_a_bound_is_wanted(self, monkeypatch):
+        """THE HOST IS ASKED LAZILY. Importing the module must not run
+        anything: the probe asks two questions with two processes, and a
+        command that only prints a report must not pay for them. So the
+        answer is asked the first time a bound is wanted — and kept, because
+        the host does not change its tools while the tool runs.
+        """
+        asked = []
+
+        def remember():
+            asked.append(1)
+            return True
+
+        monkeypatch.setattr(systemd, '_can_bound', remember)
+        systemd.can_bound.cache_clear()
+        assert systemd.can_bound() is True
+        assert systemd.can_bound() is True
+        assert len(asked) == 1, asked
+        systemd.can_bound.cache_clear()
+
+    def test_reading_the_module_asks_the_host_nothing(self):
+        """AND NOTHING IS ASKED AT IMPORT. A fresh interpreter that only
+        reads the module has asked the host nothing: the capability is
+        still unknown when the module has been read.
+        """
+        code = (
+            'import agent_isolation.systemd as systemd;'
+            'print(systemd.can_bound.cache_info().currsize)'
+        )
+        answer = subprocess.run(
+            [sys.executable, '-c', code], capture_output=True, text=True, check=True,
+        )
+        assert answer.stdout.strip() == '0', answer.stdout

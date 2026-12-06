@@ -6,6 +6,7 @@ never inherited, and `--dry-run` lives here so every verb gets it from one place
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import os
 import shlex
@@ -29,6 +30,24 @@ class Result:
 TRUSTED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 TRUSTED_TMP_PARENT = Path("/var/lib/agent-isolation")
 
+#: Children this user cannot signal, kept until they die on their own.
+#:
+#: They are NOT forgotten: a forgotten `Popen` is a warning at collection
+#: time, and a warning is not a lifecycle. So they stay here — and they are
+#: REAPED at exit, when they have gone: a child of ours that has died is a
+#: ZOMBIE until somebody waits for it, and the only somebody here is us.
+_ABANDONED: list[subprocess.Popen] = []
+
+
+def _reap_abandoned() -> None:
+    """Wait for the children we could not kill, if they are gone."""
+    for proc in _ABANDONED:
+        with contextlib.suppress(Exception):
+            proc.poll()
+
+
+atexit.register(_reap_abandoned)
+
 
 def _give_up(proc: subprocess.Popen) -> None:
     """Stop waiting for a command that ran out of time.
@@ -37,19 +56,24 @@ def _give_up(proc: subprocess.Popen) -> None:
     a `sudo` that changed the uid — refuses the signal, and asking twice
     does not help: so it is left to die on its own.
 
+    THE DEADLINE IS SPENT ONCE. There is NO grace period after the timeout:
+    the caller's deadline is the moment the tool stops waiting, and a wait
+    for a process it may not even be able to signal would push the answer
+    PAST that moment. The child is reaped if it is already gone, and a child
+    that is still there is KEPT — not forgotten, and not renumbered.
+
     THE PIPES ARE CLOSED, NOT WAITED FOR. A descendant that inherited stdout
     keeps it open, and reading it to the end would hold the tool here long
     after the question ran out of time.
     """
     with contextlib.suppress(ProcessLookupError, PermissionError):
         proc.kill()
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=0.5)
     if proc.poll() is None:
-        # The child is still there and it is not ours to kill. The result is
-        # the timeout either way, and this keeps the interpreter from
-        # warning about a process it was told to forget.
-        proc.returncode = 124
+        # The child is still there and it is not ours to kill: it is KEPT,
+        # with the exit code it really has — which is none yet. The result
+        # of the CALL is the timeout, and that is a different fact, told to
+        # the caller in the `Result`, not written onto the process.
+        _ABANDONED.append(proc)
     for pipe in (proc.stdout, proc.stderr):
         if pipe is not None:
             with contextlib.suppress(OSError):
