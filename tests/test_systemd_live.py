@@ -582,11 +582,11 @@ def _clean_scope(unit: str) -> bool:
     reported, never waited for forever. The deadline bounds the WHOLE
     cleanup: a question that is asked is given only what is left of it.
     """
+    deadline = time.monotonic() + CLEANUP_SECONDS
     bounded_run(_agent_argv([
         '/usr/bin/systemctl', '--user', 'kill',
         '--signal=SIGKILL', '--kill-whom=all', systemd.scope_name(unit),
-    ]), timeout=CLEANUP_TIMEOUT)
-    deadline = time.monotonic() + CLEANUP_SECONDS
+    ]), timeout=min(CLEANUP_TIMEOUT, max(deadline - time.monotonic(), 0.1)))
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
