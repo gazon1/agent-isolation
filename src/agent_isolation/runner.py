@@ -6,6 +6,7 @@ never inherited, and `--dry-run` lives here so every verb gets it from one place
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shlex
 import stat
@@ -27,6 +28,32 @@ class Result:
 
 TRUSTED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 TRUSTED_TMP_PARENT = Path("/var/lib/agent-isolation")
+
+
+def _give_up(proc: subprocess.Popen) -> None:
+    """Stop waiting for a command that ran out of time.
+
+    THE CHILD IS KILLED WHEN IT CAN BE. A process this user does not own —
+    a `sudo` that changed the uid — refuses the signal, and asking twice
+    does not help: so it is left to die on its own.
+
+    THE PIPES ARE CLOSED, NOT WAITED FOR. A descendant that inherited stdout
+    keeps it open, and reading it to the end would hold the tool here long
+    after the question ran out of time.
+    """
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=0.5)
+    if proc.poll() is None:
+        # The child is still there and it is not ours to kill. The result is
+        # the timeout either way, and this keeps the interpreter from
+        # warning about a process it was told to forget.
+        proc.returncode = 124
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            with contextlib.suppress(OSError):
+                pipe.close()
 
 
 def trusted_tmp_parent() -> Path:
@@ -131,8 +158,19 @@ class Runner:
         not answer in time is a FAILED command and not a traceback, so a
         caller that asked a question with a deadline gets an answer it can
         act on. 124 is the exit code a timeout is reported as.
+
+        THE DEADLINE IS A WAIT, NOT A KILL. `subprocess` cannot interrupt
+        the creation of a process, and the process it started may be one
+        this user cannot signal — a `sudo` that changed the uid is ROOT's
+        from the first instruction. So the deadline ends the WAITING: the
+        child is killed when it can be, and the pipes are closed rather
+        than waited for, because a descendant that inherited stdout would
+        otherwise hold the tool here long after the question ran out of
+        time.
         """
         data = None if input_text is None else input_text.encode("utf-8", "surrogateescape")
+        if timeout is not None:
+            return self._exec_bounded(list(argv), data, timeout)
         try:
             proc = subprocess.run(
                 list(argv),
@@ -141,21 +179,53 @@ class Runner:
                 stdout=subprocess.PIPE if (capture or data is not None) else None,
                 stderr=subprocess.PIPE if (capture or data is not None) else None,
                 check=False,
-                timeout=timeout,
             )
         except FileNotFoundError:
             return Result(127, "", f"{argv[0]}: command not found")
-        except subprocess.TimeoutExpired:
-            # The command did not answer in time. It is a failed command, and
-            # the caller is told so — the deadline was the question, and the
-            # answer is "it did not answer".
-            return Result(124, "", f"{shlex.join(argv)}: timed out after {timeout}s")
         # Decode with surrogateescape: a path byte that is not valid UTF-8 must not
         # be dropped from `getfacl`'s output on the way to a snapshot.
         return Result(
             proc.returncode,
             proc.stdout.decode("utf-8", "surrogateescape") if proc.stdout is not None else "",
             proc.stderr.decode("utf-8", "surrogateescape") if proc.stderr is not None else "",
+        )
+
+    def _exec_bounded(self, argv: list[str], data: bytes | None, timeout: float) -> Result:
+        """Run a command that has a deadline, and stop waiting when it is spent.
+
+        THE CHILD IS KILLED WHEN IT CAN BE, AND THE WAIT ENDS ANYWAY. A
+        descendant that inherited the pipes — a grandchild that keeps stdout
+        open — would keep `communicate` waiting long after the child is
+        gone, so the pipes are CLOSED rather than waited for: the caller is
+        told the answer it asked for, and the tool stops waiting.
+
+        A CHILD THIS USER CANNOT SIGNAL IS LEFT TO DIE ON ITS OWN. The
+        signal is refused (a `sudo` that changed the uid is ROOT's), and a
+        process that ignores a signal cannot be made to leave by asking
+        twice: so it is abandoned, and the answer is still the answer.
+        """
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE if data is not None else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self.env,
+            )
+        except FileNotFoundError:
+            return Result(127, "", f"{argv[0]}: command not found")
+        try:
+            out, err = proc.communicate(data, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _give_up(proc)
+            # The command did not answer in time. It is a failed command, and
+            # the caller is told so — the deadline was the question, and the
+            # answer is "it did not answer".
+            return Result(124, "", f"{shlex.join(argv)}: timed out after {timeout}s")
+        return Result(
+            proc.returncode,
+            out.decode("utf-8", "surrogateescape") if out is not None else "",
+            err.decode("utf-8", "surrogateescape") if err is not None else "",
         )
 
     def plan(self, line: str) -> None:

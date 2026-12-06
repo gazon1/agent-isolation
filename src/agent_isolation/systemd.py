@@ -951,46 +951,98 @@ def scope_kill_argv(unit: str) -> list[str]:
 #: `systemctl` running.
 TIMEOUT = "/usr/bin/timeout"
 
-#: Whether this host has a USABLE `timeout`. A host without it can only
-#: ask the questions that merely LOOK — a destructive one is not asked at
-#: all, because it could not be given a bound.
-HAS_TIMEOUT = os.path.exists(TIMEOUT) and os.access(TIMEOUT, os.X_OK)
+#: The shell that runs the bounded command inside the transition, and the
+#: clock it reads there. Both are absolute paths: the command runs with an
+#: empty environment (`env -i`), so nothing can be found by name — and the
+#: clock is the host's own, the same one the caller read.
+BOUND_SHELL = "/bin/sh"
+BOUND_DATE = "/usr/bin/date"
 
-#: How much of the deadline is left to the command itself, and how long after
-#: the term it may take to die. The bound is what is LEFT of the deadline, so
-#: the command is dead BEFORE the deadline is spent.
-MANAGER_BOUND_MARGIN = 0.25
+#: The name the bounded script sees as its own name (`$0`).
+BOUND_NAME = "agent-isolation-bound"
+
+#: How long after it was told to stop the command may take to die.
 MANAGER_KILL_AFTER = 0.1
 
-#: The smallest bound worth giving. `timeout 0` means NO timeout at all, so
-#: a bound that rounds to zero would UNBOUND the command it was meant to
-#: bound — so a bound that small is not a bound, it is no bound.
-MANAGER_MIN_BOUND = 0.001
+#: The margin between the caller's deadline and the bound written inside the
+#: transition. The bound is told to stop a moment before the deadline and is
+#: killed after that, so it is written this much BEFORE the deadline the
+#: caller waits for.
+MANAGER_BOUND_MARGIN = 0.25
 
-#: What the TRANSITION into the agent may cost, and what is reserved for it
-#: before a bound is written.
+#: The smallest bound worth giving, in seconds. The command has to have a
+#: moment to be told to stop and to die, and a bound shorter than that is no
+#: bound at all.
+MANAGER_MIN_BOUND = 1.0
+
+#: What the bound itself refuses: a command that has less than half a second
+#: left is not run at all. `timeout 0` means NO timeout, so a bound that
+#: rounded to zero would unbind the very command the bound was for.
+BOUND_MIN_NANOSECONDS = 500000000
+
+#: The smallest budget a destructive question may be asked with: the bound
+#: needs the margin and a second of its own, and a budget smaller than that
+#: cannot hold one.
+MANAGER_MIN_REMAINING = MANAGER_BOUND_MARGIN + MANAGER_MIN_BOUND
+
+#: The script that bounds a command inside the transition.
 #:
-#: The bound lives INSIDE the transition, so it starts counting when the
-#: transition is done — and the transition is not free. MEASURED on this
-#: host: 0.30 s with a cold PAM cache and 0.04 s when it is warm.
+#: IT IS AN ABSOLUTE DEADLINE, NOT A DURATION — and that is the whole point.
+#: The command runs as the AGENT, inside the transition, and nobody on this
+#: side of the transition can signal it: so the bound has to be given to the
+#: command itself. A DURATION would start counting when the transition is
+#: done — and the transition is not free (MEASURED on this host: 0.30 s with
+#: a cold PAM cache and 0.04 s when it is warm), so a duration would be a
+#: guess about a cost nobody can bound from here, and a guess that is wrong
+#: outlives the deadline it was written for. An ABSOLUTE DEADLINE does not
+#: care how long the transition took: the deadline is the same moment for
+#: the caller and for the command, and the time the transition spent is spent
+#: INSIDE it.
 #:
-#: SO IT IS RESERVED, AND NOT TAKEN FROM THE QUESTION BEFORE IT. What a
-#: question cost says how long THAT question took, and nothing more: a
-#: question answered in 0.04 s says nothing about how long the NEXT
-#: transition will take, and a bound that rested on that would outlive the
-#: deadline on a cold transition. The reservation is a stated one — TWO
-#: seconds, nearly seven times the worst transition measured here — and it
-#: is paid out of the deadline BEFORE the bound is written, so the command
-#: that follows the transition is dead before the deadline is spent.
-#:
-#: The host that breaks the assumption is named rather than hidden: a
-#: transition that costs MORE than this cannot be paid for by this
-#: mechanism — the command runs as the agent, and nobody on this side of
-#: the transition can signal it.
-MANAGER_TRANSITION_SECONDS = 2.0
+#: So the script reads the clock, works out what is LEFT of the deadline, and
+#: hands that to `timeout`. And when there is nothing left — the transition
+#: ate the whole deadline — it refuses: 125, and the command is NOT run. A
+#: destructive command that cannot be bounded is not sent.
+BOUND_SCRIPT = (
+    "d=$1; shift; "
+    f"n=$({BOUND_DATE} +%s%N); "
+    "t=$(( d - n )); "
+    # Half a second is the least a command can be given: it has to be told
+    # to stop and to die, and `timeout 0` means NO timeout at all.
+    f"if [ \"$t\" -lt {BOUND_MIN_NANOSECONDS} ]; then exit 125; fi; "
+    f"exec {TIMEOUT} --kill-after={MANAGER_KILL_AFTER} "
+    "\"$(printf '%d.%09d' $(( t / 1000000000 )) $(( t % 1000000000 )))\" \"$@\""
+)
+
+#: How many arguments the transition itself takes, before the command it
+#: asks: `sudo --non-interactive --user=<agent> -- env -i XDG_RUNTIME_DIR=…`.
+MANAGER_ARGV = 7
+
+#: How many arguments the bound puts in front of the command it bounds: the
+#: shell, the script it runs, the name the script sees, and the deadline.
+BOUND_ARGV = 5
+
+#: Whether this host has a USABLE `timeout` — and the shell and the clock
+#: the bound is written with. A host without them can only ask the questions
+#: that merely LOOK — a destructive one is not asked at all, because it
+#: could not be given a bound.
+HAS_TIMEOUT = all(
+    os.path.exists(tool) and os.access(tool, os.X_OK)
+    for tool in (TIMEOUT, BOUND_SHELL, BOUND_DATE)
+)
 
 
-def bounded_argv(argv: Sequence[str], seconds: float) -> list[str]:
+class BoundRefused(Exception):
+    """A command that could not be given a bound, so it is not run at all.
+
+    IT FAILS CLOSED. A function that promises bounded execution must not
+    answer with an unbounded command: a caller that asked for a bound and
+    got a plain one back would be running a destructive command with no
+    bound at all, and would not know it.
+    """
+
+
+def bounded_argv(argv: Sequence[str], deadline: int) -> list[str]:
     """The argv of a command that cannot outlive the deadline it was given.
 
     THE COMMAND IS BOUNDED FROM THE INSIDE. The question is asked inside the
@@ -1000,32 +1052,48 @@ def bounded_argv(argv: Sequence[str], seconds: float) -> list[str]:
     (SIGKILL) BEFORE the caller's deadline is spent, and the caller's own
     timeout is the last resort, not the plan.
 
-    THE BOUND IS WHAT IS LEFT OF THE DEADLINE. The command gets the time the
-    caller meant to give it, and the margin is what the caller's deadline
-    still has when the command is dead.
+    THE DEADLINE IS ABSOLUTE. `deadline` is the moment the command must be
+    dead by, in nanoseconds since the epoch — the SAME moment the caller's
+    deadline falls on, not a duration that starts when the transition is
+    done. That is what makes the bound a bound: whatever the transition
+    costs is spent inside the deadline, instead of being guessed at before
+    the command is even started.
 
-    WHAT IS GIVEN HERE IS ALREADY THE DEADLINE MINUS THE TRANSITION: this
-    bound starts counting when the transition is done, so the caller
-    reserves the transition first (see `MANAGER_TRANSITION_SECONDS`).
+    A HOST THAT CANNOT BOUND SAYS SO. There is no plain argv to fall back
+    on: a command that was promised a bound and cannot have one is refused
+    (`BoundRefused`), because an unbounded command under the name of a
+    bounded one is worse than no command.
     """
     if not HAS_TIMEOUT:
-        return list(argv)
-    bound = seconds - MANAGER_BOUND_MARGIN
-    kill_after = min(MANAGER_KILL_AFTER, seconds - bound - 0.01)
-    if bound < MANAGER_MIN_BOUND or kill_after <= 0 or bound + kill_after >= seconds:
-        # There is no room for a bound that is DEAD before the deadline is
-        # spent: so the command is not bound, rather than bound past it.
-        return list(argv)
-    # The bound is written with enough digits that it cannot round to zero:
-    # `timeout 0` means NO timeout, which would unbind the command.
-    return [TIMEOUT, f'--kill-after={kill_after:.6f}', f'{bound:.6f}', *argv]
+        raise BoundRefused(f"this host has no usable {TIMEOUT} to bound the command with")
+    return [BOUND_SHELL, "-c", BOUND_SCRIPT, BOUND_NAME, str(deadline), *argv]
+
+
+def unbounded_argv(argv: Sequence[str]) -> list[str]:
+    """The question without the bound around it — what is really asked.
+
+    The bound is written in front of the command, inside the transition: the
+    question itself is the same, and this is the question under it.
+    """
+    argv = list(argv)
+    if is_bounded(argv):
+        # The bound is [shell, -c, script, name, deadline] in front of the
+        # command it bounds.
+        start = argv.index(BOUND_SCRIPT) - 2
+        return argv[:start] + argv[start + BOUND_ARGV:]
+    return argv
+
+
+def is_bounded(argv: Sequence[str]) -> bool:
+    """Whether this question carries a bound."""
+    return BOUND_SCRIPT in list(argv)
 
 
 def manager_argv(
     uid: int,
     agent_user: str,
     argv: Sequence[str],
-    bound: float | None = None,
+    deadline: int | None = None,
 ) -> list[str]:
     """The argv that asks the AGENT's own user manager, from the developer's side.
 
@@ -1035,17 +1103,19 @@ def manager_argv(
     directory is where that manager's bus is, and `env -i` keeps the caller's
     environment out of the question.
 
-    A BOUND, when the caller has one, is given to the command inside that
+    A DEADLINE, when the caller has one, is given to the command inside that
     transition: the command that answers the question runs as the agent, and
-    nobody on this side of the transition can signal it.
+    nobody on this side of the transition can signal it — so the command is
+    bounded there, by the ABSOLUTE deadline the caller was given.
     """
-    command = list(argv) if bound is None else bounded_argv(argv, bound)
+    command = list(argv) if deadline is None else bounded_argv(argv, deadline)
     return [
         "sudo", "--non-interactive", f"--user={agent_user}", "--",
         SUDO_COMMAND, "-i",
         f"XDG_RUNTIME_DIR={agent_runtime_dir(uid)}",
         *command,
     ]
+
 
 
 def _properties(out: str) -> dict[str, str]:
@@ -1167,16 +1237,12 @@ class Scopes:
         out of time is a question that was NOT ANSWERED — so it is
         reported as the failure it is, and never as a state.
 
-        THE BOUND GOES WITH IT. What is left of the deadline is given to the
-        command INSIDE the transition as well: the command runs as the agent,
-        and the developer cannot signal it — so the command is stopped and
-        killed by the agent's own side, before the deadline is spent, and
-        the caller's timeout is only the last resort.
-
-        THE TRANSITION IS PAID FOR FIRST. That bound starts counting when
-        the transition is done, so the transition is RESERVED out of the
-        deadline before the bound is written — what it may cost, and not
-        what the question before it happened to cost.
+        THE BOUND GOES WITH IT, AND IT IS THE SAME MOMENT. The command runs
+        as the agent, and the developer cannot signal it — so the command is
+        bounded INSIDE the transition, by the ABSOLUTE deadline the caller
+        was given: the time the transition spent is spent inside that
+        deadline, and not guessed at before the command is even started. The
+        caller's own timeout is the last resort, not the plan.
 
         A BOUNDED QUESTION IS A DESTRUCTIVE ONE. A question that asks the
         manager to CHANGE something (the kill) must not outlive the deadline,
@@ -1185,10 +1251,13 @@ class Scopes:
         with no room left in it — the question is NOT asked at all. A
         destructive command that nobody confirmed is worse than no command.
 
-        ONLY THE DESTRUCTIVE QUESTION IS BOUNDED. The questions that merely
-        LOOK (the scope, the journal) are asked as they always were: they
-        change nothing, so a command that outlives the caller's timeout
-        harms nothing either, and they keep the timing they had.
+        THE QUESTIONS THAT MERELY LOOK ARE BOUNDED THE SAME WAY. They change
+        nothing, so a command that outlived the caller's timeout would harm
+        nothing either — but a command that outlives it while holding the
+        pipes open would hold the TOOL with it, and the tool must not wait
+        for a question that ran out of time. So every question that has a
+        deadline is bounded inside the transition, and the destructive one is
+        the one that is REFUSED when it cannot be bounded at all.
 
         WITHOUT a deadline the question is asked as it always was — the
         `--stop` path and the plain report keep their own timing.
@@ -1201,27 +1270,30 @@ class Scopes:
                 # The budget is spent: the question is NOT asked at all, and
                 # an unasked question is answered by nobody.
                 return Result(124, "", "the deadline is spent")
-        available = remaining
         if bounded:
-            # THE TRANSITION IS PAID BEFORE THE COMMAND STARTS. The bound
-            # lives INSIDE the transition, so it starts counting when the
-            # transition is done — and the transition is not free. What it
-            # may cost is RESERVED, out of the deadline, before the bound
-            # is written: the bound is then what is left of the deadline
-            # AFTER the transition, and it is dead before the deadline
-            # even when the transition is slow.
             if not HAS_TIMEOUT or remaining is None:
                 # This question CANNOT be given a bound that dies before
                 # the deadline: so it is NOT asked — a destructive
                 # command that outlives the deadline is a signal nobody
                 # confirmed.
                 return Result(124, "", "the question cannot be bounded")
-            available = remaining - MANAGER_TRANSITION_SECONDS
-            if available < MANAGER_BOUND_MARGIN + MANAGER_MIN_BOUND:
+            if remaining < MANAGER_MIN_REMAINING:
+                # There is no room for a bound: the command would have to be
+                # told to stop and to die inside what is left, and what is
+                # left is not enough for that. So it is NOT asked.
                 return Result(124, "", "the question cannot be bounded")
-        # The bound goes to the DESTRUCTIVE question only: the questions
-        # that merely look keep the timing they always had.
-        argv = manager_argv(uid, self.agent_user, argv, available if bounded else None)
+        # THE BOUND IS THE CALLER'S DEADLINE, IN ABSOLUTE TIME. The command
+        # inside the transition reads the same clock and works out what is
+        # left of it for itself — so the transition is INSIDE the deadline
+        # instead of being a guess about a cost nobody can bound from here.
+        inner = None
+        if remaining is not None and HAS_TIMEOUT:
+            inner = time.time_ns() + int(remaining * 1e9) - int(MANAGER_BOUND_MARGIN * 1e9)
+        try:
+            argv = manager_argv(uid, self.agent_user, argv, inner)
+        except BoundRefused as error:
+            # The question could not be given a bound: so it is NOT asked.
+            return Result(124, "", str(error))
         if remaining is None:
             return self.runner.capture(*argv)
         return self.runner.capture(*argv, timeout=remaining)

@@ -42,24 +42,15 @@ def _unit(session_id: str) -> str:
 def plain(argv) -> list[str]:
     """The argv of a question WITHOUT the bound the manager gives it.
 
-    The bound is a number taken from the deadline, so it is different every
+    The bound is a deadline taken from the clock, so it is different every
     time — the tests key on the QUESTION, not on the number.
     """
-    argv = list(argv)
-    if systemd.TIMEOUT in argv:
-        index = argv.index(systemd.TIMEOUT)
-        return argv[:index] + argv[index + 3:]
-    return argv
+    return systemd.unbounded_argv(argv)
 
 
-def bound_of(argv) -> float:
-    """The bound a question was given, as the number it carries."""
-    return float(argv[argv.index(systemd.TIMEOUT) + 2])
-
-
-def kill_after_of(argv) -> float:
-    """How long the command may take to die after it was told to stop."""
-    return float(argv[argv.index(systemd.TIMEOUT) + 1].split("=")[1])
+def bound_of(argv) -> int:
+    """The bound a question was given, as the absolute deadline it carries."""
+    return int(argv[systemd.MANAGER_ARGV + 4])
 
 
 def show(session_id: str) -> list[str]:
@@ -144,6 +135,10 @@ class FakeClock:
 
     def monotonic(self) -> float:
         return self.now
+
+    def time_ns(self) -> int:
+        """The wall clock the bound is written in — the same clock, here."""
+        return int(self.now * 1e9)
 
     def sleep(self, seconds: float) -> None:
         self.now += seconds
@@ -742,12 +737,13 @@ class TestTheHardStop:
         own `systemctl` running — and the tool would report "timed out"
         about a command that is still going.
 
-        So the command is given a bound of its OWN, and that bound is
-        SMALLER than the deadline it was given: the command is told to stop
-        and then killed before the deadline is spent.
+        So the command is given a bound of its OWN, and that bound is the
+        caller's own DEADLINE — the same moment, not a duration that starts
+        when the transition is done.
         """
+        clock = FakeClock()
         monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
-        monkeypatch.setattr(systemd, 'time', FakeClock())
+        monkeypatch.setattr(systemd, 'time', clock)
         scopes, runner = self._scopes(tree, {
             tuple(show(ID)): [
                 Result(0, loaded(tasks=2), ''),
@@ -762,102 +758,77 @@ class TestTheHardStop:
         index = [i for i, argv in enumerate(runner.asked) if plain(argv) == kill(ID)]
         assert index, runner.asked
         asked = runner.asked[index[0]]
-        assert systemd.TIMEOUT in asked, asked
         # The bound is INSIDE the transition: the sudo that changes the
         # user, the clean environment, and only then the bound, and the
         # manager's own command is what it bounds.
-        at = asked.index(systemd.TIMEOUT)
-        assert asked[:at].count('--') == 1, asked
-        assert asked[at - 1].startswith('XDG_RUNTIME_DIR='), asked
-        assert asked[at + 3:] == systemd.scope_kill_argv(systemd.unit_name(systemd.SessionId(ID))), asked
-        bound = bound_of(asked)
-        assert 0 < bound < runner.timeouts[index[0]], (asked, runner.timeouts)
-        # The command is DEAD before the deadline is spent: the term comes
-        # first, and the kill follows it — and the TRANSITION is paid out
-        # of the deadline before the bound even starts counting.
-        assert (
-            systemd.MANAGER_TRANSITION_SECONDS + bound + kill_after_of(asked)
-            < runner.timeouts[index[0]]
+        assert asked[systemd.MANAGER_ARGV] == systemd.BOUND_SHELL, asked
+        assert asked[systemd.MANAGER_ARGV + 1] == '-c', asked
+        assert asked[systemd.MANAGER_ARGV + 2] == systemd.BOUND_SCRIPT, asked
+        assert asked[systemd.MANAGER_ARGV + 3] == systemd.BOUND_NAME, asked
+        assert asked[systemd.MANAGER_ARGV + 5:] == systemd.scope_kill_argv(
+            systemd.unit_name(systemd.SessionId(ID))
+        ), asked
+        # THE BOUND IS THE CALLER'S DEADLINE, less the margin that lets the
+        # command be told to stop and to die before it. It is not a
+        # duration, and it is not a guess about the transition: it is the
+        # same moment the caller is waiting for.
+        deadline_ns = (clock.now + runner.timeouts[index[0]]) * 1e9
+        assert deadline_ns - bound_of(asked) == pytest.approx(
+            systemd.MANAGER_BOUND_MARGIN * 1e9, abs=1e6
         ), (asked, runner.timeouts)
 
-    def test_the_bound_is_what_is_left_of_the_deadline(self, tree, monkeypatch):
-        """THE BOUND IS THE TIME THAT IS LEFT. The question before the kill
-        and the kill itself get what is left of one budget, and so does the
-        bound each command carries — the second one is given less.
+    def test_the_bound_does_not_depend_on_what_the_transition_cost(self, tree, monkeypatch):
+        """THE TRANSITION IS NOT PAID OUT OF THE DEADLINE. The bound used
+        to leave the transition's cost out of the deadline — a GUESS about
+        a cost nobody can bound from here, and a guess that is wrong
+        outlives the deadline it was written for. The bound is the
+        deadline now, less the margin: the transition is spent INSIDE the
+        deadline, and not before it.
+
+        So the command is given nearly the WHOLE of what is left, and not
+        what is left minus a reservation for a cost that may be anything.
         """
-        clock = FakeClock()
-        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
-        monkeypatch.setattr(systemd, 'time', clock)
-        runner = TickingAnswers(clock, {
-            tuple(show(ID)): [
-                Result(0, loaded(tasks=2), ''),
-                Result(0, loaded(tasks=0, active='inactive'), ''),
-            ],
-            tuple(kill(ID)): [Result(0, '', '')],
-        })
-        scopes = systemd.Scopes('agent', tree.context().accounts, runner)
-        scopes.kill(systemd.SessionId(ID))
-        # Only the destructive question carries a bound: the question that
-        # merely looks is asked as it always was.
-        bounds = [
-            bound_of(argv) for argv in runner.asked if systemd.TIMEOUT in argv
-        ]
-        assert len(bounds) == 1, runner.asked
-        # The kill is given what is LEFT: the clock moved by the answer to
-        # the question before it, and the TRANSITION is paid out of what
-        # is left BEFORE the bound is written — the bound starts counting
-        # when the transition is done.
-        assert bounds[0] == pytest.approx(
-            systemd.KILL_COMMAND_SECONDS
-            - 0.25
-            - systemd.MANAGER_TRANSITION_SECONDS
-            - systemd.MANAGER_BOUND_MARGIN
-        ), bounds
+        def deadline_after_a_previous_answer_that_cost(cost):
+            clock = FakeClock()
+            monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
+            monkeypatch.setattr(systemd, 'time', clock)
 
-    def test_a_cold_transition_does_not_outlive_the_deadline(self, tree, monkeypatch):
-        """THE TRANSITION IS RESERVED, NOT TAKEN FROM THE LAST QUESTION. The
-        question before the kill was WARM — 0.04 s, the PAM cache hot — and
-        the transition of the kill itself is COLD: 0.30 s, the cache cold
-        again. The command must still be dead before the deadline: what is
-        reserved is what a transition MAY cost, and not whatever the
-        question before it happened to cost.
+            class Slow(Answers):
+                """A manager whose answer took a while."""
 
-        And the reservation covers the transition MEASURED on this host —
-        that is what makes it defensible rather than a guess.
-        """
-        clock = FakeClock()
-        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
-        monkeypatch.setattr(systemd, 'time', clock)
+                def _exec(self, argv, input_text, capture, timeout=None):
+                    self.seen.append((clock.now, timeout))
+                    result = super()._exec(argv, input_text, capture, timeout)
+                    clock.now += cost
+                    return result
 
-        class Warm(Answers):
-            """A manager whose answer is WARM: the PAM cache is hot."""
+            runner = Slow({
+                tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
+                tuple(kill(ID)): [Result(0, '', '')],
+            }, sticky=True)
+            runner.seen = []
+            scopes = systemd.Scopes('agent', tree.context().accounts, runner)
+            scopes.kill(systemd.SessionId(ID))
+            index = [i for i, argv in enumerate(runner.asked) if plain(argv) == kill(ID)]
+            assert index, runner.asked
+            now, timeout = runner.seen[index[0]]
+            deadline = (now + timeout) * 1e9
+            return deadline, bound_of(runner.asked[index[0]])
 
-            def __init__(self, clock, answers=None):
-                super().__init__(answers)
-                self.clock = clock
-
-            def _exec(self, argv, input_text, capture, timeout=None):
-                result = super()._exec(argv, input_text, capture, timeout)
-                self.clock.now += 0.04
-                return result
-
-        runner = Warm(clock, {
-            tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
-            tuple(kill(ID)): [Result(0, '', '')],
-        })
-        scopes = systemd.Scopes('agent', tree.context().accounts, runner)
-        scopes.kill(systemd.SessionId(ID))
-        index = [i for i, argv in enumerate(runner.asked) if plain(argv) == kill(ID)]
-        assert index, runner.asked
-        asked = runner.asked[index[0]]
-        # The COLD transition the kill pays, MEASURED on this host — and
-        # the reservation has to cover it.
-        cold = 0.30
-        assert cold <= systemd.MANAGER_TRANSITION_SECONDS, systemd.MANAGER_TRANSITION_SECONDS
-        # The deadline the kill was given, and the command that has to be
-        # dead before it: the transition is paid out of it FIRST.
-        deadline = runner.timeouts[index[0]]
-        assert cold + bound_of(asked) + kill_after_of(asked) < deadline, (asked, runner.timeouts)
+        warm = deadline_after_a_previous_answer_that_cost(0.04)
+        cold = deadline_after_a_previous_answer_that_cost(0.30)
+        for deadline, bound in (warm, cold):
+            # The bound IS the deadline, less the margin that lets the
+            # command be told to stop and to die: the command is given
+            # what is left of the budget, and NOT what is left minus a
+            # reservation for a transition nobody can bound from here.
+            assert deadline - bound == pytest.approx(
+                systemd.MANAGER_BOUND_MARGIN * 1e9, abs=1e6
+            ), (deadline, bound)
+        # And the DEADLINE is the same moment in both: it was set when the
+        # verb started, so what the question before the kill happened to
+        # cost does not move it — and neither does the bound.
+        assert warm == cold
 
     def test_a_host_that_cannot_bound_the_kill_does_not_kill(self, tree, monkeypatch):
         """A HOST THAT CANNOT BOUND THE KILL DOES NOT KILL. The kill is a
@@ -877,13 +848,13 @@ class TestTheHardStop:
         assert [argv for argv in runner.executed if argv == kill(ID)] == [], runner.executed
         # And the questions that ARE asked carry no bound: this host has
         # no timeout to give one.
-        assert all(systemd.TIMEOUT not in argv for argv in runner.asked), runner.asked
+        assert all(not systemd.is_bounded(argv) for argv in runner.asked), runner.asked
 
     def test_a_deadline_with_no_room_for_a_bound_asks_nothing(self, tree, monkeypatch):
         """THERE IS NO ROOM FOR A BOUND, SO THERE IS NO KILL. The budget
-        left is smaller than the margin the bound needs, so the destructive
-        question cannot be given a bound that dies before the deadline —
-        so it is NOT asked, and the operation is `unknown`.
+        left is smaller than the bound needs, so the destructive question
+        cannot be given a bound that dies before the deadline — so it is
+        NOT asked, and the operation is `unknown`.
         """
         clock = FakeClock()
         monkeypatch.setattr(systemd, 'time', clock)
@@ -904,28 +875,52 @@ class TestTheHardStop:
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
         assert [argv for argv in runner.executed if argv == kill(ID)] == [], runner.executed
 
-    def test_a_bound_is_always_dead_before_the_deadline(self, tree, monkeypatch):
-        """A BOUND NEVER OUTLIVES THE DEADLINE. Whatever is left of the
-        budget, the command is either not bound at all — there is no room
-        for a bound — or given one that is DEAD before the deadline is
-        spent. Never one that runs past it.
+    def test_a_bound_that_cannot_be_given_is_refused(self, tree, monkeypatch):
+        """FAIL CLOSED. A function that promises a bounded command must not
+        answer with an unbounded one: so a host that cannot bound refuses,
+        and the question that needed the bound is not asked.
         """
+        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', False)
+        with pytest.raises(systemd.BoundRefused):
+            systemd.bounded_argv(['/usr/bin/systemctl'], 1)
         monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
-        for seconds in (0.001, 0.01, 0.015, 0.1, 0.2504, 0.26, 1.0, 5.0):
-            argv = systemd.bounded_argv(['/usr/bin/systemctl'], seconds)
-            if systemd.TIMEOUT not in argv:
-                continue
-            # The bound is never ZERO: `timeout 0` means NO timeout, which
-            # would unbind the very command the bound was for.
-            assert bound_of(argv) >= systemd.MANAGER_MIN_BOUND, (seconds, argv)
-            assert bound_of(argv) + kill_after_of(argv) < seconds, (seconds, argv)
+        argv = systemd.bounded_argv(['/usr/bin/systemctl'], 1)
+        assert systemd.is_bounded(argv), argv
+
+    def test_a_bound_is_the_deadline_it_was_given(self, tree, monkeypatch):
+        """A BOUND IS AN ABSOLUTE DEADLINE. It is the moment the command
+        must be dead by — and it is the caller's own moment, less the
+        margin that lets the command be told to stop and to die. It is
+        never a duration that starts when the transition is done: that is
+        what let a slow transition push a command past its deadline.
+        """
+        clock = FakeClock()
+        monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
+        monkeypatch.setattr(systemd, 'time', clock)
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [
+                Result(0, loaded(tasks=2), ''),
+                Result(0, loaded(tasks=0, active='inactive'), ''),
+            ],
+            tuple(kill(ID)): [Result(0, '', '')],
+        })
+        scopes.kill(systemd.SessionId(ID))
+        index = [i for i, argv in enumerate(runner.asked) if plain(argv) == kill(ID)]
+        assert index, runner.asked
+        asked = runner.asked[index[0]]
+        bound = bound_of(asked)
+        # The bound is the deadline, in the clock the command reads there —
+        # and it is BEFORE it, by the margin and the grace that follow.
+        assert bound < (clock.now + runner.timeouts[index[0]]) * 1e9, (asked, runner.timeouts)
+        assert (clock.now + runner.timeouts[index[0]]) * 1e9 - bound == pytest.approx(
+            systemd.MANAGER_BOUND_MARGIN * 1e9, abs=1e6
+        ), (asked, runner.timeouts)
 
     def test_the_bound_dies_before_the_deadline_even_when_it_is_short(self, tree, monkeypatch):
         """THE BOUND IS DEAD BEFORE THE DEADLINE, WHATEVER IT IS. The
         question before the kill was slow, so the budget is short and the
         bound with it; the command still gets a bound that ends BEFORE the
-        deadline, never one that outlives it — and the transition is paid
-        out of the deadline FIRST, so it is charged here too.
+        deadline, never one that outlives it.
         """
         clock = FakeClock()
         monkeypatch.setattr(systemd, 'HAS_TIMEOUT', True)
@@ -949,10 +944,7 @@ class TestTheHardStop:
         assert index, runner.asked
         asked = runner.asked[index[0]]
         bound = bound_of(asked)
-        assert (
-            systemd.MANAGER_TRANSITION_SECONDS + bound + kill_after_of(asked)
-            < runner.timeouts[index[0]]
-        ), (asked, runner.timeouts)
+        assert bound < (clock.now + runner.timeouts[index[0]]) * 1e9, (asked, runner.timeouts)
 
     def test_a_deadline_that_is_spent_before_the_kill_asks_nothing(self, tree, monkeypatch):
         """THE DEADLINE WENT BEFORE THE COMMAND. The question before the
@@ -998,14 +990,15 @@ class TestTheHardStop:
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_UNKNOWN
         assert all(t is not None for t in runner.timeouts), runner.timeouts
         # The journal is a question that merely LOOKS: it changes nothing,
-        # so it is asked as it always was - without a bound of its own. The
-        # KILL is the question that carries one.
+        # so it is bounded like every other question, and the KILL is
+        # bounded like every other one — and the destructive one is the
+        # one that is REFUSED when it cannot be bounded at all.
         journal_question = [argv for argv in runner.asked if plain(argv) == journal(ID)]
         assert journal_question, runner.asked
-        assert all(systemd.TIMEOUT not in argv for argv in journal_question), runner.asked
+        assert all(systemd.is_bounded(argv) for argv in journal_question), runner.asked
         kill_question = [argv for argv in runner.asked if plain(argv) == kill(ID)]
         assert kill_question, runner.asked
-        assert all(systemd.TIMEOUT in argv for argv in kill_question), runner.asked
+        assert all(systemd.is_bounded(argv) for argv in kill_question), runner.asked
 
     def test_the_question_before_the_kill_shares_the_kill_s_budget(self, tree, monkeypatch):
         """ONE BUDGET, NOT TWO. The question asked before the kill and the

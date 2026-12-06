@@ -820,27 +820,27 @@ like any other failure. The `--stop` path is unchanged: it was never a bounded o
 inside the transition into the agent (`sudo --user=agent -- env -i … systemctl
 --user …`), so the process that answers it runs as the **agent** — and the developer
 cannot signal it: MEASURED on this host, a signal to a process of the agent's user is
-refused. So the deadline is not the only bound: the KILL carries a bound of its
-own — what is LEFT of that deadline — and it is told to stop (`SIGTERM`) and then
-killed (`SIGKILL`) **before** the deadline is spent. The caller's own timeout is the
-last resort, not the plan — a timeout that reported the end of a command while that
-command was still running would be a lie about the host.
+refused. So the deadline is not the only bound: every question that has a
+deadline carries one of its own — the caller's own **deadline**, written in the
+host's own clock — and the command is told to stop
+(`SIGTERM`) and then killed (`SIGKILL`) **before** that deadline is spent. The
+caller's own timeout is the last resort, not the plan — a timeout that reported
+the end of a command while that command was still running would be a lie about
+the host.
 
-**THE TRANSITION IS PAID FOR BEFORE THE BOUND IS WRITTEN.** The bound starts
-counting when the transition is done, and the transition is not free: MEASURED on
-this host, 0.30 s with a cold PAM cache and 0.04 s when it is warm. So what a
-transition **may** cost is **reserved** — **2 s**, nearly seven times the worst
-transition measured here — and the bound is what is left of the deadline after
-that. What the question before the kill cost is **not** what is reserved: a
-question answered in 0.04 s says nothing about how long the **next** transition
-will take, and a bound that rested on that would outlive the deadline on a cold
-transition.
-
-The guarantee therefore rests on **one stated assumption** — a transition that
-costs more than the reservation — and the host that breaks it is named: a host
-whose `sudo` takes seconds instead of milliseconds. Nothing here can protect
-that host: the command runs as the agent, and nobody on this side of the
-transition can signal it.
+**THE BOUND IS THE DEADLINE ITSELF, SO THE TRANSITION IS INSIDE IT.** The bound is
+not a duration that starts counting when the transition is done: it is the
+**absolute deadline** the caller was given — the same moment, read by the same
+clock, on both sides of the transition. That is what makes it a bound: whatever the
+transition costs is spent **inside** the deadline, instead of being guessed at
+before the command is even started. A reservation would have been exactly that
+guess, about a cost nobody can bound from here: MEASURED on this host, a transition
+costs 0.30 s with a cold PAM cache and 0.04 s when it is warm — and a host whose
+`sudo` takes seconds instead of milliseconds breaks any guess. With an absolute
+deadline there is nothing to break: a slow transition spends the deadline, and the
+command that follows is dead by it all the same. If the transition is so slow that
+nothing is left, the command is **not run at all** — there was no room for a bound,
+and a destructive command that cannot be bounded is not sent.
 
 **A QUESTION THAT CANNOT BE BOUND IS NOT ASKED.** The bound is what keeps the
 agent's own command from outliving the deadline, and it is the KILL that
@@ -848,16 +848,26 @@ cannot be asked without it: the kill changes something, and nobody on this
 side of the transition can stop it. So on a host without `timeout`, or with
 a deadline too short to hold a bound, the kill is **not sent at all** and the
 operation is `unknown` — a signal that nobody confirmed is worse than no
-signal. A bound too small to be written is no bound either (`timeout 0` means
-NO timeout), so it is not given. The questions that only LOOK (the scope, the
-journal) are asked as they always were.
+signal. A bound too small to be written is no bound either, so it is not given.
+The questions that only LOOK (the scope, the journal) are bounded the same way:
+they change nothing, but a command that outlived the deadline while holding the
+pipes open would hold the **tool** with it — so the tool stops waiting when the
+deadline is spent, and reports the truth it has.
 
-**THE BOUND IS A BUDGET, NOT A CLOCK.** The 5 s and the 2 s are what the tool WAITS
-FOR: a question that runs out of its budget is given up on, and the operation ends as
-`unknown`. They are not a promise that the verb returns within 7 s of wall-clock time.
-`subprocess` cannot interrupt the creation of a process, and a process stuck in an
-uninterruptible sleep can outlive any wait. What the bound guarantees is that the tool
-does not keep WAITING — that it stops asking, and reports the truth it has.
+**THE BOUND IS A DEADLINE FOR THE COMMAND, NOT A CLOCK FOR THE VERB.** The 5 s and
+the 2 s are what the tool WAITS FOR: a question that runs out of its budget is given
+up on, and the operation ends as `unknown`. They are not a promise that the verb
+returns within 7 s of wall-clock time. `subprocess` cannot interrupt the creation of
+a process, and a process stuck in an uninterruptible sleep can outlive any wait.
+What the bound guarantees about the tool is that it does not keep WAITING — that it
+stops asking, and reports the truth it has. What it guarantees about the COMMAND is
+narrower, and is about the command's own life: it is told to stop and then killed
+before the deadline, and its whole process group goes with it.
+
+**WHAT THE BOUND NEEDS FROM THE HOST.** GNU coreutils, inside the transition:
+`timeout`, which stops the command and then kills its process group — so a
+descendant goes with it — and `date`, which reads the clock the deadline is
+written in. Without them the kill is not sent at all.
 
 The hard stop reaches the same tree as the graceful one and one step further: it is
 sent to the **cgroup**, so a descendant that made a POSIX session of its own (`setsid`)

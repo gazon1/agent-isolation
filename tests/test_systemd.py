@@ -992,19 +992,39 @@ class TestTheBound:
 
     The bound is what keeps the agent's own command from outliving the
     deadline, and the process it has to deal with is one that IGNORES
-    SIGTERM: that is what the hard stop is for.
+    SIGTERM: that is what the hard stop is for. And the process it has to
+    deal with is a TREE, not a leader: a descendant that holds the pipes
+    open would keep the tool waiting long after the question ran out of
+    time.
     """
 
-    def test_the_bound_kills_a_process_that_ignores_the_term(self, tmp_path):
-        """THE BOUND ESCALATES, AND THE PROCESS IS GONE. The command is
-        told to stop, and when it does not, it is killed — and the bound
-        is spent before the deadline it was given.
-        """
+    def _bound_of(self, argv, seconds: float) -> list[str]:
+        """The argv of a command that must be dead by now, in seconds."""
         if not systemd.HAS_TIMEOUT:
             pytest.skip('this host has no usable timeout')
-        pidfile = tmp_path / 'pid'
-        argv = systemd.bounded_argv(
-            ['/bin/sh', '-c', f"trap '' TERM; echo $$ > {pidfile}; sleep 30"],
+        return systemd.bounded_argv(argv, int(time.time_ns() + seconds * 1e9))
+
+    def test_the_bound_kills_the_whole_tree(self, tmp_path):
+        """THE BOUND ESCALATES, AND THE WHOLE TREE IS GONE. The command is
+        told to stop, and when it does not, it is killed — and the bound is
+        spent before the deadline it was given.
+
+        BOTH PROCESSES ARE CHECKED. The shell and the child it left behind
+        are two processes, and the promise is about the TREE: a descendant
+        that ignores SIGTERM as well has to die with it, or the tool would
+        be reporting a bound that left a process running.
+        """
+        leader = tmp_path / 'leader'
+        child = tmp_path / 'child'
+        # The child IGNORES SIGTERM as well: a bound that only stops the
+        # leader would leave it running, and a bound that only stops the
+        # leader politely would wait for it forever.
+        inner = f'trap "" TERM; echo $$ > {child}; sleep 30'
+        script = "trap '' TERM; " + f"echo $$ > {leader}; " + f"sh -c '{inner}' & wait"
+        argv = self._bound_of(
+            [
+                '/bin/sh', '-c', script,
+            ],
             1.0,
         )
         started = time.monotonic()
@@ -1017,18 +1037,66 @@ class TestTheBound:
         # dead when the bound and its grace are spent, with a second left
         # for the host to schedule it. The ten seconds above are the safety
         # net of the run, not the promise of the bound.
-        spent = 1.0 - systemd.MANAGER_BOUND_MARGIN + systemd.MANAGER_KILL_AFTER
-        # The bound is `spent`; the second above it is what a LOADED host
-        # costs the scheduling, not what the bound promises — and a host
-        # that schedules worse than that is a host this measurement cannot
-        # separate from a bound that did not work.
+        spent = 1.0 + systemd.MANAGER_KILL_AFTER
+        # The second above it is what a LOADED host costs the scheduling,
+        # not what the bound promises — and a host that schedules worse than
+        # that is a host this measurement cannot separate from a bound that
+        # did not work.
         assert elapsed < spent + 1.0, (elapsed, spent)
-        assert pidfile.exists(), pidfile
-        pid = int(pidfile.read_text())
-        # The process is killed; the kernel needs a moment to say so, so the
-        # question is asked again for a while - and it is asked about the
-        # PROCESS, not about the command that reported its death.
+        assert leader.exists(), leader
+        assert child.exists(), child
+        pids = [int(leader.read_text()), int(child.read_text())]
+        # The processes are killed; the kernel needs a moment to say so, so
+        # the question is asked again for a while - and it is asked about the
+        # PROCESSES, not about the command that reported their death.
         deadline = time.monotonic() + 2.0
-        while _still_running(pid) and time.monotonic() < deadline:
+        while any(_still_running(pid) for pid in pids) and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert not _still_running(pid), pid
+        assert not any(_still_running(pid) for pid in pids), pids
+
+    def test_the_bound_is_a_deadline_and_not_a_duration(self, tmp_path):
+        """THE BOUND IS A DEADLINE, SO A SLOW TRANSITION CANNOT OUTLIVE IT.
+
+        The bound is written inside the transition, and the transition is
+        not free — MEASURED on this host: 0.30 s with a cold PAM cache. So
+        the question this asks is the one the review asked for: what
+        happens when the transition costs MUCH more than the bound assumed?
+
+        Here the transition is a slow start: the bound is written, and the
+        command is started a whole second later. A bound that was a
+        DURATION would give the command a second more than it was given,
+        and the command would outlive its deadline. A bound that is a
+        DEADLINE gives the command what is LEFT of it — and here, nothing
+        is left, so the command is NOT run at all.
+        """
+        marker = tmp_path / 'ran'
+        argv = self._bound_of(['/bin/sh', '-c', f'touch {marker}'], 2.0)
+        # THE SLOW TRANSITION: the deadline passes before the command is
+        # even started.
+        time.sleep(2.5)
+        result = run_command(argv, timeout=10.0, check=False)
+        # 125 is the refusal of the bound: there was no room left, so the
+        # command was NOT run. A destructive command that cannot be bounded
+        # is not sent.
+        assert result.returncode == 125, result
+        assert not marker.exists(), marker
+
+    def test_a_command_that_starts_inside_the_deadline_dies_by_it(self, tmp_path):
+        """THE COMMAND DIES BY THE DEADLINE, NOT AFTER IT. The transition
+        took a moment — a slow start, but inside the deadline — and the
+        command that follows is dead when the deadline is, and not a second
+        later because the transition was slow.
+        """
+        marker = tmp_path / 'ran'
+        argv = self._bound_of(['/bin/sh', '-c', f'touch {marker}; sleep 30'], 3.0)
+        started = time.monotonic()
+        # THE SLOW TRANSITION, inside the deadline this time.
+        time.sleep(1.0)
+        result = run_command(argv, timeout=10.0, check=False)
+        elapsed = time.monotonic() - started
+        assert result.returncode in (124, -signal.SIGKILL), result
+        assert marker.exists(), marker
+        # The deadline was three seconds from the moment the bound was
+        # written — and the command is dead by then, whatever the start
+        # cost. The second above it is the host's scheduling.
+        assert elapsed < 3.0 + systemd.MANAGER_KILL_AFTER + 1.0, elapsed

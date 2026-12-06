@@ -42,6 +42,7 @@ scope and the cgroup, on their own.
 import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -539,6 +540,20 @@ with open(sys.argv[1], 'w') as held:
 time.sleep(300)
 """
 
+#: A workload that IGNORES SIGTERM and leaves a child behind that does the
+#: same. This is what the bound is for: a command that is told to stop and
+#: does not, and a descendant that would outlive it if the bound only
+#: reached the leader.
+IGNORES_THE_TERM = """
+import os, signal, subprocess, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = subprocess.Popen([sys.executable, '-c',
+    'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)'])
+with open(sys.argv[1], 'w') as held:
+    held.write(f'{os.getpid()} {child.pid}')
+time.sleep(300)
+"""
+
 
 #: The bit of the kernel's "ignored signals" mask that means SIGTERM.
 #:
@@ -646,6 +661,8 @@ def test_the_cleanup_gives_its_first_command_only_what_is_left(monkeypatch):
 
 def _stop_process(process) -> None:
     """Stop a workload this test started, without letting it hold the test."""
+    if process is None:
+        return
     with contextlib.suppress(Exception):
         process.terminate()
     with contextlib.suppress(Exception):
@@ -687,19 +704,26 @@ class TestTheHardStop:
         marker = f'/tmp/agent-live-escaped-{os.getpid()}.txt'
         argv = _agent_scope_argv(unit, (('TimeoutStopSec', STOP_TIMEOUT),),
                                   [SYSTEM_PYTHON, '-c', ESCAPES_THE_GROUP, marker])
-        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # THE PROCESSES ARE CREATED INSIDE THE CLEANUP. A second Popen
+        # that fails must not leave the first one running: so both are
+        # started where the cleanup that stops them is already armed.
+        process = None
         descendant = None
         # THE SENTINEL: another session, in the same agent's manager, which
         # the kill of this one must not touch.
         other = systemd.SessionId.mint()
         other_unit = systemd.unit_name(other)
         other_marker = f'/tmp/agent-live-sentinel-{os.getpid()}.txt'
-        other_process = subprocess.Popen(
-            _agent_scope_argv(other_unit, (), [SYSTEM_PYTHON, '-c', WRITES_ITS_OWN_PID, other_marker]),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
+        other_process = None
         sentinel = None
         try:
+            process = subprocess.Popen(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            other_process = subprocess.Popen(
+                _agent_scope_argv(other_unit, (), [SYSTEM_PYTHON, '-c', WRITES_ITS_OWN_PID, other_marker]),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
             for _ in range(100):
                 try:
                     with open(other_marker) as held:
@@ -807,14 +831,25 @@ class TestTheHardStop:
             # asks the manager, not the tool, and it is BOUNDED. And each
             # step stands on its OWN, so a failure cleaning the first
             # session cannot keep the second one on the manager.
+            problems = []
             for named in (unit, other_unit):
-                with contextlib.suppress(Exception):
-                    _clean_scope(named)
+                try:
+                    if not _clean_scope(named):
+                        problems.append(f'{named} is still on the manager')
+                except Exception as error:
+                    problems.append(f'{named}: {error}')
             _stop_process(process)
             _stop_process(other_process)
             # The markers are written by the AGENT, and /tmp is sticky: the
             # developer cannot unlink them, so the agent removes its own.
             _remove_files([marker, other_marker])
+            if problems:
+                # A CLEANUP THAT DID NOT HAPPEN IS A FAILURE OF THE TEST,
+                # not a detail to swallow: a scope that is still on the
+                # manager is a process tree that is still running. And it
+                # is raised HERE, so the failure of the test itself — if
+                # there was one — is still in the traceback above it.
+                raise AssertionError('the cleanup did not finish: ' + '; '.join(problems))
 
     def test_the_second_kill_of_a_stopped_scope_is_safe(self):
         """REPEATING THE HARD STOP IS SAFE. The scope holds nothing after
@@ -856,7 +891,82 @@ class TestTheHardStop:
             assert second.exit_code == 0, f'{answer.stdout}{answer.stderr}{second.output}{second.exception}'
             assert second.output.strip() == 'stopped', second.output
         finally:
-            with contextlib.suppress(Exception):
-                _clean_scope(unit)
+            problems = []
+            try:
+                if not _clean_scope(unit):
+                    problems.append(f'{unit} is still on the manager')
+            except Exception as error:
+                problems.append(f'{unit}: {error}')
+            _stop_process(process)
+            _remove_files([marker])
+            if problems:
+                raise AssertionError('the cleanup did not finish: ' + '; '.join(problems))
+
+
+class TestTheBoundInsideTheTransition:
+    """THE BOUND, ON A REAL TRANSITION: the command the agent runs is dead
+    by the deadline, and its whole tree with it.
+
+    The unit tests prove the bound is written the right way; only a real
+    transition proves the thing the bound exists for: the command runs as
+    the AGENT, where the developer cannot signal it, and it still dies —
+    together with a descendant that ignores SIGTERM — before the deadline
+    the caller was given.
+    """
+
+    def test_the_bounded_command_is_dead_by_the_deadline(self):
+        """A command that ignores SIGTERM, and a child that does too, are
+        both gone when the bound is spent — and the bound is spent inside
+        the deadline, not after it.
+        """
+        reason = _bound_skip_reason() or TestTheProductionPath._skip_reason()
+        if reason:
+            pytest.skip(reason)
+        account = _agent_account()
+        marker = f'/tmp/agent-live-bound-{os.getpid()}.txt'
+        budget = 6.0
+        deadline = int((time.time() + budget) * 1e9)
+        argv = systemd.manager_argv(
+            account.pw_uid,
+            AGENT_USER,
+            [SYSTEM_PYTHON, '-c', IGNORES_THE_TERM, marker],
+            deadline,
+        )
+        process = None
+        try:
+            started = time.monotonic()
+            process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            leader = None
+            descendant = None
+            for _ in range(60):
+                try:
+                    with open(marker) as held:
+                        leader, descendant = (int(part) for part in held.read().split())
+                    break
+                except (OSError, ValueError):
+                    time.sleep(0.1)
+            assert leader and descendant, f'the bounded workload never started: {marker}'
+            assert Path(f'/proc/{leader}').exists(), 'the workload is not running'
+            assert Path(f'/proc/{descendant}').exists(), 'the descendant is not running'
+            out, err = process.communicate(timeout=budget + 10)
+            elapsed = time.monotonic() - started
+            # The bound was spent: the command was stopped and killed, and
+            # the answer says so.
+            assert process.returncode in (124, -signal.SIGKILL), (
+                f'{process.returncode} {out}{err}'
+            )
+            # AND IT WAS SPENT INSIDE THE DEADLINE: the transition is
+            # inside it, so the whole thing took no longer than the budget
+            # the caller was given (plus what the killing took).
+            assert elapsed < budget + 1.0, f'the bound took {elapsed:.1f}s, past its {budget}s'
+            # AND THE WHOLE TREE IS GONE: not only the leader the bound
+            # signalled, but the descendant that ignored SIGTERM too.
+            for _ in range(60):
+                if not Path(f'/proc/{leader}').exists() and not Path(f'/proc/{descendant}').exists():
+                    break
+                time.sleep(0.1)
+            assert not Path(f'/proc/{leader}').exists(), 'the workload outlived the bound'
+            assert not Path(f'/proc/{descendant}').exists(), 'the descendant outlived the bound'
+        finally:
             _stop_process(process)
             _remove_files([marker])

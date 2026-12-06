@@ -4,8 +4,10 @@ import errno
 import os
 import pathlib
 import pwd
+import signal
 import sys
 import tempfile
+import time
 
 import pytest
 
@@ -893,6 +895,49 @@ class TestADeadlineIsAQuestionWithAnAnswer:
         result = runner.capture(sys.executable, '-c', 'print("here")', timeout=30)
         assert result.rc == 0, result
         assert result.out.strip() == 'here', result.out
+
+    def test_a_descendant_that_holds_the_pipes_does_not_hold_the_tool(self):
+        """THE DEADLINE ENDS THE WAITING, NOT ONLY THE COMMAND. A
+        descendant that inherited the pipes keeps them open long after the
+        child is gone — so the tool must not read them to the end: it stops
+        waiting and reports the timeout.
+
+        This is the shape of a manager question that hangs: the answer is
+        not coming, and the tool has a deadline for exactly that.
+        """
+        runner = Runner()
+        started = time.monotonic()
+        result = runner.capture(
+            sys.executable, '-c',
+            'import subprocess, sys, time; '
+            'subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]); '
+            'time.sleep(30)',
+            timeout=1.0,
+        )
+        elapsed = time.monotonic() - started
+        assert result.rc == 124, result
+        # The tool did not sit through the descendant: the deadline is a
+        # budget of waiting, and it was spent.
+        assert elapsed < 10.0, elapsed
+
+    def test_a_command_this_user_cannot_signal_is_still_a_failed_command(self, monkeypatch):
+        """A sudo THAT CHANGED THE UID IS ROOT'S, and the signal to it is
+        refused (MEASURED on this host). The deadline is still reported as a
+        deadline — a refused signal is not a traceback, and the command is
+        left to die on its own.
+        """
+        real_kill = os.kill
+
+        def refuse(pid, sig):
+            if sig == signal.SIGKILL:
+                raise PermissionError(1, 'Operation not permitted')
+            return real_kill(pid, sig)
+
+        monkeypatch.setattr(os, 'kill', refuse)
+        runner = Runner()
+        result = runner.capture(sys.executable, '-c', 'import time; time.sleep(0.2)', timeout=0.05)
+        assert result.rc == 124, result
+        assert 'timed out' in result.err, result.err
 
 class TestTheIdentityOfDescendants:
     """The acceptance criterion for the launcher work is the identity of the
