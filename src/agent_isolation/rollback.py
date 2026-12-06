@@ -558,6 +558,12 @@ def _plan_account(
     # that wears it is not touched either -- its memberships, its primary
     # group and its password stay as they are.
     unresolved_own_group = "own-group" in unresolved
+    # THE ACCOUNT IS NOT THIS TOOL'S. Two ways for that to be true: the
+    # phase that was going to create it could not attribute it, or the
+    # account on the host carries a number this apply never reserved. In
+    # both cases the account belongs to somebody else -- and the private
+    # group it wears belongs to the account, so it is not taken away.
+    account_is_not_ours = unresolved_user or not confirmed_user
     # THE COLLABORATION GROUP IS A RESOURCE OF ITS OWN. The unresolved
     # resource speaks about the resource it names, and about the account
     # that wears a private group -- and it says nothing about the resources
@@ -601,6 +607,16 @@ def _plan_account(
                 f"the {group} group goes: it is a resource of its own and this tool's -- the private "
                 "group that could not be attributed does not keep it on the host"
             )
+    # THE PRIVATE GROUP IS NOT TAKEN FROM AN ACCOUNT THAT IS NOT OURS. It
+    # is the account's own group -- its primary group, and the owner of
+    # its files -- so an account that could not be attributed, or that
+    # carries somebody else's number, keeps it, with the memberships that
+    # come with it.
+    if account_is_not_ours and state.owns("own-group") and facts.own_group_exists:
+        notes.append(
+            f"kept the private group {agent}: the account {agent} is not this tool's, so the group "
+            "it wears was left as it is"
+        )
 
     if not state.owns("user") and not unresolved_user and not unresolved_own_group:
         notes.append(f"kept the {agent} account: this script adopted it rather than created it")
@@ -759,13 +775,16 @@ def _plan_account(
         remove_group=remove_group,
         # The account's OWN group belongs to the account: an account that stays
         # keeps the private group it was given, or it is left without the group
-        # its files are owned by.
+        # its files are owned by. And an account that is NOT this tool's keeps
+        # it too: the group it wears is the account's, and taking it away
+        # would change somebody else's account.
         remove_own_group=(
             state.owns("own-group")
             and facts.own_group_exists
             and not lingering_unknown
             and confirmed_own_group
             and not unresolved_own_group
+            and not account_is_not_ours
         ),
         group_exists=facts.group_exists,
         own_group_exists=facts.own_group_exists,

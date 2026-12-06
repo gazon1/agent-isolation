@@ -204,6 +204,14 @@ apply introduced, and that is the very thing the rollback is there to undo.
 The journal is kept either way, and the operator settles the conflict by
 hand.
 
+**AND THE ACCOUNT THAT STAYS LOSES THE MEMBERSHIP IN THE SHARED GROUP.**
+Removing the collaboration group takes the membership of it away from every
+account that wears it — and the account that stays is one of them. That is
+the ONE thing the removal changes for the account that stays: the account
+itself, its primary group and its password are untouched, and so is its
+private group, which is always kept. The membership in the shared group
+that this apply introduced goes with the group.
+
 **AN UNRESOLVED PHASE STOPS THE NEXT RUN, BEFORE THE HOST IS TOUCHED.** A
 resource that cannot be attributed to this apply is a conflict the operator
 has to settle. The next `apply` REFUSES before the preflight, before the
@@ -324,6 +332,13 @@ What the rule does **not** claim:
   recorded. A group that PREDATES the apply, or one that carries ANOTHER
   number, is kept, and the account that wears it is kept as well — with its
   memberships, its primary group and its password;
+- the PRIVATE GROUP of an account that is NOT this tool's is kept as well:
+  the private group IS the account's own group — its primary group, and the
+  owner of its files — so an account that carries ANOTHER number, and an
+  account that an unfinished phase could not attribute, keep the group they
+  wear, with the membership of it. The group itself may be this tool's own —
+  and it is still the account's: taking it away would change somebody else's
+  account;
 - a recorded target, or the sudoers file, that the host COULD NOT BE ASKED
   about is left exactly as it is: the observation is UNKNOWN, and an unknown
   is never an absence. The journal is kept — the snapshot and the rule may
@@ -335,6 +350,11 @@ What the rule does **not** claim:
   content is not what this tool wrote, and a removal the host refused all
   leave the rule possibly in force: nothing is removed on a guess, the
   journal is KEPT, and the rollback says that it is incomplete;
+- the NAME of that rule is asked about, and not what a link points at: a link
+  that points nowhere is an entry all the same. The file this tool wrote is
+  not there any more, and the name is taken by somebody else — so the rule is
+  NOT confirmed as gone: the journal is KEPT, and the rollback says that it
+  is incomplete;
 - EVERY recorded target is a directory this tool granted an ACL on, and the
   ACL belongs to the inode the path named. A path that took the name — a
   file, or a link — is somebody else's: the snapshot is not put onto it, the
@@ -381,6 +401,17 @@ resource somebody else made with the number this apply reserved, looks the
 same. So the rule is written in one direction only: a MATCHING number is
 enough to remove a resource, and a DIFFERING one is never enough to remove
 anything.
+
+**A REPLACEMENT DIRECTORY SATISFIES A RECORDED TARGET — AND THAT IS AN
+ASSUMPTION.** The journal records a target as a PATH and a snapshot, and not
+as the inode of the directory that was there when the snapshot was taken. So
+a directory that was created at the path afterwards — by the operator, who
+settled the conflict by hand — receives the snapshot of the original one.
+The tool cannot tell that directory from the original, and it does not
+pretend to: the operator decides which directory occupies the recorded path,
+and the rollback then treats it as the target. A directory that took the name
+by itself is indistinguishable from one the operator created, and that is the
+assumption this line names.
 
 **THIS IS THE TRUST BOUNDARY OF THE TOOL, AND IT IS A LIMITATION OF
 SECURITY.** The tool trusts the host it is given: a resource that carries the
