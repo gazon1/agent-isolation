@@ -967,6 +967,28 @@ MANAGER_KILL_AFTER = 0.1
 #: bound — so a bound that small is not a bound, it is no bound.
 MANAGER_MIN_BOUND = 0.001
 
+#: What the TRANSITION into the agent may cost, and what is reserved for it
+#: before a bound is written.
+#:
+#: The bound lives INSIDE the transition, so it starts counting when the
+#: transition is done — and the transition is not free. MEASURED on this
+#: host: 0.30 s with a cold PAM cache and 0.04 s when it is warm.
+#:
+#: SO IT IS RESERVED, AND NOT TAKEN FROM THE QUESTION BEFORE IT. What a
+#: question cost says how long THAT question took, and nothing more: a
+#: question answered in 0.04 s says nothing about how long the NEXT
+#: transition will take, and a bound that rested on that would outlive the
+#: deadline on a cold transition. The reservation is a stated one — TWO
+#: seconds, nearly seven times the worst transition measured here — and it
+#: is paid out of the deadline BEFORE the bound is written, so the command
+#: that follows the transition is dead before the deadline is spent.
+#:
+#: The host that breaks the assumption is named rather than hidden: a
+#: transition that costs MORE than this cannot be paid for by this
+#: mechanism — the command runs as the agent, and nobody on this side of
+#: the transition can signal it.
+MANAGER_TRANSITION_SECONDS = 2.0
+
 
 def bounded_argv(argv: Sequence[str], seconds: float) -> list[str]:
     """The argv of a command that cannot outlive the deadline it was given.
@@ -981,6 +1003,10 @@ def bounded_argv(argv: Sequence[str], seconds: float) -> list[str]:
     THE BOUND IS WHAT IS LEFT OF THE DEADLINE. The command gets the time the
     caller meant to give it, and the margin is what the caller's deadline
     still has when the command is dead.
+
+    WHAT IS GIVEN HERE IS ALREADY THE DEADLINE MINUS THE TRANSITION: this
+    bound starts counting when the transition is done, so the caller
+    reserves the transition first (see `MANAGER_TRANSITION_SECONDS`).
     """
     if not HAS_TIMEOUT:
         return list(argv)
@@ -1114,10 +1140,6 @@ class Scopes:
         self.agent_user = agent_user
         self.accounts = accounts
         self.runner = runner
-        #: What the LAST question cost, wall-clock. The transition into
-        #: the agent is part of that cost, and the next question pays it
-        #: again - so it is what is reserved before the next bound.
-        self._cost = 0.0
 
     def unit(self, session: SessionId) -> str:
         """The scope this session runs in."""
@@ -1151,6 +1173,11 @@ class Scopes:
         killed by the agent's own side, before the deadline is spent, and
         the caller's timeout is only the last resort.
 
+        THE TRANSITION IS PAID FOR FIRST. That bound starts counting when
+        the transition is done, so the transition is RESERVED out of the
+        deadline before the bound is written — what it may cost, and not
+        what the question before it happened to cost.
+
         A BOUNDED QUESTION IS A DESTRUCTIVE ONE. A question that asks the
         manager to CHANGE something (the kill) must not outlive the deadline,
         and nobody on this side of the transition can stop it: so when it
@@ -1178,32 +1205,26 @@ class Scopes:
         if bounded:
             # THE TRANSITION IS PAID BEFORE THE COMMAND STARTS. The bound
             # lives INSIDE the transition, so it starts counting when the
-            # transition is done — and the transition is not free:
-            # MEASURED on this host, 0.30 s with a cold PAM cache and
-            # 0.04 s when it is warm. The question BEFORE this one paid
-            # that transition already, so what it cost is what is
-            # reserved now: the bound is what is left of the deadline
-            # AFTER the cost of the transition, and it is dead before
-            # the deadline even when the transition is slow.
+            # transition is done — and the transition is not free. What it
+            # may cost is RESERVED, out of the deadline, before the bound
+            # is written: the bound is then what is left of the deadline
+            # AFTER the transition, and it is dead before the deadline
+            # even when the transition is slow.
             if not HAS_TIMEOUT or remaining is None:
                 # This question CANNOT be given a bound that dies before
                 # the deadline: so it is NOT asked — a destructive
                 # command that outlives the deadline is a signal nobody
                 # confirmed.
                 return Result(124, "", "the question cannot be bounded")
-            available = remaining - self._cost
+            available = remaining - MANAGER_TRANSITION_SECONDS
             if available < MANAGER_BOUND_MARGIN + MANAGER_MIN_BOUND:
                 return Result(124, "", "the question cannot be bounded")
         # The bound goes to the DESTRUCTIVE question only: the questions
         # that merely look keep the timing they always had.
         argv = manager_argv(uid, self.agent_user, argv, available if bounded else None)
-        started = time.monotonic()
-        try:
-            if remaining is None:
-                return self.runner.capture(*argv)
-            return self.runner.capture(*argv, timeout=remaining)
-        finally:
-            self._cost = time.monotonic() - started
+        if remaining is None:
+            return self.runner.capture(*argv)
+        return self.runner.capture(*argv, timeout=remaining)
 
     def _existed(self, unit: str, deadline: float | None = None) -> bool:
         """Whether the AGENT's journal remembers this scope.

@@ -826,13 +826,21 @@ killed (`SIGKILL`) **before** the deadline is spent. The caller's own timeout is
 last resort, not the plan — a timeout that reported the end of a command while that
 command was still running would be a lie about the host.
 
-**THE TRANSITION IS PAID FOR, NOT GUESSED.** The bound starts counting when the
-transition is done, and the transition is not free: MEASURED on this host, 0.30 s
-with a cold PAM cache and 0.04 s when it is warm. So what the transition costs is
-MEASURED, not assumed: the question before the kill paid it already, and what that
-question cost is what is reserved before the bound is written. The bound is then what
-is left of the deadline after that cost — so it dies before the deadline even when
-the transition is slow, and the guarantee does not rest on a guess.
+**THE TRANSITION IS PAID FOR BEFORE THE BOUND IS WRITTEN.** The bound starts
+counting when the transition is done, and the transition is not free: MEASURED on
+this host, 0.30 s with a cold PAM cache and 0.04 s when it is warm. So what a
+transition **may** cost is **reserved** — **2 s**, nearly seven times the worst
+transition measured here — and the bound is what is left of the deadline after
+that. What the question before the kill cost is **not** what is reserved: a
+question answered in 0.04 s says nothing about how long the **next** transition
+will take, and a bound that rested on that would outlive the deadline on a cold
+transition.
+
+The guarantee therefore rests on **one stated assumption** — a transition that
+costs more than the reservation — and the host that breaks it is named: a host
+whose `sudo` takes seconds instead of milliseconds. Nothing here can protect
+that host: the command runs as the agent, and nobody on this side of the
+transition can signal it.
 
 **A QUESTION THAT CANNOT BE BOUND IS NOT ASKED.** The bound is what keeps the
 agent's own command from outliving the deadline, and it is the KILL that

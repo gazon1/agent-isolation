@@ -1018,7 +1018,11 @@ class TestTheBound:
         # for the host to schedule it. The ten seconds above are the safety
         # net of the run, not the promise of the bound.
         spent = 1.0 - systemd.MANAGER_BOUND_MARGIN + systemd.MANAGER_KILL_AFTER
-        assert elapsed < spent + 3.0, (elapsed, spent)
+        # The bound is `spent`; the second above it is what a LOADED host
+        # costs the scheduling, not what the bound promises — and a host
+        # that schedules worse than that is a host this measurement cannot
+        # separate from a bound that did not work.
+        assert elapsed < spent + 1.0, (elapsed, spent)
         assert pidfile.exists(), pidfile
         pid = int(pidfile.read_text())
         # The process is killed; the kernel needs a moment to say so, so the
