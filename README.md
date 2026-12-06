@@ -805,7 +805,8 @@ was done in **0.06 s**, where the graceful stop of the same scope took **45 s** 
 to end in the manager's own kill anyway. (A manual measurement on this host:
 the suite proves that the hard stop is fast and stays inside its own budgets,
 not the comparison itself.) The command returns before the processes are
-gone, so the verb asks the state afterwards until the scope is — for **2 s** at most.
+gone, so the verb asks the state afterwards until the scope is — for **2 s** at most,
+which is a budget the tool waits for, not a wall-clock guarantee (see below).
 A process that `SIGKILL` cannot end (one stuck in an uninterruptible sleep) can
 outlive even that, and the answer is then `running` (exit `3`), never `stopped`.
 
@@ -815,6 +816,13 @@ state after it gets a settling wait of its own, **2 s**. A question that ran out
 never `stopped` — and an operation that could not finish is `unknown` (exit `3`),
 like any other failure. The `--stop` path is unchanged: it was never a bounded operation.
 
+**THE BOUND IS A BUDGET, NOT A CLOCK.** The 5 s and the 2 s are what the tool WAITS
+FOR: a question that runs out of its budget is given up on, and the operation ends as
+`unknown`. They are not a promise that the verb returns within 7 s of wall-clock time.
+`subprocess` cannot interrupt the creation of a process, and a process stuck in an
+uninterruptible sleep can outlive any wait. What the bound guarantees is that the tool
+does not keep WAITING — that it stops asking, and reports the truth it has.
+
 The hard stop reaches the same tree as the graceful one and one step further: it is
 sent to the **cgroup**, so a descendant that made a POSIX session of its own (`setsid`)
 and ignored `SIGTERM` dies with it. One scope, the agent's own manager, nothing outside
@@ -823,17 +831,26 @@ refused (exit `2`) rather than guessed at.
 
 **The verb's own exit code is still not the answer.** `--kill` succeeds only when the
 state **after** the kill says `stopped`, read by the same independent query `--stop`
-uses: `running` or `unknown` after a kill is a failure (exit `3`), never a success. A
-kill that found the scope already gone is `stopped` — the scope is gone, which is the
-whole point — so `--kill` is safe to repeat, and safe on a session that is already over.
+uses: `running` or `unknown` after a kill is a failure (exit `3`), never a success.
 
-**A KILL THAT FAILED IS A FAILED OPERATION, and it is never turned into a cleanup.** It
-is harmless in one case only: the scope was **already gone** when the kill was asked, so
-there was nothing to kill and nothing is left running. The manager is asked about the
-scope BEFORE the kill, so the question is about the scope as it was — a scope that left
-by itself while the kill was failing is a failed operation, not a cleanup. Any other
-failure — a manager that refused, a transition that did not happen — is `unknown`
-(exit `3`), even when the scope happens to be gone afterwards.
+**THE SCOPE IS ASKED BEFORE THE KILL, so a scope that holds nothing is not signalled at
+all.** A scope whose cgroup holds no processes is already **stopped**: `loaded` says
+the manager knows the unit, and the cgroup is the witness that no tree is left in it. A
+signal to such a scope is a signal to nothing, and a signal to nothing can only fail —
+and a failed signal is a failed operation. So the scope is asked first, and an already
+stopped scope is reported as it is, **without a kill**. That is what makes `--kill` safe
+to repeat: the second kill of a session that is already over reports `stopped` and
+sends nothing. A scope the journal remembers but the manager no longer holds is stopped
+the same way.
+
+**A KILL THAT FAILED IS A FAILED OPERATION, and it is never turned into a cleanup.** An
+unsuccessful signal proves nothing: not that the tree is gone, and not that it is still
+there. So a failed kill is `unknown` (exit `3`) — even when the scope happens to be
+gone afterwards, and even when the scope was already gone before the kill (a scope the
+journal does not remember is `unknown`, not `stopped`: it may never have existed at
+all). A scope whose state **cannot be read** is killed conservatively — a tree is taken
+down on the chance that it is there — but it is reported only when the state **after**
+the kill proves that the tree is gone.
 
 **THE SCOPE IS CREATED DURING THE LAUNCH**, so the first moments of a session answer
 `unknown`: the launch is running and its scope does not exist yet — MEASURED on this

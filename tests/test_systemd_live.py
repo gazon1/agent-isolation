@@ -551,6 +551,61 @@ def _ignores_sigterm(pid: int) -> bool:
     return False
 
 
+#: How long the cleanup waits for a scope to leave the manager.
+CLEANUP_SECONDS = 10.0
+
+
+def _scope_is_gone(unit: str) -> bool:
+    """Whether the AGENT's manager still holds this scope.
+
+    The MANAGER is asked, not the tool: the cleanup must not depend on the
+    mechanism under test.
+    """
+    answer = _run(_agent_argv([
+        '/usr/bin/systemctl', '--user', 'show',
+        systemd.scope_name(unit), '-p', 'LoadState',
+    ]))
+    return answer.returncode == 0 and 'LoadState=not-found' in answer.stdout
+
+
+def _clean_scope(unit: str) -> bool:
+    """Kill one scope and wait, BOUNDED, until the manager does not hold it.
+
+    The cleanup is INDEPENDENT of the mechanism under test — it asks the
+    manager, not the tool — and it is BOUNDED: a scope that does not go is
+    reported, never waited for forever.
+    """
+    _run(_agent_argv([
+        '/usr/bin/systemctl', '--user', 'kill',
+        '--signal=SIGKILL', '--kill-whom=all', systemd.scope_name(unit),
+    ]))
+    deadline = time.monotonic() + CLEANUP_SECONDS
+    while time.monotonic() < deadline:
+        if _scope_is_gone(unit):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _stop_process(process) -> None:
+    """Stop a workload this test started, without letting it hold the test."""
+    with contextlib.suppress(Exception):
+        process.terminate()
+    with contextlib.suppress(Exception):
+        process.wait(timeout=10)
+
+
+def _remove_files(paths) -> None:
+    """Remove the markers the AGENT wrote.
+
+    /tmp is sticky, so the developer cannot unlink them — the agent removes
+    its own. And a file that will not go must not stop the others.
+    """
+    for path in paths:
+        with contextlib.suppress(Exception):
+            _run(_agent_argv(['/usr/bin/rm', '-f', path]))
+
+
 class TestTheHardStop:
     """THE HARD STOP, on a REAL systemd: the escaped descendant dies, the
     scope is really gone, and the verb says so.
@@ -665,6 +720,19 @@ class TestTheHardStop:
                     break
                 time.sleep(0.1)
             assert not Path(f'/proc/{descendant}').exists(), 'the descendant outlived the kill'
+            # AND THE MANAGER DOES NOT HOLD THE SCOPE ANYMORE: the hard
+            # stop is a cleanup of the UNIT, not only of the processes.
+            for _ in range(100):
+                if _scope_is_gone(unit):
+                    break
+                time.sleep(0.1)
+            assert _scope_is_gone(unit), 'the manager still holds the scope'
+            # AND THE HARD STOP IS SAFE TO REPEAT: the scope holds nothing
+            # now, so the second kill has nothing to signal — and it says
+            # so, instead of failing on a scope that is already over.
+            again = CliRunner().invoke(cli, ['session', session.value, '--kill', '--agent-user', AGENT_USER])
+            assert again.exit_code == 0, f'{again.output}{again.exception}'
+            assert again.output.strip() == 'stopped', again.output
             # AND THE OTHER SESSION IS STILL THERE: the kill names ONE scope,
             # so a session of its own is untouched by it.
             assert Path(f'/proc/{sentinel}').exists(), 'the kill reached a session it was not asked about'
@@ -678,17 +746,60 @@ class TestTheHardStop:
             bound = systemd.KILL_COMMAND_SECONDS + systemd.KILL_SETTLE_SECONDS
             assert elapsed < bound, f'the kill took {elapsed:.1f}s, past its own bound of {bound}s'
         finally:
-            # A failed test must not leave a scope with an orphan descendant on
-            # the developer's manager: the scope is killed the same way.
+            # THE CLEANUP IS INDEPENDENT OF THE MECHANISM UNDER TEST: it
+            # asks the manager, not the tool, and it is BOUNDED. And each
+            # step stands on its OWN, so a failure cleaning the first
+            # session cannot keep the second one on the manager.
             for named in (unit, other_unit):
-                _run(_agent_argv([
-                    '/usr/bin/systemctl', '--user', 'kill',
-                    '--signal=SIGKILL', '--kill-whom=all', f'{named}.scope',
-                ]))
-            process.terminate()
-            process.wait(timeout=30)
-            other_process.terminate()
-            other_process.wait(timeout=30)
+                with contextlib.suppress(Exception):
+                    _clean_scope(named)
+            _stop_process(process)
+            _stop_process(other_process)
             # The markers are written by the AGENT, and /tmp is sticky: the
             # developer cannot unlink them, so the agent removes its own.
-            _run(_agent_argv(['/usr/bin/rm', '-f', marker, other_marker]))
+            _remove_files([marker, other_marker])
+
+    def test_the_second_kill_of_a_stopped_scope_is_safe(self):
+        """REPEATING THE HARD STOP IS SAFE. The scope holds nothing after
+        the first kill — the manager may still hold it as an empty unit, or
+        may have let it go — and the second kill must say the same word the
+        first one used, and must not fail.
+        """
+        reason = TestTheProductionPath._skip_reason()
+        if reason:
+            pytest.skip(reason)
+        session = systemd.SessionId.mint()
+        unit = systemd.unit_name(session)
+        marker = f'/tmp/agent-live-repeat-{os.getpid()}.txt'
+        process = subprocess.Popen(
+            _agent_scope_argv(unit, (), [SYSTEM_PYTHON, '-c', WRITES_ITS_OWN_PID, marker]),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        pid = None
+        try:
+            for _ in range(100):
+                try:
+                    with open(marker) as held:
+                        pid = int(held.read().strip())
+                    break
+                except (OSError, ValueError):
+                    time.sleep(0.1)
+            assert pid, f'the session never started: {marker}'
+            first = CliRunner().invoke(cli, ['session', session.value, '--kill', '--agent-user', AGENT_USER])
+            assert first.exit_code == 0, f'{first.output}{first.exception}'
+            assert first.output.strip() == 'stopped', first.output
+            # The manager's own answer about the scope now: it may still
+            # hold it as an empty unit, or it may have let it go. Both are
+            # stopped, and both are reported the same way.
+            answer = _run(_agent_argv([
+                '/usr/bin/systemctl', '--user', 'show', systemd.scope_name(unit),
+                '-p', 'LoadState', '-p', 'ActiveState', '-p', 'TasksCurrent',
+            ]))
+            second = CliRunner().invoke(cli, ['session', session.value, '--kill', '--agent-user', AGENT_USER])
+            assert second.exit_code == 0, f'{answer.stdout}{answer.stderr}{second.output}{second.exception}'
+            assert second.output.strip() == 'stopped', second.output
+        finally:
+            with contextlib.suppress(Exception):
+                _clean_scope(unit)
+            _stop_process(process)
+            _remove_files([marker])

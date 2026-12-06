@@ -424,7 +424,7 @@ class TestTheSessionLifecycle:
 
 
 class TestTheHardStop:
-    """The HARD stop: SIGKILL to every process in the scope, at once.
+    """THE HARD STOP: SIGKILL to every process in the scope, at once.
 
     The graceful stop asks the unit to end and waits for the tree to go, so
     a process that ignores SIGTERM holds it. The hard stop does not wait:
@@ -438,6 +438,18 @@ class TestTheHardStop:
         runner = Answers(answers, sticky=sticky)
         return systemd.Scopes('agent', ctx.accounts, runner), runner
 
+    @staticmethod
+    def _answer(kind: str) -> Result:
+        """The manager's answer about a scope in one of these conditions."""
+        return {
+            'running': Result(0, loaded(tasks=2), ''),
+            'stopped': Result(0, loaded(tasks=0, active='inactive'), ''),
+            'failed': Result(0, loaded(tasks=0, active='failed'), ''),
+            'contradiction': Result(0, loaded(tasks=0, active='active'), ''),
+            'gone': Result(0, GONE, ''),
+            'unreadable': Result(1, '', 'Failed to connect to bus'),
+        }[kind]
+
     def test_the_kill_signals_every_process_in_the_scope(self, tree):
         """SCOPE-WIDE, and a KILL: SIGKILL to every process the unit holds
         and not only its main one — so a descendant that made a POSIX
@@ -446,7 +458,7 @@ class TestTheHardStop:
         """
         scopes, runner = self._scopes(tree, {
             tuple(show(ID)): [
-                Result(0, loaded(tasks=0, active='inactive'), ''),
+                Result(0, loaded(), ''),
                 Result(0, loaded(tasks=0, active='inactive'), ''),
             ],
         })
@@ -458,43 +470,102 @@ class TestTheHardStop:
             f'agent-session-{ID}.scope',
         ], kill(ID)
 
+    def test_a_scope_that_holds_no_processes_is_not_signalled(self, tree):
+        """NOTHING TO KILL, NOTHING TO FAIL. A scope that holds no processes
+        is already stopped, and a signal to it is a signal to nothing — a
+        signal that could only fail. So the scope is asked first, and an
+        already stopped scope is reported as it is, WITHOUT a kill.
+        """
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, loaded(tasks=0, active='inactive'), '')],
+            tuple(kill(ID)): [Result(0, '', '')],
+        })
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
+        assert runner.executed == [show(ID)], runner.executed
+
     @pytest.mark.parametrize(
-        'kill_rc,after,expected',
+        'active,expected,signalled',
         (
-            (0, 'stopped', systemd.STATE_STOPPED),
-            (0, 'running', systemd.STATE_RUNNING),
-            (0, 'unknown', systemd.STATE_UNKNOWN),
-            (1, 'unknown', systemd.STATE_UNKNOWN),
-            # A kill that FAILED while the scope was still there is a failed
-            # operation, and a failed operation is never a cleanup.
-            (1, 'stopped', systemd.STATE_UNKNOWN),
-            # The one harmless failure: the scope is not there, so there was
-            # nothing to kill and nothing is left running.
-            (1, 'gone', systemd.STATE_STOPPED),
+            ('inactive', systemd.STATE_STOPPED, False),
+            ('failed', systemd.STATE_STOPPED, False),
+            # A unit that claims to be ACTIVE while its cgroup holds
+            # nothing is a contradiction: unknown, never stopped. It is
+            # killed anyway — an answer that cannot be believed is no
+            # reason to leave a tree running.
+            ('active', systemd.STATE_UNKNOWN, True),
         ),
     )
-    def test_only_the_state_after_the_kill_decides_the_answer(self, tree, monkeypatch, kill_rc, after, expected):
-        """THE MATRIX of the kill, in one test. The kill's OWN exit code is
-        not the answer — a scope that was already gone answers "Unit … not
-        loaded" — so only the state AFTER the kill decides, and a kill that
-        could not be confirmed is `unknown`, never `stopped`.
-
-        The clock is the test's own, so the wait is spent in an instant
-        and each case is one observation and one answer.
+    def test_a_scope_that_is_loaded_but_holds_nothing_is_already_stopped(
+        self, tree, monkeypatch, active, expected, signalled,
+    ):
+        """A LOADED SCOPE THAT HOLDS NOTHING IS STOPPED. `loaded` says the
+        unit is known to the manager, and the cgroup is the witness: no
+        processes means no tree, so there is nothing to kill. A scope whose
+        own answer contradicts itself is `unknown` — and is killed anyway,
+        because a belief that cannot be believed is no reason to leave a
+        tree running.
         """
         monkeypatch.setattr(systemd, 'time', FakeClock())
-        after_answer = {
-            'stopped': Result(0, loaded(tasks=0, active='inactive'), ''),
-            'running': Result(0, loaded(tasks=2), ''),
-            'unknown': Result(1, '', 'Failed to connect to bus'),
-            'gone': Result(0, GONE, ''),
-        }[after]
-        scopes, _ = self._scopes(tree, {
-            tuple(show(ID)): [after_answer],
-            tuple(journal(ID)): [Result(0, REMEMBERED, '')],
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [Result(0, loaded(tasks=0, active=active), '')],
+            tuple(kill(ID)): [Result(0, '', '')],
+        }, sticky=True)
+        assert scopes.kill(systemd.SessionId(ID)) == expected
+        assert [argv for argv in runner.executed if argv == kill(ID)] == (
+            [kill(ID)] if signalled else []
+        ), runner.executed
+
+    @pytest.mark.parametrize(
+        'before,kill_rc,after,remembered,expected,signalled',
+        (
+            # A tree that WAS there: the kill is asked, and the state
+            # AFTER it decides what the operation was.
+            ('running', 0, 'stopped', True, systemd.STATE_STOPPED, True),
+            ('running', 0, 'running', True, systemd.STATE_RUNNING, True),
+            ('running', 0, 'unreadable', True, systemd.STATE_UNKNOWN, True),
+            # A kill that FAILED is a failed operation, however the scope
+            # looks afterwards — not even a scope that left by itself.
+            ('running', 1, 'stopped', True, systemd.STATE_UNKNOWN, True),
+            ('running', 1, 'gone', True, systemd.STATE_UNKNOWN, True),
+            # NOTHING TO KILL: no signal is sent, and the scope is
+            # reported as it is.
+            ('stopped', 0, 'stopped', True, systemd.STATE_STOPPED, False),
+            ('stopped', 1, 'stopped', True, systemd.STATE_STOPPED, False),
+            # A scope that is GONE and REMEMBERED is stopped: the journal
+            # is the only thing that remembers.
+            ('gone', 1, 'gone', True, systemd.STATE_STOPPED, False),
+            # A scope that is gone and NOT remembered never existed: the
+            # kill is asked anyway, it fails, and the answer is unknown.
+            ('gone', 1, 'gone', False, systemd.STATE_UNKNOWN, True),
+            # A scope that could not be asked is killed conservatively,
+            # and only the state AFTER the kill can make it a cleanup.
+            ('unreadable', 0, 'stopped', True, systemd.STATE_STOPPED, True),
+            ('unreadable', 1, 'stopped', True, systemd.STATE_UNKNOWN, True),
+        ),
+    )
+    def test_the_state_before_the_kill_decides_what_the_kill_means(
+        self, tree, monkeypatch, before, kill_rc, after, remembered, expected, signalled,
+    ):
+        """THE MATRIX, in one test. The scope is asked BEFORE the kill, and
+        the answer is read with the ONE rule the plain report uses: a scope
+        that holds no processes is stopped, a scope that holds a tree is
+        running, and an answer that cannot be read is unknown.
+
+        So a scope that holds nothing is NOT signalled at all — a signal to
+        nothing could only fail, and a failed signal is a failed
+        operation. A scope that holds a tree IS signalled, and only the
+        state AFTER the kill decides what the operation was.
+        """
+        monkeypatch.setattr(systemd, 'time', FakeClock())
+        scopes, runner = self._scopes(tree, {
+            tuple(show(ID)): [self._answer(before), self._answer(after)],
+            tuple(journal(ID)): [Result(0, REMEMBERED if remembered else '', '')],
             tuple(kill(ID)): [Result(kill_rc, '', '')],
         }, sticky=True)
         assert scopes.kill(systemd.SessionId(ID)) == expected
+        assert [argv for argv in runner.executed if argv == kill(ID)] == (
+            [kill(ID)] if signalled else []
+        ), runner.executed
 
     def test_the_tree_may_still_be_there_when_the_kill_returns(self, tree):
         """`systemctl kill` sends the signal and RETURNS: it does not wait
@@ -526,74 +597,57 @@ class TestTheHardStop:
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_RUNNING
 
     def test_a_kill_of_a_scope_that_is_already_gone_is_stopped(self, tree):
-        """REPEATING IT IS SAFE. The kill of a scope that is not there
-        answers "Unit … not loaded", and the state after it still says
-        `stopped` — the journal remembers the scope. So a second
-        `--kill` on a session that is already stopped says what the first one did.
+        """A SCOPE THAT IS GONE IS NOT SIGNALLED. The journal remembers it,
+        so the scope is stopped — and a signal to a scope that holds
+        nothing could only fail, so the kill is not asked at all.
         """
-        scopes, _ = self._scopes(tree, {
+        scopes, runner = self._scopes(tree, {
             tuple(show(ID)): [Result(0, GONE, '')],
             tuple(journal(ID)): [Result(0, REMEMBERED, '')],
             tuple(kill(ID)): [Result(1, '', f'Unit agent-session-{ID}.scope not loaded.')],
-        }, sticky=True)
+        })
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
+        assert [argv for argv in runner.executed if argv == kill(ID)] == [], runner.executed
 
     def test_two_kills_of_a_session_that_is_already_gone_are_safe(self, tree):
-        """REPEATING IT IS SAFE, twice over: the scope is not there, the kill
-        refuses it, and the state after it still says `stopped` — so a
-        second `--kill` on a session that is already stopped reports the
-        same thing the first one did.
+        """REPEATING IT IS SAFE, twice over: the scope is gone, the journal
+        remembers it, so the scope is stopped — and it is stopped WITHOUT a
+        signal both times.
         """
-        scopes, _ = self._scopes(tree, {
+        scopes, runner = self._scopes(tree, {
             tuple(show(ID)): [Result(0, GONE, '')],
             tuple(journal(ID)): [Result(0, REMEMBERED, '')],
             tuple(kill(ID)): [Result(1, '', f'Unit agent-session-{ID}.scope not loaded.')],
         }, sticky=True)
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
         assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
+        assert [argv for argv in runner.executed if argv == kill(ID)] == [], runner.executed
 
-    @pytest.mark.parametrize(
-        'before,kill_rc,after,expected',
-        (
-            # The scope WAS there and the kill FAILED: a failed operation,
-            # and never a cleanup — not even when the scope leaves by
-            # itself while the kill was failing.
-            ('there', 1, 'gone', systemd.STATE_UNKNOWN),
-            ('there', 1, 'there', systemd.STATE_UNKNOWN),
-            # The scope was ALREADY GONE: there was nothing to kill, so the
-            # failure is harmless, and the state after it decides.
-            ('gone', 1, 'gone', systemd.STATE_STOPPED),
-            # A kill that WORKED: the state after it decides, as always.
-            ('there', 0, 'gone', systemd.STATE_STOPPED),
-            ('there', 0, 'there', systemd.STATE_RUNNING),
-        ),
-    )
-    def test_what_the_scope_was_says_how_a_failed_kill_is_read(
-        self, tree, monkeypatch, before, kill_rc, after, expected,
-    ):
-        """THE TWO OBSERVATIONS, TOGETHER. The manager is asked about the
-        scope BEFORE the kill, so the question is about the scope as it WAS:
-        a kill that failed on a scope that was there is a failed operation,
-        and a scope that left by itself in the meantime does not make it a
-        cleanup. A scope that was ALREADY gone had nothing to kill, so the
-        failure is harmless and the state after it decides.
+    def test_the_second_kill_of_a_session_that_was_stopped_is_safe(self, tree):
+        """REPEATING IT IS SAFE. The first kill stops the scope; the second
+        finds it already stopped — and says so WITHOUT a second signal,
+        because a signal to a scope that holds nothing could only fail.
         """
-        monkeypatch.setattr(systemd, 'time', FakeClock())
-        scopes, _ = self._scopes(tree, {
+        scopes, runner = self._scopes(tree, {
             tuple(show(ID)): [
-                Result(0, GONE if before == 'gone' else loaded(tasks=2), ''),
-                Result(0, GONE if after == 'gone' else loaded(tasks=2), ''),
+                Result(0, loaded(tasks=2), ''),
+                Result(0, loaded(tasks=0, active='inactive'), ''),
+                Result(0, loaded(tasks=0, active='inactive'), ''),
             ],
-            tuple(journal(ID)): [Result(0, REMEMBERED, '')],
-            tuple(kill(ID)): [Result(kill_rc, '', '')],
-        }, sticky=True)
-        assert scopes.kill(systemd.SessionId(ID)) == expected
+            tuple(kill(ID)): [Result(0, '', '')],
+        })
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
+        assert scopes.kill(systemd.SessionId(ID)) == systemd.STATE_STOPPED
+        assert [argv for argv in runner.executed if argv == kill(ID)] == [kill(ID)], runner.executed
 
     def test_a_kill_names_only_its_own_scope(self, tree):
         """A handle names ONE session: the kill names the scope of that
         session and no other, so a second session keeps running."""
         scopes, runner = self._scopes(tree, {
-            tuple(show(ID)): [Result(0, GONE, '')],
+            tuple(show(ID)): [
+                Result(0, loaded(tasks=2), ''),
+                Result(0, loaded(tasks=0, active='inactive'), ''),
+            ],
             tuple(kill(ID)): [Result(0, '', '')],
             tuple(show(OTHER)): [Result(0, loaded(), '')],
         })
@@ -610,7 +664,10 @@ class TestTheHardStop:
         """
         monkeypatch.setattr(systemd, 'time', FakeClock())
         scopes, runner = self._scopes(tree, {
-            tuple(show(ID)): [Result(0, loaded(tasks=0, active='inactive'), '')],
+            tuple(show(ID)): [
+                Result(0, loaded(tasks=2), ''),
+                Result(0, loaded(tasks=0, active='inactive'), ''),
+            ],
             tuple(kill(ID)): [Result(0, '', '')],
         })
         scopes.kill(systemd.SessionId(ID))
@@ -669,7 +726,7 @@ class TestTheHardStop:
         monkeypatch.setattr(systemd, 'time', clock)
         runner = TickingAnswers(clock, {
             tuple(show(ID)): [
-                Result(0, loaded(tasks=0, active='inactive'), ''),
+                Result(0, loaded(tasks=2), ''),
                 Result(0, loaded(tasks=0, active='inactive'), ''),
             ],
             tuple(kill(ID)): [Result(0, '', '')],
@@ -687,7 +744,7 @@ class TestTheHardStop:
         """
         monkeypatch.setattr(systemd, 'time', FakeClock())
         scopes, runner = self._scopes(tree, {
-            tuple(show(ID)): [Result(0, loaded(tasks=0, active='inactive'), '')],
+            tuple(show(ID)): [Result(0, loaded(tasks=2), '')],
             tuple(kill(ID)): [Result(0, '', '')],
         }, sticky=True)
         assert scopes.kill(systemd.SessionId(ID), timeout=0.0) == systemd.STATE_UNKNOWN
@@ -725,7 +782,6 @@ class TestTheHardStop:
         })
         scopes.state(systemd.SessionId(ID))
         assert runner.timeouts == [None], runner.timeouts
-
 
 class TestTheSessionVerb:
     """The command a consumer runs: one word, and an exit code that means it."""
@@ -796,13 +852,29 @@ class TestTheSessionVerb:
         cleanup happened and the exit code says so."""
         result = self._invoke(tree, {
             tuple(show(ID)): [
-                Result(0, loaded(tasks=0, active='inactive'), ''),
+                Result(0, loaded(tasks=2), ''),
                 Result(0, loaded(tasks=0, active='inactive'), ''),
             ],
             tuple(kill(ID)): [Result(0, '', '')],
         }, ID, '--kill')
         assert result.exit_code == 0, result.output
         assert result.output.strip() == 'stopped', result.output
+
+    def test_a_kill_of_a_session_that_holds_nothing_exits_zero(self, tree):
+        """NOTHING TO KILL, NOTHING TO FAIL. A scope that holds no processes
+        is already stopped, so the verb says so — and no signal is sent,
+        because a signal to nothing could only fail, and a failed signal is
+        a failed operation."""
+        ctx = tree.context()
+        runner = Answers({
+            tuple(show(ID)): [Result(0, loaded(tasks=0, active='inactive'), '')],
+            tuple(kill(ID)): [Result(0, '', '')],
+        })
+        deps = Deps(accounts=ctx.accounts, runner_factory=lambda dry_run: runner)
+        result = CliRunner().invoke(cli, ['session', ID, '--kill'], obj=deps)
+        assert result.exit_code == 0, result.output
+        assert result.output.strip() == 'stopped', result.output
+        assert [argv for argv in runner.executed if argv == kill(ID)] == [], runner.executed
 
     def test_a_kill_that_did_not_kill_exits_three(self, tree):
         """A kill that left the tree there is not a cleanup, and the report

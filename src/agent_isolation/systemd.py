@@ -1161,19 +1161,25 @@ class Scopes:
 
         THE SAME RULE AS THE STOP, AND THE SAME ONE WORD. The kill's own
         exit code is not the answer — a scope that was killed answers "0",
-        and a scope that was ALREADY gone answers "Unit … not loaded" — so
+        and a scope that could not be killed answers something else — so
         only the state AFTER the kill is evidence, and `unknown` is never
         `stopped`. A kill that could not be confirmed is not a cleanup.
 
-        A KILL THAT FAILED IS A FAILED OPERATION. It is harmless in ONE
-        case only: the scope was ALREADY GONE, so there was nothing to
-        kill and nothing is left running. The manager is asked about the
-        scope BEFORE the kill, so the question is about the scope as it
-        was: a scope that left by itself while the kill was failing is a
-        failed operation, not a cleanup. Any other failure — a manager
-        that refused, a transition that did not happen — is reported
-        `unknown`, because an unsuccessful signal is never
-        turned into a successful cleanup.
+        THE STATE BEFORE THE KILL DECIDES WHETHER THERE IS ANYTHING TO
+        KILL. A scope that holds no processes is ALREADY STOPPED, and a
+        signal to it is a signal to nothing: so the scope is asked first,
+        and a scope that is already stopped is reported as it is, WITHOUT a
+        kill that could only fail. A scope that holds a tree is killed, and
+        a scope whose state cannot be read is killed CONSERVATIVELY — but
+        never reported as cleaned up without a confirmation that comes
+        AFTER the kill.
+
+        A KILL THAT FAILED IS A FAILED OPERATION. An unsuccessful signal
+        proves nothing: not that the tree is gone, and not that it is
+        still there. So a kill that failed is `unknown` — even when the
+        scope happens to be gone afterwards, and even when the scope was
+        already gone BEFORE the kill (a scope the journal does not
+        remember is `unknown`, not `stopped`).
 
         THE KILL IS NOT FINISHED WHEN THE COMMAND RETURNS. `systemctl
         kill` sends the signal and returns; it does not wait for the
@@ -1183,42 +1189,34 @@ class Scopes:
         still there when the wait is spent stays `running`: a failure, and
         never a cleanup.
 
-        REPEATING IT IS SAFE. The kill names a scope, not a process: a
-        scope that is already gone answers the kill with a refusal, and the
-        state after it still says `stopped` — so a second `--kill` on a
-        session that is already stopped reports the same thing the first
-        one did.
+        REPEATING IT IS SAFE. The kill names a scope, not a process, and a
+        scope that is already stopped is not signalled at all — so a second
+        `--kill` on a session that is already over reports the same thing
+        the first one did.
         """
         unit = self.unit(session)
         # The manager gets a DEADLINE: the question before the kill and the
         # kill itself SHARE this one budget, so a question that never comes
         # back cannot hold the verb FOREVER.
         deadline = time.monotonic() + KILL_COMMAND_SECONDS
-        # WAS THERE ANYTHING TO KILL? A kill that FAILED is harmless only
-        # when there was NOTHING there: a scope that was already gone. The
-        # manager is asked BEFORE the kill, so the question is about the
-        # scope as it WAS — a scope that left by itself while the kill was
-        # failing is a failed operation, not a cleanup.
-        was_there = self._was_there(unit, deadline)
+        # WAS THERE ANYTHING TO KILL? The scope is asked BEFORE the kill,
+        # so the question is about the scope as it WAS. The answer is read
+        # with the ONE rule the plain report uses: a scope that holds no
+        # processes is stopped, a scope that holds a tree is running, and
+        # an answer that cannot be read is unknown.
+        before = self.state(session, deadline)
+        if before == STATE_STOPPED:
+            # NOTHING TO KILL: the scope holds no processes, so a signal
+            # to it could only fail — and a failed signal is a failed
+            # operation. The operation is not started at all.
+            return STATE_STOPPED
         result = self._ask(scope_kill_argv(unit), deadline)
-        if result.rc != 0 and was_there:
-            # The operation FAILED on a scope that WAS there: nothing was
-            # proved, so nothing is reported but the truth.
+        if result.rc != 0:
+            # The signal FAILED: nothing was proved, so nothing is
+            # reported but the truth — not even when the scope happens to
+            # be gone afterwards.
             return STATE_UNKNOWN
         return self._settled_state(session, timeout)
-
-    def _was_there(self, unit: str, deadline: float | None = None) -> bool:
-        """Whether the manager held this scope when it was asked.
-
-        A scope that was not there was never there to kill, so a kill that
-        failed on it failed on nothing. A manager that cannot be asked has
-        said nothing at all, so the scope counts as there: when the
-        operation failed, the answer that proves nothing is the safe one.
-        """
-        result = self._ask(scope_show_argv(unit), deadline)
-        if result.rc != 0:
-            return True
-        return _properties(result.out).get("LoadState") != "not-found"
 
     def _settled_state(self, session: SessionId, timeout: float) -> str:
         """The state AFTER the kill, once the tree has had its moment to go.
