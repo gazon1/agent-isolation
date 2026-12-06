@@ -213,6 +213,15 @@ class Runner:
             )
         except FileNotFoundError:
             return Result(127, "", f"{argv[0]}: command not found")
+        except OSError as error:
+            # THE COMMAND COULD NOT BE STARTED: a permission that was taken
+            # away, a filesystem mounted `noexec`, a name that is not a
+            # command at all. A question that could not be asked is a
+            # FAILED question and not a traceback: the caller gets an
+            # answer it can act on, and the tool does not die on a host that
+            # is misconfigured. 126 is what a command that cannot be run
+            # is reported as.
+            return Result(126, "", f"{argv[0]}: {error}")
         # Decode with surrogateescape: a path byte that is not valid UTF-8 must not
         # be dropped from `getfacl`'s output on the way to a snapshot.
         return Result(
@@ -245,6 +254,12 @@ class Runner:
             )
         except FileNotFoundError:
             return Result(127, "", f"{argv[0]}: command not found")
+        except OSError as error:
+            # THE SAME RULE AS THE UNBOUNDED PATH: a command that cannot be
+            # started is a failed command, and the deadline this path was
+            # given is the deadline of a QUESTION — a question that could
+            # not be asked is `unknown`, never a traceback.
+            return Result(126, "", f"{argv[0]}: {error}")
         try:
             out, err = proc.communicate(data, timeout=timeout)
         except subprocess.TimeoutExpired:

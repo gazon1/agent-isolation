@@ -5,6 +5,7 @@ import os
 import pathlib
 import pwd
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -991,6 +992,34 @@ class TestADeadlineIsAQuestionWithAnAnswer:
             time.sleep(0.05)
         assert abandoned[0].poll() is not None, 'the child was not reaped'
         assert not pathlib.Path(f'/proc/{pid}').exists(), 'the child is still there'
+
+class TestACommandThatCannotStart:
+    """A COMMAND THAT COULD NOT BE STARTED IS A FAILED COMMAND.
+
+    A `sudo` that cannot be executed — a permission taken away, a
+    filesystem mounted `noexec` — is a QUESTION THAT COULD NOT BE ASKED.
+    It is a failed command and not a traceback: the caller gets an answer
+    it can act on, and the tool does not die on a host that is
+    misconfigured. The hard stop asks its questions through this path, so
+    this is the path where the answer has to be an answer.
+    """
+
+    @staticmethod
+    def _refuse(*args, **kwargs):
+        raise PermissionError(13, 'Permission denied')
+
+    def test_the_bounded_path_reports_a_command_that_could_not_be_started(self, monkeypatch):
+        monkeypatch.setattr(subprocess, 'Popen', self._refuse)
+        result = Runner().capture('/usr/bin/sudo', 'true', timeout=5)
+        assert result.rc == 126, result
+        assert 'Permission denied' in result.err, result.err
+
+    def test_the_unbounded_path_reports_a_command_that_could_not_be_started(self, monkeypatch):
+        monkeypatch.setattr(subprocess, 'run', self._refuse)
+        result = Runner().capture('/usr/bin/sudo', 'true')
+        assert result.rc == 126, result
+        assert 'Permission denied' in result.err, result.err
+
 
 class TestTheIdentityOfDescendants:
     """The acceptance criterion for the launcher work is the identity of the
