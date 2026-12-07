@@ -271,6 +271,16 @@ to say — so the record is taken back. The NAME is asked about, and not what a
 link points at: a link that is broken is an entry all the same, and it keeps
 the record.
 
+**A PATH THAT CANNOT BE REACHED IS NOT A FILE THAT IS GONE.** A file is gone
+only when the way to it is open all the way: every part of the path before
+the last one is a directory that is really there, and then the only thing
+missing is the file itself. When the way is NOT open — the directory that
+held the slot was renamed away, or it was replaced by a file, or a link among
+the parts points nowhere — the path does not lead to the file NOW, and that
+is not a proof that the file is gone: it may well be there under another name.
+So the record is KEPT, the mode is not changed, and the operator is told that
+the slot cannot be reached.
+
 **The journal is kept while the restoration is unfinished.** A slot file whose
 mode could not be put back, a slot file that could not even be looked at, and
 a slot file that was replaced: the record stays, the rollback says the host is

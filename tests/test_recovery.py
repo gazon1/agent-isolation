@@ -745,12 +745,15 @@ class TestTheClosedSlotIsRestored:
         assert complete is False, 'the rollback said it was finished while a close had failed'
         assert closer.calls == 1, f'the close was tried {closer.calls} times'
 
-    def test_a_slot_whose_parent_is_not_a_directory_needs_nothing(self, tree, capsys):
-        """A FILE THAT CANNOT BE THERE IS A FILE THAT IS GONE.
+    def test_a_slot_whose_parent_is_not_a_directory_keeps_its_record(self, tree, capsys):
+        """A PATH THAT CANNOT BE REACHED IS NOT A FILE THAT IS GONE.
 
         When one of the parts before the last one is not a directory, the
-        kernel says so -- and there is no closed slot left to put a mode back
-        on, so the record of it is taken back and the journal goes.
+        kernel says so -- and that answer is about the PATH, not about the
+        file the record named: the directory that held the slot may have been
+        renamed away, and the file may well be there under another name. So
+        the record is kept, and the operator is told that the slot cannot be
+        reached.
         """
         store = StateStore(tree.tmp / 'state')
         slot = _a_closed_slot(tree, store)
@@ -761,10 +764,102 @@ class TestTheClosedSlotIsRestored:
 
         rollback = build_rollback(_a_host(tree, agent_exists=False), store)
         complete = rollback.run()
-        assert complete is True, 'the rollback did not finish, and there was nothing to finish'
+        err = capsys.readouterr().err
+        assert 'cannot be reached' in err, err
+        assert complete is False, 'the rollback said it was finished while a record was left'
         if store.exists():
             saved = State.from_json(store.path.read_text())
-            assert saved.retired == [], 'the journal still names a slot that cannot be there'
+            assert saved.retired != [], 'the journal forgot a slot that may still be there'
+
+    def test_a_slot_whose_directory_was_renamed_away_keeps_its_record(self, tree, capsys):
+        """A DIRECTORY THAT WAS RENAMED AWAY DOES NOT PROVE THE SLOT IS GONE.
+
+        The file is still there -- under another name -- so the record of the
+        closed slot is kept, and the operator is told that it cannot be
+        reached. The journal is the only thing that can explain a slot that
+        is closed to new participants.
+        """
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+        pool = slot.parent
+        pool.rename(pool.parent / 'moved-away')
+
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert 'cannot be reached' in err, err
+        assert complete is False, 'the rollback said it was finished while a record was left'
+        assert store.exists(), 'the journal was taken away'
+        saved = State.from_json(store.path.read_text())
+        assert saved.retired != [], 'the journal forgot a slot that may still be there'
+
+    def test_a_slot_without_an_identity_whose_directory_was_renamed_away_keeps_its_record(
+        self, tree, capsys
+    ):
+        """AN OLDER RECORD WITHOUT AN IDENTITY IS KEPT ALL THE SAME.
+
+        The path says WHERE, not WHICH, so the mode is not put back -- and
+        the record is kept, because a journal that forgets a closed slot
+        cannot explain it. The directory that held the slot was renamed
+        away, so the record cannot even be reached: that is said too.
+        """
+        store = StateStore(tree.tmp / 'state')
+        pool = tree.tmp / 'state' / 'heavy' / 'default'
+        pool.mkdir(parents=True, exist_ok=True)
+        slot = pool / 'slot-0'
+        slot.touch()
+        slot.chmod(0o600)
+        store.save(
+            State(
+                owned={'group': 'created'},
+                retired=[RetiredSlot(path=str(slot), mode=0o644)],
+            )
+        )
+        pool.rename(pool.parent / 'moved-away')
+
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert 'cannot be reached' in err, err
+        assert complete is False, 'the rollback said it was finished while a record was left'
+        assert store.exists(), 'the journal was taken away'
+        saved = State.from_json(store.path.read_text())
+        assert saved.retired != [], 'the journal forgot a slot that may still be there'
+
+    def test_a_slot_without_an_identity_whose_parent_is_not_a_directory_keeps_its_record(
+        self, tree, capsys
+    ):
+        """AN OLDER RECORD BEHIND A FILE THAT IS NOT A DIRECTORY IS KEPT.
+
+        The path does not lead to the file, and that is not a proof that the
+        file is gone: the directory that held it may have been renamed. The
+        record is kept and the operator is told that the slot cannot be
+        reached.
+        """
+        store = StateStore(tree.tmp / 'state')
+        pool = tree.tmp / 'state' / 'heavy' / 'default'
+        pool.mkdir(parents=True, exist_ok=True)
+        slot = pool / 'slot-0'
+        slot.touch()
+        slot.chmod(0o600)
+        store.save(
+            State(
+                owned={'group': 'created'},
+                retired=[RetiredSlot(path=str(slot), mode=0o644)],
+            )
+        )
+        slot.unlink()
+        pool.rmdir()
+        pool.write_text('', encoding='utf-8')
+
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert 'cannot be reached' in err, err
+        assert complete is False, 'the rollback said it was finished while a record was left'
+        assert store.exists(), 'the journal was taken away'
+        saved = State.from_json(store.path.read_text())
+        assert saved.retired != [], 'the journal forgot a slot that may still be there'
 
     def test_a_slot_behind_a_dangling_link_keeps_its_record(self, tree, capsys):
         """A PATH THAT CANNOT BE REACHED IS NOT A FILE THAT IS GONE.
@@ -795,7 +890,7 @@ class TestTheClosedSlotIsRestored:
         rollback = build_rollback(_a_host(tree, agent_exists=False), store)
         complete = rollback.run()
         err = capsys.readouterr().err
-        assert 'names no identity' in err, err
+        assert 'cannot be reached' in err, err
         assert complete is False, 'the rollback said it was finished while a record was left'
         assert store.exists(), 'the journal was taken away'
         saved = State.from_json(store.path.read_text())

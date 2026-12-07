@@ -77,64 +77,57 @@ def _what_a_directory_holds(path: str) -> tuple[str, tuple[str, ...]]:
     return (DIRECTORY_EMPTY if not entries else DIRECTORY_OCCUPIED), entries
 
 
-def _something_is_there(path: Path) -> bool:
-    """Whether ANYTHING is at the path -- the file the record named or not.
+#: Where a recorded slot is: it is there, it is gone, or the path cannot
+#: reach it.
+SLOT_THERE = "there"
+SLOT_GONE = "gone"
+SLOT_UNREACHABLE = "unreachable"
 
-    A record that names no file cannot say WHICH file it closed, so the
-    answer can only be about the path: something is there, or nothing is. A
-    file that is gone needs nothing put back.
 
-    The NAME is asked about, and not what a link points at: a link is an
-    entry of its own, and a link that is BROKEN is an entry all the same --
-    so a broken link keeps the record, and only a name that is not there at
-    all takes it back. A path that cannot be there is not there either: when
-    one of the parts before the last one is not a directory, the kernel says
-    so, and the file the record named cannot be at that path.
+def _where_the_slot_is(path: Path) -> str:
+    """Where the recorded slot is: it is there, it is gone, or out of reach.
 
-    BUT A LINK AMONG THE PARTS BEFORE THE LAST ONE IS A DIFFERENT THING.
-    `lstat()` follows the links of the parts before the last one, so a
-    DANGLING link among them makes the whole path answer ENOENT -- and that
-    answer is about the link, not about the file the record named: the link
-    may be repaired, and the slot may well be there. So a path that cannot
-    be REACHED keeps the record: there is no proof that the file is gone,
-    only a proof that the path does not lead to it now.
+    "THE PATH DOES NOT RESOLVE" IS NOT "THE FILE IS GONE". The directory
+    that held the slot may have been renamed, and the file may well be there
+    under another name -- so the file is gone only when the way to it is open
+    all the way: every part of the path before the last one is a directory
+    that is really there, and then the only thing missing is the file itself.
+
+    A path that cannot be REACHED keeps the record: there is no proof that
+    the file is gone, only a proof that the path does not lead to it now.
     """
     try:
         os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
-        return _a_dangling_link_is_in_the_way(path)
+        return SLOT_GONE if _the_way_there_is_open(path) else SLOT_UNREACHABLE
     except OSError:
         # The question was not answered -- the path is there, or we were
         # not allowed to look. Either way the record is kept.
-        return True
-    return True
+        return SLOT_THERE
+    return SLOT_THERE
 
 
-def _a_dangling_link_is_in_the_way(path: Path) -> bool:
-    """Whether a link among the PARTS of the path points nowhere.
+def _the_way_there_is_open(path: Path) -> bool:
+    """Whether every part of the path before the last one is a directory.
 
-    The parts before the last one are followed by the kernel, and a link
-    among them that points nowhere makes the whole path answer ENOENT. The
-    answer is then about the link, and not about the file the record named.
+    The parts before the last one are followed by the kernel, so a link among
+    them is followed too: a link that points to a directory is a directory,
+    and a link that points nowhere is not one at all -- and neither is a part
+    that is not there. So the question is asked of every part, and the file
+    the record named is gone only when the way to it is open all the way.
     """
     parts = path.parts
     for index in range(1, len(parts)):
         ancestor = Path(*parts[:index])
         try:
-            is_link = ancestor.is_symlink()
+            info = os.stat(ancestor)
         except OSError:
-            # The part could not be looked at: the path cannot be reached,
-            # and that is not a proof that the file is gone.
-            return True
-        if not is_link:
-            continue
-        try:
-            os.stat(ancestor)
-        except OSError:
-            # The link points nowhere: the path cannot be reached, and the
-            # file the record named may be behind it all the same.
-            return True
-    return False
+            # The part could not be looked at, or it is not there: the way to
+            # the file is not open, and the file may be behind it all the same.
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -1225,23 +1218,33 @@ class Rollback:
                 # the path says WHERE, not WHICH. So the verdict is UNKNOWN
                 # — the file is left alone, and the record is kept, because
                 # a journal that forgets it cannot explain a closed slot.
-                if not _something_is_there(path):
-                    # A FILE THAT IS GONE NEEDS NOTHING: there is no slot
-                    # left to lose, and the record of it has nothing left to
-                    # say. The NAME is asked about, and not what a link
-                    # points at: a link is an entry of its own, and a broken
-                    # link is an entry all the same -- so a link that is
-                    # there keeps the record, and only a name that is not
-                    # there at all takes it back.
-                    self._forget_the_retired_slot(slot.path)
+                    where = _where_the_slot_is(path)
+                    if where == SLOT_GONE:
+                        # A FILE THAT IS GONE NEEDS NOTHING: there is no slot
+                        # left to lose, and the record of it has nothing left to
+                        # say. And a file that is gone is a file the way to it
+                        # leads to is open all the way, and the file itself is
+                        # not there any more.
+                        self._forget_the_retired_slot(slot.path)
+                        continue
+                    if where == SLOT_UNREACHABLE:
+                        # THE PATH DOES NOT LEAD TO THE FILE, AND THAT IS NOT A
+                        # PROOF THAT THE FILE IS GONE: the directory that held
+                        # it may have been renamed. The record is kept, and the
+                        # operator is told that it cannot be reached.
+                        failures.append(
+                            f"the slot {path} cannot be reached, so the record of it is kept — the "
+                            "directory that held it may have been renamed, and the file may be there"
+                        )
+                        eprint(f"note: {failures[-1]}")
+                        continue
+                    failures.append(
+                        f"the record of the slot {path} names no identity — an older journal wrote it "
+                        "without one, and the file at that path cannot be told apart from the one this "
+                        "apply closed, so its mode was not changed"
+                    )
+                    eprint(f"note: {failures[-1]}")
                     continue
-                failures.append(
-                    f"the record of the slot {path} names no identity — an older journal wrote it "
-                    "without one, and the file at that path cannot be told apart from the one this "
-                    "apply closed, so its mode was not changed"
-                )
-                eprint(f"note: {failures[-1]}")
-                continue
             try:
                 # The file is opened the way this tool opens every file it
                 # touches: no symlink is followed, a pipe is not waited for,
@@ -1249,17 +1252,32 @@ class Rollback:
                 # looked at.
                 descriptor, info = open_a_plain_file(path)
             except FileNotFoundError:
-                # The file is gone: it is not closed to anybody any more, so
-                # the record of it is taken back.
-                self._forget_the_retired_slot(slot.path)
+                if _the_way_there_is_open(path):
+                    # The file is gone: it is not closed to anybody any more, so
+                    # the record of it is taken back.
+                    self._forget_the_retired_slot(slot.path)
+                    continue
+                # THE PATH DOES NOT LEAD TO THE FILE, AND THAT IS NOT A PROOF
+                # THAT THE FILE IS GONE: a part of the path before the last one
+                # is not a directory that is really there, so the directory
+                # that held the slot may have been renamed. The record is kept,
+                # and the operator is told that it cannot be reached.
+                failures.append(
+                    f"the slot {path} cannot be reached, so its mode was not put back — the "
+                    "directory that held it may have been renamed, and the file may be there"
+                )
+                eprint(f"note: {failures[-1]}")
                 continue
             except NotADirectoryError:
-                # A file that CANNOT BE THERE is a file that is gone: when
-                # one of the parts before the last one is not a directory,
-                # the kernel says so. The slot was under a directory that
-                # is not one any more, so there is no closed slot left to
-                # put a mode back on, and the record of it is taken back.
-                self._forget_the_retired_slot(slot.path)
+                # The same answer, and for the same reason: the kernel says
+                # that one of the parts before the last one is not a directory,
+                # and that is an answer about the PATH — not proof that the
+                # file this apply closed is gone.
+                failures.append(
+                    f"the slot {path} cannot be reached, so its mode was not put back — the "
+                    "directory that held it may have been renamed, and the file may be there"
+                )
+                eprint(f"note: {failures[-1]}")
                 continue
             except NotAPlainFile:
                 failures.append(

@@ -2304,6 +2304,38 @@ class TestTheCloseThatFailed:
         assert any("the pool's directory could not be closed" in problem for _, problem in second), second
         assert closer.calls == 1, f'the close of the pool was tried {closer.calls} times'
 
+    def test_a_pool_directory_whose_number_belongs_to_another_file_is_not_closed(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE NUMBER IS LOOKED AT BEFORE THE POOL'S DIRECTORY IS CLOSED.
+
+        The number of the pool's descriptor may be the number of another file
+        by the time the release comes, and closing that number again would
+        close a file that has nothing to do with this retirement. So the
+        directory behind the number is looked at first, and the number is not
+        closed when it is not the directory the lock was taken on.
+        """
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        pool_descriptor = retirement._pool
+
+        # Somebody let go of the number behind our back, and another file
+        # took it.
+        os.close(pool_descriptor)
+        other_path = tmp_path / 'another-file'
+        other_path.write_text('another\n', encoding='utf-8')
+        other = os.open(other_path, os.O_RDONLY)
+        try:
+            assert other == pool_descriptor, 'the file did not take the number of the descriptor'
+
+            problems = retirement.release()
+
+            assert any('another file' in problem for _, problem in problems), problems
+            assert os.fstat(other).st_ino == other_path.stat().st_ino, 'the file was closed by the release'
+        finally:
+            os.close(other)
+
     def test_a_pool_whose_lock_could_not_be_released_is_not_locked_after_the_close(
         self, tmp_path, monkeypatch, the_kernel_sees_every_process
     ):
