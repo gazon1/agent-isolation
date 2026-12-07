@@ -958,6 +958,35 @@ class TestTheClosedSlotIsRestored:
         saved = State.from_json(store.path.read_text()) if store.exists() else None
         assert saved is None or saved.retired == [], 'the record of a file that is gone was kept'
 
+    def test_a_slot_found_in_another_directory_is_not_restored(self, tree, capsys):
+        """THE MODE GOES BACK ONLY IN THE POOL THIS APPLY CLOSED THE SLOT IN.
+
+        The pool was moved away, and a directory took its place. The file the
+        record named is there -- a hard link carries the same identity -- but
+        the directory it sits in is NOT the pool: so the mode is not put back,
+        the record is KEPT, and the operator is told. The identity of the file
+        alone does not say which pool the slot was closed in.
+        """
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store, with_the_pool=True)
+        pool = slot.parent
+        moved = pool.parent / 'moved-away'
+        pool.rename(moved)
+        pool.mkdir(parents=True, exist_ok=True)
+        os.link(moved / 'slot-0', pool / 'slot-0')
+
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+
+        err = capsys.readouterr().err
+        assert 'not in the pool' in err, err
+        assert complete is False, 'the rollback said it was finished while a record was left'
+        assert stat.S_IMODE((pool / 'slot-0').stat().st_mode) == 0o600, (
+            'the mode of a slot outside the pool was put back'
+        )
+        saved = State.from_json(store.path.read_text())
+        assert saved.retired != [], 'the journal forgot a slot that may still be there'
+
     def test_the_pool_itself_is_still_the_pool(self, tree, capsys):
         """THE POOL'S OWN FILES SAY THAT IT IS THE POOL.
 

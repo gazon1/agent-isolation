@@ -1665,6 +1665,38 @@ class TestTheAdmission:
         finally:
             retirement.release()
 
+    def test_an_interrupt_in_the_lock_leaves_the_pool_free(self, tmp_path, monkeypatch, the_kernel_sees_every_process):
+        """AN INTERRUPT IN THE LOCK LEAVES THE POOL FREE.
+
+        The interrupt landed inside the lock, so the retirement never went on
+        -- and the descriptor of the pool's directory is closed there and
+        then, so that the pool is not left locked by a retirement that never
+        happened. A descriptor left open would hold the lock for good.
+        """
+        slot = self._slot(tmp_path)
+        real_flock = fcntl.flock
+
+        def open_descriptors():
+            return len(os.listdir('/proc/self/fd'))
+
+        def an_interrupt(number, operation):
+            raise KeyboardInterrupt()
+
+        monkeypatch.setattr(fcntl, 'flock', an_interrupt)
+        before = open_descriptors()
+        with pytest.raises(KeyboardInterrupt):
+            heavy.Retirement([slot]).close()
+        assert open_descriptors() == before, 'the descriptor of the pool was left open'
+
+        # THE POOL IS FREE: another retirement takes the lock and goes on.
+        monkeypatch.setattr(fcntl, 'flock', real_flock)
+        retirement = heavy.Retirement([slot])
+        retirement.close()
+        try:
+            assert stat.S_IMODE(slot.stat().st_mode) == heavy.RETIRED_MODE
+        finally:
+            retirement.release()
+
     def test_a_retirement_refuses_a_link_and_leaves_its_target_alone(self, tmp_path):
         """`chmod` and `open` both FOLLOW a symlink, so retiring a slot file
         that is a link would change the mode of, and open, whatever it points

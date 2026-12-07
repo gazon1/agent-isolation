@@ -1622,6 +1622,13 @@ class Retirement:
                 "retirement at a time is what keeps the slot files' modes true, so a pool that "
                 "cannot be locked cannot be retired"
             ) from error
+        except BaseException:
+            # AN INTERRUPT LANDED IN THE LOCK. The descriptor is closed here,
+            # so that the pool is not left locked by a retirement that never
+            # went on -- and the interrupt goes on its way.
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+            raise
         try:
             identity = identity_of(os.fstat(descriptor))
         except OSError as error:

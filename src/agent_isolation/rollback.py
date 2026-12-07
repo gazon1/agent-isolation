@@ -1434,6 +1434,23 @@ class Rollback:
                 continue
             restored = False
             try:
+                pool_identity = _the_pool_of_the_record(slot)
+                if pool_identity is not None and not _the_directory_is_the_pool(
+                    path.parent, pool_identity
+                ):
+                    # THE SLOT WAS NOT FOUND IN THE POOL THIS APPLY CLOSED IT
+                    # IN. The file at the path may be the file the record
+                    # names -- a hard link carries the same identity -- and
+                    # the directory it sits in is not the pool: so the mode
+                    # is NOT put back, the record is KEPT, and the operator
+                    # is told. A record that names no pool is asked for the
+                    # pool's own files, which is what it was asked before.
+                    failures.append(
+                        f"the slot {path} is not in the pool this apply closed it in — its mode was "
+                        "not changed"
+                    )
+                    eprint(f"note: {failures[-1]}")
+                    continue
                 if identity_of(info) != (slot.device, slot.inode):
                     failures.append(
                         f"the slot {path} is not the file this apply closed — it was replaced; "

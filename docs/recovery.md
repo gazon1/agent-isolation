@@ -480,6 +480,12 @@ that would not say ends the retirement at that point — with the descriptor
 closed there and then, so that the lock is not held for good, and with the
 operator told which directory could not be told apart.
 
+AND AN INTERRUPT IN THE LOCK LEAVES THE POOL FREE. The interrupt landed
+inside the lock, so the retirement never went on — and the descriptor of the
+pool's directory is closed there and then, so that the pool is not left
+locked by a retirement that never happened. A descriptor left open would hold
+the lock for good.
+
 AND A FILE THAT CANNOT BE THERE IS NOT A FILE THAT IS GONE. When one of the
 parts before the last one is not a directory, the kernel says so — and that
 answer is about the PATH, not about the file the record named: the directory
@@ -502,6 +508,13 @@ directory the pool was moved to. So the record is KEPT there too, and the
 operator is told that the slot cannot be reached. The file is gone — and the
 record of it is taken back — when the way to it is open all the way AND the
 directory it was in is still the pool.
+
+AND THE MODE GOES BACK ONLY IN THE POOL THE SLOT WAS CLOSED IN. The identity
+of the file is not enough: a hard link carries the same identity, and a file
+the record names may sit in a directory that is not the pool. So the
+directory the slot is found in is proved against the identity the record
+names, and a slot that is found somewhere else is NOT touched: its mode is
+not put back, the record is KEPT, and the operator is told.
 
 AND THE POOL IS PROVED BY ITS IDENTITY, WHEN THE RECORD NAMES IT. The record
 of a closed slot carries the identity of the directory it was closed in — the
