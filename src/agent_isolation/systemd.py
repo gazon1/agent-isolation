@@ -962,13 +962,25 @@ TIMEOUT = "/usr/bin/timeout"
 BOUND_PYTHON = "/usr/bin/python3"
 
 #: How long after it was told to stop the command may take to die.
-MANAGER_KILL_AFTER = 0.1
+#:
+#: It is also the room the WITNESS needs, and that is why it is not small:
+#: the bound watches the host's `timeout` through a pidfd, and the watch ends
+#: in the MIDDLE of this grace -- so half of it is the room the host's
+#: `timeout` has to report its stop, and the other half is the room the
+#: parent's own delay has before the two deaths can be told apart. See the
+#: witness below.
+MANAGER_KILL_AFTER = 0.4
 
 #: The margin between the caller's deadline and the bound written inside the
 #: transition. The bound is told to stop a moment before the deadline and is
 #: killed after that, so it is written this much BEFORE the deadline the
 #: caller waits for.
-MANAGER_BOUND_MARGIN = 0.25
+#:
+#: It holds the grace the bound asks for (`MANAGER_KILL_AFTER`) AND the time
+#: the host's `timeout` needs to start AND the time the transition needs to
+#: wind down after the kill -- so the margin grows with the grace, and the
+#: two cannot drift apart.
+MANAGER_BOUND_MARGIN = MANAGER_KILL_AFTER + 0.2
 
 #: What the bound itself refuses: a command that has less than half a second
 #: left is not run at all. `timeout 0` means NO timeout, so a bound that
@@ -1030,23 +1042,39 @@ MANAGER_MIN_REMAINING = MANAGER_BOUND_MARGIN + BOUND_MIN_SECONDS
 #: that the command ran out of time -- and it does not say whether it was
 #: KILLED or merely STOPPED, because a family of `timeout` reports the
 #: escalation as 124 and the stop as 124 as well. The two leave different
-#: trees behind, so the bound asks the CLOCK as well: the kill can only
-#: have come after the grace the bound asked for, and a timeout that is
-#: still alive at the end of that grace has escalated. MEASURED on the two
-#: families of `timeout` of this repository: GNU coreutils 9.10 and uutils
-#: coreutils 0.10.0 report the escalation as 137 and the stop as 124 --
-#: but the bound does not lean on that, and a family that reports the
-#: escalation as 124 is covered too.
+#: trees behind, so the bound asks for a WITNESS as well. MEASURED on the
+#: two families of `timeout` of this repository: GNU coreutils 9.10 and
+#: uutils coreutils 0.10.0 report the escalation as 137 and the stop as
+#: 124 -- but the bound does not lean on that, and a family that reports
+#: the escalation as 124 is covered too.
 #:
-#: AND A HOST THAT KILLS WITHOUT THE GRACE IS NOT SEEN AS AN ESCALATION.
-#: The rule asks the CLOCK, and the clock is the caller's: the kill can
-#: only have come after the grace the bound asked for. A host whose
-#: `timeout` sends the SIGKILL straight away -- without waiting the grace
-#: out -- and reports the death as 124 would leave the bound with the tree
-#: of a command that was KILLED and not STOPPED, and that tree would be
-#: the SCOPE's.
+#: THE WITNESS IS THE KERNEL'S, AND NOT THE PARENT'S. The parent is
+#: scheduled when the kernel gets to it, and a parent that was not
+#: scheduled wakes up late: a clock read AFTER the wait would say the
+#: grace is over for a child that stopped long before it, and the bound
+#: would kill the tree of a command that merely STOPPED. So the child is
+#: watched through a pidfd, and the watch ENDS IN THE MIDDLE OF THE GRACE
+#: -- the kernel ends it, scheduled or not. A child that is still ALIVE
+#: there had not stopped yet: a `timeout` reports the stop when the
+#: command is gone, so a `timeout` that is still there has not seen the
+#: stop, and the kill that follows the stop is still to come. A child
+#: that is GONE had stopped, and the tree it leaves behind is the SCOPE's.
+#:
+#: AND THE WITNESS IS CONSERVATIVE WHERE IT CANNOT SEE. A watch that could
+#: not be made at all (no pidfd), and a watch that had already ended when
+#: the parent got to it, witness nothing: no escalation is claimed, and the
+#: tree is left to the SCOPE. And a host whose `timeout` sends the SIGKILL
+#: straight away -- without waiting the grace out -- is not seen as an
+#: escalation either: the kill can only have come after the grace the bound
+#: asked for, and the child was gone before the watch ended.
+#:
+#: AND THE WITNESS ASSUMES A PROMPT HOST. The watch ends in the middle of
+#: the grace, so the host's `timeout` has half of the grace to report its
+#: stop -- and a host that reports it later than that is read as an
+#: ESCALATION: the group is killed with a command that had merely stopped.
+#: That is the direction the doubt runs in, and it is named here.
 BOUND_SCRIPT = (
-    "import os, signal, sys, time\n"
+    "import os, select, signal, sys, time\n"
     "deadline = int(sys.argv[1])\n"
     # A SIGNAL TO THE BOUND REACHES THE COMMAND -- and the handler is
     # installed BEFORE the fork. A signal that arrives between the fork
@@ -1065,6 +1093,14 @@ BOUND_SCRIPT = (
     "    if pid > 0:\n"
     "        try:\n"
     "            os.killpg(pid, signum)\n"
+    "        except ProcessLookupError:\n"
+    "            # THE GROUP IS NOT THERE YET: the child may not have made\n"
+    "            # it, and a signal that is LOST is a command that runs on\n"
+    "            # without a bound. So the CHILD is signalled directly.\n"
+    "            try:\n"
+    "                os.kill(pid, signum)\n"
+    "            except OSError:\n"
+    "                pass\n"
     "        except OSError:\n"
     "            pass\n"
     "    signal.signal(signum, signal.SIG_DFL)\n"
@@ -1095,16 +1131,51 @@ BOUND_SCRIPT = (
     "    os.setpgid(pid, pid)\n"
     "except OSError:\n"
     "    pass\n"
+    # THE WITNESS OF THE ESCALATION. The status alone cannot say whether\n"
+    # the command was KILLED or merely STOPPED, so something else is asked\n"
+    # -- and it is asked of the KERNEL, and not of this parent: the child\n"
+    # is watched through a pidfd, and the watch ENDS in the MIDDLE of the\n"
+    # grace. The kernel ends the watch whether this parent is scheduled\n"
+    # then or not, so a parent that wakes up late cannot turn a child that\n"
+    # stopped long before the grace into a child that was still alive at\n"
+    # it -- and the parent's own clock is NOT the witness.\n"
+    #\n"
+    # A child that is still ALIVE at the middle of the grace had not\n"
+    # stopped yet: a `timeout` reports the stop when the command is gone,\n"
+    # so a `timeout` that is still there has not seen the stop -- and the\n"
+    # kill that follows the stop is still to come. A child that is GONE had\n"
+    # stopped, and the tree it leaves behind is the SCOPE's.\n"
+    #\n"
+    # A WITNESS THAT CANNOT BE MADE WITNESSES NOTHING: the watch cannot\n"
+    # end before it began, and a host that cannot be watched at all (no\n"
+    # pidfd) is not seen as an escalation -- so no escalation is claimed,\n"
+    # and the tree is left to the SCOPE.\n"
+    #\n"
+    # A HOST THAT REPORTS ITS STOP LATE IS READ AS AN ESCALATION: the\n"
+    # watch ends in the middle of the grace, so the host has half of the\n"
+    # grace to report the stop -- and one that reports it later is read as\n"
+    # a kill, and the group is killed with a command that had stopped.\n"
+    "witness = None\n"
+    "try:\n"
+    "    fd = os.pidfd_open(pid, 0)\n"
+    "except (AttributeError, OSError):\n"
+    "    fd = None\n"
+    "if fd is not None:\n"
+    "    poller = select.poll()\n"
+    "    poller.register(fd, select.POLLIN)\n"
+    f"    expiry = deadline + {int(MANAGER_KILL_AFTER * 1e9) // 2}\n"
+    "    left = (expiry - time.monotonic_ns()) // 1000000\n"
+    "    if left > 0:\n"
+    "        witness = not poller.poll(left)\n"
+    "    os.close(fd)\n"
     "_, status = os.waitpid(pid, 0)\n"
-    # THE DEAD OF THE COMMAND, AND WHEN IT HAPPENED. The deadline is the
-    # caller's, and it is absolute: the bound had fired when the clock
-    # has passed it. And the ESCALATION -- the kill that follows the stop
-    # -- can only have happened after the grace the bound asked for: a
-    # host's `timeout` sends the SIGKILL when the command is still alive
-    # after that grace, and not before it.
+    # THE DEAD OF THE COMMAND, AND WHEN THE BOUND HAD FIRED. The deadline
+    # is the caller's, and it is absolute: the bound had fired when the
+    # clock has passed it. The ESCALATION -- the kill that follows the
+    # stop -- is not read out of this clock: it was witnessed above, by
+    # the kernel, in the middle of the grace.
     "now = time.monotonic_ns()\n"
     "fired = now >= deadline\n"
-    f"escalated = now >= deadline + {int(MANAGER_KILL_AFTER * 1e9)}\n"
     "signalled = os.WIFSIGNALED(status)\n"
     "code = 0 if signalled else os.WEXITSTATUS(status)\n"
     # THE HARD STOP ENDS THE TREE. The death is a KILL death -- the command
@@ -1117,10 +1188,11 @@ BOUND_SCRIPT = (
     # A FAMILY THAT REPORTS THE ESCALATION AS 124. The STATUS alone does
     # not say whether the command was KILLED or merely STOPPED -- and
     # those are different: a command that stopped on the stop signal leaves
-    # its tree to the SCOPE. So the CLOCK says which one it was: the kill
-    # can only have come after the grace, and a timeout that is still
-    # alive at the end of that grace has escalated.
-    "    if code == 124 and escalated:\n"
+    # its tree to the SCOPE. So the WITNESS says which one it was: a child
+    # that was still alive at the middle of the grace had not stopped yet,
+    # so the escalation came for it. A child that was gone had stopped, and
+    # a host that cannot be watched at all never claims an escalation.
+    "    if code == 124 and witness:\n"
     "        hard = True\n"
     "if hard and fired:\n"
     "    try:\n"

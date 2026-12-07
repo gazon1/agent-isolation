@@ -886,7 +886,7 @@ INSIDE the deadline instead of being guessed at before the command starts.
 | the BOUND ends the WHOLE TREE it leaves behind | the command runs in a process group of its own, and when the bound had to KILL the command, that group is killed with it: the promise does not rest on the host's `timeout` signalling the group, because a `timeout` of another family reaches the command alone | `unit`: `tests/test_systemd.py::TestTheBound::test_the_bound_kills_the_whole_tree`, `test_the_bound_ends_the_tree_even_when_the_host_s_timeout_does_not` |
 | a command that STOPPED on the stop signal is not a tree killer | the kill never came for it, so a descendant that ignores the stop outlives the bound — and that descendant is the SCOPE's: `systemctl kill --kill-whom=all` is what ends a whole tree | `unit`: `tests/test_systemd.py::TestTheBound::test_the_bound_ends_the_command_and_not_a_descendant_that_ignores_the_stop` |
 | the DEATH of the command is read in EVERY way a host reports it | 124 for the command that ran out of time, -9 for the signal, and 137 for the exit status: the same death, three ways, and the family of the host's `timeout` decides which one | `unit`: `tests/test_systemd.py::TestTheBound::test_the_bound_kills_the_whole_tree` |
-| the ESCALATION is not read out of the STATUS alone | a status says the command ran out of time, and it does not say whether the command was KILLED or merely STOPPED: a family of `timeout` reports the escalation as 124 and the stop as 124 as well, and the two leave different trees behind. So the bound asks the CLOCK as well: the kill can only have come after the grace the bound asked for | `unit`: `tests/test_systemd.py::TestTheBound::test_the_bound_ends_the_tree_even_when_the_host_s_timeout_reports_the_escalation_as_124` |
+| the ESCALATION is not read out of the STATUS alone | a status says the command ran out of time, and it does not say whether the command was KILLED or merely STOPPED: a family of `timeout` reports the escalation as 124 and the stop as 124 as well, and the two leave different trees behind. So the bound asks for a WITNESS as well: the child is watched through a pidfd, and the watch ends in the middle of the grace the bound asked for — and a `timeout` that is still alive there has not seen the stop yet, so the kill that follows the stop is still to come | `unit`: `tests/test_systemd.py::TestTheBound::test_the_bound_ends_the_tree_even_when_the_host_s_timeout_reports_the_escalation_as_124`, `tests/test_systemd.py::TestTheBound::test_a_delayed_parent_does_not_read_a_stop_as_an_escalation` |
 | a host that CANNOT BOUND is refused | there is no plain command to fall back on: a command that was promised a bound and cannot have one is not run at all | `unit`: `tests/test_session_lifecycle.py::TestTheHardStop::test_a_bound_that_cannot_be_given_is_refused`, `tests/test_systemd.py::TestTheCapability::test_a_timeout_of_another_family_cannot_bound` |
 
 WHAT THE BOUND IS NOT: it is not a CONTAINMENT. A descendant that made a
@@ -896,17 +896,33 @@ and the kill are still the host's `timeout`: the bound ends the group AFTER
 the escalation, and it does not make the host's tool better than it is — a
 host whose `timeout` cannot bound is asked about it, and refuses.
 
-THE CLOCK THAT DECIDES THE ESCALATION IS THE CALLER'S OWN. The deadline is
-absolute, and the grace the bound asks for is added to it: the escalation can
-only have happened after that moment, and a timeout that is still alive at it
-has escalated. The duration handed to the host's `timeout` is worked out in the
-child, at the last moment, so that the deadline the host arms is the caller's
-deadline and not the caller's deadline less the cost of the fork.
+THE WITNESS OF THE ESCALATION IS THE KERNEL'S, AND NOT THE PARENT'S. The
+parent's own clock is not a proof: a parent that was not scheduled wakes up
+late, and a clock read after the wait would say the grace is over for a
+child that stopped long before it — and the bound would kill the tree of a
+command that merely STOPPED. So the child is watched through a pidfd, and
+the watch ends in the middle of the grace: the kernel ends it, scheduled or
+not. A child that is still alive there has not stopped yet — a `timeout`
+reports the stop when the command is gone — so the kill that follows the
+stop is still to come. A child that is gone had stopped, and the tree it
+leaves behind is the SCOPE's. The deadline itself stays absolute, and the
+duration handed to the host's `timeout` is worked out in the child, at the
+last moment, so that the deadline the host arms is the caller's deadline and
+not the caller's deadline less the cost of the fork.
 
-AND A HOST THAT KILLS WITHOUT THE GRACE IS NOT SEEN AS AN ESCALATION. The
-rule asks the CLOCK, and the clock is the caller's: the kill can only have
-come after the grace the bound asked for. A host whose `timeout` sends the
-SIGKILL straight away — without waiting the grace out — and reports the death
-as 124 would leave the bound with the tree of a command that was KILLED and
-not STOPPED, and that tree would be the SCOPE's. The two families of
-`timeout` of this repository wait the grace, and the rule is written for them.
+THE WITNESS IS CONSERVATIVE WHERE IT CANNOT SEE. A watch that could not be
+made at all (no pidfd), and a watch that had already ended when the parent
+got to it, witness nothing: no escalation is claimed, and the tree is left to
+the SCOPE. The same is true of a host whose `timeout` sends the SIGKILL
+straight away — without waiting the grace out — and reports the death as 124:
+the kill can only have come after the grace the bound asked for, so it would
+leave the bound with the tree of a command that was KILLED and not STOPPED,
+and that tree would be the SCOPE's.
+
+AND THE WITNESS ASSUMES A PROMPT HOST. The watch ends in the middle of the
+grace, so the host's `timeout` has half of the grace — a fifth of a second —
+to report its stop, and a host that reports it later than that is read as an
+ESCALATION: the group is killed with a command that had merely stopped. That
+is the direction the doubt runs in, and it is named here rather than left to
+be found out. The two families of `timeout` of this repository wait the
+grace, and the rule is written for them.

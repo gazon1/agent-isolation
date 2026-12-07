@@ -93,8 +93,9 @@ raise SystemExit(child.returncode)
 #: 124, the way a family that calls every timeout a timeout reports it. The
 #: STATUS alone cannot say whether the command was KILLED or merely STOPPED:
 #: both are a timeout, and the two leave different trees behind. So the bound
-#: cannot read the escalation out of the status alone -- and the CLOCK says
-#: it: the kill can only come after the grace the bound asked for.
+#: cannot read the escalation out of the status alone -- and the WITNESS says
+#: it: a `timeout` that is still alive in the middle of the grace has not
+#: seen the stop yet, and the kill that follows the stop is still to come.
 A_TIMEOUT_THAT_REPORTS_THE_ESCALATION_AS_124 = (
     A_TIMEOUT_OF_ANOTHER_FAMILY.replace(
         "raise SystemExit(128 + signal.SIGKILL)",
@@ -1352,13 +1353,140 @@ class TestTheBound:
         leaves its tree to the SCOPE, and a command that was KILLED does
         not.
 
-        So the bound asks the CLOCK: the kill can only have come after the
-        grace the bound asked for, and a timeout that is still alive at the
-        end of that grace has escalated. The tree is gone on this host too.
+        So the bound asks for a WITNESS: the child is watched through a
+        pidfd, and the watch ends in the middle of the grace the bound
+        asked for -- and a `timeout` that is still alive there has not seen
+        the stop yet, so the kill that follows the stop is still to come.
+        The tree is gone on this host too.
         """
         self._the_tree_is_gone_with_a_timeout_of(
             A_TIMEOUT_THAT_REPORTS_THE_ESCALATION_AS_124, tmp_path, monkeypatch,
         )
+
+    def test_a_delayed_parent_does_not_read_a_stop_as_an_escalation(
+        self, tmp_path, monkeypatch,
+    ):
+        """THE PARENT'S OWN CLOCK IS NOT THE WITNESS. A parent that is not
+        scheduled wakes up late, and a clock read AFTER the wait would say
+        the grace is over for a child that stopped long before it.
+
+        So the parent is DELAYED here -- on purpose, and past the grace --
+        while the host's `timeout` reports a command that merely STOPPED as
+        124, the way a family that calls every timeout a timeout reports it.
+        The command stopped on the stop signal, so its tree is the SCOPE's,
+        and the descendant that ignores the stop has to outlive the bound.
+
+        THE WITNESS IS THE KERNEL'S, NOT THE PARENT'S: the child is watched
+        through a pidfd, and the watch ends in the middle of the grace --
+        and the kernel ends it whether the parent is scheduled then or not.
+        The child was gone before the watch ended, so the bound saw a STOP
+        and left the tree alone. Read out of the parent's own clock, the
+        same run would have read the late waking up as an escalation and
+        killed the tree of a command that had stopped.
+        """
+        fake = tmp_path / 'timeout'
+        fake.write_text(A_TIMEOUT_OF_ANOTHER_FAMILY.format(python=sys.executable))
+        fake.chmod(0o755)
+        script = systemd.BOUND_SCRIPT.replace(systemd.TIMEOUT, str(fake))
+        monkeypatch.setattr(systemd, 'BOUND_SCRIPT', script)
+        monkeypatch.setattr(systemd, 'TIMEOUT', str(fake))
+        monkeypatch.setattr(systemd, '_CAPABILITY', None)
+
+        leader = tmp_path / 'leader'
+        child = tmp_path / 'child'
+        # The LEADER stops on the stop signal; the DESCENDANT ignores it --
+        # so the tree that outlives the bound is the scope's business.
+        inner = f'trap "" TERM; echo $$ > {child}; exec >/dev/null 2>&1; sleep 30'
+        body = f"echo $$ > {leader}; sh -c '{inner}' & wait"
+        deadline_ns = int(time.monotonic_ns() + 1e9)
+        argv = systemd.bounded_argv(['/bin/sh', '-c', body], deadline_ns)
+        process = subprocess.Popen(
+            argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        pids: list[int] = []
+        try:
+            # THE COMMAND HAS STARTED: the fork has happened and the
+            # timeout is watching, so the parent is the one to delay.
+            waited = time.monotonic() + 5.0
+            while not leader.exists() and time.monotonic() < waited:
+                time.sleep(0.02)
+            assert leader.exists(), leader
+            # THE PARENT IS DELAYED: it is stopped, so it is not scheduled
+            # while the timeout stops the command and exits with 124 -- and
+            # it wakes up long after the grace.
+            os.kill(process.pid, signal.SIGSTOP)
+            time.sleep(1.0 + systemd.MANAGER_KILL_AFTER + 0.5)
+            os.kill(process.pid, signal.SIGCONT)
+            assert process.wait(timeout=30) == 124
+            assert child.exists(), child
+            pids = [int(child.read_text())]
+            # THE DESCENDANT IS STILL THERE: the command STOPPED, so the
+            # tree it leaves behind is the SCOPE's business -- and the
+            # bound did not read its own late waking up as an escalation.
+            assert _still_running(pids[0]), (
+                pids[0], _the_state_of(pids[0]),
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                os.kill(process.pid, signal.SIGCONT)
+            with contextlib.suppress(OSError):
+                process.kill()
+            for pid in pids:
+                with contextlib.suppress(OSError):
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+
+    def test_a_signal_that_arrives_before_the_group_is_made_still_reaches_the_command(
+        self, tmp_path, monkeypatch,
+    ):
+        """A SIGNAL IS NOT LOST BETWEEN THE FORK AND THE GROUP. The
+        handler of the stop signal is installed before the fork, and the
+        command runs in a group of its own -- and the group is made after
+        the fork. So a signal can arrive in the window where the group is
+        not there yet, and the group cannot be signalled.
+
+        A LOST SIGNAL IS A COMMAND THAT RUNS ON: the parent dies of the
+        signal, and the command is left without a bound. So the CHILD is
+        signalled directly when the group is not there -- and the command
+        never runs.
+
+        THE GROUP IS NOT MADE HERE, ON PURPOSE: the script of the bound is
+        given a child that does not make a group of its own, so the window
+        is the whole run and not a few microseconds of it. The handler is
+        the one of the bound -- only the group is missing.
+        """
+        script = systemd.BOUND_SCRIPT.replace(
+            '    os.setpgid(0, 0)\n', '    time.sleep(0.3)\n',
+        ).replace(
+            '    os.setpgid(pid, pid)\n', '    pass\n',
+        )
+        monkeypatch.setattr(systemd, 'BOUND_SCRIPT', script)
+        ran = tmp_path / 'ran'
+        argv = systemd.bounded_argv(
+            ['/bin/sh', '-c', f'touch {ran}'], int(time.monotonic_ns() + 5e9),
+        )
+        process = subprocess.Popen(
+            argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            # THE FORK HAS HAPPENED, and the child has not made a group:
+            # it is still sleeping where the group would have been made.
+            time.sleep(0.15)
+            os.kill(process.pid, signal.SIGTERM)
+            process.wait(timeout=30)
+            # THE CHILD HAD ITS WINDOW: the place where the group would
+            # have been made is over, and a child that was not signalled
+            # has run the command by now -- so the wait is not a race.
+            time.sleep(1.0)
+            # THE COMMAND NEVER RAN: the signal reached the child, and the
+            # child never got to the command.
+            assert not ran.exists(), ran
+        finally:
+            with contextlib.suppress(OSError):
+                process.kill()
+            with contextlib.suppress(OSError):
+                process.wait(timeout=10)
 
     def test_the_deadline_is_written_in_the_clock_the_command_reads(self):
         """THE DEADLINE IS IN THE COMMAND'S OWN CLOCK. The command inside
