@@ -72,3 +72,29 @@ jobs:
         run: uv run lint-imports
       - name: Run the test suite
         run: uv run pytest -q --cov=agent_isolation --cov-report=term-missing
+
+  network:
+    # The install that fetches the Ansible collection from Galaxy.
+    #
+    # It is a SEPARATE job on purpose. Galaxy being slow, or unreachable, is
+    # not a defect of this repository, and a merge gate that waits for it fails
+    # for reasons nobody here can fix. The default suite installs the SAME
+    # collection from a local artifact with a fixed digest, so the installer
+    # itself is covered on every run; this job covers the SOURCE the product
+    # really uses.
+    #
+    # `continue-on-error` makes the result VISIBLE without making it a gate:
+    # the job still runs and still reports, and the pull request says what it
+    # found. The suite is not counted as green when this job is red.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+      - name: Install the project and its dev dependencies
+        run: uv sync --locked --group dev
+      - name: Install the collection from Galaxy
+        env:
+          AGENT_ISOLATION_NETWORK_TEST: "1"
+        run: uv run pytest -q -m network --no-header

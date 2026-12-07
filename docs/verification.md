@@ -815,3 +815,29 @@ not the one that was named, it goes BACK — and when even that cannot be done,
 it stays in the quarantine and the operator is told where it is: a recovery
 record, and not a silent loss.
 
+## 10. The install, and what it needs from the network
+
+`install.sh` installs `ansible.posix` into the tool's own collection
+directory, and the collection comes from Galaxy. That is right for a real
+install: the operator gets the collection Galaxy publishes, under the pin the
+shipped requirements name. It is wrong for a test, where a slow Galaxy turns
+into a red suite that says nothing about the installer.
+
+So the suite installs the SAME collection from a LOCAL artifact: the same
+namespace, the same name and the same version, built by the harness with a
+fixed digest, and named by the requirements the installer reads out of the
+wheel. The installer itself is unchanged — it still reads the requirements
+out of the artifact it validated, still checks their digest, and still runs
+`ansible-galaxy collection install` on them. Only the SOURCE of the
+collection differs, and it differs in a way a digest can pin.
+
+| Rule | What it says | Evidence |
+|---|---|---|
+| the installer is covered on EVERY run | the integration tests install a collection from a local artifact, so the whole install — the guard, the handoff, the collections directory, the verification of what was installed — runs on every run of the suite | `unit`: `tests/test_install_sh.py::TestInstallScriptIntegration` |
+| the local artifact is the SAME collection | the stub carries the namespace, the name and the version the shipped requirements pin, and the shipped requirements are asserted against that pin | `unit`: `tests/test_install_sh.py::TestTheLocalCollection::test_the_artifact_carries_the_identity_the_requirements_pin` |
+| the local artifact has a FIXED digest | two builds are the same bytes, so the digest pins the input and not the moment it was produced | `unit`: `tests/test_install_sh.py::TestTheLocalCollection::test_the_artifact_has_a_fixed_digest` |
+| the network install is a SEPARATE, opt-in job | the install that fetches the collection from Galaxy is the one thing that needs the internet, so it runs in its own CI job, it reports, and it does not gate the merge | `unit`: `tests/test_install_sh.py::TestTheNetworkInstall::test_the_pinned_collection_is_installable_from_galaxy` (opt-in: `AGENT_ISOLATION_NETWORK_TEST=1`) |
+
+The opt-in job is not counted as part of the green run: a red network job is
+reported as a red network job, and never as a passed suite.
+

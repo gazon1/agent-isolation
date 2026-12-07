@@ -23,6 +23,7 @@ import time
 
 import pytest
 
+from support import collection
 from support.proc import run_command
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -1234,9 +1235,11 @@ class TestTransaction:
 class InstallLifecycleHarness:
     """Run the real install.sh in a user namespace with stubbed root operations.
 
-    No real root, no network. uv/build/python are real; filesystem ownership
-    checks and root-only commands are shimmed because the user namespace maps
-    the test user to uid 0 while host files remain owned by the overflow uid.
+    No real root, and no Galaxy: the Ansible collection comes from a local
+    artifact the harness builds, so a slow Galaxy cannot fail the suite.
+    uv/build/python are real; filesystem ownership checks and root-only
+    commands are shimmed because the user namespace maps the test user to
+    uid 0 while host files remain owned by the overflow uid.
     """
 
     def __init__(self, tmp: pathlib.Path):
@@ -1253,7 +1256,36 @@ class InstallLifecycleHarness:
         self.state.mkdir()
         self.prefix.joinpath('lib').mkdir(parents=True)
         self.prefix.joinpath('bin').mkdir(parents=True)
+        # The install runs from a COPY of the checkout whose Ansible
+        # requirements name a LOCAL collection artifact: the same collection,
+        # the same version, built here with a fixed digest. The install path
+        # is the real one; only the source of the collection is local, so the
+        # suite does not fail when Galaxy is slow. The network install is
+        # still exercised — by the opt-in test that asks for it by name.
+        self.artifact = collection.build_artifact(tmp / 'collection')
+        self.checkout = self._copy_the_checkout()
         self._write_shims()
+
+    def _copy_the_checkout(self) -> pathlib.Path:
+        """A copy of the checkout the installer can build from.
+
+        `install.sh` takes its source directory from its own path, so the copy
+        is what makes the installer build the wheel — and read the Ansible
+        requirements — from the LOCAL manifest instead of the shipped one.
+        """
+        checkout = self.tmp / 'checkout'
+        checkout.mkdir()
+        for name in ('install.sh', 'pyproject.toml', 'uv.lock', 'README.md', 'LICENSE'):
+            shutil.copy2(REPO_ROOT / name, checkout / name)
+        shutil.copytree(REPO_ROOT / 'src', checkout / 'src')
+        requirements = checkout / 'src/agent_isolation/ansible/requirements.yml'
+        requirements.write_text(collection.requirements_for(self.artifact), encoding='utf-8')
+        return checkout
+
+    @property
+    def install_sh(self) -> pathlib.Path:
+        """The installer the harness runs: the copy, not the checkout."""
+        return self.checkout / 'install.sh'
 
     def _write_shims(self):
         self._install_base_shims()
@@ -1469,7 +1501,7 @@ class InstallLifecycleHarness:
                    cmd,
                    check=False,
                    env=env,
-                   cwd=str(cwd) if cwd is not None else str(REPO_ROOT),
+                   cwd=str(cwd) if cwd is not None else str(self.checkout),
                    timeout=timeout,
                )
 
@@ -1481,7 +1513,7 @@ class InstallLifecycleHarness:
         """
         cmd, env = self._install_command(*args, fail_at=fail_at, cwd=cwd)
         return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                env=env, cwd=str(cwd) if cwd is not None else str(REPO_ROOT),
+                                env=env, cwd=str(cwd) if cwd is not None else str(self.checkout),
                                 start_new_session=True)
 
     def _install_command(self, *args, fail_at: str | None = None, swap: str | None = None,
@@ -1543,7 +1575,7 @@ class InstallLifecycleHarness:
             'sh', str(INSTALL_SH), *args,
         ]
         env['SHIM'] = str(self.shim)
-        env['INSTALL_SH'] = str(INSTALL_SH)
+        env['INSTALL_SH'] = str(self.install_sh)
         return cmd, env
 
     def _install_failure_shims(self):
@@ -1674,10 +1706,10 @@ class TestInstallScriptIntegration:
             'mount --bind "$SHIM/su" /usr/bin/su; '
             'mount --bind "$SHIM/mktemp" /usr/bin/mktemp; '
             'exec sh "$INSTALL_SH"',
-            'sh', str(INSTALL_SH),
+            'sh', str(harness.install_sh),
         ]
         env['SHIM'] = str(shim)
-        env['INSTALL_SH'] = str(INSTALL_SH)
+        env['INSTALL_SH'] = str(harness.install_sh)
         env['FAIL_AT'] = 'mktemp-work'
         result = run_command(cmd, check=False, env=env, cwd=str(REPO_ROOT), timeout=120)
         assert result.returncode != 0
@@ -1705,10 +1737,10 @@ class TestInstallScriptIntegration:
             'mount --bind "$SHIM/su" /usr/bin/su; '
             'mount --bind "$SHIM/mktemp" /usr/bin/mktemp; '
             'exec sh "$INSTALL_SH"',
-            'sh', str(INSTALL_SH),
+            'sh', str(harness.install_sh),
         ]
         env['SHIM'] = str(shim)
-        env['INSTALL_SH'] = str(INSTALL_SH)
+        env['INSTALL_SH'] = str(harness.install_sh)
         env['FAIL_AT'] = 'mktemp-work'
         result = run_command(cmd, check=False, env=env, cwd=str(REPO_ROOT), timeout=120)
         assert result.returncode != 0
@@ -2117,3 +2149,59 @@ class TestHostileInheritedPath:
         # both in `assert_trusted`'s path walk, so either is the same finding.
         ran = executed.read_text(encoding='utf-8')
         assert any(tool in ran for tool in ('stat', 'dirname', 'readlink')), ran
+
+
+class TestTheLocalCollection:
+    """The collection the integration harness installs instead of the network one."""
+
+    def test_the_artifact_has_a_fixed_digest(self, tmp_path):
+        """Two builds are the same bytes, so a pinned digest pins the input.
+
+        A digest that changed with every build would be a timestamp, not a
+        promise; the point of the local artifact is that the install sees the
+        same collection on every machine and every run.
+        """
+        first = collection.build_artifact(tmp_path / 'one')
+        second = collection.build_artifact(tmp_path / 'two')
+        assert collection.digest_of(first) == collection.digest_of(second)
+        assert first.read_bytes() == second.read_bytes()
+
+    def test_the_artifact_carries_the_identity_the_requirements_pin(self, tmp_path):
+        artifact = collection.build_artifact(tmp_path / 'collection')
+        assert artifact.name == 'ansible-posix-2.2.2.tar.gz'
+        requirements = (REPO_ROOT / 'src/agent_isolation/ansible/requirements.yml').read_text(encoding='utf-8')
+        assert 'name: ansible.posix' in requirements
+        assert 'version: "2.2.2"' in requirements
+        assert collection.COLLECTION_VERSION == '2.2.2'
+        assert collection.COLLECTION_NAMESPACE == 'ansible'
+        assert collection.COLLECTION_NAME == 'posix'
+
+    def test_the_manifest_names_the_local_artifact(self, tmp_path):
+        artifact = collection.build_artifact(tmp_path / 'collection')
+        manifest = collection.requirements_for(artifact)
+        assert str(artifact) in manifest
+        assert 'ansible.posix' not in manifest, 'the local artifact is named by its path'
+
+
+@pytest.mark.network
+class TestTheNetworkInstall:
+    """The install that fetches the collection from Galaxy.
+
+    Opt-in, because a slow or unreachable Galaxy is not a defect of the
+    installer: it is the weather. The suite above covers the same installer
+    against a local artifact; this one covers the source the product really
+    uses, and it is reported separately instead of being counted as green.
+    """
+
+    def test_the_pinned_collection_is_installable_from_galaxy(self, tmp_path):
+        if os.environ.get('AGENT_ISOLATION_NETWORK_TEST') != '1':
+            pytest.skip('needs the network (opt-in: AGENT_ISOLATION_NETWORK_TEST=1)')
+        target = tmp_path / 'collections'
+        result = run_command(
+            ['uv', 'run', 'ansible-galaxy', 'collection', 'install',
+             '-r', str(REPO_ROOT / 'src/agent_isolation/ansible/requirements.yml'),
+             '-p', str(target), '--force'],
+            check=False, timeout=600,
+        )
+        assert result.returncode == 0, result.stdout + '\n' + result.stderr
+        assert (target / 'ansible_collections/ansible/posix').is_dir()
