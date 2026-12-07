@@ -19,7 +19,7 @@ and the stage list there are the same list.
 | the retirement | the mode of the slot files the budget no longer covers | the INTENT to close each slot, with the mode it has, the identity of the file, and the identity of the POOL it is closed in — written BEFORE the file is closed | the slots closed, and the journal names them; a slot that was not named was not closed | the retirement is repeated, and the FIRST mode and identity are kept |
 | the snapshot | nothing on the host — the ACLs are READ | one snapshot per target | the snapshots taken so far | the first snapshot of a target wins, and the retry finishes the rest |
 | the sudoers rule | the file the rule is installed into | the claim, with the identity of the file | no rule and no claim: the install is taken back | the install is repeated |
-| the heavy directories | the base and the pool are PUBLISHED | the pending claim about each, with the (device, inode) it was created with | the base that was published, named by the journal | the publish is repeated, and a directory that is already there is adopted |
+| the heavy directories | the base and the pool are PUBLISHED | the pending claim about each, with the MARKER it carries and the (device, inode) it was created with | the base that was published, named by the journal | the publish is repeated, and a directory that is already there is adopted |
 | phase 1 | the account, the groups, the home, the memberships | PENDING claims, each with the proof that tells our resource from somebody else's | the resources it managed to create, named by the pending claims | the playbook is repeated, and the pending claims become facts |
 | the ownership record | nothing on the host | the claims, now as facts, with their proofs | the pending claims stay pending | the claims are written |
 | the audit | nothing on the host | nothing | the host is provisioned, and the audit says it is not clean | the audit is repeated |
@@ -55,28 +55,35 @@ rule the grant records follow. A path that cannot be recorded exactly is
 refused too.
 
 The pool directories are created by `apply` itself, before the playbook runs,
-and not by the playbook: the IDENTITY of what this tool created is the proof
-that tells our pool from a pool somebody else made at the same path — and a
-playbook cannot say WHICH object it made.
+and not by the playbook: the MARKER this tool writes into the directory it
+creates is the proof that tells our pool from a pool somebody else made at
+the same path — and a playbook cannot say WHICH object it made.
 
 ## The pool directories are PUBLISHED, not created in place
 
 `mkdir` with `exist_ok` says "the directory is there" — and a directory
 somebody else made between the preflight and the creation would be chmodded,
 claimed as ours, and taken away by a later rollback. So the creation is a
-PUBLISH, and it is three steps in this order:
+PUBLISH, and it is four steps in this order:
 
 1. **PREPARE.** The directory is created under a name of its own —
    `.publish-<token>` inside the tool's own root-owned state directory — and
    its mode is set through a descriptor opened with `O_NOFOLLOW`. The name is
-   the ownership marker: an entry in the tool's own state directory is the
-   tool's, and the next run sweeps it.
-2. **RECORD.** The claim about the directory — its (device, inode) — is
-   written to the journal BEFORE the publish. A rename does not change what
-   the object IS, so the journal knows the pool's inode before the pool is
-   visible under its own name: a claim written after the publish is a claim
-   a `kill -9` can take with it.
-3. **PUBLISH.** The prepared directory is renamed onto its own name with
+   the tool's own: an entry in the tool's own state directory is the tool's,
+   and the next run sweeps it.
+2. **MARK.** The directory carries a **marker**: a random token, written
+   into a file INSIDE it, in a file only root may write. The marker is the
+   PROOF of ownership — the (device, inode) of a directory says which
+   directory is there NOW, and not which one was made, because a filesystem
+   hands an inode number out again. The marker is written BEFORE the
+   publish, so a directory that is visible under its own name carries it
+   from the moment it is visible.
+3. **RECORD.** The claim about the directory — its marker AND its
+   (device, inode) — is written to the journal BEFORE the publish. A rename
+   does not change what the object IS, so the journal knows the pool's
+   inode before the pool is visible under its own name: a claim written
+   after the publish is a claim a `kill -9` can take with it.
+4. **PUBLISH.** The prepared directory is renamed onto its own name with
    `renameat2(RENAME_NOREPLACE)`, so the publish never replaces a name
    somebody else took in the meantime.
 
@@ -118,7 +125,57 @@ this apply created the resource AS.
 | the account | the uid this apply reserved |
 | the private group | the gid this apply reserved |
 | the collaboration group | the gid this apply reserved |
-| the shared pool's base and pool | the (device, inode) this apply created the directory with |
+| the shared pool's base and pool | the MARKER this apply wrote into the directory, and the (device, inode) it was created with |
+| a closed slot file | the PIN this apply made for it — a hard link that holds its inode alive — and the (device, inode) it was closed with |
+
+THE MARKER IS THE PROOF, AND THE IDENTITY IS THE CHECK. The (device, inode)
+of an object says WHICH object is there now; it does not say WHICH object was
+made, because a filesystem hands an inode number out again once the file
+that had it is gone. So a file that was deleted, and another file the
+filesystem gave the same number to, carry the same identity — and an
+identity alone would tell a rollback that the stranger's file is the one
+this tool closed.
+
+So the two heavy directories carry a MARKER: a random token, written into a
+file inside the directory when it was published, in a place the agent cannot
+write — the pool and the base are root's, and not group-writable. The
+journal keeps the token, and the check compares the token in the directory
+with the token in the journal: the same token says this is the object that
+was made, and the same (device, inode) says the object at the path is the
+one the token was written into.
+
+A SLOT FILE IS A FILE, AND A FILE THAT IS DELETED FREES ITS INODE. So the
+marker of a closed slot is a PIN: a hard link to the closed file, kept in a
+directory only root may write in, inside the tool's own state directory. The
+link holds the inode alive, so the inode cannot be handed out to a stranger,
+and the rollback compares the file at the path with the pin — and not with
+a number the filesystem may recycle. A slot's marker is NOT the pool's
+marker: the pool's marker says the directory is ours, and it says nothing
+about whether the file inside it is the one that was closed.
+
+AND A MARKER THAT CANNOT BE READ IS NOT A MARKER THAT IS ABSENT. A marker
+that is there and cannot be read is UNKNOWN: nobody may say anything about
+the object, so it is KEPT, the journal is KEPT, and the operator is told.
+The same goes for a marker that is simply not there: that is FOREIGN — the
+object is provably not the one this tool made.
+
+AND NOT AN EXTENDED ATTRIBUTE, BECAUSE A SLOT FILE IS THE AGENT'S TO WRITE. A
+root-controlled xattr (`user.*`) would hold the token of a file neatly, and
+for the pool and the base it would do: those are root's alone, so the
+attribute cannot be forged. But a closed slot file is 0660 — the agent may
+write it, and a file the agent may write may carry an attribute the agent
+put there. The attribute would then be only as trustworthy as the file it is
+pinned to, and that file is the very thing in question. The hard link has
+the opposite property: it lives in a directory only root may write in, it
+is made through the descriptor and not through the path, and it is kept for
+as long as the journal names it.
+
+AND A JOURNAL THAT NAMES NO MARKER CANNOT PROVE ANYTHING. A record written
+before this tool kept markers says “created” and names a directory and its
+(device, inode): a name and a number, not a proof. Such a record is
+UNKNOWN — the resource is kept, the journal is kept, and the operator is
+told. A migration that turned such a record into a confirmed one would hand
+a stranger's directory to a rollback.
 
 The proof is asked about in ONE place — `agent_isolation.claims` — and the
 apply and the rollback both ask it there, so the two cannot drift apart. It
@@ -367,6 +424,21 @@ The window between the check and the change cannot be closed — a number is an
 identity check AT THE MOMENT it is observed, not a proof of ownership — and
 no protection is promised against changes made outside this tool's own
 admission lock.
+
+WHAT THE GUARANTEE DOES NOT COVER, AND WHAT IT DOES. The tool protects the
+pool from the AGENT: the pool and the base are root's and are not
+group-writable, and the marker inside them is a file only root may write — so
+the agent can neither replace the pool, nor put a marker of its own where the
+marker is, nor take a slot file out of the pool and leave another in its
+place. A closed slot file is not safe from the agent either, because the slot
+is the agent's to open — so the PIN, and not the mode of the file, is what
+proves that the file at the path is the one this apply closed.
+
+It does NOT protect the pool from ROOT. An administrator who replaces the
+pool, reads the marker, or edits the journal can make this tool believe
+anything, and no proof in the journal can tell the difference. So the
+contract is: the tool proves what the HOST says about an object, and the
+host's word is the root's word.
 
 ## The pool is OURS only when the host says so, and it is MOVED before it goes
 
@@ -618,13 +690,26 @@ and slot files of its own. So the file is not proved gone, the record is KEPT,
 and the operator is told that the pool cannot be proved. Such a record is
 settled by hand.
 
-AND THE PROOF IS AS GOOD AS THE NUMBER THE KERNEL HANDS OUT. The identity
-of the pool is its (device, inode), and the kernel REUSES inode numbers: a
-directory that took the place of the pool AND was given the number the pool
-had would pass the comparison. So the proof holds for as long as that number
-is not given to another file, and a record that is KEPT is never worse off
-for it: a pool that cannot be proved keeps its records, and the operator is
-told.
+AND THE NUMBER THE KERNEL HANDS OUT IS NOT A PROOF, AND THE MARKER IS. The
+identity of the pool is its (device, inode), and the kernel REUSES inode
+numbers: a directory that took the place of the pool AND was given the
+number the pool had would pass the comparison on the identity alone. That is
+why the pool and the base carry a MARKER — a random token, written inside
+the directory when it was published, in a file only root may write — and why
+the token is compared with the token the journal keeps. The identity is
+still checked, and it still has to agree: the marker says the directory was
+made by this apply, and the identity says the object at the path is the one
+the marker was written into. Neither of them is the proof alone.
+
+AND THE PIN OF A SLOT IS WHAT HOLDS ITS INODE. A closed slot file is a file,
+and a file that is deleted frees its inode for the next one: the same
+number may be handed to a stranger. So the slot's marker is a hard link to
+the closed file, kept in a directory only root may write in: the link holds
+the inode alive, so the number cannot be recycled while the journal names
+ours, and the rollback compares the file at the path with the pin. A slot
+whose pin is gone — or whose record names no pin at all — is not proved, is
+KEPT, and is reported to the operator: the file at that path cannot be told
+apart from the one this apply closed, and nothing about its mode is changed.
 
 THE NUMBER OF A SLOT FILE IS AN ASCII ONE, AND IT IS WRITTEN AS THE POOL
 WRITES IT. `str.isdigit()` says yes to the digits of other alphabets, and

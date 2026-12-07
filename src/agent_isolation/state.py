@@ -157,8 +157,27 @@ class RetiredSlot(_Model):
     #: The identity of the file that was closed: the device and the inode it
     #: carried. The mode goes back onto THAT file, and not onto whatever a
     #: path may point at by then.
+    #:
+    #: THE IDENTITY ALONE IS NOT A PROOF, and the MARKER is. A filesystem
+    #: hands an inode number out again once the file that had it is gone,
+    #: so a file that was deleted and a file that took its place may carry
+    #: the same identity: the identity says which file is there now, and
+    #: not which file was closed. The MARKER is the proof: it is the name
+    #: of a PIN — a hard link to the closed file, kept in a directory only
+    #: root may write in. The link holds the inode alive, so the inode
+    #: cannot be recycled, and the rollback compares the file at the path
+    #: with the pin.
+    #:
+    #: A record written before this fact comes forward WITHOUT it: such a
+    #: record names a path and a number, and it is not a proof of anything.
+    #: The rollback keeps the record, changes no mode, and tells the
+    #: operator.
     device: int | None = None
     inode: int | None = None
+    #: The marker of the closed file: the name of the pin that holds its
+    #: inode. None when no pin was made — a record written before this tool
+    #: kept pins, or a retirement that could not make one.
+    marker: str | None = None
     #: The identity of the DIRECTORY the slot was closed in -- the pool.
     #: The pool is the directory the record belongs to, and a directory that
     #: took its place is not the pool: the file the record named may be there,
@@ -666,6 +685,7 @@ def record_retired(
     inode: int | None = None,
     pool_device: int | None = None,
     pool_inode: int | None = None,
+    marker: str | None = None,
 ) -> tuple[State, bool]:
     """Record a slot file this apply closed, and the mode it had before.
 
@@ -687,6 +707,7 @@ def record_retired(
             mode=mode,
             device=device,
             inode=inode,
+            marker=marker,
             pool_device=pool_device,
             pool_inode=pool_inode,
         )
@@ -1008,6 +1029,7 @@ class Journal:
         inode: int | None = None,
         pool_device: int | None = None,
         pool_inode: int | None = None,
+        marker: str | None = None,
     ) -> bool:
         """Record a slot file this apply closed, and the mode it had before.
 
@@ -1015,7 +1037,7 @@ class Journal:
         what this run wrote.
         """
         next_state, is_new = record_retired(
-            self.state, path, mode, device, inode, pool_device, pool_inode
+            self.state, path, mode, device, inode, pool_device, pool_inode, marker
         )
         self._commit(next_state)
         return is_new

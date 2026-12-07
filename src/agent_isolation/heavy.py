@@ -70,7 +70,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import IO, NoReturn
 
-from . import renameat2
+from . import claims, renameat2
 from .config import Config
 from .durability import make_a_durable_directory, sync_the_directory
 from .errors import AgentAccountError, eprint
@@ -1570,6 +1570,7 @@ def publish_directory(
     target: Path,
     mode: int,
     on_prepared: Callable[[Path, tuple[int, int]], None] | None = None,
+    marker: str | None = None,
 ) -> tuple[int, int]:
     """Create `target` and PROVE that this process created it.
 
@@ -1581,6 +1582,13 @@ def publish_directory(
       created it — and the name is the ownership marker: a `.publish-`
       entry in the tool's own root-owned state directory is this tool's,
       and the next run sweeps it;
+    * MARK — the directory carries a MARKER: a random token in a file
+      inside it, root's alone. The (device, inode) of a directory says
+      which directory is there now, and not which one was made — a
+      filesystem hands an inode number out again — so the marker is what
+      tells this directory from one that took its place. It is written
+      BEFORE the publish, so a directory that is visible under its own
+      name always carries it;
     * RECORD — `on_prepared` is called with the identity of the prepared
       directory, BEFORE it is published. The journal therefore knows the
       inode the pool will carry before the pool is visible under its own
@@ -1623,6 +1631,20 @@ def publish_directory(
         sync_the_directory(staging_parent)
         descriptor = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         os.fchmod(descriptor, mode)
+        if marker is not None:
+            # THE MARKER GOES IN BEFORE THE PUBLISH, and it goes in through
+            # the directory itself: a directory that is visible under its
+            # own name has to carry its marker from the moment it is
+            # visible, and a marker written after the publish would leave a
+            # window in which the pool is there and cannot be told apart
+            # from a stranger's.
+            claims.write_marker(staging, marker)
+            # The marker's ENTRY lives in the prepared directory, so the
+            # prepared directory has to know about it. The descriptor of
+            # the prepared directory is already open, and syncing THAT is
+            # the same sync through another door -- and it keeps the path
+            # out of the picture after the descriptor was taken.
+            os.fsync(descriptor)
         info = os.fstat(descriptor)
         identity = (info.st_dev, info.st_ino)
         if on_prepared is not None:
@@ -1830,8 +1852,12 @@ class Retirement:
         self,
         paths: Sequence[Path],
         action: str = "shrink",
-        on_intent: Callable[[Path, int, tuple[int, int], tuple[int, int] | None], None] | None = None,
+        on_intent: Callable[
+            [Path, int, tuple[int, int], tuple[int, int] | None, str | None], None
+        ]
+        | None = None,
         on_cancelled: Callable[[Path], None] | None = None,
+        pins: Path | None = None,
     ):
         self.paths = list(paths)
         #: What is told about a file BEFORE it is closed: the path, the mode
@@ -1841,12 +1867,26 @@ class Retirement:
         #: the path may point at later -- and it names the pool it was closed
         #: in, so that a rollback can PROVE that the directory it finds
         #: later is the same pool, and not a directory that took the pool's
-        #: place.
+        #: place. The MARKER is the last of them: the name of the pin that
+        #: holds the closed file's inode, and the proof that the file at the
+        #: path is the one that was closed.
         self._on_intent = on_intent
         #: What is told when the change DID NOT happen, so the record of the
         #: intent goes back — and only then: a record of a change that
         #: happened is the record of a closed slot.
         self._on_cancelled = on_cancelled
+        #: WHERE THE PINS ARE MADE, when the caller wants them. A pin is a
+        #: hard link to the closed file, in a directory only root may write
+        #: in: it holds the inode alive, so the filesystem cannot hand that
+        #: inode number out to a stranger, and a rollback can tell the file
+        #: this tool closed from one that took its place.
+        #:
+        #: A caller that asks for no pins gets none, and the records it
+        #: writes name no marker -- which a rollback reads as "this cannot
+        #: be proven", and keeps. That is the safe direction: a record
+        #: without a proof is kept, and a file nobody may prove is not
+        #: touched.
+        self._pins = pins
         #: What the maintenance is doing, in the words of the refusal: the pool
         #: cannot "shrink", and it cannot "be removed". The same three facts,
         #: said about the two operations that need them.
@@ -2367,10 +2407,23 @@ class Retirement:
         """
         original = mode_of(info)
         identity = identity_of(info)
+        # THE PIN IS MADE BEFORE THE CHANGE, and it is made through the
+        # descriptor that is open: the pin holds the inode of the file that
+        # was opened, so the inode cannot be handed out to another file
+        # while the journal names ours. A retirement that cannot pin the
+        # file does not close it: a closed slot nobody may prove is a slot
+        # a rollback cannot explain.
+        marker = self._pin_the_file(path, descriptor)
         if self._on_intent is not None:
             # The intent is recorded BEFORE the change: a slot that is closed
             # and not recorded is a slot nobody can explain.
-            self._on_intent(path, original, identity, self._pool_identity)
+            try:
+                self._on_intent(path, original, identity, self._pool_identity, marker)
+            except BaseException:
+                # The record was not written, so the pin names nothing: it
+                # is debris, and debris is swept by the next run.
+                claims.drop_pin(self._pins, marker)
+                raise
         try:
             os.fchmod(descriptor, RETIRED_MODE)
         except InterruptedError:
@@ -2436,6 +2489,35 @@ class Retirement:
             # not in it is closed by nobody.
             handle.close()
             raise
+
+    def _pin_the_file(self, path: Path, descriptor: int) -> str | None:
+        """Pin the file this descriptor names, and return the marker's name.
+
+        THE PIN IS A HARD LINK to the file, in a directory only root may
+        write in. It is what makes the closed file PROVABLE later: the link
+        holds the inode alive, so the filesystem cannot hand that inode
+        number out to another file — and a file that took the slot's place
+        is a different inode, and the rollback can say so.
+
+        A RETIREMENT THAT WAS NOT ASKED FOR PINS MAKES NONE, and says so
+        with None: the record it writes then names no proof, and a rollback
+        reads that as "this cannot be proven" and keeps the file.
+
+        A PIN THAT CANNOT BE MADE IS A REFUSAL, and not a note: the file is
+        left exactly as it was found — open to participants, with its mode
+        — because a closed slot nobody may prove is a slot nobody may
+        explain.
+        """
+        if self._pins is None:
+            return None
+        try:
+            return claims.pin_a_descriptor(self._pins, descriptor)
+        except OSError as error:
+            raise AgentAccountError(
+                f"cannot pin {path} for the retirement ({error.strerror or error}): the file has "
+                "to be provable afterwards, or a rollback cannot tell it from a file that took "
+                "its place"
+            ) from error
 
     def _the_change_did_not_happen(
         self, path: Path, descriptor: int, original: int, identity: tuple[int, int]

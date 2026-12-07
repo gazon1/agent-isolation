@@ -19,11 +19,18 @@ def _the_identity_of(path):
     return claims.decode_identity(claims.encode_identity(info.st_dev, info.st_ino))
 
 
-def _a_directory(tmp_path, name='pool'):
+def _a_directory(tmp_path, name='pool', marker='token'):
     path = tmp_path / name
     path.mkdir()
     (path / 'slot-0').write_text('x', encoding='utf-8')
+    if marker is not None:
+        claims.write_marker(path, marker)
     return path
+
+
+def _the_marker_of(path):
+    """The token a directory carries now, as the journal would record it."""
+    return claims.read_marker(path).token
 
 
 class TestTheObjectThatIsMoved:
@@ -32,7 +39,10 @@ class TestTheObjectThatIsMoved:
         expected = _the_identity_of(path)
 
         taken = quarantine.take_the_object_at(
-            path, expected, quarantine=quarantine.quarantine_dir(tmp_path / 'state')
+            path,
+            expected,
+            quarantine=quarantine.quarantine_dir(tmp_path / 'state'),
+            marker=_the_marker_of(path),
         )
 
         assert taken.moved, taken.detail
@@ -45,7 +55,10 @@ class TestTheObjectThatIsMoved:
         expected = _the_identity_of(path)
 
         taken = quarantine.take_the_object_at(
-            path, expected, quarantine=quarantine.quarantine_dir(tmp_path / 'state')
+            path,
+            expected,
+            quarantine=quarantine.quarantine_dir(tmp_path / 'state'),
+            marker=_the_marker_of(path),
         )
 
         assert taken.moved_to is not None
@@ -56,7 +69,10 @@ class TestTheObjectThatIsMoved:
         expected = _the_identity_of(path)
 
         taken = quarantine.take_the_object_at(
-            path, expected, quarantine=quarantine.quarantine_dir(tmp_path / 'state')
+            path,
+            expected,
+            quarantine=quarantine.quarantine_dir(tmp_path / 'state'),
+            marker=_the_marker_of(path),
         )
 
         assert taken.moved_to is not None
@@ -69,7 +85,10 @@ class TestTheObjectThatIsNotMoved:
         elsewhere = _a_directory(tmp_path, 'other')
 
         taken = quarantine.take_the_object_at(
-            path, _the_identity_of(elsewhere), quarantine=quarantine.quarantine_dir(tmp_path / 'state')
+            path,
+            _the_identity_of(elsewhere),
+            quarantine=quarantine.quarantine_dir(tmp_path / 'state'),
+            marker=_the_marker_of(path),
         )
 
         assert not taken.moved, taken.detail
@@ -81,7 +100,10 @@ class TestTheObjectThatIsNotMoved:
         path = _a_directory(tmp_path)
 
         taken = quarantine.take_the_object_at(
-            path, None, quarantine=quarantine.quarantine_dir(tmp_path / 'state')
+            path,
+            None,
+            quarantine=quarantine.quarantine_dir(tmp_path / 'state'),
+            marker=_the_marker_of(path),
         )
 
         assert not taken.moved, taken.detail
@@ -92,7 +114,10 @@ class TestTheObjectThatIsNotMoved:
         path = tmp_path / 'gone'
 
         taken = quarantine.take_the_object_at(
-            path, (1, 2), quarantine=quarantine.quarantine_dir(tmp_path / 'state')
+            path,
+            (1, 2),
+            quarantine=quarantine.quarantine_dir(tmp_path / 'state'),
+            marker=_the_marker_of(path),
         )
 
         assert not taken.moved, taken.detail
@@ -109,7 +134,10 @@ class TestTheObjectThatIsNotMoved:
 
         monkeypatch.setattr(os, 'lstat', unreadable)
         taken = quarantine.take_the_object_at(
-            path, (1, 2), quarantine=quarantine.quarantine_dir(tmp_path / 'state')
+            path,
+            (1, 2),
+            quarantine=quarantine.quarantine_dir(tmp_path / 'state'),
+            marker=_the_marker_of(path),
         )
 
         assert not taken.moved, taken.detail
@@ -140,7 +168,10 @@ class TestTheObjectThatIsNotMoved:
 
         monkeypatch.setattr(claims, 'read_identity', answering)
         taken = quarantine.take_the_object_at(
-            path, expected, quarantine=quarantine.quarantine_dir(tmp_path / 'state')
+            path,
+            expected,
+            quarantine=quarantine.quarantine_dir(tmp_path / 'state'),
+            marker=_the_marker_of(path),
         )
 
         assert not taken.moved, taken.detail
@@ -153,7 +184,10 @@ class TestTheRemovalOfTheQuarantined:
         path = _a_directory(tmp_path)
         expected = _the_identity_of(path)
         taken = quarantine.take_the_object_at(
-            path, expected, quarantine=quarantine.quarantine_dir(tmp_path / 'state')
+            path,
+            expected,
+            quarantine=quarantine.quarantine_dir(tmp_path / 'state'),
+            marker=_the_marker_of(path),
         )
         assert taken.moved_to is not None
 
@@ -164,3 +198,66 @@ class TestTheRemovalOfTheQuarantined:
 
     def test_an_object_that_is_already_gone_is_not_a_problem(self, tmp_path):
         assert quarantine.remove_the_quarantined(tmp_path / 'nothing') == ''
+
+
+class TestTheMarkerOfTheObject:
+    """THE MARKER IS THE PROOF, and the move is the first half of a removal.
+
+    A removal of the wrong object is the thing this whole protocol exists to
+    prevent, so a move is not started when the marker cannot be shown to be
+    ours -- and a marker that cannot be READ is not a marker that is absent.
+    """
+
+    def test_an_object_with_a_marker_of_another_one_is_not_moved(self, tmp_path):
+        path = _a_directory(tmp_path)
+        expected = _the_identity_of(path)
+
+        taken = quarantine.take_the_object_at(
+            path,
+            expected,
+            quarantine=quarantine.quarantine_dir(tmp_path / 'state'),
+            marker='another token',
+        )
+
+        assert not taken.moved, taken.detail
+        assert path.is_dir(), 'the object was moved'
+        assert 'not the one this tool created' in taken.detail, taken.detail
+
+    def test_an_object_without_a_marker_of_ours_is_not_moved(self, tmp_path):
+        path = _a_directory(tmp_path)
+        expected = _the_identity_of(path)
+
+        taken = quarantine.take_the_object_at(
+            path,
+            expected,
+            quarantine=quarantine.quarantine_dir(tmp_path / 'state'),
+            marker=None,
+        )
+
+        assert not taken.moved, taken.detail
+        assert path.is_dir(), 'the object was moved'
+        assert 'no marker' in taken.detail, taken.detail
+
+    def test_an_object_whose_marker_cannot_be_read_is_not_moved(self, tmp_path, monkeypatch):
+        """A MARKER THAT CANNOT BE READ PROVES NOTHING, IN EITHER DIRECTION."""
+        path = _a_directory(tmp_path)
+        expected = _the_identity_of(path)
+        marker = _the_marker_of(path)
+        real_read_marker = claims.read_marker
+
+        def unreadable(directory):
+            if str(directory) == str(path):
+                return claims.Marker(claims.MARKER_UNREADABLE)
+            return real_read_marker(directory)
+
+        monkeypatch.setattr(claims, 'read_marker', unreadable)
+        taken = quarantine.take_the_object_at(
+            path,
+            expected,
+            quarantine=quarantine.quarantine_dir(tmp_path / 'state'),
+            marker=marker,
+        )
+
+        assert not taken.moved, taken.detail
+        assert path.is_dir(), 'the object was moved'
+        assert 'could not be read' in taken.detail, taken.detail

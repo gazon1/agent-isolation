@@ -2138,7 +2138,7 @@ class TestTheAdmission:
         monkeypatch.setattr(os, 'fchmod', an_interrupt)
         retirement = heavy.Retirement(
             [slot],
-            on_intent=lambda path, mode, identity, pool: recorded.append(path),
+            on_intent=lambda path, mode, identity, pool, marker: recorded.append(path),
             on_cancelled=cancelled.append,
         )
         before = len(os.listdir('/proc/self/fd'))
@@ -2179,7 +2179,7 @@ class TestTheAdmission:
         monkeypatch.setattr(os, 'fchmod', an_interrupt)
         retirement = heavy.Retirement(
             [slot],
-            on_intent=lambda path, mode, identity, pool: recorded.append(path),
+            on_intent=lambda path, mode, identity, pool, marker: recorded.append(path),
             on_cancelled=cancelled.append,
         )
         before = len(os.listdir('/proc/self/fd'))
@@ -2214,7 +2214,7 @@ class TestTheAdmission:
         monkeypatch.setattr(os, 'fchmod', an_interrupt)
         retirement = heavy.Retirement(
             [slot],
-            on_intent=lambda path, mode, identity, pool: recorded.append(path),
+            on_intent=lambda path, mode, identity, pool, marker: recorded.append(path),
             on_cancelled=cancelled.append,
         )
         before = len(os.listdir('/proc/self/fd'))
@@ -2277,7 +2277,7 @@ class TestTheAdmission:
         monkeypatch.setattr(os, 'fchmod', an_interrupt)
         retirement = heavy.Retirement(
             [slot],
-            on_intent=lambda path, mode, identity, pool: recorded.append(path),
+            on_intent=lambda path, mode, identity, pool, marker: recorded.append(path),
             on_cancelled=a_journal_that_refuses,
         )
         before = len(os.listdir('/proc/self/fd'))
@@ -2812,7 +2812,7 @@ class TestTheInterruptIsNotAnAnswer:
         monkeypatch.setattr(os, 'fchmod', an_interrupt)
         retirement = heavy.Retirement(
             [slot],
-            on_intent=lambda path, mode, identity, pool: recorded.append(path),
+            on_intent=lambda path, mode, identity, pool, marker: recorded.append(path),
             on_cancelled=lambda path: cancelled.append(path),
         )
         before = len(os.listdir('/proc/self/fd'))

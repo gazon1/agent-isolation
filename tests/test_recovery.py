@@ -22,8 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from agent_isolation import claims
 from agent_isolation.accounts import GroupEntry, PasswdEntry
-from agent_isolation.claims import encode_identity
 from agent_isolation.errors import AgentAccountError
 from agent_isolation.heavy import (
     PUBLISH_PREFIX,
@@ -51,6 +51,7 @@ from support.builders import (
     the_reserved_uid,
 )
 from support.fakes import CloseThatReleasesAndFails, the_descriptor_is_gone
+from support.markers import mark_a_directory, pin_a_file, the_proof_of
 
 #: The `getfacl` answer every host in this file gives: a real dump, so the
 #: snapshot is a snapshot and not an accident.
@@ -599,6 +600,10 @@ def _a_closed_slot(tree, store, with_the_pool=False):
     slot.chmod(0o600)
     status = slot.stat()
     the_pool = pool.stat()
+    # THE PIN: the closed file is pinned, so its inode cannot be handed out
+    # to another file, and the rollback can tell the file this apply closed
+    # from one that took its place.
+    marker = pin_a_file(claims.pin_dir(tree.tmp / 'state'), slot)
     store.save(
         State(
             owned={'group': 'created'},
@@ -610,6 +615,7 @@ def _a_closed_slot(tree, store, with_the_pool=False):
                     inode=status.st_ino,
                     pool_device=the_pool.st_dev if with_the_pool else None,
                     pool_inode=the_pool.st_ino if with_the_pool else None,
+                    marker=marker,
                 )
             ],
         )
@@ -828,6 +834,7 @@ class TestTheClosedSlotIsRestored:
                     inode=status.st_ino,
                     pool_device=None,
                     pool_inode=None,
+                    marker=pin_a_file(claims.pin_dir(tree.tmp / 'state'), slot),
                 )
             )
         store.save(State(owned={'group': 'created'}, retired=slots))
@@ -1396,6 +1403,7 @@ class TestTheRetirementRecord:
                         mode=0o644,
                         device=status.st_dev,
                         inode=status.st_ino,
+                        marker=pin_a_file(claims.pin_dir(tree.tmp / 'state'), slot),
                     )
                 ]
             )
@@ -1488,12 +1496,12 @@ class TestTheProofs:
         store = StateStore(tree.tmp / 'state')
         pool = pool_dir(ctx.cfg)
         pool.mkdir(parents=True)
-        status = pool.stat()
+        marker = mark_a_directory(pool)
         _another_directory_at(pool)
         store.save(
             State(
                 owned={'heavy-pool': 'created'},
-                proofs={'heavy-pool': encode_identity(status.st_dev, status.st_ino)},
+                proofs={'heavy-pool': the_proof_of(pool, marker)},
             )
         )
 
@@ -1511,12 +1519,12 @@ class TestTheProofs:
         store = StateStore(tree.tmp / 'state')
         base = base_dir(ctx.cfg)
         base.mkdir(parents=True)
-        status = base.stat()
+        marker = mark_a_directory(base)
         _another_file_at(base)
         store.save(
             State(
                 owned={'heavy-base': 'created'},
-                proofs={'heavy-base': encode_identity(status.st_dev, status.st_ino)},
+                proofs={'heavy-base': the_proof_of(base, marker)},
             )
         )
 
@@ -1600,13 +1608,13 @@ class TestThePoolThatIsNotOurs:
         """A pool this apply made, and the proof of the identity it carries."""
         pool = pool_dir(ctx.cfg)
         pool.mkdir(parents=True)
-        status = pool.stat()
+        marker = mark_a_directory(pool)
         for name in slots:
             (pool / name).touch()
         store.save(
             State(
                 owned={'heavy-pool': 'created'},
-                proofs={'heavy-pool': encode_identity(status.st_dev, status.st_ino)},
+                proofs={'heavy-pool': the_proof_of(pool, marker)},
             )
         )
         return pool
@@ -1677,11 +1685,11 @@ class TestThePoolThatIsNotOurs:
         store = StateStore(tree.tmp / 'state')
         base = base_dir(ctx.cfg)
         base.mkdir(parents=True)
-        status = base.stat()
+        marker = mark_a_directory(base)
         store.save(
             State(
                 owned={'heavy-base': 'created'},
-                proofs={'heavy-base': encode_identity(status.st_dev, status.st_ino)},
+                proofs={'heavy-base': the_proof_of(base, marker)},
             )
         )
         rollback = build_rollback(ctx, store)
@@ -1948,10 +1956,12 @@ class TestThePublishProtocol:
         store = StateStore(tree.tmp / 'state')
         real_publish = publish_directory
 
-        def publishing(staging_parent, target, mode, on_prepared=None):
+        def publishing(staging_parent, target, mode, on_prepared=None, marker=None):
             target.mkdir(parents=True)
             target.chmod(0o755)
-            return real_publish(staging_parent, target, mode, on_prepared=on_prepared)
+            return real_publish(
+                staging_parent, target, mode, on_prepared=on_prepared, marker=marker
+            )
 
         monkeypatch.setattr('agent_isolation.provision.publish_directory', publishing)
         with pytest.raises(AgentAccountError) as caught:
@@ -1999,10 +2009,12 @@ class TestThePublishProtocol:
         store = StateStore(tree.tmp / 'state')
         real_publish = publish_directory
 
-        def publishing(staging_parent, target, mode, on_prepared=None):
+        def publishing(staging_parent, target, mode, on_prepared=None, marker=None):
             if target.name == 'default':
                 raise AgentAccountError('the pool could not be published')
-            return real_publish(staging_parent, target, mode, on_prepared=on_prepared)
+            return real_publish(
+                staging_parent, target, mode, on_prepared=on_prepared, marker=marker
+            )
 
         monkeypatch.setattr('agent_isolation.provision.publish_directory', publishing)
         with pytest.raises(AgentAccountError):
@@ -2015,7 +2027,10 @@ class TestThePublishProtocol:
         claim = saved.pending.get('heavy-base')
         assert claim is not None, saved.pending
         status = os.lstat(base)
-        assert claim.fact == encode_identity(status.st_dev, status.st_ino), claim
+        identity, marker = claims.decode_proof(claim.fact)
+        assert identity == (status.st_dev, status.st_ino), claim
+        assert marker is not None, claim
+        assert claims.read_marker(base).token == marker, claim
         assert 'heavy-pool' not in saved.pending, saved.pending
 
     def test_the_prepared_directory_of_a_killed_publish_is_swept(self, tree, capsys):
@@ -2341,7 +2356,16 @@ class TestTheIntentThatIsRecordedFirst:
         ctx = _a_host(tree, roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
 
-        def failing(self, path, mode, device=None, inode=None, pool_device=None, pool_inode=None):
+        def failing(
+            self,
+            path,
+            mode,
+            device=None,
+            inode=None,
+            pool_device=None,
+            pool_inode=None,
+            marker=None,
+        ):
             raise OSError(errno.EIO, 'Input/output error')
 
         monkeypatch.setattr('agent_isolation.state.Journal.retired', failing)
@@ -2366,7 +2390,7 @@ class TestTheIntentThatIsRecordedFirst:
         monkeypatch.setattr(os, 'fchmod', failing)
         retirement = Retirement(
             [slot],
-            on_intent=lambda path, mode, identity, pool_identity: intents.append(path),
+            on_intent=lambda path, mode, identity, pool_identity, marker: intents.append(path),
             on_cancelled=cancelled.append,
         )
         with pytest.raises(AgentAccountError):
@@ -2436,3 +2460,173 @@ def test_the_stages_in_the_documentation_are_the_stages_of_the_battery():
             continue
         stages.append(cells[0])
     assert stages == list(STAGES), stages
+
+
+class TestTheMarkerIsTheProof:
+    """THE (device, inode) IS NOT A PROOF, AND THE MARKER IS.
+
+    A filesystem hands an inode number out again once the file that had it is
+    gone: a file that was deleted, and another file the filesystem gave the
+    same number to, carry the same identity. So the identity says which
+    object is there NOW, and the marker says WHICH object was made -- and
+    the rollback acts on a directory or a file only when the marker agrees.
+    """
+
+    def test_the_pin_holds_the_inode_of_the_closed_file(self, tree, store=None):
+        """THE PIN HOLDS THE INODE, SO THE INODE CANNOT BE HANDED OUT.
+
+        The pin is a hard link to the closed file: the file stays alive, so
+        the filesystem has no inode to give to a stranger. This is what
+        makes the identity of a closed slot a proof and not a number.
+        """
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+        recorded = slot.stat().st_ino
+
+        slot.unlink()
+        slot.touch()
+
+        assert slot.stat().st_ino != recorded, (
+            'the inode of the closed file was handed out again: the pin did not hold it'
+        )
+
+    def test_a_file_that_took_the_closed_files_place_is_not_changed(self, tree, capsys):
+        """THE MODE BELONGS TO THAT FILE, AND NOT TO THE ONE AFTER IT.
+
+        The file at the path is not the file this apply closed: it is a
+        different inode, and the pin says so. So the mode is not put back,
+        the record is kept, and the operator is told.
+        """
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+        slot.unlink()
+        slot.touch()
+        slot.chmod(0o600)
+
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+
+        err = capsys.readouterr().err
+        assert complete is False, 'the rollback said it was finished while a slot was still closed'
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o600, 'the mode of another file was changed'
+        assert 'replaced' in err, err
+        assert store.exists(), 'the journal must survive a slot that was replaced'
+
+    def test_a_pool_that_was_made_again_is_not_removed(self, tree, capsys):
+        """A DIRECTORY THAT TOOK THE POOL'S PLACE IS NOT THE POOL.
+
+        The replacement carries no marker: a marker is written when a
+        directory is published, and this directory was not published by this
+        apply. So the pool is kept, its slot files keep the modes they have,
+        and the journal is kept for the operator.
+        """
+        ctx = _a_host(tree, agent_exists=False)
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        (pool / 'slot-0').touch()
+        (pool / 'slot-0').chmod(0o640)
+        store = StateStore(tree.tmp / 'state')
+        store.save(
+            State(
+                owned={'group': 'created', 'heavy-pool': 'created'},
+                proofs={'heavy-pool': claims.encode_proof(1, 2, 'the marker of ours')},
+            )
+        )
+
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+
+        err = capsys.readouterr().err
+        assert complete is False, 'the rollback said it was finished while the pool was left'
+        assert pool.is_dir(), 'the pool of somebody else was removed'
+        assert (pool / 'slot-0').exists(), 'the slots of somebody else were removed'
+        assert stat.S_IMODE((pool / 'slot-0').stat().st_mode) == 0o640, 'a mode was changed'
+        assert store.exists(), 'the journal must survive a pool that was replaced'
+        assert 'not the one this apply created' in err, err
+
+    def test_a_pool_whose_marker_cannot_be_read_is_not_removed(self, tree, capsys, monkeypatch):
+        """A MARKER THAT CANNOT BE READ IS NOT A MARKER THAT IS ABSENT.
+
+        It is not an absence -- the directory may well be ours -- and it is
+        not a confirmation. So the pool is kept, the journal is kept, and
+        the operator is told.
+        """
+        ctx = _a_host(tree, agent_exists=False)
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        (pool / 'slot-0').touch()
+        store = StateStore(tree.tmp / 'state')
+        token = mark_a_directory(pool)
+        store.save(
+            State(
+                owned={'group': 'created', 'heavy-pool': 'created'},
+                proofs={'heavy-pool': the_proof_of(pool, token)},
+            )
+        )
+        real_read_marker = claims.read_marker
+
+        def unreadable(directory):
+            if str(directory) == str(pool):
+                return claims.Marker(claims.MARKER_UNREADABLE)
+            return real_read_marker(directory)
+
+        monkeypatch.setattr(claims, 'read_marker', unreadable)
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+
+        err = capsys.readouterr().err
+        assert complete is False, 'the rollback said it was finished while the pool was left'
+        assert pool.is_dir(), 'the pool was removed'
+        assert store.exists(), 'the journal must survive a pool whose marker cannot be read'
+        assert 'cannot confirm' in err, err
+
+    def test_a_journal_without_markers_keeps_the_pool(self, tree, capsys):
+        """AN OLDER JOURNAL PROVES NOTHING, AND PROVES IT SAFELY.
+
+        A record written before this tool kept markers says "created" and
+        names a directory: a name is not a proof. So the pool is kept, the
+        journal is kept, and the operator is told -- the rollback never
+        guesses.
+        """
+        ctx = _a_host(tree, agent_exists=False)
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        (pool / 'slot-0').touch()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'group': 'created', 'heavy-pool': 'created'}))
+
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+
+        err = capsys.readouterr().err
+        assert complete is False, 'the rollback said it was finished while the pool was left'
+        assert pool.is_dir(), 'a pool nobody may prove was removed'
+        assert (pool / 'slot-0').exists(), 'the slots of a pool nobody may prove were removed'
+        assert store.exists(), 'the journal must survive a claim it cannot prove'
+        assert 'cannot confirm' in err, err
+
+    def test_the_marker_is_root_s_alone(self, tree):
+        """THE AGENT CANNOT PUT A MARKER OF ITS OWN ON THE POOL.
+
+        The marker is a file only root may write, inside a directory the
+        agent may not write either: so the agent can neither change the
+        marker of the pool nor put a file of its own where the marker is.
+        """
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        pool.chmod(0o2750)
+        token = mark_a_directory(pool)
+
+        marker = pool / claims.MARKER_NAME
+        # The marker belongs to whoever owns the pool -- root, on the host --
+        # and to nobody else: the agent is a different uid.
+        assert marker.stat().st_uid == pool.stat().st_uid, 'the marker belongs to somebody else'
+        assert stat.S_IMODE(marker.stat().st_mode) == 0o600, 'the marker is not private'
+        assert claims.read_marker(pool).token == token, 'the marker does not read back'
+        # The pool is not writable by the group and not writable by the
+        # others: so the agent cannot replace the marker, and cannot put a
+        # file of its own where the marker is.
+        mode = stat.S_IMODE(pool.stat().st_mode)
+        assert not mode & 0o020, 'the pool is writable by the group'
+        assert not mode & 0o002, 'the pool is writable by the others'

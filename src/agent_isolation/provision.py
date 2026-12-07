@@ -418,6 +418,14 @@ class Provisioner:
         recorded → the host is verified.
         """
         cfg = self.cfg
+        # THE PINS THAT NO RECORD NAMES ARE SWEPT FIRST. A pin holds a
+        # closed file's inode alive, and a record is what names it: a pin
+        # whose record is gone proves nothing, and it holds an inode for
+        # nothing. The pins the journal DOES name are kept.
+        claims.sweep_pins(
+            claims.pin_dir(cfg.state_dir),
+            {slot.marker for slot in self.journal.state.retired if slot.marker},
+        )
         preflight = self._preflight()
         account = preflight.account
         updates = preflight.updates
@@ -1777,7 +1785,10 @@ class Provisioner:
         # whatever the path may point at by then. A slot that is closed and
         # not recorded is a slot nobody can explain.
         self._retirement = Retirement(
-            paths, on_intent=self._record_the_intent, on_cancelled=self._forget_the_intent
+            paths,
+            on_intent=self._record_the_intent,
+            on_cancelled=self._forget_the_intent,
+            pins=claims.pin_dir(cfg.state_dir),
         )
         try:
             self._retirement.close()
@@ -1800,6 +1811,7 @@ class Provisioner:
         mode: int,
         identity: tuple[int, int],
         pool_identity: tuple[int, int] | None = None,
+        marker: str | None = None,
     ) -> None:
         """The slot file this run is ABOUT to close, and the mode it has now.
 
@@ -1827,6 +1839,7 @@ class Provisioner:
             identity[1],
             pool_identity[0] if pool_identity else None,
             pool_identity[1] if pool_identity else None,
+            marker,
         ):
             self._retired.append(str(path))
 
@@ -1841,7 +1854,23 @@ class Provisioner:
         if key not in self._retired:
             return
         self._retired.remove(key)
+        pin = self._the_pin_of(key)
         self.journal.unretired(key)
+        claims.drop_pin(claims.pin_dir(self.cfg.state_dir), pin)
+
+    def _the_pin_of(self, path: str) -> str | None:
+        """The pin a record of a closed slot names, if it names one.
+
+        A pin holds the closed file's inode alive, and the record names it.
+        When the record goes -- the file was never closed, or the playbook
+        removed it -- the pin has nothing left to prove, and it goes with
+        the record: a pin that outlives its record keeps an inode alive for
+        nothing.
+        """
+        for slot in self.journal.state.retired:
+            if slot.path == path:
+                return slot.marker
+        return None
 
     def _forget_the_removed_slots(self) -> None:
         """The retired slots the playbook removed: there is nothing to put back.
@@ -1865,7 +1894,9 @@ class Provisioner:
                 Path(slot.path), self._the_pool_of_the_record(slot.path)
             )
             if where == heavy.SLOT_GONE:
+                pin = slot.marker
                 self.journal.unretired(slot.path)
+                claims.drop_pin(claims.pin_dir(self.cfg.state_dir), pin)
                 continue
             if where == heavy.SLOT_UNKNOWN:
                 eprint(
@@ -1944,7 +1975,9 @@ class Provisioner:
         for path in self._retired:
             if path in unrestored and not self._the_slot_is_provably_gone(path):
                 continue
+            pin = self._the_pin_of(path)
             self.journal.unretired(path)
+            claims.drop_pin(claims.pin_dir(self.cfg.state_dir), pin)
 
     def _the_slot_is_provably_gone(self, path: str) -> bool:
         """Whether the slot file is PROVABLY gone.
@@ -2027,10 +2060,19 @@ class Provisioner:
         ):
             if status != "absent":
                 continue
-            identity = self._publish_the_directory(key, path, mode)
-            self._heavy_identity[key] = claims.encode_identity(*identity)
+            # THE MARKER IS MINE NOW, and it is written into the directory
+            # before it is published: a directory that is visible under its
+            # own name carries it from the moment it is visible. The proof
+            # the journal keeps is the identity AND the marker -- the
+            # identity says which object is there now, and the marker says
+            # which object was made.
+            marker = claims.new_marker()
+            identity = self._publish_the_directory(key, path, mode, marker)
+            self._heavy_identity[key] = claims.encode_proof(*identity, marker)
 
-    def _publish_the_directory(self, key: str, path: Path, mode: int) -> tuple[int, int]:
+    def _publish_the_directory(
+        self, key: str, path: Path, mode: int, marker: str | None = None
+    ) -> tuple[int, int]:
         """Create this pool directory, and record the claim BEFORE it exists.
 
         The claim carries the identity of the object this process created —
@@ -2044,13 +2086,19 @@ class Provisioner:
         that path is not this tool's, it is not changed, and the claim about
         it is taken back.
         """
+        if marker is None:
+            marker = claims.new_marker()
 
         def the_intent_is_recorded(staging: Path, identity: tuple[int, int]) -> None:
-            self.journal.pending(key, claims.encode_identity(*identity))
+            self.journal.pending(key, claims.encode_proof(*identity, marker))
 
         try:
             return publish_directory(
-                self.cfg.state_dir, path, mode, on_prepared=the_intent_is_recorded
+                self.cfg.state_dir,
+                path,
+                mode,
+                on_prepared=the_intent_is_recorded,
+                marker=marker,
             )
         except BaseException as error:
             try:
@@ -2192,10 +2240,12 @@ class Provisioner:
         seam = self.accounts.group(cfg.agent_group)
         own = self.accounts.group(cfg.agent_user)
         identity: dict[str, tuple[int, int] | None] = {}
+        markers: dict[str, claims.Marker] = {}
         unreadable: set[str] = set()
         for key, path in (("heavy-base", base_dir(cfg)), ("heavy-pool", pool_dir(cfg))):
             found, could_not_read = claims.read_identity(path)
             identity[key] = found
+            markers[key] = claims.read_marker(path)
             if could_not_read:
                 unreadable.add(key)
         return claims.ClaimHost(
@@ -2207,6 +2257,7 @@ class Provisioner:
                 cfg.agent_user: own.gid if own is not None else None,
             },
             identity=identity,
+            markers=markers,
             unreadable=frozenset(unreadable),
         )
 

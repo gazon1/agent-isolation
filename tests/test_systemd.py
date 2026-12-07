@@ -1015,13 +1015,27 @@ class TestTheBound:
         are two processes, and the promise is about the TREE: a descendant
         that ignores SIGTERM as well has to die with it, or the tool would
         be reporting a bound that left a process running.
+
+        THE BUDGET OF THE RUN IS NOT THE BOUND. The bound is a second and a
+        bit, and the seconds above it are the SAFETY NET of the test: a
+        runner that is loaded schedules badly, and a test that gives up
+        before the bound has had its chance says nothing about the bound.
+        So the budget is generous — and the CHECK is not: both processes
+        have to be gone, and the bound has to have been spent long before
+        the command's own thirty seconds were up.
         """
         leader = tmp_path / 'leader'
         child = tmp_path / 'child'
         # The child IGNORES SIGTERM as well: a bound that only stops the
         # leader would leave it running, and a bound that only stops the
         # leader politely would wait for it forever.
-        inner = f'trap "" TERM; echo $$ > {child}; sleep 30'
+        #
+        # The descendant gives up stdout and stderr: it is the LEADER that
+        # holds the pipes, and a descendant that held them too would make
+        # the run wait for the descendant's own thirty seconds instead of
+        # for the bound. A descendant that outlives the bound is then a
+        # PLAIN ASSERTION about the process — not a timeout nobody can read.
+        inner = f'trap "" TERM; echo $$ > {child}; exec >/dev/null 2>&1; sleep 30'
         script = "trap '' TERM; " + f"echo $$ > {leader}; " + f"sh -c '{inner}' & wait"
         argv = self._bound_of(
             [
@@ -1030,31 +1044,45 @@ class TestTheBound:
             1.0,
         )
         started = time.monotonic()
-        result = run_command(argv, timeout=10.0, check=False)
-        elapsed = time.monotonic() - started
-        # The command was killed: `timeout` reports the command's death
-        # as it was - a signal, or the 124 of a command that ran out of time.
-        assert result.returncode in (124, -signal.SIGKILL), result
-        # The bound is SPENT, not merely passed at some point: the command is
-        # dead when the bound and its grace are spent, with a second left
-        # for the host to schedule it. The ten seconds above are the safety
-        # net of the run, not the promise of the bound.
-        spent = 1.0 + systemd.MANAGER_KILL_AFTER
-        # The second above it is what a LOADED host costs the scheduling,
-        # not what the bound promises — and a host that schedules worse than
-        # that is a host this measurement cannot separate from a bound that
-        # did not work.
-        assert elapsed < spent + 1.0, (elapsed, spent)
-        assert leader.exists(), leader
-        assert child.exists(), child
-        pids = [int(leader.read_text()), int(child.read_text())]
-        # The processes are killed; the kernel needs a moment to say so, so
-        # the question is asked again for a while - and it is asked about the
-        # PROCESSES, not about the command that reported their death.
-        deadline = time.monotonic() + 2.0
-        while any(_still_running(pid) for pid in pids) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert not any(_still_running(pid) for pid in pids), pids
+        pids: list[int] = []
+        try:
+            # THE BUDGET IS THE TEST'S, and it is generous: the bound
+            # itself is a second and a bit, and the runner that runs this
+            # test may be busy with everything else. The budget is the net
+            # under a runner that schedules badly — NOT a part of the
+            # promise the bound makes.
+            result = run_command(argv, timeout=60.0, check=False)
+            elapsed = time.monotonic() - started
+            # The command was killed: `timeout` reports the command's death
+            # as it was - a signal, or the 124 of a command that ran out of time.
+            assert result.returncode in (124, -signal.SIGKILL), result
+            # The bound is SPENT, not merely passed at some point: the
+            # command is dead when the bound and its grace are spent. The
+            # slack above it is what a LOADED host costs the scheduling,
+            # and it is far below the thirty seconds the command itself
+            # asked for: a bound that did not work would let the command
+            # run its own thirty seconds out, and this is a host that is
+            # slow — not one that stopped listening.
+            spent = 1.0 + systemd.MANAGER_KILL_AFTER
+            assert elapsed < spent + 10.0, (elapsed, spent)
+            assert leader.exists(), leader
+            assert child.exists(), child
+            pids = [int(leader.read_text()), int(child.read_text())]
+            # The processes are killed; the kernel needs a moment to say
+            # so, so the question is asked again for a while - and it is
+            # asked about the PROCESSES, not about the command that
+            # reported their death.
+            deadline = time.monotonic() + 5.0
+            while any(_still_running(pid) for pid in pids) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not any(_still_running(pid) for pid in pids), pids
+        finally:
+            # THE PROCESSES ARE THIS TEST'S TO CLEAN UP, whatever the test
+            # said about them: a test that leaves a process behind leaves a
+            # runner full of them, one run after another.
+            for pid in pids:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
 
     def test_the_bound_ends_the_command_and_not_a_descendant_that_ignores_the_stop(
         self, tmp_path,

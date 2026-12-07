@@ -778,13 +778,24 @@ decisions and about the kernel's answer to a close, and no host claim is made
 here. The host-level evidence for the recovery is the crash battery and the
 guest suite named in §4.
 
-And the proof of the POOL is as good as the number the kernel hands out: the
-identity of the pool is its (device, inode), and the kernel REUSES inode
-numbers. A directory that took the place of the pool AND was given the number
-the pool had would pass the comparison, so the proof holds for as long as
-that number is not given to another file. A pool that cannot be proved keeps
-its records, and the operator is told — so the limitation costs a record that
-is kept, and never a record that is thrown away.
+And the proof of the POOL is no longer the number the kernel hands out:
+the identity of the pool is its (device, inode) AND the marker it carries, and
+the kernel REUSES inode numbers. A directory that took the place of the pool
+AND was given the number the pool had would pass the comparison on the
+identity alone — and it does not pass the marker, because a marker is written
+when a directory is published and a directory that took the place was not
+published. A pool that cannot be proved keeps its records, and the operator is
+told — so the limitation costs a record that is kept, and never a record that is
+thrown away.
+
+WHAT THE GUARANTEE DOES NOT COVER. The tool protects the pool from the
+AGENT: the pool and the base are root's and are not group-writable, so the
+agent can neither replace them, nor put a marker of its own where the marker
+is, nor take a slot file out of the pool and leave another in its place. It
+does NOT protect the pool from ROOT: an administrator who replaces the pool,
+knows the marker, or edits the journal can make this tool believe anything,
+and no proof in the journal can tell the difference. That is the threat model,
+and it is said here rather than left to be discovered.
 
 ## 9. The pool's ownership, and what proves it
 
@@ -806,6 +817,24 @@ before the change, because a plan may be a moment older than the removal.
 | the pool is MOVED before it is removed | a removal works on a path, and a path is free to mean something else by the time the removal happens: so the pool is moved into the tool's own quarantine, and the object AT ITS NEW NAME is the one that is looked at and removed | `unit`: `test_rollback.py::TestTheSharedPool::test_the_pool_is_moved_aside_before_it_is_removed`, `test_the_base_is_moved_aside_before_it_is_removed`, `test_quarantine.py::TestTheObjectThatIsMoved::test_the_object_that_is_named_is_moved_aside` |
 | the object that MOVED is the one that is looked at | the name was the thing that could be taken over; the object behind it is what the removal has to be about — and one that does not match goes back where it was, under a link that cannot replace anything | `unit`: `test_quarantine.py::TestTheObjectThatIsNotMoved::test_an_object_that_is_not_the_one_after_the_move_goes_back`, `test_an_object_that_is_not_the_one_that_was_named_is_not_moved` |
 | the quarantine is PRIVATE, and it is emptied | the quarantine is root-owned and mode 0700, inside the tool's own state directory; what the playbook removes is gone, and the empty directory the tool made is removed with it | `unit`: `test_quarantine.py::TestTheObjectThatIsMoved::test_the_quarantine_is_private`, `test_quarantine.py::TestTheRemovalOfTheQuarantined::test_a_quarantined_object_is_removed` |
+
+AND THE MARKER IS THE PROOF, AND THE IDENTITY IS THE CHECK. The
+(device, inode) of an object says which object is there NOW, and the kernel
+REUSES inode numbers: a file that was deleted, and another file the
+filesystem gave the same number to, carry the same identity. So the heavy
+directories carry a MARKER — a random token, written into a file inside
+them when they were published, in a place the agent cannot write — and the
+journal keeps the token. A closed slot file carries a PIN instead: a hard
+link to the closed file, in a directory only root may write in, which holds
+the inode alive so that the number cannot be handed out to a stranger.
+
+| Rule | What it says | Evidence |
+|---|---|---|
+| the MARKER is the PROOF of a heavy directory | the token in the directory is compared with the token the journal keeps: a directory that took the pool's place carries no marker, and a marker that cannot be read is not a marker that is absent — it is UNKNOWN, and the directory is kept | `unit`: `test_claims.py::TestTheMarkerOfAProof::test_a_marker_of_another_one_is_foreign`, `test_an_absent_marker_is_foreign`, `test_an_unreadable_marker_is_unknown`, `test_recovery.py::TestTheMarkerIsTheProof::test_a_pool_whose_marker_cannot_be_read_is_not_removed` |
+| the IDENTITY is the CHECK that the object at the path is the one the marker was written into | the marker says which object was made, and the identity says which object is there: a copy of the marker is not the object, so a marker of ours with an identity of another object is FOREIGN | `unit`: `test_claims.py::TestTheMarkerOfAProof::test_the_marker_and_the_identity_must_agree` |
+| the PIN holds the inode of a closed slot | the link keeps the inode alive, so the number cannot be recycled while the journal names ours: a file that took the closed file's place is a different inode, and the rollback says so | `unit`: `test_recovery.py::TestTheMarkerIsTheProof::test_the_pin_holds_the_inode_of_the_closed_file`, `test_a_file_that_took_the_closed_files_place_is_not_changed` |
+| a JOURNAL WITHOUT A MARKER PROVES NOTHING | a record written before this tool kept markers names a directory and a number: a name is not a proof. The resource is kept, the journal is kept, and the operator is told | `unit`: `test_claims.py::TestTheMarkerOfAProof::test_a_record_without_a_marker_is_not_a_proof`, `test_recovery.py::TestTheMarkerIsTheProof::test_a_journal_without_markers_keeps_the_pool` |
+| the AGENT cannot put a marker of its own on the pool | the marker is a file only root may write, inside a directory the agent may not write: so the agent can neither change the marker nor put a file of its own where the marker is | `unit`: `test_recovery.py::TestTheMarkerIsTheProof::test_the_marker_is_root_s_alone` |
 
 The quarantine closes the window that a check cannot: the identity is read,
 the object is MOVED, and the object at its new name is the one that is

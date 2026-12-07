@@ -62,7 +62,13 @@ def quarantine_dir(state_dir: Path) -> Path:
     return state_dir / QUARANTINE
 
 
-def take_the_object_at(path: Path, expected: tuple[int, int] | None, *, quarantine: Path) -> Quarantined:
+def take_the_object_at(
+    path: Path,
+    expected: tuple[int, int] | None,
+    *,
+    quarantine: Path,
+    marker: str | None = None,
+) -> Quarantined:
     """Move the object at `path` aside -- only when it is the one `expected` names.
 
     The answer is a value, and it says what ACTUALLY happened: the object was
@@ -71,13 +77,19 @@ def take_the_object_at(path: Path, expected: tuple[int, int] | None, *, quaranti
     * NOT THERE -- there is nothing to move, and nothing to remove;
     * NOT THE ONE THAT WAS NAMED -- somebody else's object: it is left
       exactly where it is, unchanged;
-    * NOT CONFIRMABLE -- the identity could not be read, or none was
-      recorded: a state nobody could confirm is not a proof in either
-      direction, and the object is left alone;
-    * MOVED -- the object at the path carried the identity that was expected,
-      it was moved into the quarantine under a name of its own, and the
-      object AT THE NEW NAME was looked at again: it is the same object, and
-      only then may it be removed.
+    * NOT CONFIRMABLE -- the identity or the marker could not be read, or
+      none was recorded: a state nobody could confirm is not a proof in
+      either direction, and the object is left alone;
+    * MOVED -- the object at the path carried the identity that was expected
+      AND the marker that was expected, it was moved into the quarantine
+      under a name of its own, and the object AT THE NEW NAME was looked at
+      again: it is the same object, and only then may it be removed.
+
+    THE MARKER IS CHECKED AS WELL AS THE IDENTITY. The identity says which
+    object is there now; the marker says which object was made. An object
+    that carries no marker is not the object this tool made, and it is not
+    moved: the move is the first half of a removal, and a removal of the
+    wrong object is the thing this whole protocol exists to prevent.
     """
     identity, unreadable = claims.read_identity(path)
     if unreadable:
@@ -90,10 +102,25 @@ def take_the_object_at(path: Path, expected: tuple[int, int] | None, *, quaranti
             f"the identity of {path} is not recorded, so it cannot be confirmed as this tool's — "
             "it was not taken",
         )
+    if marker is None:
+        return Quarantined(
+            None,
+            f"no marker of {path} is recorded, so it cannot be confirmed as this tool's — it was "
+            "not taken",
+        )
     if identity != expected:
         return Quarantined(
             None,
             f"{path} is not the one this tool created — it was replaced; it was not taken",
+        )
+    found = claims.read_marker(path)
+    if found.unreadable:
+        return Quarantined(None, f"the marker of {path} could not be read — it was not taken")
+    if found.absent or found.token != marker:
+        return Quarantined(
+            None,
+            f"{path} is not the one this tool created — it carries no marker of ours; it was "
+            "not taken",
         )
     try:
         quarantine.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -111,6 +138,23 @@ def take_the_object_at(path: Path, expected: tuple[int, int] | None, *, quaranti
         # where it was, under a link that cannot replace anything -- and if
         # even that cannot be done, it stays in the quarantine and the
         # operator is told where it is. It is never removed on a guess.
+        back = renameat2.answer(destination, path)
+        if back != 0:
+            return Quarantined(
+                None,
+                f"{path} was moved aside, but the object that moved is not the one that was named — "
+                f"it was left at {destination}; look at it by hand",
+            )
+        return Quarantined(
+            None,
+            f"{path} is not the one this tool created — it was replaced; it was not taken",
+        )
+    # THE OBJECT THAT MOVED IS LOOKED AT AGAIN, MARKER AND ALL. The marker
+    # is inside the object, so it travels with it -- and a marker that is
+    # not there any more says that the object that moved is not the one
+    # that was named.
+    moved_marker = claims.read_marker(destination)
+    if moved_marker.unreadable or moved_marker.absent or moved_marker.token != marker:
         back = renameat2.answer(destination, path)
         if back != 0:
             return Quarantined(

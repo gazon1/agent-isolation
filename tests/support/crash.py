@@ -344,8 +344,8 @@ def _between_the_publishes() -> None:
 
     real = Provisioner._publish_the_directory
 
-    def publish(self, key, path, mode):
-        identity = real(self, key, path, mode)
+    def publish(self, key, path, mode, marker=None):
+        identity = real(self, key, path, mode, marker)
         kill_here()
         return identity
 
