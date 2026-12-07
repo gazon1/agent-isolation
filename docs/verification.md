@@ -886,6 +886,7 @@ INSIDE the deadline instead of being guessed at before the command starts.
 | the BOUND ends the WHOLE TREE it leaves behind | the command runs in a process group of its own, and when the bound had to KILL the command, that group is killed with it: the promise does not rest on the host's `timeout` signalling the group, because a `timeout` of another family reaches the command alone | `unit`: `tests/test_systemd.py::TestTheBound::test_the_bound_kills_the_whole_tree`, `test_the_bound_ends_the_tree_even_when_the_host_s_timeout_does_not` |
 | a command that STOPPED on the stop signal is not a tree killer | the kill never came for it, so a descendant that ignores the stop outlives the bound — and that descendant is the SCOPE's: `systemctl kill --kill-whom=all` is what ends a whole tree | `unit`: `tests/test_systemd.py::TestTheBound::test_the_bound_ends_the_command_and_not_a_descendant_that_ignores_the_stop` |
 | the DEATH of the command is read in EVERY way a host reports it | 124 for the command that ran out of time, -9 for the signal, and 137 for the exit status: the same death, three ways, and the family of the host's `timeout` decides which one | `unit`: `tests/test_systemd.py::TestTheBound::test_the_bound_kills_the_whole_tree` |
+| the ESCALATION is not read out of the STATUS alone | a status says the command ran out of time, and it does not say whether the command was KILLED or merely STOPPED: a family of `timeout` reports the escalation as 124 and the stop as 124 as well, and the two leave different trees behind. So the bound asks the CLOCK as well: the kill can only have come after the grace the bound asked for | `unit`: `tests/test_systemd.py::TestTheBound::test_the_bound_ends_the_tree_even_when_the_host_s_timeout_reports_the_escalation_as_124` |
 | a host that CANNOT BOUND is refused | there is no plain command to fall back on: a command that was promised a bound and cannot have one is not run at all | `unit`: `tests/test_session_lifecycle.py::TestTheHardStop::test_a_bound_that_cannot_be_given_is_refused`, `tests/test_systemd.py::TestTheCapability::test_a_timeout_of_another_family_cannot_bound` |
 
 WHAT THE BOUND IS NOT: it is not a CONTAINMENT. A descendant that made a
@@ -894,3 +895,10 @@ reach it — the cgroup of the scope is what holds such a process. And the stop
 and the kill are still the host's `timeout`: the bound ends the group AFTER
 the escalation, and it does not make the host's tool better than it is — a
 host whose `timeout` cannot bound is asked about it, and refuses.
+
+THE CLOCK THAT DECIDES THE ESCALATION IS THE CALLER'S OWN. The deadline is
+absolute, and the grace the bound asks for is added to it: the escalation can
+only have happened after that moment, and a timeout that is still alive at it
+has escalated. The duration handed to the host's `timeout` is worked out in the
+child, at the last moment, so that the deadline the host arms is the caller's
+deadline and not the caller's deadline less the cost of the fork.

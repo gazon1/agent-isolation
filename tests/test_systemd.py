@@ -89,6 +89,20 @@ raise SystemExit(child.returncode)
 '''
 
 
+#: The same `timeout` of another family -- and it reports the ESCALATION as
+#: 124, the way a family that calls every timeout a timeout reports it. The
+#: STATUS alone cannot say whether the command was KILLED or merely STOPPED:
+#: both are a timeout, and the two leave different trees behind. So the bound
+#: cannot read the escalation out of the status alone -- and the CLOCK says
+#: it: the kill can only come after the grace the bound asked for.
+A_TIMEOUT_THAT_REPORTS_THE_ESCALATION_AS_124 = (
+    A_TIMEOUT_OF_ANOTHER_FAMILY.replace(
+        "raise SystemExit(128 + signal.SIGKILL)",
+        "raise SystemExit(124)",
+    )
+)
+
+
 @pytest.fixture
 def unified(monkeypatch):
     """Pin the host's cgroup hierarchy to the unified (cgroup v2) one.
@@ -1238,6 +1252,57 @@ class TestTheBound:
             with contextlib.suppress(OSError):
                 os.kill(child_pid, signal.SIGKILL)
 
+    def _the_tree_is_gone_with_a_timeout_of(self, source, tmp_path, monkeypatch):
+        """The tree of a command that ignores the stop, under a given
+        `timeout` of another family -- and whether the tree is gone."""
+        fake = tmp_path / 'timeout'
+        fake.write_text(source.format(python=sys.executable))
+        fake.chmod(0o755)
+        # The script of the bound carries the host's `timeout` by name, so
+        # the name is the one that is replaced -- and the replacement is
+        # made BEFORE the host is asked, so the question is asked of the
+        # fake and not of the real one.
+        script = systemd.BOUND_SCRIPT.replace(systemd.TIMEOUT, str(fake))
+        monkeypatch.setattr(systemd, 'BOUND_SCRIPT', script)
+        monkeypatch.setattr(systemd, 'TIMEOUT', str(fake))
+        monkeypatch.setattr(systemd, '_CAPABILITY', None)
+
+        leader = tmp_path / 'leader'
+        child = tmp_path / 'child'
+        inner = f'trap "" TERM; echo $$ > {child}; exec >/dev/null 2>&1; sleep 30'
+        body = "trap '' TERM; " + f"echo $$ > {leader}; sh -c '{inner}' & wait"
+        argv = systemd.bounded_argv(
+            ['/bin/sh', '-c', body], int(time.monotonic_ns() + 1e9),
+        )
+        started = time.monotonic()
+        pids: list[int] = []
+        try:
+            result = run_command(argv, timeout=60.0, check=False)
+            elapsed = time.monotonic() - started
+            assert _the_bound_killed_it(result.returncode), result
+            spent = 1.0 + systemd.MANAGER_KILL_AFTER
+            assert elapsed < spent + 10.0, (elapsed, spent)
+            assert leader.exists(), leader
+            assert child.exists(), child
+            pids = [int(leader.read_text()), int(child.read_text())]
+            deadline = time.monotonic() + 5.0
+            while any(_still_running(pid) for pid in pids) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            # THE WHOLE TREE IS GONE -- and it is gone because of the BOUND,
+            # and not because the host's `timeout` was kind enough to
+            # signal the group: this host's `timeout` signals the command
+            # alone, and the descendant outlived it until the bound ended
+            # the group itself.
+            assert not any(_still_running(pid) for pid in pids), (
+                result.returncode,
+                round(elapsed, 2),
+                [(pid, _the_state_of(pid)) for pid in pids],
+            )
+        finally:
+            for pid in pids:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+
     def test_the_bound_ends_the_tree_even_when_the_host_s_timeout_does_not(
         self, tmp_path, monkeypatch,
     ):
@@ -1273,41 +1338,27 @@ class TestTheBound:
         monkeypatch.setattr(systemd, 'TIMEOUT', str(fake))
         monkeypatch.setattr(systemd, '_CAPABILITY', None)
 
-        leader = tmp_path / 'leader'
-        child = tmp_path / 'child'
-        inner = f'trap "" TERM; echo $$ > {child}; exec >/dev/null 2>&1; sleep 30'
-        body = "trap '' TERM; " + f"echo $$ > {leader}; sh -c '{inner}' & wait"
-        argv = systemd.bounded_argv(
-            ['/bin/sh', '-c', body], int(time.monotonic_ns() + 1e9),
+        self._the_tree_is_gone_with_a_timeout_of(
+            A_TIMEOUT_OF_ANOTHER_FAMILY, tmp_path, monkeypatch,
         )
-        started = time.monotonic()
-        pids: list[int] = []
-        try:
-            result = run_command(argv, timeout=60.0, check=False)
-            elapsed = time.monotonic() - started
-            assert _the_bound_killed_it(result.returncode), result
-            spent = 1.0 + systemd.MANAGER_KILL_AFTER
-            assert elapsed < spent + 10.0, (elapsed, spent)
-            assert leader.exists(), leader
-            assert child.exists(), child
-            pids = [int(leader.read_text()), int(child.read_text())]
-            deadline = time.monotonic() + 5.0
-            while any(_still_running(pid) for pid in pids) and time.monotonic() < deadline:
-                time.sleep(0.05)
-            # THE WHOLE TREE IS GONE — and it is gone because of the BOUND,
-            # and not because the host's `timeout` was kind enough to
-            # signal the group: this host's `timeout` signals the command
-            # alone, and the descendant outlived it until the bound ended
-            # the group itself.
-            assert not any(_still_running(pid) for pid in pids), (
-                result.returncode,
-                round(elapsed, 2),
-                [(pid, _the_state_of(pid)) for pid in pids],
-            )
-        finally:
-            for pid in pids:
-                with contextlib.suppress(OSError):
-                    os.kill(pid, signal.SIGKILL)
+
+    def test_the_bound_ends_the_tree_even_when_the_host_s_timeout_reports_the_escalation_as_124(
+        self, tmp_path, monkeypatch,
+    ):
+        """THE ESCALATION IS NOT READ OUT OF THE STATUS ALONE. A family of
+        `timeout` that reports the escalation as 124 says the same thing as
+        a family that reports it as 124 when the command merely STOPPED on
+        the stop signal -- and the two are different: a command that stopped
+        leaves its tree to the SCOPE, and a command that was KILLED does
+        not.
+
+        So the bound asks the CLOCK: the kill can only have come after the
+        grace the bound asked for, and a timeout that is still alive at the
+        end of that grace has escalated. The tree is gone on this host too.
+        """
+        self._the_tree_is_gone_with_a_timeout_of(
+            A_TIMEOUT_THAT_REPORTS_THE_ESCALATION_AS_124, tmp_path, monkeypatch,
+        )
 
     def test_the_deadline_is_written_in_the_clock_the_command_reads(self):
         """THE DEADLINE IS IN THE COMMAND'S OWN CLOCK. The command inside
