@@ -505,6 +505,15 @@ doubt the record is KEPT: a file that might be closed is a file a rollback
 has to be able to open again. And the descriptor is closed there and then, so
 that nothing is left open with nobody left to close it.
 
+“WHOLE” IS WHAT THE COMPENSATION ACHIEVED, NOT A GUARANTEE. The file is
+looked at through the descriptor that is still open, and the answer decides:
+the mode it had, the retired mode, or neither of them. A file that carries
+NEITHER is not touched — somebody else changed it, and a mode this tool did
+not ask for is not overwritten — and the same goes for a file that cannot be
+looked at and for a descriptor that is not the file the record named. In all
+three cases the record is KEPT and the operator is told that the file was not
+put back.
+
 AND AN INTERRUPT BEFORE THE CHANGE LEAVES NOTHING OPEN. The interrupt landed
 before the mode was changed — while the mode the file had was being read —
 so nothing was changed, and there is nothing to put back. The descriptor is

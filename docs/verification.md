@@ -707,9 +707,12 @@ descriptor open, and the production code — which asks the kernel whether the
 descriptor is still ours — would then be told the truth about a close that
 did not happen. EVERY test that fakes a close uses this one helper — the
 publish, the sudoers rule, the removal of the rule, the slot file and the
-pool's directory — and every one of them asserts that the descriptor is
-invalid afterwards, so no test leaves a descriptor open until the process
-ends. The helper also models the two other ways a close can end: an INTERRUPT
+pool's directory — and every one of them checks the descriptor the way its
+own case calls for: a close that failed on Linux RELEASED the number, and
+the test says so, while an INTERRUPTED close may have left it open, and the
+test says THAT instead. So no test leaves a descriptor open until the process
+ends, and no test claims a release that did not happen. The helper also models
+the two other ways a close can end: an INTERRUPT
 before the descriptor went away (`releases=False`), and a close that fails
 only the first time (`times=1`) — both of them are what the production code
 asks the kernel about.
