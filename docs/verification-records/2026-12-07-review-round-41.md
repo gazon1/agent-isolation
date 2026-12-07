@@ -10,7 +10,7 @@ image, one commit.
 | What | Value |
 |---|---|
 | Base commit | `be286f9` (`origin/main`) — the branch stands on it |
-| Commit under test | `ba51672d4630af6bb379e267626b574b6e347253` — the tree was **clean** while the suites ran |
+| Commit under test | `06fc00b4e5007b31c223f577eb2ac567741b7fcd` — the tree was **clean** while the suites ran |
 | Tag | `review41-verified` points at that commit |
 | Image | `agent-account-vm:latest` — id `sha256:f75de611052330db3bd62a252dd4fbe5fee4b5f42a25c39259d4545037d89cfc` |
 | Distro | Fedora Linux 45 (Container Image) |
@@ -22,12 +22,12 @@ image, one commit.
 **The commit under test is a commit, not a tree.** Every log of this run
 carries the line:
 
-    release evidence: verification_commit=ba51672d4630af6bb379e267626b574b6e347253 tree=clean
+    release evidence: verification_commit=06fc00b4e5007b31c223f577eb2ac567741b7fcd tree=clean
 
 `tree=clean` says that nothing was uncommitted in the checkout the suites ran
 from, and the SHA says WHICH commit that was. This record is added AFTER the
 run, in commits of its own, and it changes nothing of the product:
-`git diff ba51672d4630af6bb379e267626b574b6e347253..HEAD --name-only` names
+`git diff 06fc00b4e5007b31c223f577eb2ac567741b7fcd..HEAD --name-only` names
 this file and nothing else.
 
 ## 2. What this round was
@@ -45,7 +45,8 @@ the rollback put the mode back onto the stranger's file.
 | 2 | **the proof of a SLOT FILE is a PIN** | a hard link to the closed file, in the tool's own root-owned state directory (mode 0700), made through the descriptor and not through the path. The link holds the inode alive, so the filesystem cannot hand that number to a stranger while the journal names ours |
 | 3 | **a record without a proof is KEPT** | a journal written before this round names a path and a number, and that is not a proof. The resource is kept, the journal is kept, and the operator is told. The same goes for a marker that cannot be read, a pin that cannot be read, and a pin that is gone |
 | 4 | **the verdict is asked again before every destructive step** | the retirement of the pool, and the move-aside of the pool and of the base, ask the host what the object is NOW. A directory that was replaced between the plan and the removal keeps its slot files' modes and stays in the journal |
-| 5 | **the harness of the bound test is fixed** | the ten-second budget of `test_the_bound_kills_the_whole_tree` did not hold on a loaded runner. The budget of the TEST is now sixty seconds, the descendant gives up stdout and stderr so a surviving descendant is an assertion and not a hang, and the promise of the bound — a second and a bit, and BOTH processes — is still checked. The bound of the PRODUCT is not changed |
+| 5 | **the exit status of the bound is read in EVERY way a host reports it** | a GNU \`timeout\` of a newer coreutils raises the signal on itself when it kills the command, so the death of the process is \`-9\`; a \`timeout\` of an older one exits with 128 + the signal, and the same death is \`137\`. The test named one of the two, so it failed on the runner and passed here. The helper names all THREE — 124, -9 and 137 — and the check that stays is the one that matters: the whole TREE is gone |
+| 6 | **the harness of the bound test is fixed** | the ten-second budget of `test_the_bound_kills_the_whole_tree` did not hold on a loaded runner. The budget of the TEST is now sixty seconds, the descendant gives up stdout and stderr so a surviving descendant is an assertion and not a hang, and the promise of the bound — a second and a bit, and BOTH processes — is still checked. The bound of the PRODUCT is not changed |
 
 The architecture of #74 and #76 is NOT touched by this round: `claims.py` is
 still the one place that says what a resource is, `publish_directory()` still
@@ -64,7 +65,7 @@ on purpose, and §4 says so.
 | I4 | a marker that cannot be read is UNKNOWN, and the pool is KEPT | `test_a_pool_whose_marker_cannot_be_read_is_not_removed` |
 | I5 | a journal without markers keeps the pool | `test_a_journal_without_markers_keeps_the_pool` |
 | I6 | the marker is root's alone, and the pool is not the group's to write | `test_the_marker_is_root_s_alone` |
-| I7 | a record without a marker is not a proof; another marker is FOREIGN; an unreadable one is UNKNOWN | `tests/test_claims.py::TestTheIdentityOfAProof` |
+| I7 | a record without a marker is not a proof; another marker is FOREIGN; an unreadable one is UNKNOWN | `tests/test_claims.py::TestTheMarkerOfAProof` |
 | I8 | the quarantine does not move an object without our marker | `tests/test_quarantine.py` — `test_an_object_with_a_marker_of_another_one_is_not_moved`, `test_an_object_without_a_marker_of_ours_is_not_moved`, `test_an_object_whose_marker_cannot_be_read_is_not_moved` |
 
 ## 4. What the run did NOT prove
@@ -121,23 +122,47 @@ Named here rather than found out later:
 
 | Run | Result |
 |---|---|
-| `pytest -q --cov=agent_isolation --ignore=tests/test_vm_install.py` (the unprivileged suite) | **2088 passed, 62 skipped** in 276.54s (0:04:36) — coverage **90 %** (90.25 %), the floor of 85 % reached |
-| `pytest tests/test_install_sh.py` (the installer, without the network) | **104 passed, 2 skipped** in 198.09s (0:03:18) — with NO network |
-| `AGENT_ISOLATION_CONTAINER_TEST=1 pytest tests/test_container_install.py -v` | **22 passed** in 252.49s (0:04:12) |
-| `AGENT_ISOLATION_VM_TEST=1 pytest tests/test_vm_install.py -k 'TestTheRecoveryMatrixOnARealHost or sigkill' -v` (real Fedora guest) | **11 passed, 48 deselected** in 474.01s (0:07:54) |
+| `pytest -q --cov=agent_isolation --ignore=tests/test_vm_install.py` (the unprivileged suite) | **2088 passed, 62 skipped** in 195.67s (0:03:15) — coverage **90 %** (90.25 %), the floor of 85 % reached |
+| `pytest tests/test_install_sh.py` (the installer, without the network) | **104 passed, 2 skipped** in 143.41s (0:02:23) — with NO network |
+| `AGENT_ISOLATION_CONTAINER_TEST=1 pytest tests/test_container_install.py -v` | **22 passed** in 270.64s (0:04:30) |
+| `AGENT_ISOLATION_VM_TEST=1 pytest tests/test_vm_install.py -k 'TestTheRecoveryMatrixOnARealHost or sigkill' -v` (real Fedora guest) | **11 passed, 48 deselected** in 447.46s (0:07:27) |
 | `ruff check .` | All checks passed |
 | `lint-imports` | 8 contracts kept, 0 broken |
 
 Every run of this table was made in the checkout of
-`ba51672d4630af6bb379e267626b574b6e347253` with nothing uncommitted in it,
+`06fc00b4e5007b31c223f577eb2ac567741b7fcd` with nothing uncommitted in it,
 and each log carries the provenance line of §1.
 
 ## 6. The CI run of the MERGE RESULT, and what it says
 
-The run of the pull request is in the pull request itself: the `tests` workflow
-ran on the commit that carries this record, and the product of that commit is the
-product of `ba51672` and nothing else. The result is on the pull request's own
-page, and it is reported in the body of the pull request next to this record.
+The CI of this round was red ONCE, and the red was in the HARNESS of a case,
+not in the product.
+
+The run of the merge result on the commit that carried the first version of
+this record (`76fefea`) reported **1 failed, 2044 passed, 164 skipped**. The
+one failure was
+`tests/test_systemd.py::TestTheBound::test_the_bound_kills_the_whole_tree`,
+and the assertion that failed was about the EXIT STATUS of the bound:
+
+    assert result.returncode in (124, -signal.SIGKILL)   ->   assert 137 in (124, -9)
+
+A GNU `timeout` of a newer coreutils raises the signal on itself when it kills
+the command, so the death of the process is reported as `-9`; a `timeout` of an
+older one exits with 128 + the signal, and the same death is reported as
+`137`. The runner is Ubuntu and gave 137; this host is Fedora and gives -9.
+The test named ONE of the two ways a host reports a death, so it passed here
+and failed there — and it failed on the ASSERTION about the death, not on the
+bound.
+
+The helper `_the_bound_killed_it()` now names all THREE — 124 for the command
+that ran out of time, -9 for the signal, and 137 for the exit status — and
+the check that STAYS is the one that matters: the whole TREE is gone, both the
+leader and the descendant that ignores the stop. The bound of the PRODUCT is
+not changed, the case is not skipped, and it is not marked expected-failure.
+
+The run of the merge result of this branch -- the `tests` workflow on the
+commit that carries this record -- is reported on the pull request itself,
+and the body of the pull request carries its result next to this record.
 
 The CI of the PREVIOUS round was red on two cases, and both of them are
 answered by this round:
@@ -150,7 +175,7 @@ answered by this round:
    back onto it. The proof of a closed slot file is now a PIN — a hard link to
    the closed file, which holds the inode alive — so the replacement is a
    different inode and the rollback says so.
-2. `tests/test_systemd.py::TestTheBound::test_the_bound_kills_the_whole_tree` —
+2. `tests/test_systemd.py::TestTheBound::test_the_bound_kills_the_whole_tree` --
    the ten-second bound of the CASE did not hold on a loaded runner
    (`CommandTimeout`). The budget of the case is now sixty seconds, the
    descendant gives up stdout and stderr so that a surviving descendant is an
