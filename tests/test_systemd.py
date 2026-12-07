@@ -989,6 +989,25 @@ def _still_running(pid: int) -> bool:
     return state != 'Z'
 
 
+def _the_bound_killed_it(returncode: int) -> bool:
+    """Whether the exit status says the BOUND killed the command.
+
+    THE SAME DEATH IS REPORTED IN THREE WAYS, and which one a host gives
+    is the host's coreutils and not this tool's business:
+
+    * 124 -- the command ran out of time;
+    * -9 -- the process was killed by SIGKILL, which is how Python reports
+      a signal;
+    * 137 -- the same death as the exit status 128 + the signal, which is
+      what a timeout of an older coreutils reports instead of raising the
+      signal on itself.
+
+    A test that names only one of them fails on a host that gives another,
+    and it fails on the ASSERTION about the death -- not on the bound.
+    """
+    return returncode in (124, -signal.SIGKILL, 128 + signal.SIGKILL)
+
+
 class TestTheBound:
     """The bound the manager's command carries — against a REAL process.
 
@@ -1055,7 +1074,7 @@ class TestTheBound:
             elapsed = time.monotonic() - started
             # The command was killed: `timeout` reports the command's death
             # as it was - a signal, or the 124 of a command that ran out of time.
-            assert result.returncode in (124, -signal.SIGKILL), result
+            assert _the_bound_killed_it(result.returncode), result
             # The bound is SPENT, not merely passed at some point: the
             # command is dead when the bound and its grace are spent. The
             # slack above it is what a LOADED host costs the scheduling,
@@ -1111,7 +1130,7 @@ class TestTheBound:
         result = run_command(argv, timeout=10.0, check=False)
         # 124 is the command that ran out of time: the leader stopped on
         # the signal, and the bound is done with it.
-        assert result.returncode in (124, -signal.SIGKILL), result
+        assert _the_bound_killed_it(result.returncode), result
         assert leader.exists(), leader
         assert child.exists(), child
         leader_pid = int(leader.read_text())
@@ -1194,7 +1213,7 @@ class TestTheBound:
         time.sleep(1.0)
         result = run_command(argv, timeout=10.0, check=False)
         elapsed = time.monotonic() - started
-        assert result.returncode in (124, -signal.SIGKILL), result
+        assert _the_bound_killed_it(result.returncode), result
         assert marker.exists(), marker
         # The deadline was three seconds from the moment the bound was
         # written — and the command is dead by then, whatever the start
