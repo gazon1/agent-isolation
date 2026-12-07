@@ -974,6 +974,39 @@ class TestTheBusyIdentity:
         assert systemd.process_cgroup(99999999) is None
 
 
+def _the_state_of(pid: int) -> str:
+    """What the host says about a process -- for a diagnostic that has to
+    say WHAT it saw.
+
+    A process that is gone has no state to read, and a process that cannot
+    be read has no state either: both say "gone", because both mean the
+    question cannot be answered with a state, and the caller wants to know
+    that the process is not running.
+    """
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_bytes().decode('utf-8', 'replace')
+    except OSError:
+        return 'gone'
+    return stat.rsplit(') ', 1)[-1].split(' ', 1)[0]
+
+
+def _the_host_of_the_bound() -> str:
+    """The host's own `timeout` and its shell -- for the same reason.
+
+    The bound is coreutils' job, and what it does to a process group is
+    coreutils' business: a diagnostic about the bound says WHICH coreutils
+    and WHICH shell said it, so the answer is not guessed at afterwards.
+    """
+    version = ''
+    try:
+        version = subprocess.run(
+            [systemd.TIMEOUT, '--version'], capture_output=True, text=True, timeout=10
+        ).stdout.splitlines()[0]
+    except (OSError, IndexError, subprocess.SubprocessError):
+        version = 'unknown'
+    return f'{version}; sh={os.readlink("/bin/sh") if os.path.exists("/bin/sh") else "?"}'
+
+
 def _still_running(pid: int) -> bool:
     """Whether that process is still running — a zombie is not running.
 
@@ -1094,7 +1127,12 @@ class TestTheBound:
             deadline = time.monotonic() + 5.0
             while any(_still_running(pid) for pid in pids) and time.monotonic() < deadline:
                 time.sleep(0.05)
-            assert not any(_still_running(pid) for pid in pids), pids
+            assert not any(_still_running(pid) for pid in pids), (
+                result.returncode,
+                round(elapsed, 2),
+                [(pid, _the_state_of(pid)) for pid in pids],
+                _the_host_of_the_bound(),
+            )
         finally:
             # THE PROCESSES ARE THIS TEST'S TO CLEAN UP, whatever the test
             # said about them: a test that leaves a process behind leaves a
