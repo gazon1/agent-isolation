@@ -752,6 +752,56 @@ class TestTheClosedSlotIsRestored:
         assert complete is False, 'the rollback said it was finished while a close had failed'
         assert closer.calls == 1, f'the close was tried {closer.calls} times'
 
+    def test_an_interrupt_in_the_restoration_goes_on_its_way(self, tree, capsys, monkeypatch):
+        """THE OPERATOR'S Ctrl-C IS NOT AN ORDINARY FAILURE OF ONE SLOT.
+
+        The rollback puts the mode back, and the change was interrupted: the
+        mode may or may not be back, and the interrupt is not a refusal --
+        it goes on its way, and the journal is kept, because the rollback
+        did not finish.
+        """
+        store = StateStore(tree.tmp / 'state')
+        _a_closed_slot(tree, store)
+
+        def an_interrupt(descriptor, mode):
+            raise InterruptedError(errno.EINTR, 'the change was interrupted')
+
+        monkeypatch.setattr(os, 'fchmod', an_interrupt)
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        with pytest.raises(InterruptedError):
+            rollback.run()
+        assert store.exists(), 'the journal must survive an interrupted restoration'
+
+    def test_an_interrupted_close_of_the_descriptor_goes_on_its_way(self, tree, capsys, monkeypatch):
+        """A CLOSE THAT A SIGNAL INTERRUPTED IS NOT A CLOSE THAT HAPPENED.
+
+        The descriptor may still be open, and the operator has to know that:
+        the note does NOT say the descriptor was let go of all the same,
+        because nobody knows that but the kernel. And the interrupt is not
+        swallowed by the report -- it goes on its way.
+        """
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+
+        closer = CloseThatReleasesAndFails(
+            path=slot,
+            error=InterruptedError(errno.EINTR, 'the close was interrupted'),
+            releases=False,
+        ).install(monkeypatch)
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        with pytest.raises(InterruptedError):
+            rollback.run()
+        err = capsys.readouterr().err
+        assert 'may still be open' in err, err
+        assert 'was let go of all the same' not in err, err
+        assert store.exists(), 'the journal must survive an interrupted restoration'
+
+        # THE DESCRIPTOR IS STILL OPEN -- the fake does not release it, and
+        # the test closes it, so that it is not left open for good.
+        monkeypatch.undo()
+        for descriptor in closer.seen:
+            os.close(descriptor)
+
     def test_a_slot_whose_parent_is_not_a_directory_keeps_its_record(self, tree, capsys):
         """A PATH THAT CANNOT BE REACHED IS NOT A FILE THAT IS GONE.
 

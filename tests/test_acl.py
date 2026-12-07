@@ -803,6 +803,37 @@ class TestMaskPreservation:
             entries, {'user': 'agent'}, 'rX', is_dir=False, mode=0o644
         ) == [], 'a file that is not executable needs read, which it already has'
 
+    def test_the_X_bit_is_execute_on_a_file_that_is_executable_for_the_other(self):
+        """`X` IS EXECUTE WHEN THE FILE CARRIES EXECUTE FOR SOME USER.
+
+        POSIX (`acl(5)`) asks about SOME user, and not about the owner and
+        the group in particular: a file that is executable for the OTHER
+        and for nobody else carries execute for some user, and `setfacl`
+        answers `x` for `X` on it. Measured on the kernel: a regular file
+        with mode `001` gets `user:1000:--x` from `setfacl -m u:1000:X`.
+
+        A calculation that asked about the owner's and the group's execute
+        bit alone would answer `r` for such a file -- and the mask the
+        kernel really produces carries that `x`, so an unrelated named
+        entry under it gains execute in silence.
+        """
+        entries = parse_getfacl(
+            'user::rwx\nuser:nobody:rwx\t#effective:r--\ngroup::rwx\t#effective:r--\n'
+            'mask::r--\nother::---\n'
+        )
+        assert unrelated_would_widen(
+            entries, {'user': 'agent'}, 'rX', is_dir=False, mode=0o001
+        ), 'a file that is executable for the OTHER gains execute, so the unrelated entry widens'
+        assert unrelated_would_widen(
+            entries, {'user': 'agent'}, 'rX', is_dir=False, mode=0o010
+        ), 'a file that is executable for the GROUP gains execute, so the unrelated entry widens'
+        assert unrelated_would_widen(
+            entries, {'user': 'agent'}, 'rX', is_dir=False, mode=0o100
+        ), 'a file that is executable for the OWNER gains execute, so the unrelated entry widens'
+        assert unrelated_would_widen(
+            entries, {'user': 'agent'}, 'rX', is_dir=False, mode=0o000
+        ) == [], 'a file that carries no execute at all needs read, which it already has'
+
     def test_a_grant_that_would_widen_an_executable_file_is_refused(self):
         """THE SAME QUESTION, ASKED THE WAY THE PROVISIONING ASKS IT.
 

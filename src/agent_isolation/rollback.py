@@ -1208,6 +1208,12 @@ class Rollback:
         every slot was restored.
         """
         failures: list[str] = []
+        #: The interrupts that landed while the slots were walked. An
+        #: interrupt is not an ordinary failure of one slot: it is kept
+        #: here and goes on its way when the slots are walked -- so that
+        #: the other slots are still restored, and the operator's Ctrl-C is
+        #: not swallowed by the report.
+        interrupts: list[BaseException] = []
         for slot in list(self.state.retired):
             path = Path(slot.path)
             if slot.device is None or slot.inode is None:
@@ -1320,6 +1326,14 @@ class Rollback:
                 )
                 eprint(f"note: {failures[-1]}")
                 continue
+            except InterruptedError:
+                # AN INTERRUPT LANDED IN THE OPEN. `InterruptedError` is an
+                # `OSError`, so without this branch the operator's Ctrl-C
+                # would be read as "the slot could not be reopened" -- an
+                # ordinary failure of one slot, in a rollback that would go
+                # on as if nothing had happened. The interrupt goes on its
+                # way, and the record is kept.
+                raise
             except OSError as error:
                 failures.append(f"the slot {path} could not be reopened ({error.strerror or error})")
                 eprint(f"note: {failures[-1]}; its mode was not put back")
@@ -1361,6 +1375,12 @@ class Rollback:
                 elif current == RETIRED_MODE:
                     try:
                         os.fchmod(descriptor, slot.mode)
+                    except InterruptedError:
+                        # AN INTERRUPT LANDED IN THE CHANGE THAT PUTS THE
+                        # MODE BACK. The mode may or may not be back, and
+                        # the operator's Ctrl-C is not an ordinary failure
+                        # of one slot: it goes on its way.
+                        raise
                     except OSError as error:
                         failures.append(
                             f"the mode of the slot {path} was not put back ({error.strerror or error})"
@@ -1389,6 +1409,18 @@ class Rollback:
                 # go of it all the same.
                 try:
                     os.close(descriptor)
+                except InterruptedError as error:
+                    # A CLOSE THAT WAS INTERRUPTED IS NOT A CLOSE THAT
+                    # HAPPENED. The descriptor may still be open, and the
+                    # operator has to know that -- the note does NOT say the
+                    # descriptor was let go of all the same, because nobody
+                    # knows that but the kernel.
+                    failures.append(
+                        f"the slot {path} could not be closed ({error}) — the close was "
+                        "interrupted, so the descriptor may still be open"
+                    )
+                    eprint(f"note: {failures[-1]}")
+                    interrupts.append(error)
                 except (OSError, ValueError) as error:
                     # A descriptor that is NOT open any more is not a
                     # problem: there is nothing left to let go of, and the
@@ -1402,6 +1434,12 @@ class Rollback:
                         eprint(f"note: {failures[-1]}")
             if restored:
                 self._forget_the_retired_slot(slot.path)
+        if interrupts:
+            # THE INTERRUPT GOES ON ITS WAY. The slots are walked first, so
+            # that the pool is left whole as far as it can be -- and the
+            # interrupt is not swallowed by the report: it is raised, and
+            # the journal is kept, because the rollback did not finish.
+            raise interrupts[0]
         return failures
 
     def _forget_the_retired_slot(self, path: str) -> None:

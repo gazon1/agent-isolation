@@ -439,6 +439,15 @@ same — an interrupt is not a reason to leave the pool's lock held. The file
 that was being walked is closed all the same, and the pool's lock is let go
 of even when the interrupt landed before the pool was touched at all.
 
+AND "CLOSED ALL THE SAME" MEANS "THE CLOSE IS TRIED ALL THE SAME". A
+CLOSE THAT WAS ITSELF INTERRUPTED is not a close that happened: the kernel
+may not have let go of the number, and nobody but the kernel knows. So when
+the close of the pool's directory is interrupted, the number is KEPT, the
+lock it holds may still be held, and a later release asks the kernel again.
+The statements below that say the directory is closed all the same are true
+of the ATTEMPT — and nobody says the pool is free when the kernel has not
+said so.
+
 AND THE KERNEL DECIDES WHETHER A DESCRIPTOR IS STILL OURS. The handle of a
 slot file stays in the list until the kernel says the number is not a
 descriptor any more, and the number of the pool's directory stays where it is
@@ -484,15 +493,18 @@ AND AN INTERRUPT IN THE LOCK LEAVES THE POOL FREE. The interrupt landed
 inside the lock, so the retirement never went on — and the descriptor of the
 pool's directory is closed there and then, so that the pool is not left
 locked by a retirement that never happened. A descriptor left open would hold
-the lock for good.
+the lock for good — unless the close of it was interrupted too, and then the
+number is kept and the kernel is asked about it later.
 
 AND AN INTERRUPT IN THE IDENTITY READ LEAVES THE POOL FREE. The lock is
 already taken, and the identity of the directory it was taken on is read at
 that moment. An interrupt that lands in that read must not leave the
 descriptor open — it would hold the lock for good — so the descriptor is
-closed there and then, and the interrupt goes on its way. The retirement does
-not go on either: it has not proved which directory it locked, and it will
-not put modes back on a pool it may not own.
+closed there and then, and the interrupt goes on its way. A close that was
+interrupted itself is not a close that happened: the number is kept, and the
+kernel is asked about it later. The retirement does not go on either: it has
+not proved which directory it locked, and it will not put modes back on a
+pool it may not own.
 
 AND AN INTERRUPT IN THE CHANGE LEAVES THE FILE WHOLE. The interrupt landed
 inside the change of the mode, so whether the change happened is not known —
@@ -503,7 +515,9 @@ change DID happen, and the mode is put back through that very descriptor —
 so that the pool is left whole — and the record goes back with it. In any
 doubt the record is KEPT: a file that might be closed is a file a rollback
 has to be able to open again. And the descriptor is closed there and then, so
-that nothing is left open with nobody left to close it.
+that nothing is left open with nobody left to close it — unless the close of
+it was interrupted too, and then the number is kept and the kernel is asked
+about it later.
 
 “WHOLE” IS WHAT THE COMPENSATION ACHIEVED, NOT A GUARANTEE. The file is
 looked at through the descriptor that is still open, and the answer decides:
@@ -659,7 +673,17 @@ into a refusal to lock the pool, or into a cleanup failure that is swallowed
 by the report. So the interrupt is caught BEFORE the ordinary error, and it
 goes on its way: the descriptor is let go of on the way out, the directory
 is closed all the same, and the interrupt is raised when the cleanup is
-done — and never in place of the failure that was on its way.
+done — and never in place of the failure that was on its way. The close is
+TRIED all the same: a close that was interrupted itself is not a close that
+happened, so the number is kept and the kernel is asked about it later.
+
+AND AN INTERRUPTED LOOK IS NOT AN ANSWER EITHER. The rule that says "is the
+file gone" is asked of the kernel, and so is the question "is this
+directory the pool": an interrupt that lands in either of them is not "the
+file is there" and not "this is not the pool" — it is the operator's Ctrl-C,
+and it goes on its way. There is no cleanup here that must not be skipped, so
+the interrupt is not held back for one: the record is kept, and the run stops
+where the operator asked it to stop.
 
 AND A LOOK THAT WAS INTERRUPTED IS ASKED AGAIN. The look has no side
 effect, so the kernel is asked once more, and the answer is taken from the

@@ -765,9 +765,8 @@ def x_means_execute(is_dir: bool, mode: int | None = None) -> bool:
     """Whether the capital `X` of a grant means EXECUTE on this target.
 
     POSIX (`acl(5)`) says: `X` is execute on a DIRECTORY, and on a regular file
-    it is execute only when the file ALREADY carries execute permission — for
-    the owner, or for the group when a group entry is the one being changed. A
-    regular file that is not executable gets `r` and not `x`.
+    it is execute only when the file ALREADY carries execute permission for
+    SOME user. A regular file that is not executable gets `r` and not `x`.
 
     So the answer is asked of the MODE, and not of the entries: the mode is
     what the kernel keeps for the file itself, and the entries are what the
@@ -775,15 +774,21 @@ def x_means_execute(is_dir: bool, mode: int | None = None) -> bool:
     would be narrower than the mask `setfacl` really produces — and an
     unrelated named entry under that mask would gain execute in silence.
 
-    The mode is the OWNER's and the GROUP's execute bit: a grant that is
-    changed for one of them is answered by one of them, and a file that
-    carries execute for either of them may have it for both.
+    And it is the execute bit of ANY class: a file that carries execute for
+    the owner, or for the group, or for the other -- carries execute for
+    SOME user, and that is what POSIX asks about. Measured on the kernel:
+    a regular file with mode `001` -- execute for the other and for nobody
+    else -- gets `X` as `--x` from `setfacl -m u:1000:X`, and so does a file
+    with mode `100` or `010`. A calculation that looked at the owner's and
+    the group's execute bit alone would answer `r` for a file the kernel
+    answers `x` for -- and the mask that `setfacl` really produces carries
+    that `x`, so an unrelated named entry under it gains execute in silence.
     """
     if is_dir:
         return True
     if mode is None:
         return False
-    return bool(mode & 0o110)
+    return bool(mode & 0o111)
 
 
 def mask_covers(

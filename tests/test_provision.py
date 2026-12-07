@@ -2230,6 +2230,40 @@ class TestTheRetirementIsNotThrownAway:
             'the record of a slot in a directory that cannot be proved to be the pool was taken back'
         )
 
+    def test_the_record_that_cannot_be_proved_is_reported(self, tree, capsys):
+        """A RECORD THAT CANNOT BE PROVED IS KEPT, AND THE OPERATOR IS TOLD WHY.
+
+        The record names no pool, and what the directory that took the pool's
+        place holds proves nothing about it -- so the record is kept. A run
+        that ends with a record it cannot settle has to say so, and not
+        leave the operator to find the journal and work it out alone: a
+        record the tool cannot settle is settled by hand, and a record that
+        is thrown away is not.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        slot = pool / 'slot-2'
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        # A record of the OLD shape: it names no pool.
+        store.save(State(retired=[RetiredSlot(path=str(slot), mode=0o660)]))
+        provisioner = build_provisioner(ctx, store)
+        provisioner._retired = [str(slot)]
+
+        # The pool is moved away, and another directory takes its place -- and
+        # it holds a file with the pool's own name.
+        pool.rename(pool.parent / 'moved-away')
+        pool.mkdir()
+        (pool / 'slot-1').write_text('not the pool\n', encoding='utf-8')
+
+        provisioner._forget_the_removed_slots()
+
+        assert [record.path for record in provisioner.journal.state.retired] == [str(slot)], (
+            'the record of a slot in a directory that cannot be proved to be the pool was taken back'
+        )
+        said = capsys.readouterr().err
+        assert 'cannot be proved' in said, said
+        assert 'by hand' in said, said
+
     def test_the_record_of_a_removed_slot_in_a_directory_that_is_not_the_pool_is_kept(self, tree, capsys):
         """A DIRECTORY THAT TOOK THE PLACE OF THE POOL IS NOT THE POOL.
 

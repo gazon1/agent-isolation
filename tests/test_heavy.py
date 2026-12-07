@@ -2481,6 +2481,315 @@ class TestTheAdmission:
             heavy.prove_the_kernel_has_no_claim([_cfg(tmp_path).state_dir / 'slot-0'], 'be removed')
 
 
+class TestTheInterruptIsNotAnAnswer:
+    """AN INTERRUPT IS NOT AN ANSWER, AND NOT A REFUSAL EITHER.
+
+    `InterruptedError` is an `OSError`, so every `except OSError` in the
+    tool would read the operator's Ctrl-C as an ordinary failure: a refusal
+    to lock the pool, a refusal to close a slot, a look that could not be
+    answered -- or an ordinary ANSWER about a file nobody looked at.
+
+    So every place that touches the kernel asks the interrupt apart from the
+    ordinary error, and lets it go on its way: the cleanup is not skipped,
+    and the operator's Ctrl-C is not swallowed by a report.
+    """
+
+    @staticmethod
+    def _slot(tmp_path, mode=0o660):
+        """A slot file with the modes the playbook declares."""
+        path = tmp_path / 'slot-0'
+        path.write_text('', encoding='utf-8')
+        path.chmod(mode)
+        return path
+
+    def test_an_interrupt_in_the_open_of_the_pool_directory_is_not_a_refusal(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE INTERRUPT GOES ON ITS WAY, AND THE POOL IS NOT LOCKED.
+
+        The open of the pool's directory is the first thing the retirement
+        does, and an interrupt that lands there is not "the pool directory
+        cannot be locked": the operator's Ctrl-C is not a refusal, and the
+        pool is not left locked by a retirement that never went on.
+        """
+        slot = self._slot(tmp_path)
+        real_open = os.open
+
+        def an_interrupt(path, *args, **kwargs):
+            if str(path) == str(tmp_path):
+                raise InterruptedError(errno.EINTR, 'the open was interrupted')
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'open', an_interrupt)
+        before = len(os.listdir('/proc/self/fd'))
+        with pytest.raises(InterruptedError):
+            heavy.Retirement([slot]).close()
+        assert len(os.listdir('/proc/self/fd')) == before, 'a descriptor was left open'
+
+        # THE POOL IS FREE: another retirement takes the lock and goes on.
+        monkeypatch.setattr(os, 'open', real_open)
+        other = heavy.Retirement([slot])
+        other.close()
+        try:
+            assert stat.S_IMODE(slot.stat().st_mode) == heavy.RETIRED_MODE
+        finally:
+            other.release()
+
+    def test_an_interrupt_in_the_open_of_a_slot_is_not_a_refusal(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A SLOT THAT COULD NOT BE OPENED IS NOT A SLOT THAT IS REFUSED.
+
+        The operator's Ctrl-C is not "cannot close this file to new
+        participants", and the slot is left exactly as it was: the pool is
+        let go of on the way out, and the interrupt goes on its way.
+        """
+        slot = self._slot(tmp_path)
+        real_open = os.open
+
+        def an_interrupt(path, *args, **kwargs):
+            if str(path) == str(slot):
+                raise InterruptedError(errno.EINTR, 'the open was interrupted')
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'open', an_interrupt)
+        before = len(os.listdir('/proc/self/fd'))
+        with pytest.raises(InterruptedError):
+            heavy.Retirement([slot]).close()
+        assert len(os.listdir('/proc/self/fd')) == before, 'a descriptor was left open'
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the slot must be as it was'
+
+    def test_an_interrupt_in_the_look_at_a_slot_leaves_no_descriptor_open(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """AN INTERRUPTED LOOK LEAVES NO DESCRIPTOR OPEN.
+
+        The file was opened, and the look at it was interrupted: the
+        descriptor is ours, so it is closed there and then -- and the
+        interrupt goes on its way, instead of being read as "the file could
+        not be looked at".
+        """
+        slot = self._slot(tmp_path)
+        real_fstat = os.fstat
+
+        def an_interrupt(number):
+            try:
+                target = os.readlink(f'/proc/self/fd/{number}')
+            except OSError:
+                target = ''
+            if target == str(slot):
+                raise InterruptedError(errno.EINTR, 'the look was interrupted')
+            return real_fstat(number)
+
+        monkeypatch.setattr(os, 'fstat', an_interrupt)
+        before = len(os.listdir('/proc/self/fd'))
+        with pytest.raises(InterruptedError):
+            heavy.Retirement([slot]).close()
+        assert len(os.listdir('/proc/self/fd')) == before, 'a descriptor was left open'
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the slot must be as it was'
+
+    def test_an_interrupt_in_the_preliminary_look_at_a_slot_is_not_a_refusal(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE PRELIMINARY LOOK IS A LOOK, AND AN INTERRUPTED ONE IS NOT AN ANSWER.
+
+        The slot is looked at before it is opened, to see whether it is a
+        plain file at all. An interrupt that lands in that look is not
+        "this is not a regular file": the operator's Ctrl-C goes on its
+        way, and the file is not judged at all.
+        """
+        slot = self._slot(tmp_path)
+        real_lstat = os.lstat
+
+        def an_interrupt(path, *args, **kwargs):
+            if str(path) == str(slot):
+                raise InterruptedError(errno.EINTR, 'the look was interrupted')
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'lstat', an_interrupt)
+        before = len(os.listdir('/proc/self/fd'))
+        with pytest.raises(InterruptedError):
+            heavy.Retirement([slot]).close()
+        assert len(os.listdir('/proc/self/fd')) == before, 'a descriptor was left open'
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the slot must be as it was'
+
+    def test_an_interrupt_in_the_change_leaves_the_file_whole(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """AN INTERRUPTED CHANGE IS NOT A CHANGE THAT DID NOT HAPPEN.
+
+        `InterruptedError` is an `OSError`, so without this the change that
+        was interrupted would be read as one that PROVABLY did not happen --
+        and the file would be left closed to new participants with a record
+        that says it was never closed. So the question is asked of the file
+        itself, through the descriptor that is still open: the change DID
+        happen, the mode goes back through that very descriptor, and the
+        record goes back with it.
+        """
+        slot = self._slot(tmp_path)
+        real_fchmod = os.fchmod
+        recorded = []
+        cancelled = []
+
+        def an_interrupt(number, mode):
+            if mode == heavy.RETIRED_MODE:
+                real_fchmod(number, mode)
+                raise InterruptedError(errno.EINTR, 'the change was interrupted')
+            return real_fchmod(number, mode)
+
+        monkeypatch.setattr(os, 'fchmod', an_interrupt)
+        retirement = heavy.Retirement(
+            [slot],
+            on_intent=lambda path, mode, identity, pool: recorded.append(path),
+            on_cancelled=lambda path: cancelled.append(path),
+        )
+        before = len(os.listdir('/proc/self/fd'))
+        with pytest.raises(InterruptedError):
+            retirement.close()
+        assert len(os.listdir('/proc/self/fd')) == before, 'a descriptor was left open'
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the slot must be as it was'
+        assert recorded == [slot], 'the intent was not recorded before the change'
+        assert cancelled == [slot], 'the record of the intent was not taken back'
+
+    def test_an_interrupt_in_the_mode_that_goes_back_is_not_swallowed(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE INTERRUPT OF THE MODE-BACK IS NOT SWALLOWED BY THE REPORT.
+
+        The mode could not be put back, and the reason was an interrupt: the
+        operator's Ctrl-C goes on its way when the cleanup is done -- and
+        the mode is NOT put back, which is said, because a mode that was not
+        put back is a slot that is still closed to new participants.
+        """
+        slot = self._slot(tmp_path)
+        real_fchmod = os.fchmod
+
+        def an_interrupt(number, mode):
+            if mode != heavy.RETIRED_MODE:
+                raise InterruptedError(errno.EINTR, 'the change was interrupted')
+            return real_fchmod(number, mode)
+
+        retirement = heavy.Retirement([slot])
+        retirement.close()
+        monkeypatch.setattr(os, 'fchmod', an_interrupt)
+        with pytest.raises(InterruptedError):
+            retirement.release()
+        assert stat.S_IMODE(slot.stat().st_mode) == heavy.RETIRED_MODE, 'the mode was put back'
+        assert any('could not be put back' in problem for _, problem in retirement.failures), (
+            retirement.failures
+        )
+
+    def test_a_look_at_a_slot_descriptor_that_was_interrupted_is_asked_again(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE SLOT'S OWN DESCRIPTOR IS ASKED ABOUT AGAIN.
+
+        The number a handle holds may be another file's by the time the
+        release comes, so the file behind it is looked at -- and a look that
+        was interrupted is asked again, and the interrupt is kept: the
+        operator's Ctrl-C goes on its way when the cleanup is done.
+        """
+        slot = self._slot(tmp_path)
+        real_fstat = os.fstat
+        asked = {'n': 0}
+
+        def an_interrupt_once(number):
+            try:
+                target = os.readlink(f'/proc/self/fd/{number}')
+            except OSError:
+                target = ''
+            if target == str(slot):
+                asked['n'] += 1
+                if asked['n'] == 2:
+                    # THE SECOND LOOK AT THE SLOT'S DESCRIPTOR: the one the
+                    # release asks to find out whose number it is.
+                    raise InterruptedError(errno.EINTR, 'the look was interrupted')
+            return real_fstat(number)
+
+        retirement = heavy.Retirement([slot])
+        retirement.close()
+        monkeypatch.setattr(os, 'fstat', an_interrupt_once)
+        with pytest.raises(InterruptedError):
+            retirement.release()
+        assert asked['n'] == 3, 'the look at the slot was not asked again'
+
+    def test_an_interrupted_close_of_a_descriptor_is_not_swallowed(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A CLOSE THAT A SIGNAL INTERRUPTED IS KEPT, AND NOT SWALLOWED.
+
+        The retirement failed, and the cleanup closes the descriptor. A close
+        that was interrupted is not a close that happened -- so the number is
+        kept -- and the interrupt is kept too: it goes on its way when the
+        cleanup is done, and it does not take the place of the failure that
+        was on its way.
+        """
+        slot = self._slot(tmp_path)
+        real_close = os.close
+        real_fchmod = os.fchmod
+        interrupted = []
+
+        def a_change_that_cannot_be_made(descriptor, mode):
+            raise OSError(errno.EACCES, 'the mode could not be changed')
+
+        def a_close_that_is_interrupted(descriptor):
+            if not interrupted:
+                interrupted.append(descriptor)
+                raise InterruptedError(errno.EINTR, 'the close was interrupted')
+            return real_close(descriptor)
+
+        monkeypatch.setattr(os, 'fchmod', a_change_that_cannot_be_made)
+        monkeypatch.setattr(os, 'close', a_close_that_is_interrupted)
+        with pytest.raises(AgentAccountError) as caught:
+            heavy.Retirement([slot]).close()
+        assert 'cannot close' in str(caught.value), str(caught.value)
+        assert any('could not let go of everything it held' in note for note in caught.value.__notes__), (
+            caught.value.__notes__
+        )
+
+        # THE KERNEL IS ASKED: a later release lets go of the number when it
+        # is still ours, and does not close it when it is not.
+        monkeypatch.setattr(os, 'close', real_close)
+        monkeypatch.setattr(os, 'fchmod', real_fchmod)
+
+    def test_an_interrupted_look_at_a_slot_is_not_an_answer(self, tmp_path, monkeypatch):
+        """A LOOK THAT WAS INTERRUPTED IS NOT AN ANSWER.
+
+        The rule that says "is the file gone" is asked of the kernel, and an
+        interrupt that lands in that look is not "the file is there": it is
+        the operator's Ctrl-C, and it goes on its way. An answer that nobody
+        proved is not an answer at all.
+        """
+        slot = self._slot(tmp_path)
+
+        def an_interrupt(path, *args, **kwargs):
+            raise InterruptedError(errno.EINTR, 'the look was interrupted')
+
+        monkeypatch.setattr(os, 'lstat', an_interrupt)
+        with pytest.raises(InterruptedError):
+            heavy.where_the_slot_is(slot, None)
+
+    def test_an_interrupted_look_at_the_pool_is_not_an_answer(self, tmp_path, monkeypatch):
+        """THE POOL THAT CANNOT BE TOLD APART IS NOT A POOL THAT IS NOT THE POOL.
+
+        The directory that holds the slot is compared with the identity the
+        record names. An interrupt that lands in that comparison is not
+        "this is not the pool": it is the operator's Ctrl-C, and it goes on
+        its way, and the record is kept.
+        """
+        identity = (os.stat(tmp_path).st_dev, os.stat(tmp_path).st_ino)
+        real_stat = os.stat
+
+        def an_interrupt(path, *args, **kwargs):
+            if str(path) == str(tmp_path):
+                raise InterruptedError(errno.EINTR, 'the look was interrupted')
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'stat', an_interrupt)
+        with pytest.raises(InterruptedError):
+            heavy.the_directory_is_the_pool(tmp_path, identity)
+
+
 class TestWhatCannotBeInspected:
     """A descriptor that cannot be inspected is not a descriptor that is gone.
 

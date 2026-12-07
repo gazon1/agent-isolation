@@ -1849,10 +1849,30 @@ class Provisioner:
         THE PATH DOES NOT RESOLVE IS NOT THE FILE IS GONE: the record is
         taken back only when the file is PROVABLY gone -- the same rule the
         settlement of a failed restoration uses.
+
+        AND A RECORD THAT CANNOT BE PROVED IS KEPT, AND THE OPERATOR IS
+        TOLD WHY. An older journal wrote the record without the pool's
+        identity, and there is nothing to compare: the directory that is
+        found now may be the pool, and it may be a directory that took the
+        pool's place -- so the file the record named is not proved gone, and
+        the record is kept. A run that ends with a record it cannot settle
+        has to say so, and not leave the operator to find the journal and
+        work it out alone: a record the tool cannot settle is settled by
+        hand, and a record that is thrown away is not.
         """
         for slot in list(self.journal.state.retired):
-            if self._the_slot_is_provably_gone(slot.path):
+            where = heavy.where_the_slot_is(
+                Path(slot.path), self._the_pool_of_the_record(slot.path)
+            )
+            if where == heavy.SLOT_GONE:
                 self.journal.unretired(slot.path)
+                continue
+            if where == heavy.SLOT_UNKNOWN:
+                eprint(
+                    f"note: the record of the retired slot {slot.path} is kept — the pool that "
+                    "held it cannot be proved, so the file may be there under another name, in "
+                    "the directory the pool was moved to. Settle the record by hand."
+                )
 
     def _release_surplus_slots(self) -> list[tuple[Path, str]]:
         """Let go of the slot files this run retired.

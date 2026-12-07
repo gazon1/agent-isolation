@@ -281,6 +281,15 @@ is either the object that was audited or a refusal. What the audit cannot read i
 skipped either — a directory it may not list, or a path whose ACL it cannot read, is a
 refusal in `apply` and UNVERIFIED in `check`, never a silent pass.
 
+**`X` is `x` on a file that is ALREADY executable, and `r` on one that is not.** POSIX
+(`acl(5)`) says so, and `setfacl` does it: on a **regular file** the `X` of `rX` means
+*execute* when the file carries an execute bit for **somebody** — the owner, the group
+or the other — and *read* when it carries none at all. A **directory** always gets `x`,
+because a directory nobody may enter is of no use. So `rX` on a toolchain means
+"read everywhere, and execute on the programs" — and the tool measures the mask it is
+about to write against the mode the file really carries, so a grant that would widen an
+executable file is seen as the widening it is, and is refused.
+
 A shared resource may not be a directory that **contains** the developer's home.
 The grant on a toolchain is recursive, so `--toolchain /` would hand the agent `rX`
 over the whole filesystem, the home's readable dotfiles included — and the removal
