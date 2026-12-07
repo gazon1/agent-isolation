@@ -368,6 +368,27 @@ identity check AT THE MOMENT it is observed, not a proof of ownership — and
 no protection is promised against changes made outside this tool's own
 admission lock.
 
+## The pool is OURS only when the host says so, and it is MOVED before it goes
+
+The pool is taken away BEFORE anything else, and taking it away means changing
+the mode of the slot files inside it. So the pool is asked the same question
+the account is asked — the one policy in `claims`, with the proof the journal
+carries — and a pool that cannot be shown to be this tool's is not taken away
+at all: its slot files keep the modes they have, its name stays where it is,
+and the journal is kept with it. The identity is asked AGAIN right before the
+retirement starts, because the plan may be a moment older than the change.
+
+And a directory is not removed where it stands. A removal works on a PATH,
+and a path is free to mean something else by the time the removal happens — so
+the pool (and the base that holds it) are MOVED into the tool's own
+quarantine: a root-owned directory, mode 0700, inside its own state
+directory. The move never replaces a name, the object AT ITS NEW NAME is the
+one that is looked at, and the playbook is given the name inside the
+quarantine and never the name somebody else may have taken over. An object
+that is not the one that was named goes BACK where it was; when even that
+cannot be done, it stays in the quarantine and the operator is told where it
+is.
+
 ## The private group belongs to the account
 
 The group that carries the account's own name is the account's group: an

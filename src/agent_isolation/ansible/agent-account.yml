@@ -134,6 +134,16 @@
     #: created, and then the pool goes and the base stays as it was found.
     agent_heavy_remove_pool: false
     agent_heavy_remove_base: false
+    #: WHERE the pool and the base were MOVED, when rollback took them aside.
+    #: A directory is not removed where it stands: it is moved into the
+    #: tool's own quarantine first, and the object at its NEW name is the one
+    #: that is looked at and removed. So the playbook removes a name inside a
+    #: directory nobody else may write in, and never a path that somebody
+    #: else may have taken over in the meantime. Empty when nothing was moved
+    #: -- a directory that could not be confirmed is not moved, and is not
+    #: removed either.
+    agent_heavy_quarantine_pool: ""
+    agent_heavy_quarantine_base: ""
 
   tasks:
     # -- the group ---------------------------------------------------------
@@ -646,23 +656,29 @@
     # The pool and the base that holds it are SEPARATE ownership units, and
     # they are removed separately: a base directory that predated `apply` is
     # the host's own, and only the pool this tool created inside it goes.
+    #
+    # WHAT IS REMOVED IS THE OBJECT THAT WAS MOVED ASIDE, never the path it
+    # used to stand at. The caller moves a confirmed directory into its own
+    # quarantine and looks at the object at its NEW name; so the removal here
+    # is of a name inside a directory nobody else may write in, and a path
+    # that somebody took over in the meantime is never removed.
     - name: Remove the shared heavy pool this tool created
       ansible.builtin.file:
-        path: "{{ agent_heavy_pool }}"
+        path: "{{ agent_heavy_quarantine_pool }}"
         state: absent
       when:
         - agent_account_state == 'absent'
         - agent_heavy_remove_pool | bool
-        - agent_heavy_pool | length > 0
+        - agent_heavy_quarantine_pool | length > 0
 
     - name: Remove the shared heavy base directory this tool created
       ansible.builtin.file:
-        path: "{{ agent_heavy_base }}"
+        path: "{{ agent_heavy_quarantine_base }}"
         state: absent
       when:
         - agent_account_state == 'absent'
         - agent_heavy_remove_base | bool
-        - agent_heavy_base | length > 0
+        - agent_heavy_quarantine_base | length > 0
 
     # -- ACLs --------------------------------------------------------------
     #

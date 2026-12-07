@@ -1477,6 +1477,16 @@ a pool that still works. A **dry run** changes nothing, so it cannot close the p
 the same question read-only (the kernel's lock table and the open descriptors) and refuses
 the same pools.
 
+The pool is taken away only when the host **confirms** it is this tool's pool: the identity
+the journal carries is compared with the one the directory carries now, and the answer is
+asked again right before the retirement starts, because the plan may be a moment older than
+the change. A pool that was replaced at the same path is somebody else's pool — its slot
+files keep their modes, its name stays where it is, and the journal is kept. And a directory
+is not removed where it stands: the pool (and the base) are **moved** into the tool's own
+quarantine — a root-owned directory, mode 0700, inside its own state directory — and the
+object **at its new name** is the one that is looked at and removed. So the removal can never
+act on a path that somebody else took over in the meantime.
+
 `check` verifies all of it: the ownership, the modes, the slot numbering, the budget, and —
 with the kernel rather than with the modes — that the agent can really open a slot read/write
 and really **read the budget**: the budget is the file both identities count against, and a

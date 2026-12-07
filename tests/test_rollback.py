@@ -12,7 +12,7 @@ import time
 import pytest
 from click.testing import CliRunner
 
-from agent_isolation import bootstrap, heavy, systemd
+from agent_isolation import bootstrap, heavy, quarantine, systemd
 from agent_isolation.accounts import GroupEntry
 from agent_isolation.bootstrap import BuiltConfig, Deps
 from agent_isolation.cli import cli
@@ -669,6 +669,43 @@ class TestTheSharedPool:
         rollback.run()
         assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
 
+    def test_the_pool_is_moved_aside_before_it_is_removed(self, tree, capsys, the_kernel_sees_every_process):
+        """THE POOL IS NOT REMOVED WHERE IT STANDS.
+
+        A removal works on a path, and a path is free to mean something else
+        by the time the removal happens. So the pool is MOVED into the tool's
+        own quarantine, the object at its new name is the one that is looked
+        at, and that is what is removed -- and the quarantine is emptied
+        afterwards, so the tool leaves nothing of its own behind.
+        """
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        (pool / 'slot-0').touch()
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        rollback = build_rollback(ctx, store)
+        rollback.run()
+        moved = ctx.ansible.variables['agent_heavy_quarantine_pool']
+        assert moved, 'the pool was removed where it stood'
+        assert not pool.exists(), 'the pool is still where it was'
+        assert not os.path.exists(moved), 'the object that was moved aside is still there'
+        assert not quarantine.quarantine_dir(ctx.cfg.state_dir).exists(), 'the quarantine was left behind'
+
+    def test_the_base_is_moved_aside_before_it_is_removed(self, tree, capsys, the_kernel_sees_every_process):
+        """The same for the directory that holds the pools."""
+        ctx = tree.context()
+        base = base_dir(ctx.cfg)
+        base.mkdir(parents=True)
+        store = StateStore(tree.tmp / 'state')
+        store.save(State(owned={'heavy-base': 'created'}))
+        rollback = build_rollback(ctx, store)
+        rollback.run()
+        moved = ctx.ansible.variables['agent_heavy_quarantine_base']
+        assert moved, 'the base was removed where it stood'
+        assert not base.exists(), 'the base is still where it was'
+        assert not os.path.exists(moved), 'the object that was moved aside is still there'
+
     def test_the_pool_is_closed_to_new_participants_while_the_playbook_removes_it(
         self, tree, capsys, the_kernel_sees_every_process
     ):
@@ -690,7 +727,11 @@ class TestTheSharedPool:
         inner = ctx.ansible.run
 
         def watched(variables, check=False):
-            seen['mode'] = stat.S_IMODE((pool / 'slot-0').stat().st_mode)
+            # THE POOL IS MOVED ASIDE BEFORE THE PLAYBOOK REMOVES IT, so the
+            # slot file is looked at where it is NOW: the point of the test
+            # is the mode the slot carries while the pool is being removed.
+            where = pathlib.Path(variables.get('agent_heavy_quarantine_pool') or str(pool))
+            seen['mode'] = stat.S_IMODE((where / 'slot-0').stat().st_mode)
             inner(variables, check=check)
 
         ctx.ansible.run = watched
@@ -737,6 +778,10 @@ class TestTheSharedPool:
         store.save(State(owned={'heavy-pool': 'created'}, passwd='L'))
         real_fstat = os.fstat
         seen: dict[int, int] = {}
+        # The pool's INODE, not its path: the directory is moved aside before
+        # the playbook removes it, and the descriptor still carries the same
+        # object under its new name.
+        pool_inode = pool.stat().st_ino
 
         def failing_fstat(descriptor):
             # The identity of the directory is read ONCE when the lock is
@@ -744,12 +789,12 @@ class TestTheSharedPool:
             # fails.
             seen[descriptor] = seen.get(descriptor, 0) + 1
             try:
-                target = os.readlink(f'/proc/self/fd/{descriptor}')
+                info = real_fstat(descriptor)
             except OSError:
-                target = None
-            if target == str(pool) and seen[descriptor] > 1:
+                return real_fstat(descriptor)
+            if info.st_ino == pool_inode and seen[descriptor] > 1:
                 raise OSError(errno.EIO, 'Input/output error')
-            return real_fstat(descriptor)
+            return info
 
         monkeypatch.setattr(os, 'fstat', failing_fstat)
         rollback = build_rollback(ctx, store)

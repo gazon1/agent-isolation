@@ -802,6 +802,72 @@ class TestTheClosedSlotIsRestored:
         for descriptor in closer.seen:
             os.close(descriptor)
 
+    def test_two_interrupted_closes_are_both_exceptions(self, tree, capsys, monkeypatch):
+        """EVERY INTERRUPT OF THE WALK GOES ON ITS WAY, AND NONE OF THEM IS TEXT.
+
+        This apply closed two slots, and the operator's signal landed on both
+        closes. Both interrupts are exceptions -- the second one is chained to
+        the first, so the traceback shows both -- and NEITHER of them is
+        written into a note: a note is prose, and an interrupt has to stay an
+        exception.
+        """
+        store = StateStore(tree.tmp / 'state')
+        pool = tree.tmp / 'state' / 'heavy' / 'default'
+        pool.mkdir(parents=True, exist_ok=True)
+        slots = []
+        for number in (0, 1):
+            slot = pool / f'slot-{number}'
+            slot.touch()
+            slot.chmod(0o600)
+            status = slot.stat()
+            slots.append(
+                RetiredSlot(
+                    path=str(slot),
+                    mode=0o644,
+                    device=status.st_dev,
+                    inode=status.st_ino,
+                    pool_device=None,
+                    pool_inode=None,
+                )
+            )
+        store.save(State(owned={'group': 'created'}, retired=slots))
+
+        real_close = os.close
+        kept_open = []
+
+        def an_interrupted_close(number):
+            try:
+                target = os.readlink(f'/proc/self/fd/{number}')
+            except OSError:
+                target = ''
+            if target.startswith(str(pool)):
+                # A CLOSE THAT WAS INTERRUPTED IS NOT A CLOSE THAT HAPPENED,
+                # and every close raises an interrupt of its OWN.
+                kept_open.append(number)
+                raise InterruptedError(errno.EINTR, 'the close was interrupted')
+            return real_close(number)
+
+        monkeypatch.setattr(os, 'close', an_interrupted_close)
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        with pytest.raises(InterruptedError) as caught:
+            rollback.run()
+
+        chain = []
+        current = caught.value
+        while current is not None and current not in chain:
+            chain.append(current)
+            current = current.__cause__ or current.__context__
+        assert len(chain) >= 2, chain
+        assert all(isinstance(item, InterruptedError) for item in chain), chain
+        assert not getattr(caught.value, '__notes__', []), 'an interrupt must not become a note'
+        assert store.exists(), 'the journal must survive an interrupted restoration'
+
+        # THE DESCRIPTORS ARE STILL OPEN -- the close was interrupted, and
+        # the test closes them, so that they are not left open for good.
+        monkeypatch.undo()
+        for descriptor in kept_open:
+            os.close(descriptor)
+
     def test_a_slot_whose_parent_is_not_a_directory_keeps_its_record(self, tree, capsys):
         """A PATH THAT CANNOT BE REACHED IS NOT A FILE THAT IS GONE.
 
@@ -1517,6 +1583,214 @@ class TestTheProofs:
 
         saved = State.from_json(store.path.read_text())
         assert saved.owned['heavy-pool'] == 'adopted', saved.owned
+
+
+class TestThePoolThatIsNotOurs:
+    """A pool at the path is not this tool's pool, and the rollback knows it.
+
+    THE POOL IS TAKEN AWAY BEFORE ANYTHING ELSE, and taking it away means
+    changing the MODE of the slot files inside it. So the identity of the
+    pool is asked twice: when the plan is built, and again right before the
+    retirement starts and right before the removal. A pool that was replaced
+    in between is somebody else's pool: its slot files keep the modes they
+    have, its name stays where it is, and the journal stays too.
+    """
+
+    def _a_pool_of_ours(self, tree, ctx, store, *, slots=('slot-0', 'slot-1')):
+        """A pool this apply made, and the proof of the identity it carries."""
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        status = pool.stat()
+        for name in slots:
+            (pool / name).touch()
+        store.save(
+            State(
+                owned={'heavy-pool': 'created'},
+                proofs={'heavy-pool': encode_identity(status.st_dev, status.st_ino)},
+            )
+        )
+        return pool
+
+    def test_the_slots_of_a_pool_that_was_made_again_keep_their_modes(self, tree, capsys):
+        """The pool at the path is somebody else's, with slots in it.
+
+        The modes of its slot files are the modes somebody else chose, and a
+        rollback that closed them would change files that are not this
+        tool's. So they stay.
+        """
+        ctx = _a_host(tree, agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        pool = self._a_pool_of_ours(tree, ctx, store)
+        _another_directory_at(pool)
+        (pool / 'slots').write_text('2\n', encoding='utf-8')
+        for name, mode in (('slot-0', 0o640), ('slot-1', 0o604)):
+            (pool / name).touch()
+            (pool / name).chmod(mode)
+
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert stat.S_IMODE((pool / 'slot-0').stat().st_mode) == 0o640, 'the mode of a foreign slot was changed'
+        assert stat.S_IMODE((pool / 'slot-1').stat().st_mode) == 0o604, 'the mode of a foreign slot was changed'
+        assert (pool / 'slots').exists(), 'the budget of a foreign pool was removed'
+        assert complete is False, 'the rollback said it was finished while a resource was left'
+        assert store.exists(), 'the journal must survive a resource that is not ours'
+        assert 'not the one this apply created' in err, err
+
+    def test_a_pool_that_is_replaced_after_the_plan_is_not_taken_away(self, tree, capsys):
+        """THE WINDOW BETWEEN THE PLAN AND THE CHANGE.
+
+        The plan was built when the pool was ours, and the pool at the path
+        was replaced before the rollback acted on it. The identity is asked
+        AGAIN right before the retirement starts, and the answer is what
+        stops it: the slot files of somebody else's pool keep their modes.
+        """
+        ctx = _a_host(tree, agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        pool = self._a_pool_of_ours(tree, ctx, store)
+        rollback = build_rollback(ctx, store)
+        plan = rollback.build_plan()
+        assert plan.take_pool is True, 'the plan was built when the pool was ours'
+
+        _another_directory_at(pool)
+        (pool / 'slot-0').touch()
+        (pool / 'slot-0').chmod(0o640)
+        # THE PLAN IS THE ONE THAT WAS BUILT: the host is asked no question
+        # about the pool again, so the rollback acts on what it planned --
+        # and the identity it has to check is the one it recorded.
+        rollback.build_plan = lambda facts=None: plan
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert stat.S_IMODE((pool / 'slot-0').stat().st_mode) == 0o640, 'the mode of a foreign slot was changed'
+        assert complete is False, 'the rollback said it was finished while a resource was left'
+        assert store.exists(), 'the journal must survive a resource that is not ours'
+        assert 'not taken away' in err, err
+
+    def test_a_base_that_is_replaced_after_the_plan_is_not_removed(self, tree, capsys):
+        """The same window, for the directory that holds the pools.
+
+        The base is removed by a path, so a base that was replaced in between
+        would be somebody else's directory. The identity is asked again right
+        before the removal, and the foreign base stays where it is.
+        """
+        ctx = _a_host(tree, agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        base = base_dir(ctx.cfg)
+        base.mkdir(parents=True)
+        status = base.stat()
+        store.save(
+            State(
+                owned={'heavy-base': 'created'},
+                proofs={'heavy-base': encode_identity(status.st_dev, status.st_ino)},
+            )
+        )
+        rollback = build_rollback(ctx, store)
+        plan = rollback.build_plan()
+        assert plan.account.remove_heavy_base is True, 'the plan was built when the base was ours'
+
+        _another_directory_at(base)
+        (base / 'somebody-elses-pool').mkdir()
+        rollback.build_plan = lambda facts=None: plan
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert (base / 'somebody-elses-pool').is_dir(), 'a foreign base was removed'
+        assert ctx.ansible.variables['agent_heavy_remove_base'] is False, 'the playbook was told to remove it'
+        assert complete is False, 'the rollback said it was finished while a resource was left'
+        assert store.exists(), 'the journal must survive a resource that is not ours'
+        assert 'not the one this apply created' in err, err
+
+    def test_a_pool_that_is_a_link_is_not_taken_away(self, tree, capsys):
+        """A LINK AT THE POOL'S PATH IS NOT A POOL.
+
+        The name is read with `lstat`, so a link is told apart from the
+        directory it points at -- and neither the link nor what it leads to
+        is this tool's.
+        """
+        ctx = _a_host(tree, agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        pool = self._a_pool_of_ours(tree, ctx, store)
+        elsewhere = tree.tmp / 'somebody-elses-pool'
+        elsewhere.mkdir()
+        (elsewhere / 'slot-0').touch()
+        _another_directory_at(pool)
+        pool.rmdir()
+        pool.symlink_to(elsewhere, target_is_directory=True)
+
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert pool.is_symlink(), 'the link was removed'
+        assert (elsewhere / 'slot-0').exists(), 'what the link leads to was touched'
+        assert complete is False, 'the rollback said it was finished while a resource was left'
+        assert store.exists(), 'the journal must survive a resource that is not ours'
+        assert 'not the one this apply created' in err, err
+
+    def test_a_pool_that_is_a_file_is_not_taken_away(self, tree, capsys):
+        """A FILE AT THE POOL'S PATH IS NOT A POOL EITHER."""
+        ctx = _a_host(tree, agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        pool = self._a_pool_of_ours(tree, ctx, store)
+        _another_file_at(pool)
+
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert pool.read_text(encoding='utf-8') == 'not a directory\n', 'the file was removed'
+        assert complete is False, 'the rollback said it was finished while a resource was left'
+        assert store.exists(), 'the journal must survive a resource that is not ours'
+        assert 'not the one this apply created' in err, err
+
+    def test_a_pool_that_cannot_be_read_is_kept(self, tree, capsys, monkeypatch):
+        """A POOL NOBODY MAY LIST IS NOT AN EMPTY ONE.
+
+        The slot files of a pool nobody may read may be in there, and their
+        modes are not this tool's to change. So the pool is kept, the journal
+        is kept, and the operator is told.
+        """
+        ctx = _a_host(tree, agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        pool = self._a_pool_of_ours(tree, ctx, store)
+        real_listdir = os.listdir
+
+        def unreadable(path):
+            if str(path) == str(pool):
+                raise PermissionError(errno.EACCES, 'Permission denied')
+            return real_listdir(path)
+
+        monkeypatch.setattr(os, 'listdir', unreadable)
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert pool.is_dir(), 'the pool was removed'
+        assert complete is False, 'the rollback said it was finished while a resource was left'
+        assert store.exists(), 'the journal must survive a resource that is not ours'
+        assert 'cannot be read' in err, err
+
+    def test_a_pool_whose_identity_cannot_be_read_is_kept(self, tree, capsys, monkeypatch):
+        """A LOOK THAT FAILED IS NOT AN ANSWER.
+
+        The identity of the pool could not be read, so nobody can say the pool
+        at that path is this tool's -- and a state nobody could confirm is
+        kept, together with the journal that says what was left behind.
+        """
+        ctx = _a_host(tree, agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        pool = self._a_pool_of_ours(tree, ctx, store)
+        real_lstat = os.lstat
+
+        def unreadable(path):
+            if str(path) == str(pool):
+                raise PermissionError(errno.EACCES, 'Permission denied')
+            return real_lstat(path)
+
+        monkeypatch.setattr(os, 'lstat', unreadable)
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert pool.is_dir(), 'the pool was removed'
+        assert complete is False, 'the rollback said it was finished while a resource was left'
+        assert store.exists(), 'the journal must survive a resource that is not ours'
+        assert 'cannot confirm' in err, err
 
 
 # ---------------------------------------------------------------------------

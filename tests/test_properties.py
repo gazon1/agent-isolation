@@ -294,11 +294,15 @@ def test_bits_cover_never_grants_missing_bit(granted, needed, is_dir):
 @given(a_path_with_a_mask(), st.booleans())
 @settings(max_examples=150)
 def test_a_grant_the_mask_already_covers_widens_nothing(entries, is_dir):
-    # The grant the mask already holds: it changes nothing for anybody else.
+    # The grant the mask already holds: it changes nothing for anybody else,
+    # because the mask is then PRESERVED (`--no-mask`) and is not
+    # recalculated at all. So the policy does not refuse.
     mask = next(entry for entry in entries if entry.tag == "mask")
     needed = "".join(bit for bit in "rwx" if bit in mask.perms)
     assert mask_covers(entries, needed, is_dir)
-    assert unrelated_would_widen(entries, {"user": "agent", "group": "agent"}, needed, is_dir) == []
+    assert mask_covers_grant(
+        entries, needed, is_dir, our_entities={"user": "agent", "group": "agent"}
+    ) is True
 
 
 @given(a_path_with_its_acl(), PERM_STR, st.booleans())
@@ -309,7 +313,6 @@ def test_the_refusal_is_exactly_the_widening(entries, needed, is_dir):
     covered = mask_covers(entries, needed, is_dir)
     widened = unrelated_would_widen(entries, {"user": "agent", "group": "agent"}, needed, is_dir)
     if covered:
-        assert widened == []
         assert mask_covers_grant(entries, needed, is_dir, our_entities={"user": "agent", "group": "agent"}) is True
         return
     if widened:

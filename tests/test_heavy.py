@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -1291,6 +1292,47 @@ class TestTheReservationThatCannotBeChecked:
         monkeypatch.setattr(heavy, 'holds_open', lambda pid, path: True)
         assert heavy.reservation_outcome(cfg) == heavy.RESERVATION_HELD
 
+    def test_a_start_time_that_cannot_be_read_is_not_a_changed_identity(self, tmp_path, monkeypatch):
+        """AN IDENTITY THAT COULD NOT BE READ IS NOT AN IDENTITY THAT CHANGED.
+
+        The start time is the part of a process's identity the kernel does not
+        reuse, and it is read on BOTH sides of the question. When one of the
+        two reads cannot be made -- the process is gone, or this reader is not
+        allowed to look at it -- the lock the kernel names may still be our
+        ancestor's. So nothing is proven, and the answer is UNKNOWN: a proven
+        absence here would send a session that IS covered by a slot into the
+        pool for a second one.
+        """
+        cfg = _cfg(tmp_path)
+        pool = make_pool(cfg, slots=1)
+        inode = os.lstat(pool / 'slot-0').st_ino
+        pid = os.getpid()
+        monkeypatch.setattr(heavy, 'flock_holders', lambda: [(pid, inode)])
+        monkeypatch.setattr(heavy, 'holds_open', lambda pid, path: True)
+        monkeypatch.setattr(heavy, '_starttime', lambda number: None)
+        assert heavy.reservation_outcome(cfg) == heavy.RESERVATION_UNKNOWN
+
+    def test_a_slot_that_cannot_be_looked_at_is_not_a_free_slot(self, tmp_path, monkeypatch):
+        """A SLOT THAT COULD NOT BE LOOKED AT IS NOT A SLOT THAT IS FREE.
+
+        The kernel named a holder of a lock on that slot's inode, and the slot
+        itself cannot be inspected -- so the number of the inode is unknown,
+        and the lock cannot be matched to it. Skipping the slot would answer
+        "nobody of ours holds a slot", and that is a proof nobody made.
+        """
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=1)
+        real_stat = os.stat
+
+        def a_slot_that_cannot_be_looked_at(path, *args, **kwargs):
+            if str(path).endswith('slot-0'):
+                raise PermissionError(errno.EACCES, 'the slot could not be looked at')
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(heavy.os, 'stat', a_slot_that_cannot_be_looked_at)
+        monkeypatch.setattr(heavy, 'flock_holders', lambda: [(os.getpid(), 1)])
+        assert heavy.reservation_outcome(cfg) == heavy.RESERVATION_UNKNOWN
+
     def test_a_session_under_a_claim_the_kernel_cannot_check_is_refused(self, tree, monkeypatch):
         """The unit `build`, a marker that names the shared pool, and a kernel
         that will not answer: the reservation may be real, and neither the
@@ -2505,6 +2547,132 @@ class TestTheInterruptIsNotAnAnswer:
         path.write_text('', encoding='utf-8')
         path.chmod(mode)
         return path
+
+    def test_two_interrupts_are_both_exceptions(self):
+        """EVERY INTERRUPT STAYS AN EXCEPTION.
+
+        Two interrupts may land in one cleanup, and the second one is NOT
+        written into the first as a NOTE: a note is prose, and the operator's
+        second Ctrl-C has to stay an exception -- one the traceback shows and
+        one a caller can catch by its type.
+        """
+        retirement = heavy.Retirement([])
+        first = KeyboardInterrupt('the first interrupt')
+        second = InterruptedError(errno.EINTR, 'the second interrupt')
+        retirement._remember_the_interrupt(first)
+        retirement._remember_the_interrupt(second)
+
+        taken = retirement._take_the_interrupt()
+
+        assert isinstance(taken, BaseException), taken
+        assert not getattr(taken, '__notes__', []), 'an interrupt must not become a note'
+        chain = []
+        current = taken
+        while current is not None and current not in chain:
+            chain.append(current)
+            current = current.__cause__ or current.__context__
+        assert first in chain, chain
+        assert second in chain, chain
+
+    def test_an_interrupted_budget_is_not_a_missing_budget(self, tmp_path, monkeypatch):
+        """THE BUDGET WAS NOT READ, SO IT IS NOT ABSENT.
+
+        The budget that could not be read because the operator's signal landed
+        is not a budget that is not there: the two identities would disagree
+        about the size of the pool, and the one that reads "there is no
+        budget" falls back to a private pool. So the interrupt goes on its
+        way, and the question is not answered with a guess.
+        """
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=2)
+        real_read_text = Path.read_text
+
+        def an_interrupt(self_path, *args, **kwargs):
+            if str(self_path) == str(heavy.budget_path(cfg)):
+                raise InterruptedError(errno.EINTR, 'the budget could not be read')
+            return real_read_text(self_path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, 'read_text', an_interrupt)
+        with pytest.raises(InterruptedError):
+            heavy.read_budget(cfg)
+
+    def test_an_interrupted_budget_entry_is_not_a_missing_budget(self, tmp_path, monkeypatch):
+        """THE BUDGET'S ENTRY WAS NOT LOOKED AT, SO IT IS NOT ABSENT.
+
+        `lstat` on the budget was interrupted, and a budget that could not be
+        inspected is a budget the two identities would disagree about -- not
+        a budget that is not there.
+        """
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=2)
+        real_lstat = os.lstat
+
+        def an_interrupt(path, *args, **kwargs):
+            if str(path) == str(heavy.budget_path(cfg)):
+                raise InterruptedError(errno.EINTR, 'the look was interrupted')
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'lstat', an_interrupt)
+        with pytest.raises(InterruptedError):
+            heavy.budget_entry(cfg)
+
+    def test_an_interrupted_pool_is_not_an_absent_pool(self, tmp_path, monkeypatch):
+        """THE POOL WAS NOT LOOKED AT, SO IT IS NOT ABSENT.
+
+        A pool that cannot be inspected is not a pool that is not there: the
+        agent would count against a private pool while the developer counts
+        against the shared one, and the two would run unaccounted against a
+        budget neither of them was counting.
+        """
+        cfg = _cfg(tmp_path)
+        make_pool(cfg, slots=2)
+        real_lstat = os.lstat
+
+        def an_interrupt(path, *args, **kwargs):
+            if str(path) == str(heavy.pool_dir(cfg)):
+                raise InterruptedError(errno.EINTR, 'the look was interrupted')
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'lstat', an_interrupt)
+        with pytest.raises(InterruptedError):
+            heavy.pool_entry(cfg)
+
+    def test_the_locks_that_could_not_be_read_are_not_no_locks(self, tmp_path, monkeypatch):
+        """THE KERNELS LIST OF LOCKS WAS NOT READ, SO IT IS NOT EMPTY.
+
+        `/proc/locks` could not be read because the operator's signal landed,
+        and a reader that treats that as "nobody holds a lock" concludes that
+        a busy pool is free. So the interrupt goes on its way.
+        """
+        real_read_text = Path.read_text
+
+        def an_interrupt(self_path, *args, **kwargs):
+            if str(self_path) == '/proc/locks':
+                raise InterruptedError(errno.EINTR, 'the list could not be read')
+            return real_read_text(self_path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, 'read_text', an_interrupt)
+        with pytest.raises(InterruptedError):
+            heavy.flock_claims()
+
+    def test_the_start_time_that_could_not_be_read_is_not_an_identity(self, tmp_path, monkeypatch):
+        """A START TIME THAT COULD NOT BE READ IS NOT AN IDENTITY.
+
+        The start time is the part of a process's identity the kernel does not
+        reuse, and it is what tells our ancestor from a process that took its
+        pid. A read that was interrupted is not an identity -- and it is not a
+        changed one either.
+        """
+        real_read_text = Path.read_text
+
+        def an_interrupt(self_path, *args, **kwargs):
+            if '/stat' in str(self_path):
+                raise InterruptedError(errno.EINTR, 'the identity could not be read')
+            return real_read_text(self_path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, 'read_text', an_interrupt)
+        with pytest.raises(InterruptedError):
+            heavy._starttime(os.getpid())
 
     def test_an_interrupt_in_the_open_of_the_pool_directory_is_not_a_refusal(
         self, tmp_path, monkeypatch, the_kernel_sees_every_process

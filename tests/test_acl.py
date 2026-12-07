@@ -27,6 +27,7 @@ from agent_isolation.acl import (
     may_use,
     parse_getfacl,
     playbook_grants,
+    recalculated_mask,
     revoked_grants,
     system_user_name,
     unrelated_would_widen,
@@ -777,31 +778,45 @@ class TestMaskPreservation:
     def test_the_X_bit_is_resolved_before_the_union(self):
         """`X` is not a bit: it means execute-on-a-directory, read-on-a-file. Compared
         as the letter, `'x' in "rX"` is False and the execute bit vanishes from the
-        calculation — the same shape of hole as the owning-group one."""
-        entries = parse_getfacl('user::rwx\ngroup::rwx\t#effective:r--\nmask::r--\nother::---\n')
-        assert unrelated_would_widen(entries, {'user': 'agent'}, 'rX', is_dir=True), 'a DIRECTORY gains execute, so the owning group widens'
-        assert unrelated_would_widen(entries, {'user': 'agent'}, 'rX', is_dir=False) == [], 'a FILE needs read, which it already has'
+        calculation — the same shape of hole as the owning-group one.
+
+        The bit is resolved BEFORE the mask is calculated, and where it shows is
+        the mask that is KEPT: a grant of `rX` on a directory needs the execute
+        bit, the mask does not carry it, and the mask has to be recalculated; on a
+        plain file the grant needs read alone, the mask covers it, and the mask is
+        left exactly as it is.
+        """
+        entries = parse_getfacl('user::rwx\ngroup::r--\t#effective:r--\nmask::r--\nother::---\n')
+        assert not mask_covers_grant(entries, 'rX', is_dir=True), (
+            'a DIRECTORY needs the execute bit, and the mask does not carry it'
+        )
+        assert mask_covers_grant(entries, 'rX', is_dir=False), (
+            'a FILE needs read, which the mask already carries'
+        )
 
     def test_the_X_bit_is_execute_on_a_file_that_is_already_executable(self):
         """`X` IS EXECUTE ON A REGULAR FILE THAT IS ALREADY EXECUTABLE.
 
         POSIX (`acl(5)`) says so, and `setfacl` does it: on an executable
         regular file, `X` is `x` and not `r`. So the mask that `setfacl`
-        really produces carries that `x` -- and an unrelated named entry
-        under it gains execute. A calculation that resolved `X` to `r` for
-        every regular file would be NARROWER than the kernel's mask, and
-        the widening would happen in silence.
+        really produces carries that `x`. A calculation that resolved `X` to
+        `r` for every regular file would be NARROWER than the kernel's mask.
+
+        WHERE THE BIT SHOWS IS THE MASK THAT IS KEPT: on an executable file the
+        grant needs the execute bit, the mask does not carry it, and the mask
+        has to be recalculated; on a file that is not executable the grant needs
+        read alone, the mask covers it, and the mask is left exactly as it is.
         """
         entries = parse_getfacl(
-            'user::rwx\nuser:nobody:rwx\t#effective:r--\ngroup::rwx\t#effective:r--\n'
+            'user::rwx\ngroup::r--\t#effective:r--\n'
             'mask::r--\nother::---\n'
         )
-        assert unrelated_would_widen(
-            entries, {'user': 'agent'}, 'rX', is_dir=False, mode=0o755
-        ), 'an EXECUTABLE file gains execute, so the unrelated entry widens'
-        assert unrelated_would_widen(
-            entries, {'user': 'agent'}, 'rX', is_dir=False, mode=0o644
-        ) == [], 'a file that is not executable needs read, which it already has'
+        assert not mask_covers_grant(entries, 'rX', is_dir=False, mode=0o755), (
+            'an EXECUTABLE file gains execute, and the mask does not carry it'
+        )
+        assert mask_covers_grant(entries, 'rX', is_dir=False, mode=0o644), (
+            'a file that is not executable needs read, which the mask already carries'
+        )
 
     def test_the_X_bit_is_execute_on_a_file_that_is_executable_for_the_other(self):
         """`X` IS EXECUTE WHEN THE FILE CARRIES EXECUTE FOR SOME USER.
@@ -814,25 +829,24 @@ class TestMaskPreservation:
 
         A calculation that asked about the owner's and the group's execute
         bit alone would answer `r` for such a file -- and the mask the
-        kernel really produces carries that `x`, so an unrelated named
-        entry under it gains execute in silence.
+        kernel really produces carries that `x`.
         """
         entries = parse_getfacl(
-            'user::rwx\nuser:nobody:rwx\t#effective:r--\ngroup::rwx\t#effective:r--\n'
+            'user::rwx\ngroup::r--\t#effective:r--\n'
             'mask::r--\nother::---\n'
         )
-        assert unrelated_would_widen(
-            entries, {'user': 'agent'}, 'rX', is_dir=False, mode=0o001
-        ), 'a file that is executable for the OTHER gains execute, so the unrelated entry widens'
-        assert unrelated_would_widen(
-            entries, {'user': 'agent'}, 'rX', is_dir=False, mode=0o010
-        ), 'a file that is executable for the GROUP gains execute, so the unrelated entry widens'
-        assert unrelated_would_widen(
-            entries, {'user': 'agent'}, 'rX', is_dir=False, mode=0o100
-        ), 'a file that is executable for the OWNER gains execute, so the unrelated entry widens'
-        assert unrelated_would_widen(
-            entries, {'user': 'agent'}, 'rX', is_dir=False, mode=0o000
-        ) == [], 'a file that carries no execute at all needs read, which it already has'
+        assert not mask_covers_grant(entries, 'rX', is_dir=False, mode=0o001), (
+            'a file that is executable for the OTHER gains execute'
+        )
+        assert not mask_covers_grant(entries, 'rX', is_dir=False, mode=0o010), (
+            'a file that is executable for the GROUP gains execute'
+        )
+        assert not mask_covers_grant(entries, 'rX', is_dir=False, mode=0o100), (
+            'a file that is executable for the OWNER gains execute'
+        )
+        assert mask_covers_grant(entries, 'rX', is_dir=False, mode=0o000), (
+            'a file that carries no execute at all needs read, which it already has'
+        )
 
     def test_a_grant_that_would_widen_an_executable_file_is_refused(self):
         """THE SAME QUESTION, ASKED THE WAY THE PROVISIONING ASKS IT.
@@ -853,6 +867,69 @@ class TestMaskPreservation:
                 False,
                 our_entities={'user': 'agent', 'group': 'agent-dev'},
                 mode=0o755,
+            )
+        message = str(caught.value)
+        assert 'widen permissions nobody asked about' in message, message
+        assert 'nobody' in message, message
+
+    def test_the_mask_is_recalculated_from_the_group_class_and_not_from_the_old_mask(self):
+        """THE MASK `setfacl` PRODUCES IS THE UNION OF THE GROUP CLASS.
+
+        It is NOT the old mask raised to cover the grant: the kernel recalculates
+        it, and the old mask's bits do not go into the union. Measured on the
+        kernel, one case per line:
+
+        * `user::rw-, user:nobody:rw-, group::r--, mask::r--` plus `u:root:--x`
+          gave `mask::rwx` -- the named entry's own bits are in the union, and the
+          mask grows over them;
+        * `user::rw-, user:nobody:r--, group::r--, mask::rwx` plus `u:root:--x`
+          gave `mask::r-x` -- the old mask's `w` is NOT in the union, and the mask
+          SHRINKS;
+        * `user::rw-, group::rwx, mask::r--` plus `u:root:--x` gave `mask::rwx` --
+          the OWNING GROUP puts its own bits into the union;
+        * `user::rwx, group::---, mask::r--` plus `u:root:--x` gave `mask::--x` --
+          the OWNER does not: `user::` is outside the mask and out of the union.
+        """
+        assert recalculated_mask(
+            parse_getfacl('user::rw-\nuser:nobody:rw-\t#effective:r--\ngroup::r--\t#effective:r--\nmask::r--\nother::---\n'),
+            '--x',
+        ) == 'rwx', 'the named entry\'s own bits are in the union'
+        assert recalculated_mask(
+            parse_getfacl('user::rw-\nuser:nobody:r--\t#effective:r--\ngroup::r--\t#effective:r--\nmask::rwx\nother::---\n'),
+            '--x',
+        ) == 'r-x', 'the old mask is not part of the union, and the mask shrinks'
+        assert recalculated_mask(
+            parse_getfacl('user::rw-\ngroup::rwx\t#effective:r--\nmask::r--\nother::---\n'),
+            '--x',
+        ) == 'rwx', 'the owning group puts its own bits into the union'
+        assert recalculated_mask(
+            parse_getfacl('user::rwx\ngroup::---\t#effective:---\nmask::r--\nother::---\n'),
+            '--x',
+        ) == '--x', 'the owner is outside the mask and out of the union'
+
+    def test_a_grant_that_would_reveal_a_hidden_bit_of_an_unrelated_entry_is_refused(self):
+        """THE HIDDEN BITS OF A THIRD PARTY'S ENTRY ARE THE THIRD PARTY'S OWN.
+
+        Measured on the kernel: `user::rwx, user:nobody:rw-, group::r--, mask::r--`
+        plus `u:root:--x` gave `mask::rwx`, so `nobody` -- whose own entry says
+        `rw-` and whose effective bits were `r--` -- GAINED the write the mask had
+        been hiding. A calculation that took the old mask for granted would say
+        `r-x` here and report nothing, and the third party would gain a write in
+        silence. So it is a refusal, and it names the entry.
+        """
+        entries = parse_getfacl(
+            'user::rwx\nuser:nobody:rw-\t#effective:r--\ngroup::r--\t#effective:r--\n'
+            'mask::r--\nother::---\n'
+        )
+        assert unrelated_would_widen(entries, {'user': 'agent'}, '--x', is_dir=True), (
+            'the write that the mask was hiding would become effective'
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            mask_covers_grant(
+                entries,
+                '--x',
+                True,
+                our_entities={'user': 'agent', 'group': 'agent-dev'},
             )
         message = str(caught.value)
         assert 'widen permissions nobody asked about' in message, message

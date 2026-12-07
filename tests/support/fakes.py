@@ -5,8 +5,11 @@ else. They are deliberately dumb: the behaviour under test lives in the
 production modules, not here.
 """
 
+import contextlib
 import errno
 import os
+import pathlib
+import shutil
 import stat
 
 from agent_isolation.acl import AclEntry, ObjectFacts, parse_getfacl
@@ -290,7 +293,15 @@ class FakeRunner(Runner):
 
 
 class RecordingAnsible(Ansible):
-    """The declarative half, recorded instead of played."""
+    """The declarative half, recorded instead of played.
+
+    ONE THING IS PLAYED, BECAUSE THE TEST WOULD BE A LIE WITHOUT IT: the
+    removal of what the rollback moved aside. The playbook removes the
+    objects that were moved into the quarantine, and a fake that recorded the
+    request and left the objects where they were would make every test that
+    rolls a pool back leave debris behind -- and would hide the fact that the
+    quarantine is emptied.
+    """
 
     def __init__(self, cfg, runner):
         super().__init__(cfg, runner)
@@ -298,10 +309,31 @@ class RecordingAnsible(Ansible):
 
     def run(self, variables, check=False):
         self.calls.append({'variables': variables, 'check': check})
+        if check:
+            return
+        for key in ('agent_heavy_quarantine_pool', 'agent_heavy_quarantine_base'):
+            path = variables.get(key)
+            if not path:
+                continue
+            _remove_what_the_playbook_would_remove(path)
 
     @property
     def variables(self):
         return self.calls[-1]['variables']
+
+
+def _remove_what_the_playbook_would_remove(path: str) -> None:
+    """What `file: state=absent` does to a path: the path is gone."""
+    target = pathlib.Path(path)
+    try:
+        info = os.lstat(target)
+    except OSError:
+        return
+    if stat.S_ISDIR(info.st_mode):
+        shutil.rmtree(target, ignore_errors=True)
+    else:
+        with contextlib.suppress(OSError):
+            os.unlink(target)
 
 
 class FakeStat:

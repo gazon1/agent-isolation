@@ -389,6 +389,11 @@ def read_budget(cfg: Config) -> int | None:
     """
     try:
         text = budget_path(cfg).read_text(encoding="utf-8").strip()
+    except InterruptedError:
+        # AN INTERRUPT IS NOT AN ANSWER. The budget could not be read because
+        # the operator's signal landed, and "the budget is not there" is not
+        # what that says. The interrupt goes on its way.
+        raise
     except (OSError, UnicodeDecodeError):
         return None
     try:
@@ -414,6 +419,10 @@ def budget_entry(cfg: Config) -> os.stat_result | None:
         entry = os.lstat(budget_path(cfg))
     except FileNotFoundError:
         return None
+    except InterruptedError:
+        # The look was interrupted: it is not an answer, and it is not a
+        # refusal either. The interrupt goes on its way.
+        raise
     except OSError as error:
         raise AgentAccountError(
             f"cannot inspect the slot budget {budget_path(cfg)}: {error.strerror or error}. A budget "
@@ -458,6 +467,10 @@ def pool_entry_at(path: Path) -> os.stat_result | None:
         entry = os.lstat(path)
     except FileNotFoundError:
         return None
+    except InterruptedError:
+        # The look was interrupted: it is not an answer, and it is not a
+        # refusal either. The interrupt goes on its way.
+        raise
     except OSError as error:
         raise AgentAccountError(
             f"cannot inspect the shared heavy pool {path}: {error.strerror or error}. A pool "
@@ -958,6 +971,10 @@ def flock_claims() -> list[tuple[int, int, bool]] | None:
     claims: list[tuple[int, int, bool]] = []
     try:
         lines = Path("/proc/locks").read_text(encoding="utf-8").splitlines()
+    except InterruptedError:
+        # The kernel was asked and the ask was interrupted: the answer is not
+        # "there are none". The interrupt goes on its way.
+        raise
     except OSError:
         return None
     for line in lines:
@@ -1005,6 +1022,11 @@ def _descriptor_identities(pid: int) -> set[tuple[int, int]] | None:
     """
     try:
         entries = os.listdir(f"/proc/{pid}/fd")
+    except InterruptedError:
+        # The look was interrupted: it is not an answer, and it is not the
+        # "cannot be told" of an unreadable directory either. The interrupt
+        # goes on its way.
+        raise
     except OSError as error:
         if error.errno in (errno.ENOENT, errno.ESRCH):
             # Gone: it cannot be holding anything.
@@ -1014,6 +1036,8 @@ def _descriptor_identities(pid: int) -> set[tuple[int, int]] | None:
     for entry in entries:
         try:
             info = os.stat(f"/proc/{pid}/fd/{entry}")
+        except InterruptedError:
+            raise
         except OSError as error:
             if error.errno in (errno.ENOENT, errno.ESRCH):
                 # The descriptor was closed while the list was read: it holds
@@ -1044,6 +1068,11 @@ def holds_open(pid: int, path: Path) -> bool | None:
         return None
     try:
         info = os.stat(path)
+    except InterruptedError:
+        # The look was interrupted: it is not an answer, and it is not the
+        # "cannot be told" of a file this reader may not look at either. The
+        # interrupt goes on its way.
+        raise
     except OSError as error:
         if error.errno in (errno.ENOENT, errno.ESRCH):
             # The file is not there: nobody has it open.
@@ -1069,6 +1098,11 @@ def _starttime(pid: int) -> str | None:
     """
     try:
         text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except InterruptedError:
+        # AN INTERRUPT IS NOT AN IDENTITY. The start time could not be read
+        # because the operator's signal landed, and an unknown identity is
+        # not a changed one. The interrupt goes on its way.
+        raise
     except OSError:
         return None
     fields = text.rsplit(")", 1)[-1].split()
@@ -1116,6 +1150,8 @@ def _parent_pid(pid: int) -> int | None:
     """
     try:
         text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except InterruptedError:
+        raise
     except OSError:
         return None
     fields = text.rsplit(")", 1)[-1].split()
@@ -1149,7 +1185,12 @@ def reservation_outcome(cfg: Config) -> str:
     * `RESERVATION_ABSENT` — the kernel was asked and named nobody of ours;
     * `RESERVATION_UNKNOWN` — the kernel could not be asked (`/proc/locks` is
       not readable), the ancestor chain could not be walked, or the holder
-      could not be confirmed because its descriptors are not readable.
+      could not be confirmed because its descriptors are not readable -- and
+      also when the IDENTITY of the holder could not be proved: its start time
+      could not be read on one side of the question, or a slot file could not
+      be looked at. An identity that could not be read is not an identity that
+      changed, and a slot that could not be looked at is not a slot that is
+      free.
 
     `UNKNOWN` is not `ABSENT`. A caller that treats "I could not ask" as
     "there is none" concludes that a busy pool is free — and a session that
@@ -1192,12 +1233,35 @@ def reservation_outcome(cfg: Config) -> str:
             # `stat`, and not `lstat`: the kernel names the inode of the file
             # that is LOCKED, and a lock follows the link to its target.
             inode = os.stat(slot).st_ino
+        except FileNotFoundError:
+            # The slot file is not there: there is nothing to hold a lock on.
+            continue
+        except InterruptedError:
+            # The look was interrupted: it is not an answer, and a slot that
+            # could not be looked at may be a slot an ancestor holds. The
+            # interrupt goes on its way.
+            raise
         except OSError:
+            # The slot file could not be looked at, and it is not known to be
+            # gone: an ancestor may hold a lock on it, and the kernel named
+            # that ancestor. So nothing is proven, and the answer is UNKNOWN.
+            unknown = True
             continue
         for pid in ancestors:
             if (pid, inode) not in locks:
                 continue
-            if _starttime(pid) != started[pid]:
+            now = _starttime(pid)
+            if started[pid] is None or now is None:
+                # THE IDENTITY OF THE PROCESS COULD NOT BE PROVED. The start
+                # time is the part of the identity the kernel does not reuse,
+                # and one of the two reads of it could not be made -- the
+                # process may be gone, or it may be a process this reader is
+                # not allowed to look at. An identity that could not be read
+                # is NOT an identity that changed: the lock the kernel names
+                # may be our ancestor's, and nothing is proven either way.
+                unknown = True
+                continue
+            if now != started[pid]:
                 # The pid names a DIFFERENT process than the one this chain
                 # walked: ours is gone and the pid has been given to somebody
                 # else, so the lock the kernel names is not ours. Our ancestor
@@ -1275,6 +1339,8 @@ def _holds_one_of(pid: int, targets: set[tuple[int, int]]) -> bool | None:
     """
     try:
         entries = list(os.scandir(f"/proc/{pid}/fd"))
+    except InterruptedError:
+        raise
     except OSError as error:
         if _is_gone(error):
             # The process is gone: it holds nothing, and the claim in the
@@ -1331,6 +1397,8 @@ def prove_the_kernel_has_no_claim(paths: Sequence[Path], action: str) -> None:
     for path in paths:
         try:
             info = os.stat(path)
+        except InterruptedError:
+            raise
         except OSError as error:
             if _is_gone(error):
                 # The file is not there: nobody can hold it.
@@ -1836,13 +1904,26 @@ class Retirement:
 
         It is taken, so that the same interrupt is not raised over and over
         by every release that follows.
+
+        AND EVERY INTERRUPT STAYS AN EXCEPTION. When more than one landed,
+        the others are CHAINED to the one that is raised and are NOT written
+        into it as notes: a note is prose, and the operator's second Ctrl-C
+        has to stay an exception -- one the traceback shows, and one a caller
+        can catch by its type.
         """
         if not self._interrupts:
             return None
-        interrupt = self._interrupts[0]
-        for other in self._interrupts[1:]:
-            interrupt.add_note(f"another interrupt landed while the retirement was letting go: {other}")
+        interrupts = list(self._interrupts)
         self._interrupts.clear()
+        interrupt = interrupts[0]
+        for other in interrupts[1:]:
+            # The chain is exceptions all the way down: the one that is
+            # raised carries the one before it as its cause, so the traceback
+            # shows every interrupt of this cleanup. The cause is used and not
+            # the context, because the context is what Python fills in for
+            # itself when an exception is raised inside a handler.
+            other.__cause__ = interrupt
+            interrupt = other
         return interrupt
 
     def _raise_the_failure(self, failure: BaseException, cause: BaseException | None = None) -> NoReturn:

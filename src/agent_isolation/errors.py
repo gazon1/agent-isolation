@@ -22,6 +22,25 @@ def eprint(*args: object, **kwargs: object) -> None:
     print(*args, file=sys.stderr, **kwargs)
 
 
+def with_the_cause(message: str, error: BaseException) -> str:
+    """The message of a refusal, WITH THE CAUSE THAT EXPLAINS IT.
+
+    A refusal is not always the whole story: an interrupt that landed while a
+    cleanup was running is raised as the refusal's CAUSE, and the operator has
+    to see it -- the refusal says what could not be done, and the cause says
+    that the operator's own Ctrl-C is why. So the cause is named in the line
+    the operator reads.
+
+    ONLY AN EXPLICIT CAUSE IS NAMED. A `raise ... from None` says "this error
+    has no cause", and that is the author's word about it, so nothing is added
+    to the message.
+    """
+    cause = error.__cause__
+    if cause is None:
+        return message
+    return f"{message} (caused by {type(cause).__name__}: {cause})"
+
+
 def describe_validation_error(error: ValidationError) -> str:
     parts = []
     for item in error.errors(include_url=False):

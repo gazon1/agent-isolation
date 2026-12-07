@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 
-from . import claims, heavy, systemd
+from . import claims, heavy, quarantine, systemd
 from .accounts import (
     LOCKABLE_PASSWORD_STATES,
     AccountUpdate,
@@ -200,6 +200,20 @@ class AccountAction:
     #: the same rule the uid of the account follows, and the same window.
     expected_own_gid: int | None = None
     expected_group_gid: int | None = None
+    #: The identity each heavy directory must STILL carry for it to be this
+    #: apply's to remove: the (device, inode) the journal recorded when it
+    #: was created, or — for a record written before the proofs came forward
+    #: — the identity the host carried when the plan was built. It is read
+    #: again right before the removal, so a directory that was replaced in
+    #: between is KEPT instead of removed: a path is not a proof.
+    heavy_pool_identity: tuple[int, int] | None = None
+    heavy_base_identity: tuple[int, int] | None = None
+    #: Where the pool and the base were MOVED, when they were moved aside for
+    #: the removal. Empty when nothing was moved: a directory that was not
+    #: confirmed is not moved, and one that is not there is not moved
+    #: either.
+    quarantine_pool: str = ""
+    quarantine_base: str = ""
 
 
 @dataclass(frozen=True)
@@ -359,6 +373,7 @@ def plan_rollback(
     sudoers = _plan_sudoers(state, facts, sudoers_path=sudoers_path, sudoers_rule=sudoers_rule)
     verdicts = pending_claims(state, facts, agent=agent, group=group)
     confirmed = frozenset(key for key, verdict in verdicts.items() if verdict == PENDING_CONFIRMED)
+    host = _claim_host(facts, agent=agent, group=group)
     account = _plan_account(
         state,
         facts,
@@ -370,6 +385,7 @@ def plan_rollback(
         heavy_pool=heavy_pool,
         dry_run=dry_run,
     )
+    ours_heavy_pool = _the_resource_is_ours(state, host, verdicts, "heavy-pool", agent=agent, group=group)
     return RollbackPlan(
         agent=agent,
         group=group,
@@ -381,12 +397,15 @@ def plan_rollback(
         owns_own_group=state.owns("own-group"),
         owns_heavy_pool=state.owns("heavy-pool"),
         owns_heavy_base=state.owns("heavy-base"),
-        # The pool is taken away when the journal says this tool made it, or
-        # when the host CONFIRMS a pending claim about it. A pending claim on
-        # its own does not: a pool that cannot be shown to be ours is not
-        # ours to take away.
-        take_pool=state.owns("heavy-pool") or "heavy-pool" in confirmed,
-        pool_paths=facts.pool_paths if (state.owns("heavy-pool") or "heavy-pool" in confirmed) else (),
+        # The pool is taken away when this tool made it AND the host agrees
+        # that the pool at that path is the one it made: the SAME answer the
+        # account's removal gets. The journal's word alone is not enough — a
+        # pool that was replaced at the same path is somebody else's pool,
+        # and taking it away would change the modes of files that are not
+        # this tool's. A pending claim on its own does not either: a pool
+        # that cannot be shown to be ours is not ours to take away.
+        take_pool=ours_heavy_pool,
+        pool_paths=facts.pool_paths if ours_heavy_pool else (),
         targets=targets,
         sudoers=sudoers,
         account=account,
@@ -467,6 +486,57 @@ def pending_claims(state: State, facts: RollbackFacts, *, agent: str, group: str
     }
 
 
+def _the_resource_is_ours(
+    state: State,
+    host: claims.ClaimHost,
+    verdicts: Mapping[str, str],
+    key: str,
+    *,
+    agent: str,
+    group: str,
+) -> bool:
+    """Whether a resource is OURS — the journal says so, and the host AGREES.
+
+    ONE ANSWER, FOR EVERYBODY WHO ASKS. The plan asks it when it decides
+    what to remove, and the pool's own removal asks it again: a pool that is
+    taken away on the journal's word alone, while the account's removal asks
+    the host, is a pool that may belong to somebody else.
+
+    * a claim the host CONFIRMED is ours — the host proved it;
+    * a resource the journal does not claim at all is not ours;
+    * a record written before the proofs carries no proof, and the journal's
+      own word is the proof it always was;
+    * otherwise the proof is compared with what the host says, and only a
+      CONFIRMED (or an ABSENT — there is nothing to undo) answer is ours.
+    """
+    if verdicts.get(key) == PENDING_CONFIRMED:
+        return True
+    if not state.owns(key):
+        return False
+    proof = state.proofs.get(key)
+    if not proof:
+        return True
+    verdict = claims.check(key, proof, host, agent=agent, group=group)
+    return verdict in (claims.CONFIRMED, claims.ABSENT)
+
+
+def _the_identity_to_expect(state: State, facts: RollbackFacts, key: str) -> tuple[int, int] | None:
+    """The identity a heavy directory must STILL carry to be ours to remove.
+
+    The journal's proof is the identity the object was CREATED with, and it
+    is what the directory must still carry. A record written before the
+    proofs carries none — and then what the host carried when the plan was
+    built is what the directory must still carry, so a directory that was
+    replaced in between is caught all the same.
+    """
+    proof = state.proofs.get(key)
+    if proof:
+        recorded = claims.decode_identity(proof)
+        if recorded is not None:
+            return recorded
+    return facts.heavy_identity.get(key)
+
+
 def _plan_sudoers(
     state: State, facts: RollbackFacts, *, sudoers_path: str, sudoers_rule: str
 ) -> SudoersAction | None:
@@ -536,15 +606,7 @@ def _plan_account(
         A record written before the proofs carries no proof at all, and the
         journal's own word is the proof it always was.
         """
-        if key in confirmed:
-            return True
-        if not state.owns(key):
-            return False
-        proof = state.proofs.get(key)
-        if not proof:
-            return True
-        verdict = claims.check(key, proof, host, agent=agent, group=group)
-        return verdict in (claims.CONFIRMED, claims.ABSENT)
+        return _the_resource_is_ours(state, host, verdicts, key, agent=agent, group=group)
 
     ours_user = ours("user")
     ours_group = ours("group")
@@ -829,6 +891,8 @@ def _plan_account(
         expected_uid=expected_uid,
         expected_own_gid=expected_own_gid,
         expected_group_gid=expected_group_gid,
+        heavy_pool_identity=_the_identity_to_expect(state, facts, "heavy-pool"),
+        heavy_base_identity=_the_identity_to_expect(state, facts, "heavy-base"),
     )
 
 
@@ -1029,7 +1093,9 @@ class Rollback:
         # pool lost, and the pool belongs to the host.
         slot_failures = self._restore_the_retired_slots()
         if plan.take_pool:
-            self._take_the_pool()
+            pool_take_failures = self._take_the_pool(plan.account.heavy_pool_identity)
+        else:
+            pool_take_failures = []
         try:
             # The roots passed to `rollback` are NOT a licence to clean them: a target is
             # this script's only when the RECORD says so.
@@ -1082,6 +1148,7 @@ class Rollback:
                 account_incomplete is None
                 and sudoers_incomplete is None
                 and not slot_failures
+                and not pool_take_failures
                 and not pool_outstanding
             )
             # The record is removed LAST: a failed step above (`userdel` refuses an
@@ -1104,7 +1171,13 @@ class Rollback:
                 # separate steps, and each of them may have its own reason.
                 reasons = [
                     part
-                    for part in (account_incomplete, sudoers_incomplete, *slot_failures, *pool_failures)
+                    for part in (
+                        account_incomplete,
+                        sudoers_incomplete,
+                        *slot_failures,
+                        *pool_take_failures,
+                        *pool_failures,
+                    )
                     if part
                 ]
                 reason = "; ".join(reasons) or "a step could not be completed"
@@ -1113,7 +1186,7 @@ class Rollback:
         finally:
             self._release_pool()
 
-    def _take_the_pool(self) -> None:
+    def _take_the_pool(self, expected: tuple[int, int] | None) -> list[str]:
         """Close the shared pool to new participants and prove it is empty.
 
         The pool is a directory of slot files the kernel `flock`s, so "taking
@@ -1136,13 +1209,31 @@ class Rollback:
         close. So a dry run that would refuse for real refuses in the plan,
         and a plan that would go through says so. No lock held, no mode
         changed: the host it reports about is the host it leaves.
+
+        THE POOL IS LOOKED AT BEFORE ANY SLOT FILE IS TOUCHED. Taking the
+        pool away means changing the MODE of the slot files inside it, and
+        the files at that path belong to the directory that is there now —
+        not to the directory this tool made. So the pool's identity is read
+        right here, right before the retirement starts: a pool that was
+        replaced is somebody else's pool, its slot files keep their modes,
+        and the rollback says what it kept. The answer is the same answer
+        the account's removal gets — ONE policy, asked in one place.
+
+        The answer is the list of what could not be done — empty when the
+        pool was taken away, and the reason when it was not.
         """
+        verdict, why = self._the_heavy_directory_verdict(pool_dir(self.cfg), expected)
+        if verdict == claims.ABSENT:
+            return []
+        if verdict != claims.CONFIRMED:
+            return [f"the shared pool was not taken away: {why}"]
         paths = slot_files(self.cfg)
         if self.cfg.dry_run:
             prove_the_pool_is_free(paths, "be removed")
-            return
+            return []
         self._retirement = Retirement(paths, action="be removed")
         self._retirement.close()
+        return []
 
     def _release_pool(self) -> list[str]:
         """Let go of the shared pool's files.
@@ -1439,7 +1530,21 @@ class Rollback:
             # that the pool is left whole as far as it can be -- and the
             # interrupt is not swallowed by the report: it is raised, and
             # the journal is kept, because the rollback did not finish.
-            raise interrupts[0]
+            #
+            # AND EVERY INTERRUPT OF THIS WALK GOES ON ITS WAY. When more
+            # than one landed, the others are CHAINED to the one that is
+            # raised and are NOT written into it as notes: a note is prose,
+            # and an interrupt has to stay an exception.
+            interrupt = interrupts[0]
+            for other in interrupts[1:]:
+                # THE CHAIN IS EXCEPTIONS ALL THE WAY DOWN. The cause is used
+                # and not the context, because the context is what Python
+                # fills in for itself when an exception is raised inside a
+                # handler -- and here the raised one IS the one that was
+                # handled, so its context would say it caused itself.
+                other.__cause__ = interrupt
+                interrupt = other
+            raise interrupt
         return failures
 
     def _forget_the_retired_slot(self, path: str) -> None:
@@ -1604,6 +1709,10 @@ class Rollback:
         remove_user = action.remove_user
         remove_own_group = action.remove_own_group
         remove_group = action.remove_group
+        remove_heavy_base = action.remove_heavy_base
+        remove_heavy_pool = action.remove_heavy_pool
+        quarantine_base = action.quarantine_base
+        quarantine_pool = action.quarantine_pool
 
         if remove_user:
             verdict = self._the_account_verdict(action)
@@ -1658,14 +1767,138 @@ class Rollback:
                         f"the {action.group} group on the host is not the one this apply created"
                     )
 
+        # THE HEAVY DIRECTORIES ARE CHECKED THE SAME WAY, AND LATER: they are
+        # the last things to go, and the check happens right before the
+        # playbook is asked to remove them. A directory that was replaced in
+        # between the plan and the removal is somebody else's directory: it
+        # is KEPT, the playbook is NOT told to remove that path, and the
+        # journal stays.
+        if remove_heavy_pool:
+            verdict, why = self._the_heavy_directory_verdict(
+                Path(action.heavy_pool), action.heavy_pool_identity
+            )
+            if verdict == claims.ABSENT:
+                notes.append("the shared pool is already gone")
+            elif verdict != claims.CONFIRMED:
+                remove_heavy_pool = False
+                notes.append(f"kept the shared pool: {why}")
+                restorable = False
+                incomplete = incomplete or (
+                    "the shared pool on the host is not the one this apply created"
+                )
+            else:
+                moved = self._take_the_directory_aside(Path(action.heavy_pool), action.heavy_pool_identity)
+                if moved.moved:
+                    quarantine_pool = str(moved.moved_to)
+                else:
+                    remove_heavy_pool = False
+                    notes.append(f"kept the shared pool: {moved.detail}")
+                    restorable = False
+                    incomplete = incomplete or (
+                        "the shared pool could not be taken away, so it was kept"
+                    )
+
+        if remove_heavy_base:
+            verdict, why = self._the_heavy_directory_verdict(
+                Path(action.heavy_base), action.heavy_base_identity
+            )
+            if verdict == claims.ABSENT:
+                notes.append("the shared pool's base directory is already gone")
+            elif verdict != claims.CONFIRMED:
+                remove_heavy_base = False
+                notes.append(f"kept the shared pool's base directory: {why}")
+                restorable = False
+                incomplete = incomplete or (
+                    "the shared pool's base directory on the host is not the one this apply created"
+                )
+            else:
+                moved = self._take_the_directory_aside(Path(action.heavy_base), action.heavy_base_identity)
+                if moved.moved:
+                    quarantine_base = str(moved.moved_to)
+                else:
+                    remove_heavy_base = False
+                    notes.append(f"kept the shared pool's base directory: {moved.detail}")
+                    restorable = False
+                    incomplete = incomplete or (
+                        "the shared pool's base directory could not be taken away, so it was kept"
+                    )
+
         return replace(
             action,
             remove_user=remove_user,
             remove_own_group=remove_own_group,
             remove_group=remove_group,
+            remove_heavy_base=remove_heavy_base,
+            remove_heavy_pool=remove_heavy_pool,
+            quarantine_base=quarantine_base,
+            quarantine_pool=quarantine_pool,
             notes=action.notes + tuple(notes),
             restorable=restorable,
             incomplete=incomplete,
+        )
+
+    def _the_heavy_directory_verdict(
+        self, path: Path, expected: tuple[int, int] | None
+    ) -> tuple[str, str]:
+        """What the host says about a heavy directory RIGHT NOW.
+
+        The identity is read here, at the moment the answer is needed, and
+        not remembered from the plan: the same rule the uid of the account
+        and the gid of the groups follow, and the same window. Four answers:
+
+        * CONFIRMED — the directory carries the identity this apply gave it;
+        * ABSENT — it is not on the host: there is nothing to undo;
+        * FOREIGN — it is there and it is provably somebody else's: it is
+          KEPT, and the operator is told;
+        * UNKNOWN — it is there and it cannot be told apart from ours, or it
+          could not be looked at: it is KEPT, the journal is KEPT, and the
+          operator is told.
+
+        A SYMLINK AT THE PATH IS NOT THE DIRECTORY. The name is read with
+        `lstat`, so a link is told apart from the directory it points at —
+        and a link is not a pool, whatever it may lead to.
+
+        A DIRECTORY THAT CANNOT BE READ IS NOT AN EMPTY ONE. The slot files
+        of a pool nobody may list are a pool nobody may confirm the contents
+        of, and the mode of a file that may be in there is not this tool's to
+        change.
+        """
+        identity, unreadable = claims.read_identity(path)
+        if unreadable:
+            return claims.UNKNOWN, f"{path} could not be looked at"
+        if identity is None:
+            return claims.ABSENT, f"{path} is not there any more"
+        if expected is None:
+            return claims.UNKNOWN, (
+                f"the identity of {path} is not recorded, so it cannot be confirmed as this tool's"
+            )
+        if identity != expected:
+            return claims.FOREIGN, f"{path} is not the one this apply created — it was replaced"
+        try:
+            os.listdir(path)
+        except OSError:
+            return claims.UNKNOWN, f"{path} cannot be read"
+        return claims.CONFIRMED, ""
+
+    def _take_the_directory_aside(
+        self, path: Path, expected: tuple[int, int] | None
+    ) -> quarantine.Quarantined:
+        """Move the directory aside, so that what is removed is provably ours.
+
+        THE CHECK AND THE REMOVAL ARE NOT ONE STEP. The identity is read,
+        the directory is MOVED into the tool's own quarantine, and the object
+        at its NEW name is looked at again: a name can be taken over between
+        the check and the change, and an object behind a name that is ours is
+        not the object this tool made. The removal that follows is of the
+        object in the quarantine — a place nobody else may write in.
+
+        The dry run changes nothing: the directory is named, and the
+        playbook is asked what it WOULD remove.
+        """
+        if self.cfg.dry_run:
+            return quarantine.Quarantined(path, "")
+        return quarantine.take_the_object_at(
+            path, expected, quarantine=quarantine.quarantine_dir(self.cfg.state_dir)
         )
 
     def _the_account_verdict(self, action: AccountAction) -> tuple[str, str] | None:
@@ -1878,6 +2111,11 @@ class Rollback:
             "agent_heavy_pool": action.heavy_pool,
             "agent_heavy_remove_base": action.remove_heavy_base,
             "agent_heavy_remove_pool": action.remove_heavy_pool,
+            # WHERE THE DIRECTORIES WERE MOVED TO. The playbook removes what
+            # was moved aside — an object in the tool's own quarantine — and
+            # never a path that somebody else may have taken over.
+            "agent_heavy_quarantine_base": action.quarantine_base,
+            "agent_heavy_quarantine_pool": action.quarantine_pool,
             # The baseline the manager is restored to: "no" means the
             # lingering is turned off and the manager stopped, "yes" means
             # both are left alone, and "unknown" means nobody knows what the
@@ -1886,7 +2124,33 @@ class Rollback:
             "agent_linger_marker_path": str(systemd.LINGER_DIR / action.agent),
         }
         self.ansible.run(variables, check=self.cfg.dry_run)
+        for what, moved in (
+            ("shared pool", action.quarantine_pool),
+            ("base directory", action.quarantine_base),
+        ):
+            if moved and not self.cfg.dry_run:
+                print(f"the {what} was moved aside to {moved} and is removed there")
+        self._the_quarantine_is_emptied()
         return action.incomplete
+
+    def _the_quarantine_is_emptied(self) -> None:
+        """The quarantine is this tool's own directory, and it is emptied.
+
+        The playbook removes what was moved aside, and what is left is the
+        empty directory the tool made for it. A directory the tool made is
+        the tool's to remove -- and one that is NOT empty means something is
+        still there, which the operator has to hear about: it is a leftover
+        of this rollback and not of the host.
+        """
+        if self.cfg.dry_run:
+            return
+        directory = quarantine.quarantine_dir(self.cfg.state_dir)
+        try:
+            directory.rmdir()
+        except FileNotFoundError:
+            return
+        except OSError:
+            eprint(f"note: {directory} still holds what was moved aside — remove it by hand")
 
     # Compatibility wrappers used by existing tests/callers.
     def _sudoers(self) -> None:

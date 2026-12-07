@@ -659,6 +659,58 @@ def hard_linked_paths(facts: Sequence[PathFacts]) -> list[str]:
     ]
 
 
+def recalculated_mask(
+    entries: Sequence[AclEntry],
+    wanted: str,
+    default: bool = False,
+) -> str:
+    """The mask `setfacl --modify` really produces for `wanted`.
+
+    The kernel RECALCULATES the mask: it does not raise the old one, and it does
+    not take the old one for granted. The new mask is the UNION of the GROUP
+    CLASS -- the owning group `group::`, every named user and every named group
+    entry -- together with the entry being added. The OWNER `user::` and the
+    `other::` entry are OUTSIDE the mask and do not go into it.
+
+    Measured on the kernel, because this is exactly the kind of rule that is
+    remembered wrongly:
+
+    * `user::rw-, user:nobody:rw-, group::r--, mask::r--` plus `u:root:--x`
+      gave `mask::rwx` -- so `nobody`, whose own entry says `rw-`, GAINED the
+      write the mask had been hiding;
+    * `user::rw-, user:nobody:r--, group::r--, mask::rwx` plus `u:root:--x`
+      gave `mask::r-x` -- so the mask SHRANK, and the old `rwx` did not go into
+      the union at all;
+    * `user::rw-, group::rwx, mask::r--` plus `u:root:--x` gave `mask::rwx` --
+      the OWNING GROUP puts its own bits into the union;
+    * `user::rwx, group::---, mask::r--` plus `u:root:--x` gave `mask::--x` --
+      the OWNER does not: `user::rwx` stays `rwx` under any mask, so it is not
+      in the union either.
+
+    The union is what makes an UNRELATED entry gain bits: the mask grows to the
+    union, and every named entry under it becomes effective up to its own bits.
+    A calculation that took the old mask for granted would miss that growth
+    (`old | wanted` stays `r--` where the kernel produces `rwx`), and a
+    calculation that used `wanted` alone would report a widening for bits the
+    new mask never grants.
+    """
+    union: set[str] = set()
+    for entry in entries:
+        if entry.default != default:
+            continue
+        if entry.tag == "mask":
+            continue
+        if entry.tag == "other":
+            # `other::` is outside the mask, and contributes nothing to it.
+            continue
+        if entry.tag == "user" and entry.qualifier == "":
+            # `user::` is the OWNER: outside the mask, and not in the union.
+            continue
+        union.update(bit for bit in entry.perms if bit in "rwx")
+    union.update(bit for bit in wanted if bit in "rwx")
+    return "".join(bit if bit in union else "-" for bit in "rwx")
+
+
 def unrelated_would_widen(
     entries: Sequence[AclEntry],
     our_entities: Mapping[str, str],
@@ -686,10 +738,21 @@ def unrelated_would_widen(
     and `other::rwx` under `mask::r--` stays `rwx`. Reporting them would refuse
     provisioning for an expansion that cannot happen.
 
-    The comparison is against the mask this grant WOULD produce, not against `needed`:
-    `setfacl --modify` raises the mask to cover the union of the existing mask and the
-    bits it adds. Using `needed` alone would report a widening for bits the new mask
+    The comparison is against the mask this grant WOULD produce, and that mask is
+    the one `recalculated_mask` computes: the union of the group class and the bits
+    the grant adds. It is NOT the old mask raised to cover the grant -- the kernel
+    recalculates it, and the old mask's bits do not go into the union. Using the old
+    mask would miss a widening: `user::rw-, user:nobody:rw-, group::r--, mask::r--`
+    plus `u:root:--x` gives `mask::rwx` on the kernel, and `nobody` GAINS the write
+    that `mask::r--` had been hiding -- while `old | wanted` says `r-x` and reports
+    nothing. Using `needed` alone would report a widening for bits the new mask
     never grants.
+
+    AND NO UNRELATED ENTRY CAN LOSE ANYTHING. The new mask is the union of the
+    group class, so it covers every named entry's own bits: an entry that was capped
+    before is capped by a mask that is at least as wide as its own bits. So a change
+    in effective permissions is always a widening, and "would widen" is the whole
+    of it.
 
     Both sides of the comparison are the KERNEL's own bits -- the entry's bits
     capped by the mask that is there now -- and not the bits a report CLAIMS are
@@ -722,9 +785,12 @@ def unrelated_would_widen(
         else "-"
         for bit in "rwx"
     )
-    # What `setfacl --modify` will raise the mask to: the union of what it covers now
-    # and the bits our grant needs.
-    new_ceiling = "".join(bit if (bit in old_ceiling or bit in wanted) else "-" for bit in "rwx")
+    # What `setfacl --modify` will REALLY produce: the mask is RECALCULATED, and
+    # the union it is calculated from is the group class -- the owning group and
+    # every named entry -- together with the bits our grant adds. The OLD mask is
+    # not part of that union, and a calculation that took it for granted would miss
+    # a widening the kernel really performs.
+    new_ceiling = recalculated_mask(entries, wanted, default=default)
     widened: list[str] = []
     for entry in entries:
         if entry.default != default:
