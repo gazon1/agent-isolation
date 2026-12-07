@@ -173,6 +173,18 @@ class RetiredSlot(_Model):
     pool_device: int | None = None
     pool_inode: int | None = None
 
+    @field_validator("path")
+    @classmethod
+    def _path_is_absolute_and_storable(cls, path: str) -> str:
+        # A RECORD THAT NAMES A PATH THAT IS NOT A PATH IS REFUSED. The
+        # rollback walks the path the record names, and it does it as root:
+        # a relative path or a path that cannot be recorded exactly is not a
+        # path the journal may name, and it is refused where it is read --
+        # the same rule the grant records follow.
+        _absolute_utf8(Path(path))
+        require_storable(path)
+        return path
+
 
 class GrantRecord(_Model):
     """One ACL entry this tool WROTE, kept so a later apply can take it back.

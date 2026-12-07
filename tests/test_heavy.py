@@ -1624,6 +1624,47 @@ class TestTheAdmission:
         assert 'cannot be proven' in str(caught.value), str(caught.value)
         assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the slot must be as it was'
 
+    def test_a_pool_whose_identity_cannot_be_read_is_not_locked_and_is_not_retired(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A POOL WHOSE IDENTITY CANNOT BE READ IS NOT LOCKED, AND IS NOT RETIRED.
+
+        The lock is taken on the pool's directory, and the retirement cannot
+        go on without knowing WHICH directory it locked: a retirement that
+        cannot prove the pool it locked would put modes back on a pool it may
+        not own. So the identity is asked for at the moment the lock is
+        taken, and a kernel that would not say ends the retirement there --
+        with the descriptor closed, so that the lock is not held for good.
+        """
+        slot = self._slot(tmp_path)
+        pool = str(tmp_path)
+        real_fstat = os.fstat
+
+        def a_kernel_that_would_not_say(number):
+            try:
+                target = os.readlink(f'/proc/self/fd/{number}')
+            except OSError:
+                target = ''
+            if target == pool:
+                raise OSError(errno.EIO, 'the kernel would not say')
+            return real_fstat(number)
+
+        monkeypatch.setattr(os, 'fstat', a_kernel_that_would_not_say)
+        with pytest.raises(AgentAccountError) as caught:
+            heavy.Retirement([slot]).close()
+        assert 'cannot tell the pool directory' in str(caught.value), str(caught.value)
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the slot must be as it was'
+
+        # THE LOCK IS NOT HELD: a second retirement takes it, and the pool is
+        # retired as it was before.
+        monkeypatch.setattr(os, 'fstat', real_fstat)
+        retirement = heavy.Retirement([slot])
+        retirement.close()
+        try:
+            assert stat.S_IMODE(slot.stat().st_mode) == heavy.RETIRED_MODE
+        finally:
+            retirement.release()
+
     def test_a_retirement_refuses_a_link_and_leaves_its_target_alone(self, tmp_path):
         """`chmod` and `open` both FOLLOW a symlink, so retiring a slot file
         that is a link would change the mode of, and open, whatever it points

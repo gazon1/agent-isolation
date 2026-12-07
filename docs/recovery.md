@@ -48,6 +48,12 @@ waiting, and the file that answers the open has to be a regular file. A
 slot file that became a link or a FIFO is refused, and the refusal says
 so instead of hanging.
 
+AND THE PATH A RECORD NAMES IS A PATH. The rollback walks the path the
+record names, and it walks it as root: a relative path is not a path the
+journal may name, and it is refused where the journal is read — the same
+rule the grant records follow. A path that cannot be recorded exactly is
+refused too.
+
 The pool directories are created by `apply` itself, before the playbook runs,
 and not by the playbook: the IDENTITY of what this tool created is the proof
 that tells our pool from a pool somebody else made at the same path — and a
@@ -465,6 +471,14 @@ directory the lock was taken on. And A LOOK THAT FAILED IS NOT AN ANSWER: the
 identity could not be read, so the number is neither the pool's nor another
 file's. The number is not closed, the ownership is KEPT — a later release can
 try again — and the operator is told that the lock may still be held.
+
+AND THE POOL'S IDENTITY IS READ AT THE MOMENT THE LOCK IS TAKEN. The
+retirement cannot go on without knowing WHICH directory it locked: a
+retirement that cannot prove the pool it locked would put modes back on a
+pool it may not own. So the identity is asked for right there, and a kernel
+that would not say ends the retirement at that point — with the descriptor
+closed there and then, so that the lock is not held for good, and with the
+operator told which directory could not be told apart.
 
 AND A FILE THAT CANNOT BE THERE IS NOT A FILE THAT IS GONE. When one of the
 parts before the last one is not a directory, the kernel says so — and that

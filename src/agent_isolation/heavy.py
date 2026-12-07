@@ -60,6 +60,7 @@ Neither directory is writable by the group, and that is the whole design:
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import os
@@ -1621,9 +1622,28 @@ class Retirement:
                 "retirement at a time is what keeps the slot files' modes true, so a pool that "
                 "cannot be locked cannot be retired"
             ) from error
+        try:
+            identity = identity_of(os.fstat(descriptor))
+        except OSError as error:
+            # THE IDENTITY OF THE POOL'S DIRECTORY COULD NOT BE READ. The
+            # retirement cannot prove which directory it locked, so it does
+            # not go on: the descriptor is closed HERE, and the lock goes
+            # with it -- a descriptor left open would hold the lock for
+            # good, and a retirement that cannot prove the pool it locked
+            # would put modes back on a pool it may not own.
+            # The descriptor could not be closed either: there is nothing
+            # more this tool can do about it, and the operator is told by
+            # the error below.
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+            raise AgentAccountError(
+                f"cannot tell the pool directory {directory} apart ({error.strerror or error}): the "
+                "retirement cannot prove which directory it locked, and it will not put modes back "
+                "on a pool it may not own"
+            ) from error
         self._pool = descriptor
         self._pool_directory = directory
-        self._pool_identity = identity_of(os.fstat(descriptor))
+        self._pool_identity = identity
 
     def _close_the_files(self) -> None:
         """Make the files owner-only, so no participant can open them.

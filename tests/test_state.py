@@ -454,6 +454,33 @@ class TestGrantRecords:
             )
 
 
+class TestTheRetiredSlots:
+    """The journal keeps the slots it closed, so a rollback can open them again.
+
+    The record names the file that was closed -- by its identity, and by the
+    mode it had -- and it names a PATH. The rollback walks that path as root,
+    so a path that is not a path is refused where it is read: the same rule
+    the grant records follow.
+    """
+
+    def test_a_relative_path_is_refused(self):
+        """A path that cannot be walked as it is written is refused up front."""
+        with pytest.raises(AgentAccountError):
+            State.from_json(
+                '{"version": 7, "retired": [{"path": "slot-0", "mode": 420}]}'
+            )
+
+    def test_an_absolute_path_survives_the_round_trip(self, tree):
+        store = StateStore(tree.tmp / 'state')
+        journal = Journal(store, State())
+        journal.retired('/var/lib/agent-isolation/heavy/default/slot-0', 0o644)
+        saved = State.from_json(store.path.read_text())
+        assert [record.path for record in saved.retired] == [
+            '/var/lib/agent-isolation/heavy/default/slot-0',
+        ]
+        assert saved.retired[0].mode == 0o644
+
+
 class TestTheSudoersRecord:
     """The claim for the sudoers file has its own field, and it names the file.
 
