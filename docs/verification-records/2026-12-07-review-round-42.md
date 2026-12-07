@@ -193,6 +193,15 @@ test is still the generous one. The new case pins the promise against a host
 of our own making — a `timeout` of another family — and it fails without the
 fix.
 
-The run of the merge result of this branch -- the `tests` workflow on the
-commit that carries this record -- is reported on the pull request itself,
-and the body of the pull request carries its result next to this record.
+AND THE RUN OF THE MERGE RESULT OF THIS BRANCH IS GREEN. The workflow of
+the repository ran on `4207af3` -- the commit that carried this record -- and
+on the merge result of this branch:
+
+| Run | Event | Result |
+|---|---|---|
+| **47826143938** | push (`4207af3`) | **success** — the job `pytest` and the job `network` |
+| **47826156294** | pull request (the merge result) | **success** — the job `pytest` and the job `network` |
+
+The four reds above are the runs BEFORE this round. The bound case that
+they were red on is in the tree of these two runs, and it is green in both:
+the whole TREE is checked, and the tree is gone.
