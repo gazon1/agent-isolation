@@ -42,6 +42,53 @@ from support.proc import run_command
 LIMITS = HostLimits(cpu_quota='50%', memory_high='512M', memory_max='1G', tasks_max=64)
 
 
+#: A `timeout` of ANOTHER FAMILY: it stops and kills the COMMAND it
+#: watches, and it does not touch the group the command is in — so a
+#: descendant that ignores the stop outlives it, exactly as it did on the
+#: runner of the CI: MEASURED there, the host's `timeout` was uutils
+#: coreutils 0.10.0, and the escalation reached the command ALONE.
+#:
+#: It is a program of our own making, and it says what it is: a host that
+#: has one of these cannot be asked what it is, so the test asks it.
+A_TIMEOUT_OF_ANOTHER_FAMILY = '''#!{python}
+import signal
+import subprocess
+import sys
+import time
+
+args = sys.argv[1:]
+if args[:1] == ['--version']:
+    sys.stdout.write('timeout (fake coreutils) 1.0\\n')
+    raise SystemExit(0)
+kill_after = 0.0
+if args[:1] and args[0].startswith('--kill-after='):
+    kill_after = float(args[0].split('=', 1)[1])
+    args = args[1:]
+duration = float(args[0])
+child = subprocess.Popen(args[1:])
+state = 'running'
+deadline = time.monotonic() + duration
+while True:
+    if child.poll() is not None:
+        break
+    now = time.monotonic()
+    if state == 'running' and now >= deadline:
+        child.send_signal(signal.SIGTERM)
+        state = 'stopping'
+        deadline = now + kill_after
+    elif state == 'stopping' and now >= deadline:
+        child.kill()
+        state = 'killing'
+        deadline = now + 10
+    time.sleep(0.01)
+if state == 'killing':
+    raise SystemExit(128 + signal.SIGKILL)
+if state == 'stopping':
+    raise SystemExit(124)
+raise SystemExit(child.returncode)
+'''
+
+
 @pytest.fixture
 def unified(monkeypatch):
     """Pin the host's cgroup hierarchy to the unified (cgroup v2) one.
@@ -1190,6 +1237,77 @@ class TestTheBound:
                 os.killpg(os.getpgid(child_pid), signal.SIGKILL)
             with contextlib.suppress(OSError):
                 os.kill(child_pid, signal.SIGKILL)
+
+    def test_the_bound_ends_the_tree_even_when_the_host_s_timeout_does_not(
+        self, tmp_path, monkeypatch,
+    ):
+        """THE TREE IS OURS, NOT THE HOST'S. The bound ends the TREE,
+        and it does it on every host — not only on the hosts whose
+        `timeout` happens to signal the group.
+
+        MEASURED on the runner of the CI: the host's `timeout` was uutils
+        coreutils 0.10.0, and its escalation reached the COMMAND alone —
+        so a descendant that ignored the stop was still running when the
+        bound was spent, and the promise of the bound was not kept there.
+        The host's `timeout` is coreutils' business; the TREE is ours.
+
+        So the bound runs the command in a group of its own, and when the
+        bound had to KILL the command, that group is killed with it. The
+        parent is not in the group, so the parent is still there to report
+        the death — and the death it reports is the one the host's
+        `timeout` gave.
+
+        THE HOST IS FAKE, AND THE FAKE IS OF ANOTHER FAMILY: it stops and
+        kills the command it watches and touches nothing else — which is
+        what the host of the runner did.
+        """
+        fake = tmp_path / 'timeout'
+        fake.write_text(A_TIMEOUT_OF_ANOTHER_FAMILY.format(python=sys.executable))
+        fake.chmod(0o755)
+        # The script of the bound carries the host's `timeout` by name, so
+        # the name is the one that is replaced — and the replacement is
+        # made BEFORE the host is asked, so the question is asked of the
+        # fake and not of the real one.
+        script = systemd.BOUND_SCRIPT.replace(systemd.TIMEOUT, str(fake))
+        monkeypatch.setattr(systemd, 'BOUND_SCRIPT', script)
+        monkeypatch.setattr(systemd, 'TIMEOUT', str(fake))
+        monkeypatch.setattr(systemd, '_CAPABILITY', None)
+
+        leader = tmp_path / 'leader'
+        child = tmp_path / 'child'
+        inner = f'trap "" TERM; echo $$ > {child}; exec >/dev/null 2>&1; sleep 30'
+        body = "trap '' TERM; " + f"echo $$ > {leader}; sh -c '{inner}' & wait"
+        argv = systemd.bounded_argv(
+            ['/bin/sh', '-c', body], int(time.monotonic_ns() + 1e9),
+        )
+        started = time.monotonic()
+        pids: list[int] = []
+        try:
+            result = run_command(argv, timeout=60.0, check=False)
+            elapsed = time.monotonic() - started
+            assert _the_bound_killed_it(result.returncode), result
+            spent = 1.0 + systemd.MANAGER_KILL_AFTER
+            assert elapsed < spent + 10.0, (elapsed, spent)
+            assert leader.exists(), leader
+            assert child.exists(), child
+            pids = [int(leader.read_text()), int(child.read_text())]
+            deadline = time.monotonic() + 5.0
+            while any(_still_running(pid) for pid in pids) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            # THE WHOLE TREE IS GONE — and it is gone because of the BOUND,
+            # and not because the host's `timeout` was kind enough to
+            # signal the group: this host's `timeout` signals the command
+            # alone, and the descendant outlived it until the bound ended
+            # the group itself.
+            assert not any(_still_running(pid) for pid in pids), (
+                result.returncode,
+                round(elapsed, 2),
+                [(pid, _the_state_of(pid)) for pid in pids],
+            )
+        finally:
+            for pid in pids:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
 
     def test_the_deadline_is_written_in_the_clock_the_command_reads(self):
         """THE DEADLINE IS IN THE COMMAND'S OWN CLOCK. The command inside

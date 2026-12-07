@@ -1006,23 +1006,88 @@ MANAGER_MIN_REMAINING = MANAGER_BOUND_MARGIN + BOUND_MIN_SECONDS
 #: it is the same number, and the command works out what is left of it in
 #: the only clock that cannot jump under its feet.
 #:
-#: `timeout` still does the stopping: the script hands it the duration and
-#: replaces itself with it, so the escalation (SIGTERM, then SIGKILL) and
-#: the process group are coreutils' and not ours.
+#: `timeout` still does the stopping: the script hands it the duration, so
+#: the escalation (SIGTERM, then SIGKILL) is coreutils' and not ours.
 #:
-#: What the escalation reaches is the COMMAND, not a tree: coreutils sends
-#: the kill only while the command it watches is still running, so a
-#: descendant that ignores the stop outlives the bound. Ending a whole tree
-#: is the scope's job (`systemctl kill --kill-whom=all`), not `timeout`'s.
+#: BUT THE TREE IS OURS, AND NOT THE HOST'S. Coreutils' `timeout` signals
+#: the process group it made, so a descendant that ignores the stop dies
+#: with the command — but that is coreutils' behaviour and not a promise:
+#: MEASURED on a host whose `timeout` is uutils coreutils 0.10.0, the
+#: escalation reached the command ALONE and a descendant that ignored the
+#: stop was still running when the bound was spent. So the script does not
+#: leave the tree to the host: the command runs in a group of its own, and
+#: when the bound had to KILL the command, that group is killed with it.
+#: The parent is NOT in that group, so the parent survives the stop it has
+#: to report — and the status it reports is the status the host's `timeout`
+#: gave (a signal raised on the parent, or the exit code), so the caller
+#: sees the same death it saw before.
+#:
+#: What the escalation does NOT reach is a command that stopped on the stop
+#: signal: the escalation never comes for it, and the tree it leaves behind
+#: is the SCOPE's business (`systemctl kill --kill-whom=all`).
 BOUND_SCRIPT = (
-    "import os, sys, time\n"
+    "import os, signal, sys, time\n"
     "deadline = int(sys.argv[1])\n"
     "remaining = (deadline - time.monotonic_ns()) / 1e9\n"
     # Half a second is the least a command can be given: it has to be told
     # to stop and to die, and `timeout 0` means NO timeout at all.
     f"if remaining < {BOUND_MIN_SECONDS}: sys.exit(125)\n"
-    f"os.execv({TIMEOUT!r}, [{TIMEOUT!r}, '--kill-after={MANAGER_KILL_AFTER}', "
+    # The command runs in a group of its OWN: the group is what the hard
+    # stop ends, and the parent is not in it, so the parent is still there
+    # to report the death. The child makes itself the leader before it
+    # execs, so the group is the child's and nobody else's — and the
+    # parent's own call is the backup for the case where the child is
+    # already gone by the time the parent gets to it.
+    "started = time.monotonic()\n"
+    "pid = os.fork()\n"
+    "if pid == 0:\n"
+    "    os.setpgid(0, 0)\n"
+    f"    os.execv({TIMEOUT!r}, [{TIMEOUT!r}, '--kill-after={MANAGER_KILL_AFTER}', "
     "f'{remaining:.6f}', *sys.argv[2:]])\n"
+    "try:\n"
+    "    os.setpgid(pid, pid)\n"
+    "except OSError:\n"
+    "    pass\n"
+    # A SIGNAL TO THE BOUND REACHES THE COMMAND. The parent is in the
+    # caller's group and the command is in its own, so a signal that
+    # reaches the parent does not reach the command by itself: it is
+    # forwarded to the group, and the parent then dies of it — which is
+    # what a `timeout` of coreutils does with the same signal.
+    "def _forward(signum, _frame):\n"
+    "    try:\n"
+    "        os.killpg(pid, signum)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    signal.signal(signum, signal.SIG_DFL)\n"
+    "    os.kill(os.getpid(), signum)\n"
+    "for _sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):\n"
+    "    signal.signal(_sig, _forward)\n"
+    "_, status = os.waitpid(pid, 0)\n"
+    # THE HARD STOP ENDS THE TREE. The death is a KILL death — the command
+    # was killed, not stopped — and the bound had fired: so the group the
+    # command left behind is killed with it. A command that stopped on the
+    # stop signal is NOT a kill death, and its tree is the scope's.
+    "hard = os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL\n"
+    "if not os.WIFSIGNALED(status):\n"
+    "    hard = os.WEXITSTATUS(status) == 128 + signal.SIGKILL\n"
+    "fired = (time.monotonic() - started) >= remaining\n"
+    "if hard and fired:\n"
+    "    try:\n"
+    "        os.killpg(pid, signal.SIGKILL)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    # THE DEATH IS REPORTED AS IT WAS: a signal is raised on the parent,
+    # so the caller sees the same death it saw when the script replaced
+    # itself with the host's `timeout`; an exit code is the exit code.
+    "if os.WIFSIGNALED(status):\n"
+    "    sig = os.WTERMSIG(status)\n"
+    # SIGKILL cannot be caught, so its disposition cannot be set: it is
+    # already the default one.
+    "    if sig != signal.SIGKILL:\n"
+    "        signal.signal(sig, signal.SIG_DFL)\n"
+    "    os.kill(os.getpid(), sig)\n"
+    "    os._exit(128 + sig)\n"
+    "os._exit(os.WEXITSTATUS(status))\n"
 )
 
 def _can_bound(budget: float) -> bool | None:
