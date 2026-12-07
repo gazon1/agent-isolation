@@ -511,6 +511,15 @@ so nothing was changed, and there is nothing to put back. The descriptor is
 closed there and then, so that it is not left open with nobody left to close
 it.
 
+AND A JOURNAL THAT REFUSES DOES NOT TAKE THE CLEANUP WITH IT. The record of
+the intent is taken back by a write to the journal, and a write that failed
+means the record is still there: the file is whole, but the journal does not
+know it. So the record is KEPT and the operator is told — and the refusal
+does not replace the failure that is on its way, and it does not take the
+cleanup with it: the descriptor is closed and the pool is let go of whatever
+the journal says, and the mode is put back through the descriptor it was
+changed on.
+
 AND A FILE THAT CANNOT BE THERE IS NOT A FILE THAT IS GONE. When one of the
 parts before the last one is not a directory, the kernel says so — and that
 answer is about the PATH, not about the file the record named: the directory

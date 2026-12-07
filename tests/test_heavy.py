@@ -1831,6 +1831,97 @@ class TestTheAdmission:
         assert len(os.listdir('/proc/self/fd')) == before, 'a descriptor was left open'
         assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the slot must be as it was'
 
+    def test_a_journal_that_refuses_the_cancellation_leaves_the_slot_whole(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A JOURNAL THAT REFUSES THE CANCELLATION LEAVES THE SLOT WHOLE.
+
+        The interrupt landed in the change, and the journal refused to take
+        the record of the intent back. The refusal must not take the cleanup
+        with it: the descriptor is closed and the pool is let go of, the mode
+        is put back, and the interrupt goes on its way. The record is KEPT —
+        a journal that would not take it back does not know it is gone — and
+        the operator is told.
+        """
+        slot = self._slot(tmp_path)
+        real_fchmod = os.fchmod
+        recorded = []
+        cancelled = []
+
+        def an_interrupt(number, mode):
+            if mode == heavy.RETIRED_MODE:
+                real_fchmod(number, mode)
+                raise KeyboardInterrupt('the operator interrupted the run')
+            return real_fchmod(number, mode)
+
+        def a_journal_that_refuses(path):
+            cancelled.append(path)
+            raise OSError(errno.EIO, 'the journal could not be written')
+
+        monkeypatch.setattr(os, 'fchmod', an_interrupt)
+        retirement = heavy.Retirement(
+            [slot],
+            on_intent=lambda path, mode, identity, pool: recorded.append(path),
+            on_cancelled=a_journal_that_refuses,
+        )
+        before = len(os.listdir('/proc/self/fd'))
+        with pytest.raises(KeyboardInterrupt):
+            retirement.close()
+        assert len(os.listdir('/proc/self/fd')) == before, 'a descriptor was left open'
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the slot must be as it was'
+        assert recorded == [slot], 'the intent was not recorded before the change'
+        assert cancelled == [slot], 'the record of the intent was not taken back'
+        assert any('could not be taken back' in problem for _, problem in retirement.failures), (
+            retirement.failures
+        )
+
+        # THE POOL IS FREE: another retirement takes the lock and goes on.
+        monkeypatch.setattr(os, 'fchmod', real_fchmod)
+        other = heavy.Retirement([slot])
+        other.close()
+        try:
+            assert stat.S_IMODE(slot.stat().st_mode) == heavy.RETIRED_MODE
+        finally:
+            other.release()
+
+    def test_a_journal_that_refuses_the_cancellation_keeps_the_refusal(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A JOURNAL THAT REFUSES THE CANCELLATION KEEPS THE REFUSAL.
+
+        The change could not be made, and the journal refused to take the
+        record of the intent back. The refusal of the run is the refusal
+        that is on its way: the journal's refusal does not replace it, and
+        it does not take the cleanup with it either — the descriptor is
+        closed, the pool is let go of, and the operator is told about the
+        record that is kept.
+        """
+        slot = self._slot(tmp_path)
+        real_fchmod = os.fchmod
+        cancelled = []
+
+        def a_change_that_fails(number, mode):
+            if mode == heavy.RETIRED_MODE:
+                raise OSError(errno.EIO, 'the mode could not be changed')
+            return real_fchmod(number, mode)
+
+        def a_journal_that_refuses(path):
+            cancelled.append(path)
+            raise OSError(errno.EIO, 'the journal could not be written')
+
+        monkeypatch.setattr(os, 'fchmod', a_change_that_fails)
+        retirement = heavy.Retirement([slot], on_cancelled=a_journal_that_refuses)
+        before = len(os.listdir('/proc/self/fd'))
+        with pytest.raises(AgentAccountError) as caught:
+            retirement.close()
+        assert 'cannot close' in str(caught.value), str(caught.value)
+        assert len(os.listdir('/proc/self/fd')) == before, 'a descriptor was left open'
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the slot must be as it was'
+        assert cancelled == [slot], 'the record of the intent was not taken back'
+        assert any('could not be taken back' in problem for _, problem in retirement.failures), (
+            retirement.failures
+        )
+
     def test_a_retirement_refuses_a_link_and_leaves_its_target_alone(self, tmp_path):
         """`chmod` and `open` both FOLLOW a symlink, so retiring a slot file
         that is a link would change the mode of, and open, whatever it points

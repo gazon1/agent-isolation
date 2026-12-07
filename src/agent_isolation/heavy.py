@@ -1736,83 +1736,102 @@ class Retirement:
                     "has to be closed before it can be taken away, or a participant may open it in the "
                     "gap and wait for a lock nobody will ever give it"
                 ) from error
+            # FROM HERE THE DESCRIPTOR IS OURS, AND SO IS THE POOL. Whatever
+            # happens below -- a refusal, an error, or an interrupt -- the
+            # descriptor is closed and the pool is let go of before the
+            # failure goes on its way. A cleanup that could FAIL would leave
+            # a descriptor open with nobody left to close it, and a pool
+            # locked by a retirement that gave up: so the cleanup is not left
+            # to the last thing that happens, and a failure of the cleanup
+            # does not replace the failure that is on its way.
             try:
-                original = mode_of(info)
-                identity = identity_of(info)
-            except BaseException:
-                # AN INTERRUPT LANDED BEFORE THE CHANGE. Nothing was changed,
-                # so there is nothing to put back -- and the descriptor is
-                # closed here, so that it is not left open with nobody left
-                # to close it. The interrupt goes on its way.
-                os.close(descriptor)
-                self.release()
-                raise
-            if self._on_intent is not None:
-                # The intent is recorded BEFORE the change: a slot that is
-                # closed and not recorded is a slot nobody can explain.
-                try:
-                    self._on_intent(path, original, identity, self._pool_identity)
-                except BaseException:
-                    # Nothing was changed, so there is nothing to put back.
+                self._close_the_slot(path, descriptor, info)
+            except BaseException as failure:
+                with contextlib.suppress(OSError):
                     os.close(descriptor)
+                try:
                     self.release()
-                    raise
-            try:
-                os.fchmod(descriptor, RETIRED_MODE)
-            except OSError as error:
-                self._the_change_did_not_happen(path, descriptor, original, identity)
-                os.close(descriptor)
-                self.release()
-                raise AgentAccountError(
-                    f"cannot close {path} to new participants ({error.strerror or error}): the file "
-                    "has to be closed before it can be taken away, or a participant may open it in the "
-                    "gap and wait for a lock nobody will ever give it"
-                ) from error
-            except BaseException:
-                # AN INTERRUPT LANDED IN THE CHANGE. Whether the change
-                # happened or not is not known -- but the descriptor is still
-                # open, so the question can be ASKED: the file is looked at
-                # through the descriptor. If the change happened, the mode
-                # is put back through that same descriptor, so that the pool
-                # is left whole, and the record goes back with it. If the
-                # change did not happen, the record goes back. In any doubt
-                # the record STAYS: a file that might be closed is a file a
-                # rollback has to be able to open again.
-                self._the_change_is_unknown(path, descriptor, original, identity)
-                os.close(descriptor)
-                self.release()
+                except BaseException as cleanup:
+                    failure.add_note(
+                        f"the retirement could not let go of everything it held: {cleanup}"
+                    )
                 raise
-            try:
-                # Not a context manager: the file has to stay open (and
-                # locked) until the playbook has removed it.
-                handle = os.fdopen(descriptor, "rb")
-            except OSError as error:
-                # The mode is ALREADY changed on this descriptor: put it back
-                # through the descriptor, before the descriptor goes away — or
-                # the file stays closed to new participants for good, and the
-                # pool has lost a slot it never took.
-                self._the_mode_goes_back(path, descriptor, original)
-                os.close(descriptor)
-                self.release()
-                raise AgentAccountError(
-                    f"cannot read {path} for the retirement ({error.strerror or error}): the file has "
-                    "to be held open until it is taken away, or a participant may open it in the gap "
-                    "and wait for a lock nobody will ever give it"
-                ) from error
-            except BaseException:
-                self._the_mode_goes_back(path, descriptor, original)
-                os.close(descriptor)
-                self.release()
-                raise
-            try:
-                self._files.append((handle, original, path, identity))
-            except BaseException:
-                # The handle is CLOSED before it is given up on: the list is
-                # the only thing that remembers an open handle, and a handle
-                # that is not in it is closed by nobody.
-                handle.close()
-                self.release()
-                raise
+
+    def _close_the_slot(self, path: Path, descriptor: int, info: os.stat_result) -> None:
+        """Close ONE slot file to new participants, and hold it open for us.
+
+        The descriptor is ours, and the caller closes it and lets go of the
+        pool whatever happens here: so every step of this method may fail,
+        and every failure is a failure of the retirement.
+
+        THE INTENT IS RECORDED BEFORE THE MODE IS CHANGED. A slot that is
+        closed and not recorded is a slot nobody can explain, so the record
+        is written first — and nothing is changed when it is written, so
+        there is nothing to put back if the writing fails.
+
+        THE CHANGE MAY FAIL, AND MAY BE INTERRUPTED. A change that failed is
+        a change that provably did not happen, and the record goes back. A
+        change that was interrupted may have happened and may not have
+        happened, and the question is asked of the file itself, through the
+        descriptor that is still open.
+
+        THE HANDLE TAKES THE DESCRIPTOR OVER at the end. It is not a context
+        manager: the file has to stay open (and locked) until the playbook
+        has removed it.
+        """
+        original = mode_of(info)
+        identity = identity_of(info)
+        if self._on_intent is not None:
+            # The intent is recorded BEFORE the change: a slot that is closed
+            # and not recorded is a slot nobody can explain.
+            self._on_intent(path, original, identity, self._pool_identity)
+        try:
+            os.fchmod(descriptor, RETIRED_MODE)
+        except OSError as error:
+            self._the_change_did_not_happen(path, descriptor, original, identity)
+            raise AgentAccountError(
+                f"cannot close {path} to new participants ({error.strerror or error}): the file "
+                "has to be closed before it can be taken away, or a participant may open it in the "
+                "gap and wait for a lock nobody will ever give it"
+            ) from error
+        except BaseException:
+            # AN INTERRUPT LANDED IN THE CHANGE. Whether the change happened
+            # or not is not known -- but the descriptor is still open, so the
+            # question can be ASKED: the file is looked at through the
+            # descriptor. If the change happened, the mode is put back
+            # through that same descriptor, so that the pool is left whole,
+            # and the record goes back with it. If the change did not happen,
+            # the record goes back. In any doubt the record STAYS: a file
+            # that might be closed is a file a rollback has to be able to
+            # open again.
+            self._the_change_is_unknown(path, descriptor, original, identity)
+            raise
+        try:
+            # Not a context manager: the file has to stay open (and locked)
+            # until the playbook has removed it.
+            handle = os.fdopen(descriptor, "rb")
+        except OSError as error:
+            # The mode is ALREADY changed on this descriptor: put it back
+            # through the descriptor, before the descriptor goes away — or
+            # the file stays closed to new participants for good, and the
+            # pool has lost a slot it never took.
+            self._the_mode_goes_back(path, descriptor, original)
+            raise AgentAccountError(
+                f"cannot read {path} for the retirement ({error.strerror or error}): the file has "
+                "to be held open until it is taken away, or a participant may open it in the gap "
+                "and wait for a lock nobody will ever give it"
+            ) from error
+        except BaseException:
+            self._the_mode_goes_back(path, descriptor, original)
+            raise
+        try:
+            self._files.append((handle, original, path, identity))
+        except BaseException:
+            # The handle is CLOSED before it is given up on: the list is the
+            # only thing that remembers an open handle, and a handle that is
+            # not in it is closed by nobody.
+            handle.close()
+            raise
 
     def _the_change_did_not_happen(
         self, path: Path, descriptor: int, original: int, identity: tuple[int, int]
@@ -1838,7 +1857,7 @@ class Retirement:
             )
             return
         if self._on_cancelled is not None:
-            self._on_cancelled(path)
+            self._the_record_goes_back(path)
 
     def _the_change_is_unknown(
         self, path: Path, descriptor: int, original: int, identity: tuple[int, int]
@@ -1874,8 +1893,7 @@ class Retirement:
         mode = info.st_mode & 0o7777
         if mode == original:
             # THE CHANGE DID NOT HAPPEN: the file carries the mode it had.
-            if self._on_cancelled is not None:
-                self._on_cancelled(path)
+            self._the_record_goes_back(path)
             return
         if mode == RETIRED_MODE:
             # THE CHANGE DID HAPPEN: the mode goes back through the very
@@ -1901,8 +1919,30 @@ class Retirement:
         except OSError as error:
             self.failures.append((path, f"could not be put back ({error})"))
             return
-        if self._on_cancelled is not None:
+        self._the_record_goes_back(path)
+
+    def _the_record_goes_back(self, path: Path) -> None:
+        """The record of the intent goes back — and a journal that refuses is TOLD.
+
+        The journal is the tool's own memory of what it did, and a write that
+        failed means the record is still there: the file is whole, but the
+        journal does not know it, and a rollback would find a record of a
+        slot that was never closed. So the problem is KEPT and the operator
+        is told — and it is NOT allowed to replace the failure that is
+        already on its way: the mode of the file and the lock of the pool do
+        not depend on the journal, and they are cleaned up either way.
+        """
+        if self._on_cancelled is None:
+            return
+        try:
             self._on_cancelled(path)
+        except BaseException as error:
+            self.failures.append(
+                (
+                    path,
+                    f"the record of the intent could not be taken back ({error}) — the record is kept",
+                )
+            )
 
     def _lock_the_files(self) -> None:
         """Take the exclusive lock on every file: a held file is a refusal."""
