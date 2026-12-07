@@ -1736,8 +1736,17 @@ class Retirement:
                     "has to be closed before it can be taken away, or a participant may open it in the "
                     "gap and wait for a lock nobody will ever give it"
                 ) from error
-            original = mode_of(info)
-            identity = identity_of(info)
+            try:
+                original = mode_of(info)
+                identity = identity_of(info)
+            except BaseException:
+                # AN INTERRUPT LANDED BEFORE THE CHANGE. Nothing was changed,
+                # so there is nothing to put back -- and the descriptor is
+                # closed here, so that it is not left open with nobody left
+                # to close it. The interrupt goes on its way.
+                os.close(descriptor)
+                self.release()
+                raise
             if self._on_intent is not None:
                 # The intent is recorded BEFORE the change: a slot that is
                 # closed and not recorded is a slot nobody can explain.

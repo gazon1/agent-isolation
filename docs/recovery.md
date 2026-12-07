@@ -505,6 +505,12 @@ doubt the record is KEPT: a file that might be closed is a file a rollback
 has to be able to open again. And the descriptor is closed there and then, so
 that nothing is left open with nobody left to close it.
 
+AND AN INTERRUPT BEFORE THE CHANGE LEAVES NOTHING OPEN. The interrupt landed
+before the mode was changed — while the mode the file had was being read —
+so nothing was changed, and there is nothing to put back. The descriptor is
+closed there and then, so that it is not left open with nobody left to close
+it.
+
 AND A FILE THAT CANNOT BE THERE IS NOT A FILE THAT IS GONE. When one of the
 parts before the last one is not a directory, the kernel says so — and that
 answer is about the PATH, not about the file the record named: the directory

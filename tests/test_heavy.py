@@ -1809,6 +1809,28 @@ class TestTheAdmission:
         assert recorded == [slot], 'the intent was not recorded before the change'
         assert cancelled == [slot], 'the record of the intent was not taken back'
 
+    def test_an_interrupt_before_the_change_leaves_nothing_open(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """AN INTERRUPT BEFORE THE CHANGE LEAVES NOTHING OPEN.
+
+        The interrupt landed before the mode was changed -- while the mode
+        the file had was being read -- so nothing was changed and there is
+        nothing to put back. The descriptor is closed there and then, so
+        that it is not left open with nobody left to close it.
+        """
+        slot = self._slot(tmp_path)
+
+        def an_interrupt(info):
+            raise KeyboardInterrupt('the operator interrupted the run')
+
+        monkeypatch.setattr(heavy, 'mode_of', an_interrupt)
+        before = len(os.listdir('/proc/self/fd'))
+        with pytest.raises(KeyboardInterrupt):
+            heavy.Retirement([slot]).close()
+        assert len(os.listdir('/proc/self/fd')) == before, 'a descriptor was left open'
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the slot must be as it was'
+
     def test_a_retirement_refuses_a_link_and_leaves_its_target_alone(self, tmp_path):
         """`chmod` and `open` both FOLLOW a symlink, so retiring a slot file
         that is a link would change the mode of, and open, whatever it points
