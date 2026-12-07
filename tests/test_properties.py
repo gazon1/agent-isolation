@@ -298,7 +298,7 @@ def test_a_grant_the_mask_already_covers_widens_nothing(entries, is_dir):
     mask = next(entry for entry in entries if entry.tag == "mask")
     needed = "".join(bit for bit in "rwx" if bit in mask.perms)
     assert mask_covers(entries, needed, is_dir)
-    assert unrelated_would_widen(entries, ("agent",), needed, is_dir) == []
+    assert unrelated_would_widen(entries, {"user": "agent", "group": "agent"}, needed, is_dir) == []
 
 
 @given(a_path_with_its_acl(), PERM_STR, st.booleans())
@@ -307,17 +307,17 @@ def test_the_refusal_is_exactly_the_widening(entries, needed, is_dir):
     # The refusal and the widening are the SAME question, asked twice: one
     # answer means the other is empty.
     covered = mask_covers(entries, needed, is_dir)
-    widened = unrelated_would_widen(entries, ("agent",), needed, is_dir)
+    widened = unrelated_would_widen(entries, {"user": "agent", "group": "agent"}, needed, is_dir)
     if covered:
         assert widened == []
-        assert mask_covers_grant(entries, needed, is_dir, our_entities=("agent",)) is True
+        assert mask_covers_grant(entries, needed, is_dir, our_entities={"user": "agent", "group": "agent"}) is True
         return
     if widened:
         with pytest.raises(AgentAccountError) as failure:
-            mask_covers_grant(entries, needed, is_dir, our_entities=("agent",))
+            mask_covers_grant(entries, needed, is_dir, our_entities={"user": "agent", "group": "agent"})
         assert "widen permissions nobody asked about" in str(failure.value)
     else:
-        assert mask_covers_grant(entries, needed, is_dir, our_entities=("agent",)) is False
+        assert mask_covers_grant(entries, needed, is_dir, our_entities={"user": "agent", "group": "agent"}) is False
 
 
 @given(a_path_with_its_acl(), PERM_STR, st.booleans())
@@ -330,7 +330,7 @@ def test_the_widening_names_third_parties_only(entries, needed, is_dir):
     # KERNEL's own bits -- the entry's own bits capped by the mask that is
     # there -- so a report that claims effective bits the mask does not
     # imply cannot make a narrowing look like a widening.
-    for report in unrelated_would_widen(entries, ("agent",), needed, is_dir):
+    for report in unrelated_would_widen(entries, {"user": "agent", "group": "agent"}, needed, is_dir):
         head, rest = report.split(" (", 1)
         before, after = rest.split(" -> ")
         tag, qualifier = head.rsplit(":", 2)[:2]
@@ -349,8 +349,8 @@ def test_a_path_without_a_mask_widens_nothing(entries, needed, is_dir):
     # No mask: nothing caps the group class, so a mask appearing later can
     # only CAP an entry, never widen it. There is nobody to widen.
     assert mask_covers(entries, needed, is_dir) is False
-    assert unrelated_would_widen(entries, ("agent",), needed, is_dir) == []
-    assert mask_covers_grant(entries, needed, is_dir, our_entities=("agent",)) is False
+    assert unrelated_would_widen(entries, {"user": "agent", "group": "agent"}, needed, is_dir) == []
+    assert mask_covers_grant(entries, needed, is_dir, our_entities={"user": "agent", "group": "agent"}) is False
 
 
 VALID_LINE = st.builds(

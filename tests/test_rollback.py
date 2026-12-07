@@ -1,5 +1,6 @@
 """Rollback removes only what the journal says this run created."""
 
+import errno
 import fcntl
 import os
 import pathlib
@@ -713,6 +714,51 @@ class TestTheSharedPool:
             rollback.run()
         assert 'cannot be proven' in str(caught.value), str(caught.value)
         assert not ctx.ansible.calls, 'nothing was played: the host is untouched'
+
+    def test_a_pool_whose_directory_cannot_be_looked_at_is_not_a_finished_rollback(
+        self, tree, capsys, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A LOOK THAT FAILED IS NOT AN ANSWER, AND NOT A FINISHED ROLLBACK.
+
+        The identity of the pool's directory could not be read, so the
+        descriptor is not closed -- it may be another file's -- and the
+        ownership is KEPT, so that a later release can try again. A rollback
+        that called itself finished while the pool may still be locked would
+        destroy the journal that says what is still there, and the operator
+        would never hear that the lock may still be held.
+        """
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        (pool / 'slot-0').touch()
+        store = StateStore(tree.tmp / 'state')
+        # The password baseline is journaled, so the rollback is COMPLETE
+        # apart from the pool: the only reason left is the pool's lock.
+        store.save(State(owned={'heavy-pool': 'created'}, passwd='L'))
+        real_fstat = os.fstat
+        seen: dict[int, int] = {}
+
+        def failing_fstat(descriptor):
+            # The identity of the directory is read ONCE when the lock is
+            # taken; the release asks again, and that is where the answer
+            # fails.
+            seen[descriptor] = seen.get(descriptor, 0) + 1
+            try:
+                target = os.readlink(f'/proc/self/fd/{descriptor}')
+            except OSError:
+                target = None
+            if target == str(pool) and seen[descriptor] > 1:
+                raise OSError(errno.EIO, 'Input/output error')
+            return real_fstat(descriptor)
+
+        monkeypatch.setattr(os, 'fstat', failing_fstat)
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+
+        err = capsys.readouterr().err
+        assert 'could not be looked at' in err, err
+        assert complete is False, 'the rollback said it was finished while the pool may still be locked'
+        assert store.exists(), 'the journal was taken away'
 
     def test_a_participant_that_has_opened_a_slot_is_refused_before_anything_changes(
         self, tree, capsys, monkeypatch

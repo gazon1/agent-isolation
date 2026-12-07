@@ -433,14 +433,22 @@ same — an interrupt is not a reason to leave the pool's lock held. The file
 that was being walked is closed all the same, and the pool's lock is let go
 of even when the interrupt landed before the pool was touched at all.
 
-AND NOTHING IS GIVEN UP ON BEFORE THE CLOSE THAT PROTECTS IT. The handle of a
-slot file stays in the list until the close was tried, and the number of the
-pool's directory stays where it is until the directory was closed. An
-interrupt in between would leave a descriptor open with nobody left to close
-it, and would leave the pool's lock held for good: the list and the number
-are the only things that remember them. So a close that was INTERRUPTED
-before it was tried is left for a later release, and a close that WAS tried is
-not tried again — the number may belong to another file by then.
+AND THE KERNEL DECIDES WHETHER A DESCRIPTOR IS STILL OURS. The handle of a
+slot file stays in the list until the kernel says the number is not a
+descriptor any more, and the number of the pool's directory stays where it is
+until the directory was closed. A handle given up on BEFORE the close would
+leave a descriptor open with nobody left to close it, and a handle given up
+on after a close that DID NOT HAPPEN would leave a descriptor open for good:
+the list and the number are the only things that remember them.
+
+So an interrupted close is ASKED ABOUT AGAIN, not tried again blindly. The
+kernel is the only one that knows whether the descriptor went away: a number
+that is not a descriptor any more is not closed again — it may be the number
+of another file by the time the next release comes — and a number that is
+still this file's IS closed, because the file is still open and still ours.
+And a close that failed while the descriptor went away all the same is not
+tried again, because the kernel lets go of the descriptor even when the close
+reports an error.
 
 AND THE POOL'S NUMBER IS LOOKED AT BEFORE IT IS CLOSED. The number may be the
 number of another file by the time the release comes, so the directory behind
@@ -460,13 +468,26 @@ reached.
 
 AND THE FILE IS GONE ONLY WHEN THE DIRECTORY THAT HELD IT IS STILL THE POOL.
 The pool is the directory that holds the pool's own files — the budget that
-counts the slots, or the slot files themselves. A directory that holds none
-of them may be a directory that took the place of the pool, and a slot file
-that is missing under it says nothing about the file the record named: that
-file may be there, under another name, in the directory the pool was moved to.
-So the record is KEPT there too, and the operator is told that the slot cannot
-be reached. The file is gone — and the record of it is taken back — when the
-way to it is open all the way AND the directory it was in is still the pool.
+counts the slots, or the slot files themselves. Those files are named by the
+POOL'S OWN RULE: a slot file is `slot-0`, `slot-1`, … and the budget says how
+many slots there are. A file that only LOOKS like one of them — `slot-backup`
+is an ordinary file that happens to share the prefix — is not the pool's own,
+and neither is a file with the budget's name that says no number. A directory
+that holds none of the pool's own files may be a directory that took the place
+of the pool, and a slot file that is missing under it says nothing about the
+file the record named: that file may be there, under another name, in the
+directory the pool was moved to. So the record is KEPT there too, and the
+operator is told that the slot cannot be reached. The file is gone — and the
+record of it is taken back — when the way to it is open all the way AND the
+directory it was in is still the pool.
+
+AND THE ROLLBACK KEEPS WHAT IT STILL OWNS, AND IS NOT FINISHED WHILE THE POOL
+MAY STILL BE LOCKED. A release that could not answer whether a number is still
+the pool's keeps the descriptor, so that a later release can try again — and
+the rollback keeps that retirement instead of throwing it away, because a
+rollback that threw it away would throw the chance away with it. While the
+pool may still be locked, the rollback is NOT finished: it says so, it keeps
+the journal, and the operator hears what could not be let go of.
 
 AND A PATH THAT CANNOT BE REACHED IS NOT A FILE THAT IS GONE. The parts before
 the last one are FOLLOWED by the kernel, and a link among them that points

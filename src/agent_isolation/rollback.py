@@ -36,13 +36,14 @@ from .errors import AgentAccountError, eprint
 from .heavy import (
     BUDGET_NAME,
     RETIRED_MODE,
-    SLOT_PREFIX,
     CouldNotBeLookedAt,
     NotAPlainFile,
     Retirement,
     base_dir,
     descriptor_is_already_gone,
     identity_of,
+    is_a_slot_name,
+    is_the_budget_file,
     open_a_plain_file,
     pool_dir,
     prove_the_pool_is_free,
@@ -132,8 +133,11 @@ def _the_directory_is_still_the_pool(directory: Path) -> bool:
     named: the file may be there, under another name, in the directory the
     pool was moved to.
 
-    The question is asked of the NAMES in the directory: a link is not a slot
-    file and not the budget, and a file that is not there is not there.
+    The question is asked of the NAMES in the directory, and the NAMES are
+    asked in full: a link is not a slot file and not the budget, a file that
+    is not there is not there, and a name that only looks like a slot file's
+    name is not one -- the pool's own files are named by the pool's own rule,
+    and that rule lives with the pool, not here.
     """
     try:
         entries = list(os.scandir(directory))
@@ -147,8 +151,16 @@ def _the_directory_is_still_the_pool(directory: Path) -> bool:
                 continue
         except OSError:
             continue
-        if entry.name == BUDGET_NAME or entry.name.startswith(SLOT_PREFIX):
+        if is_a_slot_name(entry.name):
             return True
+    # THE BUDGET IS THE POOL'S OWN TOO. A file with the budget's name is not
+    # the budget when it does not say a number of slots: an ordinary file
+    # that happens to have that name is not the pool's own.
+    try:
+        if is_the_budget_file(directory / BUDGET_NAME):
+            return True
+    except OSError:
+        return False
     return False
 
 
@@ -1149,7 +1161,18 @@ class Rollback:
             # still there.
             sudoers_incomplete = self._execute_sudoers(plan.sudoers)
             account_incomplete = self._execute_account(plan.account)
-            complete = account_incomplete is None and sudoers_incomplete is None and not slot_failures
+            # THE POOL IS LET GO OF BEFORE THE COMPLETION IS DECIDED. A pool
+            # whose directory could not be closed may still hold its lock,
+            # and a rollback that called itself finished while the lock is
+            # held would destroy the journal that says what is still there.
+            pool_failures = self._release_pool()
+            pool_outstanding = self._retirement is not None and self._retirement.still_owns_something
+            complete = (
+                account_incomplete is None
+                and sudoers_incomplete is None
+                and not slot_failures
+                and not pool_outstanding
+            )
             # The record is removed LAST: a failed step above (`userdel` refuses an
             # account with running processes) must leave the snapshots in place, or the
             # next rollback falls back to REMOVING entries instead of restoring them.
@@ -1158,6 +1181,11 @@ class Rollback:
             if complete:
                 self.store.destroy()
                 print("=== rolled back; the worktrees, their branches and their git data were not touched ===")
+                # WHAT THE POOL'S RELEASE FOUND is said even when the
+                # rollback is finished: the lock is gone, and the operator
+                # still has to know that the unlock did not work.
+                for problem in pool_failures:
+                    eprint(f"note: {problem}")
             else:
                 # EVERY reason, not only the first one: the operator has to
                 # know what is left, and the first reason alone does not say
@@ -1165,7 +1193,7 @@ class Rollback:
                 # separate steps, and each of them may have its own reason.
                 reasons = [
                     part
-                    for part in (account_incomplete, sudoers_incomplete, *slot_failures)
+                    for part in (account_incomplete, sudoers_incomplete, *slot_failures, *pool_failures)
                     if part
                 ]
                 reason = "; ".join(reasons) or "a step could not be completed"
@@ -1205,17 +1233,30 @@ class Rollback:
         self._retirement = Retirement(paths, action="be removed")
         self._retirement.close()
 
-    def _release_pool(self) -> None:
+    def _release_pool(self) -> list[str]:
         """Let go of the shared pool's files.
 
         The modes go back with them: a rollback that did not remove the pool
         must leave a pool that still works, and a closed slot is a slot no
         participant may take.
+
+        THE OWNERSHIP IS KEPT WHEN SOMETHING IS STILL OURS. A release that
+        could not answer whether a number is still ours keeps the descriptor,
+        so that a later release can try again -- and a rollback that threw
+        the retirement away would throw that chance away with it, and the
+        pool's lock would be held for good.
+
+        The answer is the list of what could not be let go of -- empty when
+        the pool was let go of -- and it is said to the operator even when the
+        rollback is finished: the lock is gone, and the operator still has to
+        know that the unlock did not work.
         """
         if self._retirement is None:
-            return
-        self._retirement.release()
-        self._retirement = None
+            return []
+        problems = self._retirement.release()
+        if not self._retirement.still_owns_something:
+            self._retirement = None
+        return [f"{path}: {problem}" for path, problem in problems]
 
     def _restore_the_retired_slots(self) -> list[str]:
         """Put the mode back on the slot files a failed apply closed.

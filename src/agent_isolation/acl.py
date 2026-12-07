@@ -661,7 +661,7 @@ def hard_linked_paths(facts: Sequence[PathFacts]) -> list[str]:
 
 def unrelated_would_widen(
     entries: Sequence[AclEntry],
-    our_entities: Sequence[str],
+    our_entities: Mapping[str, str],
     needed: str,
     is_dir: bool,
     default: bool = False,
@@ -715,7 +715,6 @@ def unrelated_would_widen(
     # and the bits our grant needs.
     new_ceiling = "".join(bit if (bit in old_ceiling or bit in wanted) else "-" for bit in "rwx")
     widened: list[str] = []
-    entities = set(our_entities)
     for entry in entries:
         if entry.default != default:
             # One widening question is asked per ACL FACE: the access mask and the
@@ -726,8 +725,13 @@ def unrelated_would_widen(
             continue
         if entry.tag == "mask":
             continue
-        # Our own two identities are the point of the grant, not third parties.
-        if entry.qualifier and entry.qualifier in entities:
+        # OUR OWN IDENTITIES ARE THE POINT OF THE GRANT, NOT THIRD PARTIES.
+        # And the exemption is TYPE-AWARE: a named USER and a named GROUP
+        # are two namespaces, and a user entry that happens to carry the
+        # name of our group is not ours -- it is somebody else's entry, and
+        # widening the mask over it hands that somebody a bit nobody asked
+        # for.
+        if entry.qualifier and our_entities.get(entry.tag) == entry.qualifier:
             continue
         # `user::` (owner) and `other::` are outside the mask.
         if entry.tag in ("user", "other") and entry.qualifier == "":
@@ -1399,7 +1403,7 @@ def mask_covers_grant(
     needed: str,
     is_dir: bool,
     default: bool = False,
-    our_entities: Sequence[str] = (),
+    our_entities: Mapping[str, str] = {},
 ) -> bool:
     """Can our grant be added WITHOUT growing the mask over someone else's bits?
 
@@ -1419,6 +1423,9 @@ def mask_covers_grant(
         return True
     # BOTH of this tool's identities are exempt in ONE call: a path grants the
     # agent user or the seam group, and capping "the other one" protects nobody.
+    # Each of them is exempt in its OWN namespace: a named user entry is ours
+    # when it names our user, and a named group entry is ours when it names
+    # our group -- never the other way round.
     widened = unrelated_would_widen(entries, our_entities, needed, is_dir, default=default)
     if widened:
         raise AgentAccountError(
@@ -1638,7 +1645,7 @@ def calculate_grants(
                     "--x",
                     True,
                     default=False,
-                    our_entities=(cfg.agent_user, cfg.agent_group),
+                    our_entities={"user": cfg.agent_user, "group": cfg.agent_group},
                 ),
                 state=state,
             )
@@ -1666,7 +1673,7 @@ def calculate_grants(
                         "rX",
                         True,
                         default=default,
-                        our_entities=(cfg.agent_user, cfg.agent_group),
+                        our_entities={"user": cfg.agent_user, "group": cfg.agent_group},
                     ),
                     state=state,
                 )
@@ -1709,7 +1716,7 @@ def calculate_grants(
                         "rwX",
                         True,
                         default=default,
-                        our_entities=(cfg.agent_user, cfg.agent_group),
+                        our_entities={"user": cfg.agent_user, "group": cfg.agent_group},
                     ),
                     state=state,
                 )
@@ -1760,7 +1767,7 @@ def calculate_grants(
                             "rwX",
                             True,
                             default=default,
-                            our_entities=(cfg.agent_user, cfg.agent_group),
+                            our_entities={"user": cfg.agent_user, "group": cfg.agent_group},
                         ),
                         state=state,
                     )

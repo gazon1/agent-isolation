@@ -853,6 +853,76 @@ class TestTheClosedSlotIsRestored:
         saved = State.from_json(store.path.read_text())
         assert saved.retired != [], 'the journal forgot a slot that may still be there'
 
+    def test_a_directory_that_only_looks_like_the_pool_keeps_its_record(self, tree, capsys):
+        """A FILE THAT ONLY LOOKS LIKE A SLOT FILE IS NOT THE POOL'S OWN.
+
+        The pool was moved away and a directory took its place. The
+        directory holds a file whose name begins like a slot file's name --
+        `slot-backup` is not one of the pool's own files -- so it is not the
+        pool, and the record of the closed slot is KEPT: the file the record
+        named may be there, under another name, in the directory the pool was
+        moved to.
+        """
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+        pool = slot.parent
+        pool.rename(pool.parent / 'moved-away')
+        pool.mkdir(parents=True, exist_ok=True)
+        (pool / 'slot-backup').write_text('not a slot\n', encoding='utf-8')
+
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert 'cannot be reached' in err, err
+        assert complete is False, 'the rollback said it was finished while a record was left'
+        assert store.exists(), 'the journal was taken away'
+        saved = State.from_json(store.path.read_text())
+        assert saved.retired != [], 'the journal forgot a slot that may still be there'
+
+    def test_a_directory_with_a_budget_that_says_nothing_keeps_its_record(self, tree, capsys):
+        """A FILE WITH THE BUDGET'S NAME IS NOT THE BUDGET.
+
+        The budget is the pool's own file: it says how many slots there are.
+        An ordinary file that happens to have the budget's name says nothing
+        at all, so the directory that holds it is not the pool -- and the
+        record of the closed slot is KEPT.
+        """
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+        pool = slot.parent
+        pool.rename(pool.parent / 'moved-away')
+        pool.mkdir(parents=True, exist_ok=True)
+        (pool / 'slots').write_text('not a number\n', encoding='utf-8')
+
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert 'cannot be reached' in err, err
+        assert complete is False, 'the rollback said it was finished while a record was left'
+        assert store.exists(), 'the journal was taken away'
+        saved = State.from_json(store.path.read_text())
+        assert saved.retired != [], 'the journal forgot a slot that may still be there'
+
+    def test_the_pool_itself_is_still_the_pool(self, tree, capsys):
+        """THE POOL'S OWN FILES SAY THAT IT IS THE POOL.
+
+        The budget that counts the slots is there, and it says a number: the
+        directory IS the pool, the slot file that is gone is gone, and the
+        record of it has nothing left to say.
+        """
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+        pool = slot.parent
+        slot.unlink()
+        (pool / 'slots').write_text('2\n', encoding='utf-8')
+
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+
+        assert complete is True, 'the rollback did not finish'
+        saved = State.from_json(store.path.read_text()) if store.exists() else None
+        assert saved is None or saved.retired == [], 'the record of a file that is gone was kept'
+
     def test_a_slot_without_an_identity_whose_parent_is_not_a_directory_keeps_its_record(
         self, tree, capsys
     ):

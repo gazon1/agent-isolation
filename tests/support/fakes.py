@@ -48,6 +48,8 @@ class CloseThatReleasesAndFails:
         message='the file could not be closed',
         target=None,
         error=None,
+        releases=True,
+        times=None,
     ):
         self.descriptor = descriptor
         self.path = path
@@ -60,8 +62,18 @@ class CloseThatReleasesAndFails:
         #: fails in another way is still a close that failed, and the code
         #: has to report it the same way.
         self.error = error
+        #: Whether the descriptor is REALLY let go of before the error is
+        #: raised. Linux does let go of it, and a fake that does not would
+        #: be a lie about the kernel. But an INTERRUPT is a different thing:
+        #: a close that was interrupted may have happened and may not have
+        #: happened, and the code has to ask the kernel which it was.
+        self.releases = releases
+        #: How many times the close fails. `None` means it fails every time.
+        self.times = times
         #: How many times a close of THIS descriptor was tried.
         self.calls = 0
+        #: Whether the descriptor was REALLY let go of.
+        self.released = False
         #: Every descriptor this fake was asked to close, in order.
         self.seen: list[int] = []
         self._real_close = os.close
@@ -82,7 +94,16 @@ class CloseThatReleasesAndFails:
         """Let go of the descriptor, and report the error all the same."""
         self.calls += 1
         self.seen.append(descriptor)
-        self._real_close(descriptor)
+        if self.releases:
+            self._real_close(descriptor)
+            self.released = True
+        if self.times is not None and self.calls > self.times:
+            # THE CLOSE BEHAVES NORMALLY FROM NOW ON: the descriptor is let
+            # go of, and nothing is reported.
+            if not self.releases:
+                self._real_close(descriptor)
+                self.released = True
+            return
         if self.error is not None:
             raise self.error
         raise OSError(errno.EIO, self.message)
@@ -120,6 +141,15 @@ class _AHandleWhoseCloseReleasesAndFails:
 
     def fileno(self):
         return self._closer.descriptor
+
+    @property
+    def closed(self):
+        """Whether the descriptor was really let go of.
+
+        A real file object says so itself, and the production code believes
+        it: a file object that was closed does not own a descriptor any more.
+        """
+        return self._closer.released
 
     def close(self):
         self.calls += 1

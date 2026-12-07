@@ -778,8 +778,8 @@ class TestMaskPreservation:
         as the letter, `'x' in "rX"` is False and the execute bit vanishes from the
         calculation — the same shape of hole as the owning-group one."""
         entries = parse_getfacl('user::rwx\ngroup::rwx\t#effective:r--\nmask::r--\nother::---\n')
-        assert unrelated_would_widen(entries, ('agent',), 'rX', is_dir=True), 'a DIRECTORY gains execute, so the owning group widens'
-        assert unrelated_would_widen(entries, ('agent',), 'rX', is_dir=False) == [], 'a FILE needs read, which it already has'
+        assert unrelated_would_widen(entries, {'user': 'agent'}, 'rX', is_dir=True), 'a DIRECTORY gains execute, so the owning group widens'
+        assert unrelated_would_widen(entries, {'user': 'agent'}, 'rX', is_dir=False) == [], 'a FILE needs read, which it already has'
 
     def test_the_owner_and_other_are_not_reported_because_the_mask_cannot_cap_them(self, tree):
         """`user::` and `other::` sit outside the mask — verified on the kernel:
@@ -827,11 +827,71 @@ class TestMaskPreservation:
             'default:other::---\n'
         )
         # The DEFAULT face is clean: nothing in it would widen, so no refusal.
-        assert unrelated_would_widen(entries, ('agent',), 'rwX', is_dir=True, default=True) == []
+        # `group:agent` is OURS -- our group is named agent -- and a group
+        # entry is exempt only when it names our GROUP.
+        assert unrelated_would_widen(entries, {'group': 'agent'}, 'rwX', is_dir=True, default=True) == []
         # The ACCESS face is the dirty one, and it is the face being asked about.
-        assert unrelated_would_widen(entries, ('agent',), 'rwX', is_dir=True, default=False), (
+        assert unrelated_would_widen(entries, {'group': 'agent'}, 'rwX', is_dir=True, default=False), (
             'the widening IS real for the access face and must be reported there'
         )
+
+    def test_a_user_entry_that_carries_the_name_of_our_group_is_not_ours(self):
+        """A NAMED USER AND A NAMED GROUP ARE TWO NAMESPACES.
+
+        Our group is named `agent-dev`, and somebody else's ACCOUNT is named
+        `agent-dev` too. The entry `user:agent-dev:` is not our group -- it
+        is a third party's user -- and widening the mask over it hands that
+        third party a bit nobody asked for. So it is reported.
+        """
+        entries = parse_getfacl(
+            'user::rwx\n'
+            'user:agent-dev:rwx\t#effective:r--\n'
+            'group::r-x\n'
+            'mask::r--\n'
+            'other::---\n'
+        )
+        widened = unrelated_would_widen(entries, {'group': 'agent-dev'}, 'rwX', is_dir=True)
+        assert widened, 'the third party\'s own entry was not reported'
+        assert any('agent-dev' in report for report in widened), widened
+
+    def test_a_group_entry_that_carries_the_name_of_our_user_is_not_ours(self):
+        """THE OTHER WAY ROUND IS THE SAME.
+
+        Our user is named `agent`, and somebody else's GROUP is named
+        `agent`. The entry `group:agent:` is not our user -- it is a third
+        party's group -- and widening the mask over it is a widening of a
+        third party's rights.
+        """
+        entries = parse_getfacl(
+            'user::rwx\n'
+            'group:agent:rwx\t#effective:r--\n'
+            'group::r-x\n'
+            'mask::r--\n'
+            'other::---\n'
+        )
+        widened = unrelated_would_widen(entries, {'user': 'agent'}, 'rwX', is_dir=True)
+        assert widened, 'the third party\'s own entry was not reported'
+        assert any('group:agent' in report for report in widened), widened
+
+    def test_our_own_entry_in_its_own_namespace_is_not_reported(self):
+        """OUR OWN ENTRIES ARE STILL OURS.
+
+        The exemption is type-aware, not absent: the entry that names our
+        user is ours when it is a USER entry, and the entry that names our
+        group is ours when it is a GROUP entry.
+        """
+        entries = parse_getfacl(
+            'user::rwx\n'
+            'user:agent:rwx\t#effective:r--\n'
+            'group:agent-dev:rwx\t#effective:r--\n'
+            'group::r-x\n'
+            'mask::r--\n'
+            'other::---\n'
+        )
+        widened = unrelated_would_widen(
+            entries, {'user': 'agent', 'group': 'agent-dev'}, 'rwX', is_dir=True
+        )
+        assert not any('agent' in report for report in widened), widened
 
     def test_no_mask_at_all_lets_it_be_created(self, tree):
         ctx = tree.context(roots=(tree.wt,))

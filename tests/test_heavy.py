@@ -2247,11 +2247,11 @@ class TestTheCloseThatFailed:
         slots = self._slots(tmp_path)
         retirement = heavy.Retirement(slots)
         retirement.close()
-        handle, mode, path = retirement._files[0]
+        handle, mode, path, _identity = retirement._files[0]
         descriptor = handle.fileno()
 
         closer = CloseThatReleasesAndFails(descriptor)
-        retirement._files[:] = [(closer.handle(), mode, path)]
+        retirement._files[:] = [(closer.handle(), mode, path, None)]
 
         first = retirement.release()
         assert any('could not be closed' in problem for _, problem in first), first
@@ -2339,7 +2339,7 @@ class TestTheCloseThatFailed:
     def test_a_handle_that_was_not_closed_is_still_in_the_list(
         self, tmp_path, monkeypatch, the_kernel_sees_every_process
     ):
-        """THE HANDLE IS GIVEN UP ON ONLY WHEN THE CLOSE IS ATTEMPTED.
+        """THE HANDLE IS GIVEN UP ON ONLY WHEN THE CLOSE WAS DONE.
 
         An interrupt that lands before the close leaves the handle in the
         list: a later release can close it, and no descriptor is left open
@@ -2348,11 +2348,11 @@ class TestTheCloseThatFailed:
         slots = self._slots(tmp_path)
         retirement = heavy.Retirement(slots)
         retirement.close()
-        handle, _mode, _path = retirement._files[0]
+        handle, _mode, _path, _identity = retirement._files[0]
         descriptor = handle.fileno()
         real = heavy.Retirement._close_the_handle
 
-        def interrupting(self, handle, path, failures):
+        def interrupting(self, handle, path, identity, failures):
             raise KeyboardInterrupt('the operator interrupted the run')
 
         monkeypatch.setattr(heavy.Retirement, '_close_the_handle', interrupting)
@@ -2366,6 +2366,91 @@ class TestTheCloseThatFailed:
         # A LATER RELEASE CLOSES IT: the list is what remembers it.
         retirement.release()
         assert the_descriptor_is_gone(descriptor), 'the descriptor was not let go of'
+
+    def test_a_close_that_was_interrupted_keeps_the_handle_for_the_next_release(
+        self, tmp_path, the_kernel_sees_every_process
+    ):
+        """AN INTERRUPTED CLOSE IS NOT A CLOSE THAT HAPPENED.
+
+        The interrupt landed INSIDE the close, so nobody knows whether the
+        descriptor went away. The handle therefore stays in the list -- a
+        handle that was given up on here would leave a descriptor open with
+        nobody left to close it -- and the kernel is asked again by the next
+        release, because the kernel is the only one that knows.
+        """
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        handle, mode, path, _identity = retirement._files[0]
+        descriptor = handle.fileno()
+
+        closer = CloseThatReleasesAndFails(
+            descriptor,
+            error=KeyboardInterrupt('the operator interrupted the run'),
+            releases=False,
+            times=1,
+        )
+        retirement._files[:] = [(closer.handle(), mode, path, None)]
+
+        with pytest.raises(KeyboardInterrupt):
+            retirement.release()
+
+        assert retirement._files, 'the handle was given up on although the close did not happen'
+        assert not the_descriptor_is_gone(descriptor), 'the descriptor was closed by the interrupt'
+
+        # THE NEXT RELEASE CLOSES IT: the kernel says the descriptor is
+        # still ours, and the close is tried again.
+        retirement.release()
+        assert the_descriptor_is_gone(descriptor), 'the descriptor was not let go of'
+
+    def test_a_close_that_was_interrupted_after_the_descriptor_went_away_is_not_tried_again(
+        self, tmp_path, the_kernel_sees_every_process
+    ):
+        """THE KERNEL DECIDES WHETHER THE DESCRIPTOR WENT AWAY.
+
+        The close let go of the descriptor and was interrupted all the same.
+        The number it had may be the number of another file by the time the
+        next release comes, so the next release must not close it again: the
+        kernel says the number is not a descriptor any more, and that is the
+        answer.
+        """
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        handle, mode, path, _identity = retirement._files[0]
+        descriptor = handle.fileno()
+
+        closer = CloseThatReleasesAndFails(
+            descriptor,
+            error=KeyboardInterrupt('the operator interrupted the run'),
+        )
+        retirement._files[:] = [(closer.handle(), mode, path, None)]
+
+        with pytest.raises(KeyboardInterrupt):
+            retirement.release()
+
+        assert the_descriptor_is_gone(descriptor), 'the descriptor was not let go of'
+
+        # A file takes the number of the descriptor that was let go of.
+        others = []
+        for _ in range(64):
+            other = os.open(slots[0], os.O_RDONLY)
+            others.append(other)
+            if other == descriptor:
+                break
+        assert other == descriptor, 'the file did not take the number of the descriptor'
+
+        try:
+            retirement.release()
+            assert closer.calls == 1, f'the close was tried {closer.calls} times'
+            assert os.fstat(other).st_ino == slots[0].stat().st_ino, 'the file was closed by the release'
+        finally:
+            for number in others:
+                os.close(number)
+            # The descriptor was let go of by the close that failed, so the
+            # file object has nothing left to close.
+            with contextlib.suppress(OSError):
+                handle.close()
 
     def test_a_pool_whose_identity_cannot_be_checked_is_not_given_up(
         self, tmp_path, monkeypatch, the_kernel_sees_every_process
@@ -2502,7 +2587,7 @@ class TestTheCloseThatFailed:
         slots = self._slots(tmp_path)
         retirement = heavy.Retirement(slots)
         retirement.close()
-        handle, _mode, _path = retirement._files[0]
+        handle, _mode, _path, _identity = retirement._files[0]
         descriptor = handle.fileno()
 
         # Somebody else closed the descriptor behind our back.
@@ -2512,6 +2597,12 @@ class TestTheCloseThatFailed:
 
         assert not any('could not be closed' in problem for _, problem in problems), problems
         assert any('could not be looked at' in problem for _, problem in problems), problems
+
+        # The descriptor was let go of behind the file object's back, so the
+        # file object has nothing left to close: saying so keeps the object
+        # from trying again when it goes away.
+        with contextlib.suppress(OSError):
+            handle.close()
 
     def test_an_interrupted_release_keeps_what_it_found_and_lets_go_of_the_directory(
         self, tmp_path, monkeypatch, the_kernel_sees_every_process
@@ -2555,7 +2646,7 @@ class TestTheCloseThatFailed:
         retirement = heavy.Retirement(slots)
         retirement.close()
         pool_descriptor = retirement._pool
-        descriptors = [handle.fileno() for handle, _, _ in retirement._files]
+        descriptors = [handle.fileno() for handle, _, _, _ in retirement._files]
 
         real_fchmod = os.fchmod
 
@@ -2612,7 +2703,7 @@ class TestTheCloseThatFailed:
         slots = self._slots(tmp_path)
         retirement = heavy.Retirement(slots)
         retirement.close()
-        handle, mode, path = retirement._files[0]
+        handle, mode, path, _identity = retirement._files[0]
         descriptor = handle.fileno()
 
         def failing(descriptor, mode):
@@ -2620,7 +2711,7 @@ class TestTheCloseThatFailed:
 
         monkeypatch.setattr(os, 'fchmod', failing)
         closer = CloseThatReleasesAndFails(descriptor)
-        retirement._files[:] = [(closer.handle(), mode, path)]
+        retirement._files[:] = [(closer.handle(), mode, path, None)]
         try:
             first = retirement.release()
             assert len(first) == 2, first

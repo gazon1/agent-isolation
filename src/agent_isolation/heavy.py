@@ -149,6 +149,45 @@ def slot_names(slots: int) -> list[str]:
     return [f"{SLOT_PREFIX}{slot}" for slot in range(slots)]
 
 
+def is_a_slot_name(name: str) -> bool:
+    """Whether the name is one of the pool's own slot files.
+
+    The pool holds exactly one file per slot -- `slot-0`, `slot-1`, ... --
+    and nothing else with that prefix is a slot of it: `slot-backup` is an
+    ordinary file that happens to share the prefix, and `slot-00` is not a
+    name the pool ever had. So the name is asked in FULL, and not by its
+    beginning: a directory that holds only such a file is not the pool.
+    """
+    if not name.startswith(SLOT_PREFIX):
+        return False
+    number = name[len(SLOT_PREFIX) :]
+    return number.isdigit() and number == str(int(number))
+
+
+def is_the_budget_file(path: Path) -> bool:
+    """Whether the path is the pool's own budget file.
+
+    The budget is a PLAIN file that says how many slots there are. A file
+    with the budget's NAME is not the budget when it does not say a number:
+    an ordinary file that happens to have that name is not the pool's own.
+    """
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return False
+    try:
+        slots = int(text)
+    except ValueError:
+        return False
+    return slots > 0
+
+
 def read_budget(cfg: Config) -> int | None:
     """The slot budget, or None when there is none to read.
 
@@ -1454,7 +1493,12 @@ class Retirement:
         #: before it was closed. The mode is kept next to the DESCRIPTOR it
         #: belongs to, so it goes back onto the file that was closed and never
         #: onto whatever a path may point at by then.
-        self._files: list[tuple[IO[bytes], int, Path]] = []
+        # The files this retirement holds open, each with the mode it had
+        # before it was closed and the IDENTITY it had when it was opened.
+        # The identity is what tells a later release whether the number
+        # behind the handle is still this file's: the number may have been
+        # let go of by somebody else and handed out again.
+        self._files: list[tuple[IO[bytes], int, Path, tuple[int, int] | None]] = []
         #: Every file whose mode this retirement could NOT put back, and why.
         #: The list GROWS: a release that is called twice — once when the
         #: retirement gives up, once when the run ends — must not lose what
@@ -1487,6 +1531,17 @@ class Retirement:
         except BaseException:
             self.release()
             raise
+
+    @property
+    def still_owns_something(self) -> bool:
+        """Whether a descriptor of ours is still open.
+
+        A release that could not answer whether a number is still ours keeps
+        the ownership, so that a later release can try again. A caller that
+        throws the retirement away would throw that chance away with it, so
+        the caller asks this question first.
+        """
+        return bool(self._files) or self._pool is not None
 
     def _lock_the_pool(self) -> None:
         """Take the pool's own lock, so only ONE retirement runs at a time.
@@ -1659,7 +1714,7 @@ class Retirement:
                 self.release()
                 raise
             try:
-                self._files.append((handle, original, path))
+                self._files.append((handle, original, path, identity))
             except BaseException:
                 # The handle is CLOSED before it is given up on: the list is
                 # the only thing that remembers an open handle, and a handle
@@ -1710,7 +1765,7 @@ class Retirement:
 
     def _lock_the_files(self) -> None:
         """Take the exclusive lock on every file: a held file is a refusal."""
-        for path, (handle, _, _) in zip(self.paths, self._files, strict=True):
+        for path, (handle, _, _, _) in zip(self.paths, self._files, strict=True):
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as error:
@@ -1779,45 +1834,56 @@ class Retirement:
         did: a release that gave up on the directory would leave it open,
         and the lock it holds would never be let go of.
 
-        AND NOTHING IS GIVEN UP ON BEFORE THE CLOSE THAT PROTECTS IT. The
-        handle stays in the list until it is closed, and the number of the
-        pool's directory stays where it is until the directory is closed: an
-        interrupt between taking a descriptor out of the list and closing it
-        would leave a descriptor open with nobody left to close it, and a
-        pool whose number was forgotten before the close would hold its lock
-        for good. So the ownership of a descriptor is given up only after
-        the close that lets go of it.
+        AND THE KERNEL DECIDES WHETHER A DESCRIPTOR IS STILL OURS. The handle
+        of a slot file stays in the list until the kernel says the number is
+        not a descriptor any more, and the number of the pool's directory
+        stays where it is until the directory is closed: an interrupt
+        between taking a descriptor out of the list and closing it would
+        leave a descriptor open with nobody left to close it, and a pool
+        whose number was forgotten before the close would hold its lock for
+        good. So the ownership of a descriptor is given up only after the
+        close that lets go of it -- and a close that was INTERRUPTED is not
+        a close that happened: the handle stays in the list, and the next
+        release asks the kernel again, because the kernel is the only one
+        that knows.
 
         AND THE POOL'S NUMBER IS CHECKED BEFORE IT IS CLOSED. The number may
         be the number of another file by the time the release comes, so the
         directory behind the number is looked at first, and the number is
         closed only when it is still the directory the lock was taken on.
 
-        AND A CLOSE THAT WAS INTERRUPTED IS NOT TRIED AGAIN EITHER. The
-        number of a descriptor that was let go of may be the number of
-        another file by the time the next release comes, and the run that was
-        interrupted is on its way out -- so the handle is forgotten when the
-        close was tried, and the run goes on to its end with what it found.
+        AND A CLOSE THAT WAS INTERRUPTED IS ASKED ABOUT AGAIN, NOT TRIED
+        AGAIN. An interrupt inside a close says nothing about whether the
+        descriptor went away, so the kernel is asked: a number that is not a
+        descriptor any more is not closed again -- it may be the number of
+        another file by the time the next release comes -- and a number that
+        is still this file's IS closed, because the file is still open and
+        still ours.
         """
         failures: list[tuple[Path, str]] = []
         try:
             try:
-                while self._files:
-                    # THE LIST KEEPS THE HANDLE UNTIL THE CLOSE IS DONE.
-                    # The last entry is LOOKED AT, not taken out of the
-                    # list: an interrupt between taking it out and closing
-                    # it would leave a descriptor open with nobody left to
-                    # close it -- and the list is the only thing that
-                    # remembers it.
-                    handle, mode, path = self._files[-1]
+                # THE LIST KEEPS THE HANDLE UNTIL THE CLOSE IS DONE. Every
+                # handle is walked ONCE: a handle that could not be closed
+                # stays in the list for a later release, and the walk goes
+                # on to the next one -- the others must be let go of too.
+                for handle, mode, path, identity in reversed(list(self._files)):
                     try:
                         self._put_the_mode_back(handle, mode, path, failures)
+                    except BaseException:
+                        # THE MODE-BACK DID NOT FINISH. An interrupt landed
+                        # in the middle of it, so the mode may still be the
+                        # retired one -- and the slot is closed to new
+                        # participants until the rollback puts it back. It
+                        # is said, and the interrupt goes on its way.
+                        failures.append((path, "could not be put back — the run was interrupted"))
+                        raise
                     finally:
                         # THE HANDLE IS CLOSED WHATEVER HAPPENED ABOVE. An
                         # interrupt BEFORE the close would leave the
                         # descriptor open -- and the handle is still in the
                         # list, so a later release can close it.
-                        self._close_the_handle(handle, path, failures)
+                        self._close_the_handle(handle, path, identity, failures)
             finally:
                 # THE POOL IS LET GO OF WHATEVER HAPPENED ABOVE. An interrupt
                 # in the loop must not leave the pool's lock held: the
@@ -1838,6 +1904,13 @@ class Retirement:
         failures: list[tuple[Path, str]],
     ) -> None:
         """Put the mode of one slot file back, and say what could not be done."""
+        if getattr(handle, "closed", False):
+            # THE FILE OBJECT IS CLOSED ALREADY. The mode goes back BEFORE
+            # the close, so a file object that is closed has had its mode put
+            # back already -- and there is no descriptor left to put a mode
+            # back through. Nothing is said about it: there is nothing wrong
+            # with it.
+            return
         try:
             descriptor = handle.fileno()
         except ValueError:
@@ -1865,29 +1938,123 @@ class Retirement:
             (path, f"carries mode {current:04o}, which this retirement did not set")
         )
 
-    def _close_the_handle(self, handle: IO[bytes], path: Path, failures: list[tuple[Path, str]]) -> None:
-        """Close one slot file, and say what could not be done."""
-        # THE HANDLE IS GIVEN UP ON ONLY WHEN THE CLOSE IS ATTEMPTED. An
-        # interrupt that lands before this call leaves the handle in the
-        # list, and a later release can close it; a close that WAS tried is
-        # not tried again, because the number may belong to another file by
-        # then. So the handle is forgotten HERE, and not in a `finally`
-        # around the close: a `finally` runs even when the close was never
-        # entered, and that would leave a descriptor open with nobody left
-        # to close it.
-        self._forget_the_slot(handle)
+    def _close_the_handle(
+        self,
+        handle: IO[bytes],
+        path: Path,
+        identity: tuple[int, int] | None,
+        failures: list[tuple[Path, str]],
+    ) -> bool:
+        """Close one slot file, and say what could not be done.
+
+        THE KERNEL DECIDES WHETHER THE DESCRIPTOR IS STILL OURS. The handle
+        stays in the list until the kernel says the number is not a
+        descriptor any more: a handle given up on BEFORE the close is a
+        descriptor nobody is left to close, and a handle given up on after a
+        close that DID NOT HAPPEN is a descriptor that stays open for good.
+        So the number is looked at first, the close is tried, and the number
+        is looked at again: gone means the handle is let go of, still ours
+        means the handle STAYS in the list and a later release tries again.
+
+        A CLOSE THAT FAILED IS NOT TRIED AGAIN WHEN THE KERNEL LET GO OF THE
+        DESCRIPTOR: the number it had may be the number of another file by
+        the time the next release comes, and closing that number again would
+        close a file that has nothing to do with this retirement. When the
+        descriptor is STILL OPEN after a close that failed, the close IS
+        tried again -- the file is still ours and still open.
+
+        AN INTERRUPT IS NOT A CLOSE THAT HAPPENED. The handle stays in the
+        list, and the kernel is asked again by the next release: it is the
+        only one that knows whether the descriptor went away.
+
+        The answer is whether the handle was let go of: True when it is out
+        of the list, False when it is still ours and still open.
+        """
+        verdict = self._whose_handle_is_this(handle, identity)
+        if verdict == NUMBER_GONE:
+            # THE NUMBER IS NOT A DESCRIPTOR ANY MORE. There is nothing left
+            # to close, and closing the number would close somebody else's
+            # file.
+            self._forget_the_slot(handle)
+            return True
+        if verdict == NUMBER_ANOTHER:
+            # THE NUMBER IS ANOTHER FILE'S. It is not closed: the file this
+            # retirement opened is gone, and closing the number would close
+            # somebody else's file.
+            self._forget_the_slot(handle)
+            failures.append(
+                (path, "could not be closed, and the file is not the one the record named — the record is kept")
+            )
+            return True
+        if verdict == NUMBER_UNKNOWN:
+            # THE QUESTION WAS NOT ANSWERED. The descriptor is not closed --
+            # it may be another file's -- and the ownership is KEPT, so that
+            # a later release can try again. The operator is told.
+            failures.append(
+                (path, "the file could not be looked at, so it was not closed and may still be open")
+            )
+            return False
         try:
             handle.close()
         except (OSError, ValueError) as error:
-            # A CLOSE THAT FAILED IS NOT TRIED AGAIN. The kernel may have
-            # let go of the descriptor even when it reported an error, and
-            # the number it had may be the number of another file by now:
-            # closing it again would close a file that has nothing to do with
-            # this retirement. So the problem is kept and reported, and the
-            # process goes on to its end. A descriptor that is NOT open any
-            # more is not a problem: there is nothing left to let go of.
+            # A CLOSE THAT FAILED IS REPORTED. A descriptor that is NOT open
+            # any more is not a problem: there is nothing left to let go of.
             if not (descriptor_is_already_gone(error) or the_file_object_is_closed_already(error)):
                 failures.append((path, f"could not be closed ({error})"))
+            if self._whose_handle_is_this(handle, identity) == NUMBER_OURS:
+                # THE CLOSE REPORTED AN ERROR AND THE DESCRIPTOR IS STILL
+                # OPEN. The handle stays in the list, and a later release
+                # tries again: the file is still ours and still open.
+                failures.append((path, "could not be closed, and the descriptor is still open"))
+                return False
+            self._forget_the_slot(handle)
+            return True
+        except BaseException:
+            # AN INTERRUPT. The close may or may not have happened, so the
+            # handle stays in the list and the kernel is asked again.
+            raise
+        self._forget_the_slot(handle)
+        return True
+
+    def _whose_handle_is_this(self, handle: IO[bytes], identity: tuple[int, int] | None) -> str:
+        """Whose number this is: the file's, nobody's, another file's, or an
+        answer that could not be given.
+
+        The number may be the number of another file by the time the release
+        comes -- the handle's own number was let go of by somebody else and
+        the kernel handed it out again -- and closing that number would close
+        a file that has nothing to do with this retirement. So the file
+        behind the number is looked at, and the answer is compared with the
+        identity the retirement recorded when it opened the file.
+
+        A LOOK THAT FAILED IS NOT AN ANSWER: the number is neither the file's
+        nor another file's, and the ownership is kept so that a later release
+        can try again.
+        """
+        if getattr(handle, "closed", False):
+            # THE FILE OBJECT LET GO OF THE DESCRIPTOR, and it says so
+            # itself: a file object that was closed does not own a
+            # descriptor any more, and its number may belong to another file
+            # by now. So there is nothing to close, and closing the number
+            # would close somebody else's file.
+            return NUMBER_GONE
+        try:
+            descriptor = handle.fileno()
+        except ValueError:
+            # The file object is closed already: the descriptor is gone.
+            return NUMBER_GONE
+        try:
+            current = identity_of(os.fstat(descriptor))
+        except OSError as error:
+            if error.errno == errno.EBADF:
+                # The number is not a descriptor any more.
+                return NUMBER_GONE
+            # The question could not be answered: the number is not known to
+            # be anybody else's.
+            return NUMBER_UNKNOWN
+        if identity is not None and current != identity:
+            return NUMBER_ANOTHER
+        return NUMBER_OURS
 
     def _forget_the_slot(self, handle: IO[bytes]) -> None:
         """Take the handle out of the list, once it has been closed.
@@ -1896,7 +2063,7 @@ class Retirement:
         release that closes it is the release that forgets it, and no other
         release may close it a second time.
         """
-        for index, (held, _, _) in enumerate(self._files):
+        for index, (held, _, _, _) in enumerate(self._files):
             if held is handle:
                 del self._files[index]
                 return
