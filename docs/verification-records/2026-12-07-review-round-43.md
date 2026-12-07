@@ -25,8 +25,13 @@ carries the line:
 `tree=clean` says that nothing was uncommitted in the checkout the suites ran
 from, and the SHA says WHICH commit that was. This record is added AFTER the
 run, in a commit of its own, and it changes nothing of the product:
-`git diff 5631d308c52c8fb98d042395683246ce64dbd077..HEAD --name-only` names
+`git diff 5631d308c52c8fb98d042395683246ce64dbd077..b4957af --name-only` names
 this file and nothing else.
+
+A LATER PRODUCT COMMIT IS NOT COVERED BY THIS RECORD. The diff above names
+the commit that adds this record — and not the head of the branch, which
+moves. A product commit that came after it is not judged by the runs of this
+record; the record of the round that follows names that one.
 
 The commit under test carries the proof of the round before this one (the
 MARKER of a directory and the PIN of a closed slot file) and the change of

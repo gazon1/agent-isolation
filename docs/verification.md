@@ -590,7 +590,13 @@ an empty table is an unverified procedure.
 A record is a DATED FILE of its own, in `docs/verification-records/` — so
 this file stays the procedure, and the record stays the record of ONE
 environment, ONE image and ONE commit. The latest record is
-[`2026-12-04.md`](verification-records/2026-12-04.md).
+[`2026-12-07-review-round-44.md`](verification-records/2026-12-07-review-round-44.md).
+
+A RECORD COVERS THE COMMIT IT NAMES, AND NOTHING AFTER IT. The suites of a
+record ran against one commit, and a product commit that came after it is not
+judged by them: the record of the round that follows names that one. So a
+record is read as the evidence of its own commit, never as the evidence of the
+head of the branch.
 
 A record holds:
 
