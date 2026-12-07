@@ -1737,6 +1737,94 @@ class TestTheAdmission:
         finally:
             retirement.release()
 
+    def test_an_interrupt_in_the_close_of_the_descriptor_leaves_the_pool_free(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """AN INTERRUPT IN THE CLOSE OF A DESCRIPTOR LEAVES THE POOL FREE.
+
+        The retirement fails, and the failure is cleaned up: the descriptor
+        of the slot is closed and the pool is let go of. A close that was
+        INTERRUPTED is not a close that happened, so the number may still be
+        open -- and that may not take the place of the failure that is on
+        its way, and it may not skip the release of the pool. So the
+        descriptor is given to the retirement, the pool is let go of, and
+        the operator is told that the descriptor may still be open.
+        """
+        slot = self._slot(tmp_path)
+        real_close = os.close
+        real_fchmod = os.fchmod
+        interrupted = []
+
+        def a_change_that_cannot_be_made(descriptor, mode):
+            raise OSError(errno.EACCES, 'the mode could not be changed')
+
+        def a_close_that_is_interrupted(descriptor):
+            # THE FIRST CLOSE IS THE ONE OF THE SLOT'S DESCRIPTOR.
+            if not interrupted:
+                interrupted.append(descriptor)
+                raise KeyboardInterrupt('the operator interrupted the run')
+            return real_close(descriptor)
+
+        monkeypatch.setattr(os, 'fchmod', a_change_that_cannot_be_made)
+        monkeypatch.setattr(os, 'close', a_close_that_is_interrupted)
+        before = len(os.listdir('/proc/self/fd'))
+        with pytest.raises(AgentAccountError) as caught:
+            heavy.Retirement([slot]).close()
+        assert 'cannot close' in str(caught.value), str(caught.value)
+        assert len(os.listdir('/proc/self/fd')) == before, 'a descriptor was left open'
+
+        # THE POOL IS FREE: another retirement takes the lock and goes on.
+        monkeypatch.setattr(os, 'close', real_close)
+        monkeypatch.setattr(os, 'fchmod', real_fchmod)
+        retirement = heavy.Retirement([slot])
+        retirement.close()
+        try:
+            assert stat.S_IMODE(slot.stat().st_mode) == heavy.RETIRED_MODE
+        finally:
+            retirement.release()
+
+    def test_an_interrupt_in_the_change_leaves_a_file_that_carries_another_mode_alone(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A FILE THAT CARRIES A MODE OF SOMEBODY ELSE IS NOT TOUCHED.
+
+        The interrupt landed in the change of the mode, and the file carries
+        NEITHER the mode it had nor the retired one: somebody else changed
+        it. That mode is not this retirement's to put back -- so the file is
+        left as it is, the record is KEPT, and the operator is told that the
+        file was not put back.
+        """
+        slot = self._slot(tmp_path)
+        real_fchmod = os.fchmod
+        recorded = []
+        cancelled = []
+
+        def an_interrupt(number, mode):
+            if mode == heavy.RETIRED_MODE:
+                # SOMEBODY ELSE'S MODE. The retirement did not put it there,
+                # and it is not the retirement's to take away.
+                real_fchmod(number, 0o640)
+                raise KeyboardInterrupt('the operator interrupted the run')
+            return real_fchmod(number, mode)
+
+        monkeypatch.setattr(os, 'fchmod', an_interrupt)
+        retirement = heavy.Retirement(
+            [slot],
+            on_intent=lambda path, mode, identity, pool: recorded.append(path),
+            on_cancelled=cancelled.append,
+        )
+        before = len(os.listdir('/proc/self/fd'))
+        with pytest.raises(KeyboardInterrupt):
+            retirement.close()
+        assert len(os.listdir('/proc/self/fd')) == before, 'a descriptor was left open'
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o640, 'the mode of somebody else was put back'
+        assert recorded == [slot], 'the intent was not recorded before the change'
+        assert cancelled == [], 'the record of the intent was taken back'
+        assert any(
+            'neither the one it had nor the retired one' in problem
+            for _, problem in retirement.failures
+        ), retirement.failures
+
     def test_an_interrupt_in_the_change_leaves_the_file_whole(
         self, tmp_path, monkeypatch, the_kernel_sees_every_process
     ):

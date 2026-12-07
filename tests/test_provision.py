@@ -1,5 +1,6 @@
 """What `apply` writes, in the order it writes it."""
 
+import errno
 import fcntl
 import os
 import pathlib
@@ -15,7 +16,7 @@ from agent_isolation.errors import AgentAccountError
 from agent_isolation.heavy import base_dir, budget_path, pool_dir
 from agent_isolation.provision import Provisioner
 from agent_isolation.runner import Result
-from agent_isolation.state import State, StateStore
+from agent_isolation.state import RetiredSlot, State, StateStore
 from support.builders import (
     AGENT,
     DEV,
@@ -2002,6 +2003,148 @@ class TestTheSharedPool:
             build_provisioner(ctx, store).apply()
         assert not store.path.exists(), 'a refused host was recorded'
         assert ctx.ansible.calls == [], 'a refused host was provisioned'
+
+
+class TestTheRetirementIsNotThrownAway:
+    """A retirement that still OWNS something is not thrown away.
+
+    A release that could not answer whether a number is still ours keeps the
+    ownership: the retirement is the only thing that can let go of that
+    number, and a caller that threw it away would throw that chance away
+    with it. And a record is taken back only when the file it names is
+    PROVABLY gone -- a path that does not resolve is not a proof that the
+    file is gone.
+    """
+
+    @staticmethod
+    def _pool(tree):
+        return tree.tmp / 'state' / 'heavy' / 'default'
+
+    def _pool_of_four_with_a_budget_of_two(self, tree):
+        pool = self._pool(tree)
+        pool.mkdir(parents=True)
+        for number in range(4):
+            (pool / f'slot-{number}').touch()
+        (pool / 'slots').write_text('2\n', encoding='utf-8')
+        return pool
+
+    def test_a_retirement_that_still_owns_something_is_not_thrown_away(
+        self, tree, monkeypatch, capsys, the_kernel_sees_every_process
+    ):
+        """THE OWNERSHIP IS NOT GIVEN UP ON WITH THE RUN.
+
+        The kernel would not say whose number the pool's descriptor is, so
+        the retirement keeps it: the number may be another file's, and it is
+        not closed again. The retirement is the only owner of that number --
+        so it is NOT thrown away, and the operator is told that the pool's
+        lock may still be held.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        real_fstat = os.fstat
+        seen = []
+
+        def a_kernel_that_would_not_say(number):
+            try:
+                target = os.readlink(f'/proc/self/fd/{number}')
+            except OSError:
+                target = ''
+            if target == str(pool):
+                seen.append(number)
+                if len(seen) > 1:
+                    raise OSError(errno.EIO, 'the kernel would not say')
+            return real_fstat(number)
+
+        monkeypatch.setattr(os, 'fstat', a_kernel_that_would_not_say)
+        provisioner = build_provisioner(ctx, store)
+        try:
+            with pytest.raises(AgentAccountError) as caught:
+                provisioner.apply()
+            assert 'the retirement could not let go of everything it held' in str(caught.value), (
+                str(caught.value)
+            )
+            assert provisioner._retirement is not None, 'the retirement was thrown away'
+            assert provisioner._retirement.still_owns_something, 'the retirement says it owns nothing'
+        finally:
+            monkeypatch.setattr(os, 'fstat', real_fstat)
+            if provisioner._retirement is not None:
+                provisioner._retirement.release()
+
+    def _a_recorded_slot(self, tree, slot):
+        """A provisioner, and a journal that records the retirement of a slot."""
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        the_pool = slot.parent
+        store.save(
+            State(
+                retired=[
+                    RetiredSlot(
+                        path=str(slot),
+                        mode=0o660,
+                        pool_device=the_pool.stat().st_dev,
+                        pool_inode=the_pool.stat().st_ino,
+                    )
+                ]
+            )
+        )
+        provisioner = build_provisioner(ctx, store)
+        provisioner._retired = [str(slot)]
+        return provisioner
+
+    def test_the_record_of_a_slot_that_cannot_be_reached_is_kept(self, tree, capsys):
+        """A PATH THAT CANNOT BE REACHED IS NOT A FILE THAT IS GONE.
+
+        The record of a slot whose mode could not be put back is what
+        explains that the file is still closed to new participants. So the
+        record is taken back only when the file is PROVABLY gone -- and a
+        link that points nowhere is an entry all the same, and a directory
+        that was renamed may hold the file under another name.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        slot = pool / 'slot-2'
+        slot.unlink()
+        slot.symlink_to(pool / 'nowhere')
+        provisioner = self._a_recorded_slot(tree, slot)
+
+        provisioner._forget_the_restored_slots([(slot, 'the mode could not be put back')])
+
+        assert [record.path for record in provisioner.journal.state.retired] == [str(slot)], (
+            'the record of a slot that cannot be reached was taken back'
+        )
+
+    def test_the_record_of_a_slot_in_a_directory_that_was_renamed_is_kept(self, tree, capsys):
+        """THE WAY TO THE FILE IS NOT OPEN ALL THE WAY.
+
+        The directory that held the slot was renamed, and the file may well
+        be there under another name -- so the record is kept, and the next
+        rollback is the one that can tell.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        slot = pool / 'slot-2'
+        provisioner = self._a_recorded_slot(tree, slot)
+        pool.rename(pool.parent / 'moved-away')
+
+        provisioner._forget_the_restored_slots([(slot, 'the mode could not be put back')])
+
+        assert [record.path for record in provisioner.journal.state.retired] == [str(slot)], (
+            'the record of a slot that cannot be reached was taken back'
+        )
+
+    def test_the_record_of_a_slot_that_is_gone_is_taken_back(self, tree, capsys):
+        """A FILE THAT IS REALLY GONE NEEDS NO RECORD.
+
+        The playbook removed the slot, and the mode is not there to put back:
+        the record of a file that is not there is a record about nothing.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        slot = pool / 'slot-2'
+        provisioner = self._a_recorded_slot(tree, slot)
+        slot.unlink()
+
+        provisioner._forget_the_restored_slots([(slot, 'the mode could not be put back')])
+
+        assert provisioner.journal.state.retired == [], 'the record of a file that is gone was kept'
 
 
 class TestAShrinkingPool:

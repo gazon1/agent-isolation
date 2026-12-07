@@ -526,8 +526,9 @@ means the record is still there: the file is whole, but the journal does not
 know it. So the record is KEPT and the operator is told — and the refusal
 does not replace the failure that is on its way, and it does not take the
 cleanup with it: the descriptor is closed and the pool is let go of whatever
-the journal says, and the mode is put back through the descriptor it was
-changed on.
+the journal says. And the mode is put back through the descriptor it was
+changed on WHEN THE CHANGE HAPPENED; when it did not happen, the file still
+carries the mode it had, and there is nothing to put back.
 
 AND A FILE THAT CANNOT BE THERE IS NOT A FILE THAT IS GONE. When one of the
 parts before the last one is not a directory, the kernel says so — and that

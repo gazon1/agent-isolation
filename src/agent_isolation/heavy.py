@@ -60,7 +60,6 @@ Neither directory is writable by the group, and that is the whole design:
 
 from __future__ import annotations
 
-import contextlib
 import errno
 import fcntl
 import os
@@ -548,6 +547,32 @@ def identity_of(info: os.stat_result) -> tuple[int, int]:
 def mode_of(info: os.stat_result) -> int:
     """The mode of the file this stat describes, without the file-type bits."""
     return stat.S_IMODE(info.st_mode)
+
+
+def close_without_failing(descriptor: int) -> str | None:
+    """Close a descriptor, and never raise.
+
+    THE CLEANUP IS NOT LEFT TO THE LAST THING THAT HAPPENS. A close that
+    reports an error let go of the descriptor all the same on Linux, so the
+    error is not a reason to keep the number -- and it is not a reason to
+    raise either: the failure that is on its way keeps its place.
+
+    An INTERRUPT inside the close says that the number MAY still be open,
+    and that is said rather than raised: the interrupt of the cleanup must
+    not take the place of the failure that is on its way, and the operator
+    is told that the descriptor may still be open.
+    """
+    try:
+        os.close(descriptor)
+    except OSError:
+        # The kernel let go of the number all the same: there is nothing
+        # left to close, and the error is not a proof that it is open.
+        return None
+    except BaseException as error:
+        return (
+            f"the descriptor {descriptor} could not be closed ({error}), so it may still be open"
+        )
+    return None
 
 
 def existing_slots(cfg: Config) -> list[int]:
@@ -1559,8 +1584,17 @@ class Retirement:
             self._close_the_files()
             self._lock_the_files()
             self._prove_it_is_empty()
-        except BaseException:
-            self.release()
+        except BaseException as failure:
+            # THE CLEANUP DOES NOT REPLACE THE FAILURE. The failure that is
+            # on its way is the one the operator has to see, and a cleanup
+            # that failed is said as a NOTE of it -- not as a new failure
+            # that takes its place.
+            try:
+                self.release()
+            except BaseException as cleanup:
+                failure.add_note(
+                    f"the retirement could not let go of everything it held: {cleanup}"
+                )
             raise
 
     @property
@@ -1573,6 +1607,16 @@ class Retirement:
         the caller asks this question first.
         """
         return bool(self._files) or self._pool is not None
+
+    @property
+    def pool_directory(self) -> Path | None:
+        """The directory the pool's lock was taken on, while it is held.
+
+        It is named by the retirement and not guessed: the paths of the
+        slots may have changed since the lock was taken, and a name that is
+        guessed may be a different directory now.
+        """
+        return self._pool_directory
 
     def _lock_the_pool(self) -> None:
         """Take the pool's own lock, so only ONE retirement runs at a time.
@@ -1622,12 +1666,16 @@ class Retirement:
                 "retirement at a time is what keeps the slot files' modes true, so a pool that "
                 "cannot be locked cannot be retired"
             ) from error
-        except BaseException:
+        except BaseException as failure:
             # AN INTERRUPT LANDED IN THE LOCK. The descriptor is closed here,
             # so that the pool is not left locked by a retirement that never
-            # went on -- and the interrupt goes on its way.
-            with contextlib.suppress(OSError):
-                os.close(descriptor)
+            # went on -- and the interrupt goes on its way. A close that was
+            # INTERRUPTED may not have closed anything, and that is said
+            # rather than raised: the interrupt keeps its place, and the
+            # operator is told that the lock may still be held.
+            leftover = close_without_failing(descriptor)
+            if leftover is not None:
+                failure.add_note(leftover)
             raise
         try:
             identity = identity_of(os.fstat(descriptor))
@@ -1641,23 +1689,24 @@ class Retirement:
             # The descriptor could not be closed either: there is nothing
             # more this tool can do about it, and the operator is told by
             # the error below.
-            with contextlib.suppress(OSError):
-                os.close(descriptor)
+            close_without_failing(descriptor)
             raise AgentAccountError(
                 f"cannot tell the pool directory {directory} apart ({error.strerror or error}): the "
                 "retirement cannot prove which directory it locked, and it will not put modes back "
                 "on a pool it may not own"
             ) from error
-        except BaseException:
+        except BaseException as failure:
             # AN INTERRUPT LANDED IN THE IDENTITY READ. The lock is already
             # taken, and the descriptor is closed here, so that the pool is
             # not left locked by a retirement that never went on -- and the
             # interrupt goes on its way. The identity is not known, so the
             # retirement does not go on either: it has not proved which
             # directory it locked, and it will not put modes back on a pool
-            # it may not own.
-            with contextlib.suppress(OSError):
-                os.close(descriptor)
+            # it may not own. A close that was INTERRUPTED may not have
+            # closed anything, and that is said rather than raised.
+            leftover = close_without_failing(descriptor)
+            if leftover is not None:
+                failure.add_note(leftover)
             raise
         self._pool = descriptor
         self._pool_directory = directory
@@ -1747,8 +1796,21 @@ class Retirement:
             try:
                 self._close_the_slot(path, descriptor, info)
             except BaseException as failure:
-                with contextlib.suppress(OSError):
-                    os.close(descriptor)
+                # THE DESCRIPTOR AND THE POOL ARE TWO OBLIGATIONS, AND
+                # NEITHER IS LEFT TO THE LAST THING THAT HAPPENS. A close
+                # that was INTERRUPTED is not a close that happened, so the
+                # number may still be open -- but that may not take the
+                # place of the failure that is on its way, and it may not
+                # skip the release of the pool either.
+                leftover = close_without_failing(descriptor)
+                if leftover is not None:
+                    failure.add_note(leftover)
+                    # THE DESCRIPTOR IS GIVEN TO THE RETIREMENT. The list
+                    # is the only thing that remembers an open descriptor,
+                    # and this one may still be open: so the retirement
+                    # takes it over, and the release -- which asks the
+                    # kernel whose number it is -- is what lets go of it.
+                    self._keep_the_descriptor(path, descriptor, info)
                 try:
                     self.release()
                 except BaseException as cleanup:
@@ -1756,6 +1818,33 @@ class Retirement:
                         f"the retirement could not let go of everything it held: {cleanup}"
                     )
                 raise
+
+    def _keep_the_descriptor(
+        self, path: Path, descriptor: int, info: os.stat_result
+    ) -> None:
+        """Give the retirement a descriptor that may still be open.
+
+        THE LIST IS THE ONLY THING THAT REMEMBERS AN OPEN DESCRIPTOR. A
+        descriptor that is closed here and forgotten may still be open when
+        the close was interrupted -- and then nobody is left to close it.
+        So the number is given to the retirement as a handle, and the
+        release is what lets go of it: the kernel is asked whose number it
+        is, and a number that is not this file's any more is not closed
+        again.
+        """
+        try:
+            handle = os.fdopen(descriptor, "rb")
+        except OSError:
+            # THE NUMBER IS NOT A DESCRIPTOR ANY MORE. The close did go
+            # through after all, and there is nothing left to close.
+            return
+        except BaseException:
+            # THE HANDLE COULD NOT BE MADE, AND THE NUMBER IS NOT GIVEN TO
+            # ANYBODY. It is closed once more -- carefully -- and the fact
+            # that it may still be open is said by the caller.
+            close_without_failing(descriptor)
+            return
+        self._files.append((handle, mode_of(info), path, identity_of(info)))
 
     def _close_the_slot(self, path: Path, descriptor: int, info: os.stat_result) -> None:
         """Close ONE slot file to new participants, and hold it open for us.
@@ -1851,9 +1940,23 @@ class Retirement:
                 (path, f"could not be closed, and could not be looked at ({error}) — the record is kept")
             )
             return
-        if (info.st_dev, info.st_ino) != identity or (info.st_mode & 0o7777) != original:
+        if (info.st_dev, info.st_ino) != identity:
             self.failures.append(
                 (path, "could not be closed, and the file is not the one the record named — the record is kept")
+            )
+            return
+        if (info.st_mode & 0o7777) != original:
+            # THE FILE IS THE ONE THE RECORD NAMED, AND IT CARRIES A MODE
+            # THAT IS NOT THE MODE IT HAD. Somebody else changed it, and
+            # the mode that is there now is not this retirement's to put
+            # back -- so the record is KEPT, and the operator is told what
+            # the file carries.
+            self.failures.append(
+                (
+                    path,
+                    f"could not be closed, and the file carries mode {info.st_mode & 0o7777:04o}, "
+                    "which is not the mode it had — the record is kept",
+                )
             )
             return
         if self._on_cancelled is not None:
@@ -2247,7 +2350,18 @@ class Retirement:
                     )
                 return False
             if said:
-                failures.append((path, f"could not be closed ({error})"))
+                # THE CLOSE REPORTED AN ERROR, AND THE DESCRIPTOR WAS LET
+                # GO OF ALL THE SAME. The kernel closes the number even when
+                # the close says so, so the operator is told what the error
+                # may mean -- a writeback that failed -- and not that a
+                # descriptor is held open.
+                failures.append(
+                    (
+                        path,
+                        f"could not be closed ({error}) — the descriptor was let go of all the "
+                        "same, and the error may mean a writeback that failed",
+                    )
+                )
             self._forget_the_slot(handle)
             return True
         except BaseException:
@@ -2371,7 +2485,11 @@ class Retirement:
                 verdict = NUMBER_OURS
                 if not descriptor_is_already_gone(error):
                     failures.append(
-                        (directory, f"the pool's directory could not be closed ({error})")
+                        (
+                            directory,
+                            f"the pool's directory could not be closed ({error}) — the descriptor "
+                            "was let go of all the same, and the error may mean a writeback that failed",
+                        )
                     )
             if verdict != NUMBER_UNKNOWN:
                 # THE DESCRIPTOR IS FORGOTTEN ONLY AFTER THE CLOSE WAS

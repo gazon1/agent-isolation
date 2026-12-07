@@ -3083,7 +3083,14 @@ fi
 #: place and holds the apply where the case says, so the interruption lands
 #: in the phase and nowhere else. The journal, the account and the groups
 #: are the real ones.
+#:
+#: The FIRST plan leaves a MARKER when the wrapper has really reached that
+#: point: the journal is written before the claims about the resources are
+#: recorded, so a case that waits for the journal alone may kill the apply
+#: between the two -- and then it interrupts an apply that had not recorded
+#: its intents yet. A case waits for the PHASE and not for a proxy of it.
 PLAN_STALL_BEFORE_THE_IDENTITY = """if [ "$AA_N" = 1 ]; then
+    touch "$STATE/stalled-before-the-identity"
     sleep 3600
     exit 0
 fi
@@ -3152,7 +3159,7 @@ def install_the_fault_injector(vm, plan: str) -> None:
     write_a_file_on_the_guest(vm, f'{FAULT_DIR}/plan', plan)
     write_a_file_on_the_guest(vm, PLAYBOOK_BIN, THE_FAULT_INJECTOR, mode=0o755)
     vm.ssh('sudo', 'rm', '-f', f'{FAULT_DIR}/count', f'{FAULT_DIR}/pid', f'{FAULT_DIR}/hb',
-           f'{FAULT_DIR}/phase1-done')
+           f'{FAULT_DIR}/phase1-done', f'{FAULT_DIR}/stalled-before-the-identity')
     # The wrapper runs unprivileged, so the directory has to be writable by
     # it: its count, its pid and its heartbeat are written there.
     vm.ssh('sudo', 'chmod', '0777', FAULT_DIR)
@@ -3656,7 +3663,7 @@ class TestTheRecoveryMatrixOnARealHost:
         wt = fresh_host
         kill_the_apply_when(
             ready, 'aa-kill-before', PLAN_STALL_BEFORE_THE_IDENTITY,
-            f'[ -s {STATE_FILE} ]',
+            f'test -f {FAULT_DIR}/stalled-before-the-identity',
             wt,
         )
 

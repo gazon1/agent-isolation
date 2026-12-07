@@ -55,11 +55,30 @@ def decode_identity(text: str) -> tuple[int, int] | None:
 
     A record without an identity is a record about a NAME, and a name can be
     taken by somebody else: it is not a proof of anything.
+
+    AN IDENTITY THAT IS NOT A PAIR OF DECIMAL NUMBERS IS NO IDENTITY. The
+    check is done on the ASCII digits alone -- some other characters are
+    digits to Python and are not numbers to `int()` -- and a pair that does
+    not convert is no identity either: a record that cannot be read is not a
+    proof of anything, and never an exception the caller has to catch.
     """
     device, separator, inode = text.partition(":")
-    if not separator or not device.isdigit() or not inode.isdigit():
+    if not separator or not _are_decimal_digits(device) or not _are_decimal_digits(inode):
         return None
-    return int(device), int(inode)
+    try:
+        return int(device), int(inode)
+    except ValueError:
+        return None
+
+
+def _are_decimal_digits(text: str) -> bool:
+    """Whether the text is a run of ASCII decimal digits.
+
+    `str.isdigit()` is wider than the numbers `int()` reads: a superscript
+    two is a digit to Python and is not a number. So the question is asked of
+    the ASCII digits alone.
+    """
+    return bool(text) and text.isascii() and text.isdigit()
 
 
 def read_identity(path: Path) -> tuple[tuple[int, int] | None, bool]:

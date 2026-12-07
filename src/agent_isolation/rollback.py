@@ -1491,9 +1491,10 @@ class Rollback:
                 # A CLOSE THAT FAILED IS A PROBLEM, NOT A CRASH. The kernel
                 # lets go of the descriptor even when the close reports an
                 # error, so the close is not tried again -- and the error is
-                # reported, because the caller has to know about it: a file
-                # that could not be closed may still be held open by the
-                # host, and nothing else says so.
+                # reported, because the caller has to know about it: the
+                # error may mean a writeback that failed, and nothing else
+                # says so. The descriptor is NOT held open: the kernel let
+                # go of it all the same.
                 try:
                     os.close(descriptor)
                 except (OSError, ValueError) as error:
@@ -1502,7 +1503,9 @@ class Rollback:
                     # mode is already back.
                     if not descriptor_is_already_gone(error):
                         failures.append(
-                            f"the slot {path} could not be closed ({getattr(error, 'strerror', None) or error})"
+                            f"the slot {path} could not be closed ({getattr(error, 'strerror', None) or error}) "
+                            "— the descriptor was let go of all the same, and the error may mean a "
+                            "writeback that failed"
                         )
                         eprint(f"note: {failures[-1]}")
             if restored:

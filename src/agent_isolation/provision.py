@@ -75,6 +75,7 @@ from .heavy import (
     declared_slot_files,
     effective_slots,
     entries_that_are_not_slots,
+    identity_of,
     pool_dir,
     publish_directory,
     surplus_slots,
@@ -1853,11 +1854,43 @@ class Provisioner:
         """
         if self._retirement is None:
             return []
-        failures = self._retirement.release()
-        self._retirement = None
+        # The list is the retirement's own, and it is kept across releases:
+        # so it is copied before anything is added to it, or the same
+        # problem would be reported twice.
+        failures = list(self._retirement.release())
+        if self._retirement.still_owns_something:
+            # THE OWNERSHIP IS NOT GIVEN UP ON. A retirement that could not
+            # answer whether a number is still ours STILL OWNS that number,
+            # and the retirement is the only thing that can let go of it: so
+            # it is NOT thrown away here -- it stays, so that a later
+            # release can ask the kernel again -- and the operator is told
+            # that the pool's lock may still be held.
+            failures.append(
+                (
+                    self._the_pool_directory(),
+                    "the retirement could not let go of everything it held, so the pool's lock "
+                    "may still be held",
+                )
+            )
+        else:
+            self._retirement = None
         self._forget_the_restored_slots(failures)
         self._retired = []
         return failures
+
+    def _the_pool_directory(self) -> Path:
+        """The directory the pool's lock was taken on.
+
+        The retirement names it, because the paths of the slots may have
+        changed since -- and a directory that cannot be named is the one
+        the slots live in.
+        """
+        directory = self._retirement.pool_directory if self._retirement is not None else None
+        if directory is not None:
+            return directory
+        if self._retirement is not None and self._retirement.paths:
+            return self._retirement.paths[0].parent
+        return Path('.')
 
     def _forget_the_restored_slots(self, failures: list[tuple[Path, str]]) -> None:
         """Take back the records of the slots whose mode was put back.
@@ -1873,9 +1906,64 @@ class Provisioner:
         """
         unrestored = {str(path) for path, _reason in failures}
         for path in self._retired:
-            if path in unrestored and os.path.exists(path):
+            if path in unrestored and not self._the_slot_is_provably_gone(path):
                 continue
             self.journal.unretired(path)
+
+    def _the_slot_is_provably_gone(self, path: str) -> bool:
+        """Whether the slot file is PROVABLY gone.
+
+        THE PATH DOES NOT RESOLVE IS NOT THE FILE IS GONE. The directory
+        that held the slot may have been renamed, and the file may well be
+        there under another name -- so the file is gone only when the way to
+        it is open all the way, the directory that held it is still the
+        pool, and the only thing missing is the file itself.
+
+        A LINK THAT POINTS NOWHERE IS AN ENTRY ALL THE SAME: the NAME is
+        asked about, and not what the name points at. A broken link is not
+        a file that is gone.
+        """
+        try:
+            os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            # The question was not answered: the record is kept.
+            return False
+        else:
+            # The entry is there: the record is kept.
+            return False
+        parent = Path(path).parent
+        try:
+            if not parent.is_dir():
+                # The way to it is not open all the way: the file may be
+                # there, under another name, in the directory the pool was
+                # moved to -- and the record is kept.
+                return False
+            info = os.stat(parent)
+        except OSError:
+            return False
+        pool = self._the_pool_of_the_record(path)
+        # A DIRECTORY THAT TOOK THE PLACE OF THE POOL IS NOT THE POOL. A
+        # slot file that is missing under it says nothing about the file the
+        # record named.
+        return pool is None or identity_of(info) == pool
+
+    def _the_pool_of_the_record(self, path: str) -> tuple[int, int] | None:
+        """The identity of the pool the record of this slot names.
+
+        A record written before the pool's identity was tracked names no
+        pool, and there is nothing to compare: the question is then asked of
+        the directory itself, and a directory that cannot be looked at is
+        not the pool.
+        """
+        for slot in self.journal.state.retired:
+            if slot.path != path:
+                continue
+            if slot.pool_device is None or slot.pool_inode is None:
+                return None
+            return (slot.pool_device, slot.pool_inode)
+        return None
 
     def _forget_the_empty_journal(self) -> None:
         """A journal that records nothing is not a journal.
