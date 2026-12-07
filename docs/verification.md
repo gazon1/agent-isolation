@@ -902,3 +902,11 @@ only have happened after that moment, and a timeout that is still alive at it
 has escalated. The duration handed to the host's `timeout` is worked out in the
 child, at the last moment, so that the deadline the host arms is the caller's
 deadline and not the caller's deadline less the cost of the fork.
+
+AND A HOST THAT KILLS WITHOUT THE GRACE IS NOT SEEN AS AN ESCALATION. The
+rule asks the CLOCK, and the clock is the caller's: the kill can only have
+come after the grace the bound asked for. A host whose `timeout` sends the
+SIGKILL straight away — without waiting the grace out — and reports the death
+as 124 would leave the bound with the tree of a command that was KILLED and
+not STOPPED, and that tree would be the SCOPE's. The two families of
+`timeout` of this repository wait the grace, and the rule is written for them.

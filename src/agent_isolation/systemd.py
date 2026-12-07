@@ -1037,6 +1037,14 @@ MANAGER_MIN_REMAINING = MANAGER_BOUND_MARGIN + BOUND_MIN_SECONDS
 #: coreutils 0.10.0 report the escalation as 137 and the stop as 124 --
 #: but the bound does not lean on that, and a family that reports the
 #: escalation as 124 is covered too.
+#:
+#: AND A HOST THAT KILLS WITHOUT THE GRACE IS NOT SEEN AS AN ESCALATION.
+#: The rule asks the CLOCK, and the clock is the caller's: the kill can
+#: only have come after the grace the bound asked for. A host whose
+#: `timeout` sends the SIGKILL straight away -- without waiting the grace
+#: out -- and reports the death as 124 would leave the bound with the tree
+#: of a command that was KILLED and not STOPPED, and that tree would be
+#: the SCOPE's.
 BOUND_SCRIPT = (
     "import os, signal, sys, time\n"
     "deadline = int(sys.argv[1])\n"
