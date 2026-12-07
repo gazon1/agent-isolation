@@ -16,7 +16,13 @@ import time
 
 import pytest
 
-from support.proc import CommandFailed, CommandTimeout, describe, run_command
+from support.proc import (
+    CommandCleanupFailed,
+    CommandFailed,
+    CommandTimeout,
+    describe,
+    run_command,
+)
 
 
 def _own_process_group() -> None:
@@ -254,3 +260,79 @@ class TestTheProcessTree:
         finally:
             survivors = _kill_the_group(group)
         assert not survivors, f'the cleanup left the tree running: {survivors}'
+
+    def test_a_timeout_does_not_wait_for_a_descendant_that_holds_stdout(self, tmp_path):
+        """A descendant that inherited stdout keeps the pipe open.
+
+        The timeout ends the command it started, and the helper is done at
+        that moment: it does not sit there waiting for the end of a pipe a
+        descendant is holding. The descendant keeps running - the helper
+        never hunted the tree down - so the test takes it with it when it
+        is done.
+        """
+        group = tmp_path / 'the-group.txt'
+        try:
+            started = time.monotonic()
+            with pytest.raises(CommandTimeout):
+                run_command(
+                    [
+                        'sh', '-c',
+                        f'echo $$ > {shlex.quote(str(group))}; '
+                        # this one inherits stdout and holds it open
+                        'sleep 30 & '
+                        'sleep 30',
+                    ],
+                    timeout=0.5,
+                    preexec_fn=_own_process_group,
+                )
+            elapsed = time.monotonic() - started
+            assert elapsed < 10.0, f'the helper waited {elapsed:.1f}s for a descendant\'s pipe'
+        finally:
+            survivors = _kill_the_group(group)
+        assert not survivors, f'the cleanup left the tree running: {survivors}'
+
+    def test_a_timeout_leaves_no_zombie_behind(self, tmp_path):
+        """The command the helper started is REAPED, not left as a zombie.
+
+        A child that has stopped executing but was never waited for stays in
+        the process table as a zombie: it is not running, but it is not gone
+        either. The helper waits for the child it killed, so its own child
+        does not stay behind.
+        """
+        marker = tmp_path / 'the-child.txt'
+        with pytest.raises(CommandTimeout):
+            run_command(
+                ['sh', '-c', f'echo $$ > {shlex.quote(str(marker))}; sleep 30'],
+                timeout=0.5,
+            )
+        child = int(marker.read_text().strip())
+        assert not pathlib.Path(f'/proc/{child}').exists(), 'the child was left behind as a zombie'
+
+    def test_a_command_that_could_not_be_ended_is_reported(self, monkeypatch):
+        """A TIMEOUT AND A CLEANUP ARE TWO FACTS.
+
+        A command that outlives its own SIGKILL is not something a test can
+        be told nothing about: the helper says the cleanup did not finish,
+        so the test fails with that said out loud.
+        """
+
+        class Stubborn:
+            """A process that does not die, and says so."""
+
+            stdin = stdout = stderr = None
+
+            def communicate(self, input=None, timeout=None):
+                raise subprocess.TimeoutExpired('stubborn', timeout)
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired('stubborn', timeout)
+
+            def poll(self):
+                return None
+
+        monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: Stubborn())
+        with pytest.raises(CommandCleanupFailed):
+            run_command(['sh', '-c', 'sleep 5'], timeout=0.5)

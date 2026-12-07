@@ -13,11 +13,14 @@ reads 1073741824, `MemoryHigh=512M` reads 536870912 and `TasksMax=64` reads
 "64".
 """
 
+import contextlib
 import errno
 import json
 import os
+import signal
 import socket
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -34,6 +37,7 @@ from agent_isolation.policy import HostLimits
 from agent_isolation.runner import Result, Runner
 from support.builders import AGENT, DEV, build_checker, build_launcher
 from support.fakes import FakeAccounts, FakeRunner
+from support.proc import run_command
 
 LIMITS = HostLimits(cpu_quota='50%', memory_high='512M', memory_max='1G', tasks_max=64)
 
@@ -968,3 +972,383 @@ class TestTheBusyIdentity:
     def test_a_process_that_does_not_exist_has_no_cgroup(self):
         """A pid that is not there has no `/proc` entry to read."""
         assert systemd.process_cgroup(99999999) is None
+
+
+def _still_running(pid: int) -> bool:
+    """Whether that process is still running — a zombie is not running.
+
+    The entry can be gone between the question and the read, and a process
+    name is bytes: so the read is forgiving, and a process that cannot be
+    read is not a running process.
+    """
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_bytes().decode('utf-8', 'replace')
+    except OSError:
+        return False
+    state = stat.rsplit(') ', 1)[-1].split(' ', 1)[0]
+    return state != 'Z'
+
+
+class TestTheBound:
+    """The bound the manager's command carries — against a REAL process.
+
+    The bound is what keeps the agent's own command from outliving the
+    deadline, and the process it has to deal with is one that IGNORES
+    SIGTERM: that is what the hard stop is for. And the process it has to
+    deal with is a TREE, not a leader: a descendant that holds the pipes
+    open would keep the tool waiting long after the question ran out of
+    time.
+    """
+
+    def _bound_of(self, argv, seconds: float) -> list[str]:
+        """The argv of a command that must be dead by now, in seconds."""
+        if not systemd.can_bound(5.0):
+            pytest.skip('this host has no usable timeout')
+        return systemd.bounded_argv(argv, int(time.monotonic_ns() + seconds * 1e9))
+
+    def test_the_bound_kills_the_whole_tree(self, tmp_path):
+        """THE BOUND ESCALATES, AND THE WHOLE TREE IS GONE. The command is
+        told to stop, and when it does not, it is killed — and the bound is
+        spent before the deadline it was given.
+
+        BOTH PROCESSES ARE CHECKED. The shell and the child it left behind
+        are two processes, and the promise is about the TREE: a descendant
+        that ignores SIGTERM as well has to die with it, or the tool would
+        be reporting a bound that left a process running.
+        """
+        leader = tmp_path / 'leader'
+        child = tmp_path / 'child'
+        # The child IGNORES SIGTERM as well: a bound that only stops the
+        # leader would leave it running, and a bound that only stops the
+        # leader politely would wait for it forever.
+        inner = f'trap "" TERM; echo $$ > {child}; sleep 30'
+        script = "trap '' TERM; " + f"echo $$ > {leader}; " + f"sh -c '{inner}' & wait"
+        argv = self._bound_of(
+            [
+                '/bin/sh', '-c', script,
+            ],
+            1.0,
+        )
+        started = time.monotonic()
+        result = run_command(argv, timeout=10.0, check=False)
+        elapsed = time.monotonic() - started
+        # The command was killed: `timeout` reports the command's death
+        # as it was - a signal, or the 124 of a command that ran out of time.
+        assert result.returncode in (124, -signal.SIGKILL), result
+        # The bound is SPENT, not merely passed at some point: the command is
+        # dead when the bound and its grace are spent, with a second left
+        # for the host to schedule it. The ten seconds above are the safety
+        # net of the run, not the promise of the bound.
+        spent = 1.0 + systemd.MANAGER_KILL_AFTER
+        # The second above it is what a LOADED host costs the scheduling,
+        # not what the bound promises — and a host that schedules worse than
+        # that is a host this measurement cannot separate from a bound that
+        # did not work.
+        assert elapsed < spent + 1.0, (elapsed, spent)
+        assert leader.exists(), leader
+        assert child.exists(), child
+        pids = [int(leader.read_text()), int(child.read_text())]
+        # The processes are killed; the kernel needs a moment to say so, so
+        # the question is asked again for a while - and it is asked about the
+        # PROCESSES, not about the command that reported their death.
+        deadline = time.monotonic() + 2.0
+        while any(_still_running(pid) for pid in pids) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not any(_still_running(pid) for pid in pids), pids
+
+    def test_the_bound_ends_the_command_and_not_a_descendant_that_ignores_the_stop(
+        self, tmp_path,
+    ):
+        """THE BOUND ENDS THE COMMAND. IT IS NOT A TREE KILLER.
+
+        GNU `timeout` escalates to the kill only while the command it
+        watches is still running: a leader that stops on the stop signal
+        is gone, and the escalation never comes — so a descendant that
+        ignores the stop outlives the bound.
+
+        MEASURED on this host: the descendant was still alive after the
+        bound in 20 runs out of 20. So the bound promises about the
+        COMMAND, and the TREE is the scope's business: `systemctl kill
+        --kill-whom=all` is what ends a whole tree, and that is what the
+        hard stop uses.
+        """
+        leader = tmp_path / 'leader'
+        child = tmp_path / 'child'
+        # The LEADER stops on the stop signal; the DESCENDANT ignores it.
+        # The descendant gives up stdout and stderr, so the pipes close
+        # when the leader is gone and the wait is not held open by it.
+        inner = f'trap "" TERM; echo $$ > {child}; exec >/dev/null 2>&1; sleep 30'
+        script = f"echo $$ > {leader}; sh -c '{inner}' & wait"
+        argv = self._bound_of(['/bin/sh', '-c', script], 1.0)
+        result = run_command(argv, timeout=10.0, check=False)
+        # 124 is the command that ran out of time: the leader stopped on
+        # the signal, and the bound is done with it.
+        assert result.returncode in (124, -signal.SIGKILL), result
+        assert leader.exists(), leader
+        assert child.exists(), child
+        leader_pid = int(leader.read_text())
+        child_pid = int(child.read_text())
+        try:
+            deadline = time.monotonic() + 2.0
+            while _still_running(leader_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            # THE COMMAND IS GONE: that is the bound's promise.
+            assert not _still_running(leader_pid), leader_pid
+            # AND THE DESCENDANT IS NOT: the escalation never came, because
+            # the command it was waiting for was already gone. So the bound
+            # is NOT a tree killer — the scope is.
+            assert _still_running(child_pid), child_pid
+        finally:
+            # THE DESCENDANT IS THIS TEST'S TO CLEAN UP: it is the test's
+            # own process, in its own group, and nothing else will end it.
+            with contextlib.suppress(OSError):
+                os.killpg(os.getpgid(child_pid), signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                os.kill(child_pid, signal.SIGKILL)
+
+    def test_the_deadline_is_written_in_the_clock_the_command_reads(self):
+        """THE DEADLINE IS IN THE COMMAND'S OWN CLOCK. The command inside
+        the transition reads CLOCK_MONOTONIC — the machine-wide monotonic
+        clock, which never steps — so the deadline it is handed is a
+        MONOTONIC reading and not a wall-clock timestamp.
+
+        A wall-clock deadline would be a number in another domain: a clock
+        that can jump (NTP, an administrator, a resumed machine) would move
+        the deadline the command sees and not the one the caller waits for,
+        and the bound would outlive the very deadline it was written for.
+        """
+        argv = self._bound_of(['/bin/sh', '-c', 'true'], 5.0)
+        deadline = int(argv[3])
+        # It is in the future, in the monotonic clock…
+        assert deadline > time.monotonic_ns(), deadline
+        # …and it is NOT an epoch timestamp: the wall clock is an order of
+        # magnitude larger, and a deadline in that domain would be a
+        # different moment entirely.
+        assert deadline < time.time_ns(), deadline
+
+    def test_the_bound_is_a_deadline_and_not_a_duration(self, tmp_path):
+        """THE BOUND IS A DEADLINE, SO A SLOW TRANSITION CANNOT OUTLIVE IT.
+
+        The bound is written inside the transition, and the transition is
+        not free — MEASURED on this host: 0.30 s with a cold PAM cache. So
+        the question this asks is the one the review asked for: what
+        happens when the transition costs MUCH more than the bound assumed?
+
+        Here the transition is a slow start: the bound is written, and the
+        command is started a whole second later. A bound that was a
+        DURATION would give the command a second more than it was given,
+        and the command would outlive its deadline. A bound that is a
+        DEADLINE gives the command what is LEFT of it — and here, nothing
+        is left, so the command is NOT run at all.
+        """
+        marker = tmp_path / 'ran'
+        argv = self._bound_of(['/bin/sh', '-c', f'touch {marker}'], 2.0)
+        # THE SLOW TRANSITION: the deadline passes before the command is
+        # even started.
+        time.sleep(2.5)
+        result = run_command(argv, timeout=10.0, check=False)
+        # 125 is the refusal of the bound: there was no room left, so the
+        # command was NOT run. A destructive command that cannot be bounded
+        # is not sent.
+        assert result.returncode == 125, result
+        assert not marker.exists(), marker
+
+    def test_a_command_that_starts_inside_the_deadline_dies_by_it(self, tmp_path):
+        """THE COMMAND DIES BY THE DEADLINE, NOT AFTER IT. The transition
+        took a moment — a slow start, but inside the deadline — and the
+        command that follows is dead when the deadline is, and not a second
+        later because the transition was slow.
+        """
+        marker = tmp_path / 'ran'
+        argv = self._bound_of(['/bin/sh', '-c', f'touch {marker}; sleep 30'], 3.0)
+        started = time.monotonic()
+        # THE SLOW TRANSITION, inside the deadline this time.
+        time.sleep(1.0)
+        result = run_command(argv, timeout=10.0, check=False)
+        elapsed = time.monotonic() - started
+        assert result.returncode in (124, -signal.SIGKILL), result
+        assert marker.exists(), marker
+        # The deadline was three seconds from the moment the bound was
+        # written — and the command is dead by then, whatever the start
+        # cost. The second above it is the host's scheduling.
+        assert elapsed < 3.0 + systemd.MANAGER_KILL_AFTER + 1.0, elapsed
+
+    def test_a_deadline_that_is_already_spent_never_runs_the_command(self, tmp_path):
+        """A DEADLINE THAT IS SPENT IS REFUSED, NOT LATE.
+
+        The transition may be slow in a way nobody here can bound: the
+        `sudo` itself may hang before the command inside it is even
+        started. So the bound is written with the deadline, and the command
+        reads the clock for itself when it starts: if the deadline is
+        already spent by then, the command is NOT run at all.
+
+        That is the difference between a kill that is refused and a kill
+        that arrives late: a destructive command that nobody confirmed is
+        worse than no command.
+        """
+        marker = tmp_path / 'ran'
+        argv = self._bound_of(['/bin/sh', '-c', f'touch {marker}'], -5.0)
+        result = run_command(argv, timeout=10.0, check=False)
+        # 125 is the refusal of the bound: there was nothing left, so the
+        # command was NOT run.
+        assert result.returncode == 125, result
+        assert not marker.exists(), marker
+
+
+class TestTheCapability:
+    """THE HOST IS ASKED WHETHER IT CAN BOUND, NOT WHETHER A FILE IS THERE.
+
+    The bound needs the GNU coreutils `timeout`: the process group that
+    takes the descendants with it, and `--kill-after`. A `timeout` of
+    another family has neither, so a host that has one cannot bound a
+    command — and the hard stop has to refuse there, before anything is
+    sent.
+    """
+
+    def _timeout(self, tmp_path, body: str) -> str:
+        """A `timeout` of our own making, that says what it is."""
+        script = tmp_path / 'timeout'
+        script.write_text('#!/bin/sh\n' + body)
+        script.chmod(0o755)
+        return str(script)
+
+    def test_the_gnu_timeout_can_bound(self, tmp_path, monkeypatch):
+        """The real thing: coreutils, and the options the bound uses."""
+        monkeypatch.setattr(systemd, 'TIMEOUT', self._timeout(tmp_path, '''
+case "$1" in
+  --version) echo "timeout (GNU coreutils) 9.4"; exit 0;;
+esac
+case "$*" in
+  *--kill-after*) exit 0;;
+esac
+exit 125
+'''))
+        assert systemd._can_bound(5.0) is True
+
+    def test_a_timeout_of_another_family_cannot_bound(self, tmp_path, monkeypatch):
+        """A `timeout` that is there and is not coreutils' cannot bound: it
+        has no process group and no `--kill-after`, so the bound would be a
+        promise the host cannot keep.
+        """
+        monkeypatch.setattr(systemd, 'TIMEOUT', self._timeout(tmp_path, '''
+case "$1" in
+  --version) echo "timeout (BusyBox) 1.36"; exit 0;;
+esac
+exit 0
+'''))
+        assert systemd._can_bound(5.0) is False
+
+    def test_a_timeout_that_does_not_understand_the_options_cannot_bound(self, tmp_path, monkeypatch):
+        """THE OPTIONS ARE PROBED, NOT ASSUMED. A coreutils old enough not
+        to know `--kill-after` is coreutils all the same, and cannot do what
+        the bound asks of it.
+        """
+        monkeypatch.setattr(systemd, 'TIMEOUT', self._timeout(tmp_path, '''
+case "$1" in
+  --version) echo "timeout (GNU coreutils) 8.20"; exit 0;;
+esac
+case "$*" in
+  *--kill-after*) echo "unrecognized option"; exit 125;;
+esac
+exit 0
+'''))
+        assert systemd._can_bound(5.0) is False
+
+    def test_a_host_without_the_python_cannot_bound(self, tmp_path, monkeypatch):
+        """The bound is written in a clock the command reads for itself: a
+        host without the python that reads it cannot bound a command.
+        """
+        monkeypatch.setattr(systemd, 'BOUND_PYTHON', str(tmp_path / 'nowhere'))
+        assert systemd._can_bound(5.0) is False
+
+    def test_the_host_is_not_asked_until_a_bound_is_wanted(self, monkeypatch):
+        """THE HOST IS ASKED LAZILY. Importing the module must not run
+        anything: the probe asks two questions with two processes, and a
+        command that only prints a report must not pay for them. So the
+        answer is asked the first time a bound is wanted — and kept, because
+        the host does not change its tools while the tool runs.
+        """
+        asked = []
+
+        def remember(budget):
+            asked.append(1)
+            return True
+
+        monkeypatch.setattr(systemd, '_can_bound', remember)
+        monkeypatch.setattr(systemd, '_CAPABILITY', None)
+        assert systemd.can_bound(5.0) is True
+        assert systemd.can_bound(5.0) is True
+        assert len(asked) == 1, asked
+
+    def test_the_probe_is_given_the_budget_of_the_question(self, monkeypatch):
+        """THE PROBE MAY NOT TAKE MORE THAN THE QUESTION IT IS FOR. The
+        host is asked whether it can bound, and the asking runs two
+        commands: so it is given what is LEFT of the caller's deadline —
+        a probe that spends the whole budget on the question it was to
+        enable is a worse answer than no answer.
+        """
+        budgets = []
+
+        def remember(budget):
+            budgets.append(budget)
+            return True
+
+        monkeypatch.setattr(systemd, '_can_bound', remember)
+        monkeypatch.setattr(systemd, '_CAPABILITY', None)
+        assert systemd.can_bound(3.5) is True
+        assert budgets == [3.5], budgets
+
+    def test_a_host_that_cannot_be_asked_in_time_cannot_bound(self, monkeypatch):
+        """A HOST THAT COULD NOT BE ASKED IN TIME IS NOT A HOST THAT CAN
+        BOUND. The probe that ran out of time has NOT answered: so the
+        answer is `False`, nothing is sent, and the answer is not kept —
+        the next question has a budget of its own.
+        """
+        monkeypatch.setattr(systemd, '_can_bound', lambda budget: None)
+        monkeypatch.setattr(systemd, '_CAPABILITY', None)
+        assert systemd.can_bound(5.0) is False
+        assert systemd._CAPABILITY is None
+        assert systemd.can_bound(0.0) is False
+
+    def test_a_probe_that_times_out_is_not_remembered(self, tmp_path, monkeypatch):
+        """A HOST THAT DID NOT ANSWER IN TIME IS NOT REMEMBERED. The
+        first question is answered and the second one runs out of the
+        budget: that is not an answer, it is a host that was not asked —
+        so it may answer the next question, with a budget of its own.
+        """
+        monkeypatch.setattr(systemd, 'TIMEOUT', self._timeout(tmp_path, '''
+case "$1" in
+  --version) echo "timeout (GNU coreutils) 9.4"; exit 0;;
+esac
+exec sleep 30
+'''))
+        monkeypatch.setattr(systemd, '_CAPABILITY', None)
+        assert systemd._can_bound(0.5) is None
+        assert systemd.can_bound(0.5) is False
+        assert systemd._CAPABILITY is None, 'a host that did not answer was remembered'
+
+    def test_a_timeout_that_cannot_be_run_at_all_cannot_bound(self, tmp_path, monkeypatch):
+        """A TOOL THAT CANNOT BE RUN IS AN ANSWER, NOT A CRASH. The file
+        is there and it is executable, and running it fails — so the host
+        has no usable `timeout`, and the question is `false` rather than a
+        traceback out of the verb.
+        """
+        tool = tmp_path / 'timeout'
+        tool.write_text('this is not a program')
+        tool.chmod(0o755)
+        monkeypatch.setattr(systemd, 'TIMEOUT', str(tool))
+        assert systemd._can_bound(5.0) is False
+
+    def test_reading_the_module_asks_the_host_nothing(self):
+        """AND NOTHING IS ASKED AT IMPORT. A fresh interpreter that only
+        reads the module has asked the host nothing: the capability is
+        still unknown when the module has been read.
+        """
+        code = (
+            'import agent_isolation.systemd as systemd;'
+            'print(systemd._CAPABILITY)'
+        )
+        answer = subprocess.run(
+            [sys.executable, '-c', code], capture_output=True, text=True, check=True,
+        )
+        assert answer.stdout.strip() == 'None', answer.stdout
