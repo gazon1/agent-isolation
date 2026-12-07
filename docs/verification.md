@@ -871,3 +871,26 @@ collection differs, and it differs in a way a digest can pin.
 The opt-in job is not counted as part of the green run: a red network job is
 reported as a red network job, and never as a passed suite.
 
+
+## 11. The bound of a command, and what it ends
+
+A destructive command of the agent runs INSIDE the transition into the agent,
+and nobody on this side of the transition can signal it — so the command is
+bounded from the inside, and the bound is given to the command itself. The
+bound is an ABSOLUTE deadline in the caller's own clock: the same moment for
+the caller and for the command, so the time the transition took is spent
+INSIDE the deadline instead of being guessed at before the command starts.
+
+| Rule | What it says | Evidence |
+|---|---|---|
+| the BOUND ends the WHOLE TREE it leaves behind | the command runs in a process group of its own, and when the bound had to KILL the command, that group is killed with it: the promise does not rest on the host's `timeout` signalling the group, because a `timeout` of another family reaches the command alone | `unit`: `tests/test_systemd.py::TestTheBound::test_the_bound_kills_the_whole_tree`, `test_the_bound_ends_the_tree_even_when_the_host_s_timeout_does_not` |
+| a command that STOPPED on the stop signal is not a tree killer | the kill never came for it, so a descendant that ignores the stop outlives the bound — and that descendant is the SCOPE's: `systemctl kill --kill-whom=all` is what ends a whole tree | `unit`: `tests/test_systemd.py::TestTheBound::test_the_bound_ends_the_command_and_not_a_descendant_that_ignores_the_stop` |
+| the DEATH of the command is read in EVERY way a host reports it | 124 for the command that ran out of time, -9 for the signal, and 137 for the exit status: the same death, three ways, and the family of the host's `timeout` decides which one | `unit`: `tests/test_systemd.py::TestTheBound::test_the_bound_kills_the_whole_tree` |
+| a host that CANNOT BOUND is refused | there is no plain command to fall back on: a command that was promised a bound and cannot have one is not run at all | `unit`: `tests/test_session_lifecycle.py::TestTheHardStop::test_a_bound_that_cannot_be_given_is_refused`, `tests/test_systemd.py::TestTheCapability::test_a_timeout_of_another_family_cannot_bound` |
+
+WHAT THE BOUND IS NOT: it is not a CONTAINMENT. A descendant that made a
+session of its own is not in the group, and the kill of the group does not
+reach it — the cgroup of the scope is what holds such a process. And the stop
+and the kill are still the host's `timeout`: the bound ends the group AFTER
+the escalation, and it does not make the host's tool better than it is — a
+host whose `timeout` cannot bound is asked about it, and refuses.

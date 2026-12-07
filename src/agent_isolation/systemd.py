@@ -1022,9 +1022,9 @@ MANAGER_MIN_REMAINING = MANAGER_BOUND_MARGIN + BOUND_MIN_SECONDS
 #: gave (a signal raised on the parent, or the exit code), so the caller
 #: sees the same death it saw before.
 #:
-#: What the escalation does NOT reach is a command that stopped on the stop
-#: signal: the escalation never comes for it, and the tree it leaves behind
-#: is the SCOPE's business (`systemctl kill --kill-whom=all`).
+#: What the KILL does NOT reach is a command that stopped on the stop
+#: signal: the kill never came for it, and the tree it leaves behind is the
+#: SCOPE's business (`systemctl kill --kill-whom=all`).
 BOUND_SCRIPT = (
     "import os, signal, sys, time\n"
     "deadline = int(sys.argv[1])\n"
