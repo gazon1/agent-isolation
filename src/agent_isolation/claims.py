@@ -86,11 +86,20 @@ def read_identity(path: Path) -> tuple[tuple[int, int] | None, bool]:
 
     "Not there" and "could not be told" are different answers: the first is
     nothing to undo, the second is a resource nobody may touch.
+
+    AN INTERRUPTED LOOK IS NOT A LOOK THAT FAILED. `InterruptedError` is an
+    `OSError`, so without this branch the operator's Ctrl-C would be read as
+    "could not be told" — and the claim would be UNKNOWN, and the resource
+    would be kept for a reason that is not the reason it was kept. So the
+    interrupt goes on its way at once: an observation that was interrupted is
+    not an answer, and it does not become one.
     """
     try:
         status = os.lstat(path)
     except FileNotFoundError:
         return None, False
+    except InterruptedError:
+        raise
     except OSError:
         return None, True
     return (status.st_dev, status.st_ino), False

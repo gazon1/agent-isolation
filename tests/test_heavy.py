@@ -1894,6 +1894,10 @@ class TestTheAdmission:
         assert any('lock may still be held' in note for note in caught.value.__notes__), (
             caught.value.__notes__
         )
+        # THE INTERRUPT IS NOT TEXT: the refusal keeps its place, and the
+        # interrupt is raised as its cause -- so the operator's Ctrl-C is
+        # an exception and not a piece of a report.
+        assert isinstance(caught.value.__cause__, KeyboardInterrupt), caught.value.__cause__
         assert retirement.still_owns_something, 'the retirement gave up the number it owns'
 
         # THE NUMBER IS STILL OURS: a later release closes it, and the pool
@@ -2720,9 +2724,10 @@ class TestTheInterruptIsNotAnAnswer:
 
         The retirement failed, and the cleanup closes the descriptor. A close
         that was interrupted is not a close that happened -- so the number is
-        kept -- and the interrupt is kept too: it goes on its way when the
-        cleanup is done, and it does not take the place of the failure that
-        was on its way.
+        kept -- and the interrupt is kept too: it does not take the place of
+        the failure that was on its way, and it is NOT TEXT either: it is
+        raised as the failure's cause, so that it stays an exception and
+        the operator's Ctrl-C is not swallowed by a report.
         """
         slot = self._slot(tmp_path)
         real_close = os.close
@@ -2743,9 +2748,8 @@ class TestTheInterruptIsNotAnAnswer:
         with pytest.raises(AgentAccountError) as caught:
             heavy.Retirement([slot]).close()
         assert 'cannot close' in str(caught.value), str(caught.value)
-        assert any('could not let go of everything it held' in note for note in caught.value.__notes__), (
-            caught.value.__notes__
-        )
+        cause = caught.value.__cause__
+        assert isinstance(cause, InterruptedError), cause
 
         # THE KERNEL IS ASKED: a later release lets go of the number when it
         # is still ours, and does not close it when it is not.
@@ -2788,6 +2792,234 @@ class TestTheInterruptIsNotAnAnswer:
         monkeypatch.setattr(os, 'stat', an_interrupt)
         with pytest.raises(InterruptedError):
             heavy.the_directory_is_the_pool(tmp_path, identity)
+
+    def test_an_interrupt_in_the_close_of_a_handle_is_not_an_ordinary_close_failure(
+        self, tmp_path, the_kernel_sees_every_process
+    ):
+        """A CLOSE THAT WAS INTERRUPTED IS NOT AN ORDINARY CLOSE FAILURE.
+
+        `InterruptedError` IS an `OSError`, so a close that was interrupted
+        used to be read as a close that failed: the operator's Ctrl-C became
+        a report about a file that may be closed, and the interrupt itself
+        was gone. So the interrupt is asked apart from the ordinary error,
+        the handle STAYS in the list -- a close that was interrupted is not
+        a close that happened, and a handle given up on here would leave a
+        descriptor open with nobody left to close it -- and the interrupt
+        goes on its way when the cleanup is done.
+        """
+        slot = self._slot(tmp_path)
+        retirement = heavy.Retirement([slot])
+        retirement.close()
+        handle, mode, path, _identity = retirement._files[0]
+        descriptor = handle.fileno()
+
+        closer = CloseThatReleasesAndFails(
+            descriptor,
+            error=InterruptedError(errno.EINTR, 'the close was interrupted'),
+            releases=False,
+        )
+        retirement._files[:] = [(closer.handle(), mode, path, None)]
+        try:
+            # THE INTERRUPT GOES ON ITS WAY: it is not a report about the
+            # file, and it is not swallowed by one either.
+            with pytest.raises(InterruptedError):
+                retirement.release()
+
+            assert retirement._files, 'the handle was given up on although the close did not happen'
+            assert not the_descriptor_is_gone(descriptor), 'the descriptor was closed by the interrupt'
+            reported = [problem for _path, problem in retirement.failures]
+            assert any('could not be closed' in problem for problem in reported), reported
+            assert any('still open' in problem for problem in reported), reported
+        finally:
+            # THE DESCRIPTOR IS CLOSED BY THE TEST: the fake did not let go
+            # of it, and nobody else is left to close it.
+            os.close(descriptor)
+            with contextlib.suppress(OSError):
+                handle.close()
+
+    def test_an_interrupt_in_the_look_and_in_the_close_of_a_slot_both_go_on_their_way(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """TWO INTERRUPTS ARE TWO INTERRUPTS, AND NEITHER OF THEM IS TEXT.
+
+        The look at the slot was interrupted, and the close that follows it
+        was interrupted too: a close that was interrupted is not a close
+        that happened, so the descriptor MAY still be open. The first
+        interrupt used to swallow the second one -- the close was made
+        inside a `suppress`, which hides an interrupt as well -- and the
+        operator was told nothing. So both of them go on their way, and the
+        descriptor that may still be open is said.
+        """
+        slot = self._slot(tmp_path)
+        real_fstat = os.fstat
+        real_close = os.close
+        seen = []
+
+        def an_interrupt(number):
+            try:
+                target = os.readlink(f'/proc/self/fd/{number}')
+            except OSError:
+                target = ''
+            if target == str(slot):
+                raise InterruptedError(errno.EINTR, 'the look was interrupted')
+            return real_fstat(number)
+
+        def this_one(descriptor):
+            try:
+                target = os.readlink(f'/proc/self/fd/{descriptor}')
+            except OSError:
+                return False
+            if target != str(slot):
+                return False
+            if descriptor not in seen:
+                seen.append(descriptor)
+            return True
+
+        monkeypatch.setattr(os, 'fstat', an_interrupt)
+        closer = CloseThatReleasesAndFails(
+            target=this_one,
+            error=InterruptedError(errno.EINTR, 'the close was interrupted'),
+            releases=False,
+        )
+        closer.install(monkeypatch)
+        try:
+            with pytest.raises(InterruptedError) as caught:
+                heavy.Retirement([slot]).close()
+            # BOTH INTERRUPTS ARE EXCEPTIONS: the one that landed in the
+            # close is raised, and the one that landed in the look is its
+            # cause.
+            assert isinstance(caught.value.__cause__, InterruptedError), caught.value.__cause__
+            assert any('may still be open' in note for note in caught.value.__notes__), (
+                caught.value.__notes__
+            )
+            assert seen, 'the descriptor of the slot was not closed'
+        finally:
+            # THE DESCRIPTOR MAY STILL BE OPEN: the fake did not let go of
+            # it, and nobody else is left to close it.
+            monkeypatch.setattr(os, 'close', real_close)
+            for number in seen:
+                with contextlib.suppress(OSError):
+                    os.close(number)
+
+    def test_an_interrupt_in_the_journal_is_not_swallowed_and_the_record_is_kept(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE RECORD IS KEPT, AND THE INTERRUPT GOES ON ITS WAY.
+
+        The change did not happen, so the record of the intent has to go back
+        with it. A journal that cannot take the record back KEEPS it -- the
+        journal does not know that the file was not closed after all -- and
+        an interrupt that lands there is the operator's Ctrl-C: it is not a
+        report about the journal, and it is not swallowed by one.
+        """
+        slot = self._slot(tmp_path)
+        cancelled = []
+
+        def a_journal_that_cannot_forget(path):
+            cancelled.append(path)
+            raise InterruptedError(errno.EINTR, 'the journal was interrupted')
+
+        def a_change_that_cannot_be_made(descriptor, mode):
+            raise OSError(errno.EACCES, 'the mode could not be changed')
+
+        monkeypatch.setattr(os, 'fchmod', a_change_that_cannot_be_made)
+        retirement = heavy.Retirement([slot], on_cancelled=a_journal_that_cannot_forget)
+        with pytest.raises(AgentAccountError) as caught:
+            retirement.close()
+        assert cancelled, 'the journal was not asked to take the record back'
+        # THE INTERRUPT IS NOT TEXT: it is the cause of the failure, so the
+        # operator's Ctrl-C stays an exception.
+        assert isinstance(caught.value.__cause__, InterruptedError), caught.value.__cause__
+        reported = [problem for _path, problem in retirement.failures]
+        assert any('the record is kept' in problem for problem in reported), reported
+
+    def test_a_look_at_a_slot_that_is_interrupted_twice_is_not_asked_a_third_time(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE LOOK IS ASKED AGAIN ONCE, AND NOT FOR EVER.
+
+        A look that was interrupted has no side effect, so the kernel is
+        asked once more -- and it is asked ONCE: an operator's interrupt has
+        to go on its way, and a look that keeps being interrupted is an
+        answer that could not be given. So the number is not known to be
+        anybody else's, the ownership is KEPT -- a handle given up on here
+        would leave a descriptor open with nobody left to close it -- and
+        the operator is told.
+        """
+        slot = self._slot(tmp_path)
+        retirement = heavy.Retirement([slot])
+        retirement.close()
+        handle, _mode, _path, _identity = retirement._files[0]
+        descriptor = handle.fileno()
+        real_fstat = os.fstat
+        asked = []
+
+        def an_interrupt(number):
+            try:
+                target = os.readlink(f'/proc/self/fd/{number}')
+            except OSError:
+                target = ''
+            if target == str(slot):
+                asked.append(number)
+                raise InterruptedError(errno.EINTR, 'the look was interrupted')
+            return real_fstat(number)
+
+        monkeypatch.setattr(os, 'fstat', an_interrupt)
+        with pytest.raises(InterruptedError):
+            retirement.release()
+        # THE LOOK OF THE MODE-BACK, AND THE LOOK OF THE OWNERSHIP CHECK
+        # ASKED ONCE MORE: three looks, and not a fourth.
+        assert len(asked) == 3, f'the look was asked {len(asked)} times, and it is asked once more'
+        assert retirement._files, 'the handle was given up on although the number was not known'
+        reported = [problem for _path, problem in retirement.failures]
+        assert any('could not be looked at' in problem for problem in reported), reported
+        # THE DESCRIPTOR IS STILL OPEN: nobody closed it, and the
+        # retirement still owns it.
+        assert not the_descriptor_is_gone(descriptor), 'the descriptor was closed although the look failed'
+        monkeypatch.setattr(os, 'fstat', real_fstat)
+        retirement.release()
+        assert the_descriptor_is_gone(descriptor), 'the descriptor was not let go of by the next release'
+
+    def test_a_look_at_the_pool_that_is_interrupted_twice_keeps_the_lock(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE POOL'S LOCK IS NOT LET GO OF WHEN THE NUMBER CANNOT BE TOLD APART.
+
+        The look at the pool's number was interrupted, and it was interrupted
+        again when the kernel was asked once more: so the number is not
+        known to be anybody else's -- it may be another file's by now -- and
+        it is NOT closed again. The ownership is kept, so that a later
+        release asks the kernel again, and the operator is told that the
+        lock may still be held.
+        """
+        slot = self._slot(tmp_path)
+        retirement = heavy.Retirement([slot])
+        retirement.close()
+        handle, _mode, _path, _identity = retirement._files[0]
+        real_fstat = os.fstat
+        asked = []
+
+        def an_interrupt(number):
+            try:
+                target = os.readlink(f'/proc/self/fd/{number}')
+            except OSError:
+                target = ''
+            if target == str(tmp_path):
+                asked.append(number)
+                raise InterruptedError(errno.EINTR, 'the look was interrupted')
+            return real_fstat(number)
+
+        monkeypatch.setattr(os, 'fstat', an_interrupt)
+        with pytest.raises(InterruptedError):
+            retirement.release()
+        assert len(asked) == 2, f'the look was asked {len(asked)} times, and it is asked twice'
+        assert retirement.still_owns_something, 'the retirement gave up the number it owns'
+        reported = [problem for _path, problem in retirement.failures]
+        assert any('could not be looked at' in problem for problem in reported), reported
+        monkeypatch.setattr(os, 'fstat', real_fstat)
+        retirement.release()
+        with contextlib.suppress(OSError):
+            handle.close()
 
 
 class TestWhatCannotBeInspected:

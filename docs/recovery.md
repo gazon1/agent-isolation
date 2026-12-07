@@ -135,6 +135,14 @@ has four answers, and only one of them permits an action:
 "I could not tell" is not "it is mine": a claim that cannot be proven never
 becomes an action, and an UNKNOWN never becomes an APPLIED.
 
+AND A LOOK THAT WAS INTERRUPTED IS NOT AN UNKNOWN. `InterruptedError` is an
+`OSError`, so the read of an identity that was interrupted used to be read as
+"could not be told" — and the claim would be UNKNOWN, and the resource would
+be KEPT for a reason that is not the reason it was kept. So the interrupt
+goes on its way at once: an observation that was interrupted is not an answer,
+and it does not become one. The run stops where the operator asked it to
+stop, and the journal is kept.
+
 ## A pending claim is not a fact
 
 The journal holds two kinds of claim about a resource, and the difference is
@@ -677,6 +685,26 @@ done — and never in place of the failure that was on its way. The close is
 TRIED all the same: a close that was interrupted itself is not a close that
 happened, so the number is kept and the kernel is asked about it later.
 
+AND AN INTERRUPT IS NEVER TEXT. There are three scopes, and one rule each:
+
+* an OBSERVATION — a look that answers a question — that was interrupted is
+  NOT an answer: the interrupt goes on its way at once, and the question is
+  not answered with a guess. A claim whose identity could not be read
+  because of an interrupt is not UNKNOWN: the interrupt goes on its way,
+  and the claim is asked again by the run that follows;
+* a CLEANUP that has to finish — a close, a mode that goes back, a release —
+  KEEPS the interrupt and raises it when the cleanup is done: an interrupt
+  is not a reason to leave a descriptor open or a pool locked;
+* a FAILURE that is already on its way KEEPS ITS PLACE, and the interrupt
+  that lands in its cleanup is NOT a note of it: a note is text, and the
+  operator's Ctrl-C has to stay an exception. So the interrupt is raised as
+  the failure's CAUSE, and both of them are in the chain the operator is
+  shown.
+
+So an interrupt that lands in the cleanup of a failure is never turned into a
+sentence of a report: it is the cause of that failure, and the failure is
+still the answer the operator reads.
+
 AND AN INTERRUPTED LOOK IS NOT AN ANSWER EITHER. The rule that says "is the
 file gone" is asked of the kernel, and so is the question "is this
 directory the pool": an interrupt that lands in either of them is not "the
@@ -689,7 +717,10 @@ AND A LOOK THAT WAS INTERRUPTED IS ASKED AGAIN. The look has no side
 effect, so the kernel is asked once more, and the answer is taken from the
 kernel if the kernel gives it. A look that cannot be answered at all keeps
 the ownership — the number may be another file's — and the operator is
-told.
+told. It is asked ONCE more, and not for ever: an operator's interrupt has
+to go on its way, and a look that keeps being interrupted is an answer that
+could not be given. Both interrupts are kept, and both go on their way when
+the cleanup is done.
 
 ## What `durable` means here
 

@@ -1,5 +1,10 @@
 """The ownership proof: what a recorded fact proves about a resource."""
 
+import errno
+import os
+
+import pytest
+
 from agent_isolation import claims
 from agent_isolation.claims import ClaimHost
 
@@ -47,3 +52,21 @@ class TestTheIdentityOfAProof:
             claims.check('heavy-pool', '7:43', host, agent='agent', group='agent-dev')
             == claims.FOREIGN
         )
+
+    def test_an_interrupted_look_is_not_an_answer(self, tmp_path, monkeypatch):
+        """A LOOK THAT WAS INTERRUPTED IS NOT A LOOK THAT FAILED.
+
+        `InterruptedError` is an `OSError`, so without this branch the
+        operator's Ctrl-C would be read as "could not be told" -- and the
+        claim would be UNKNOWN, and the resource would be kept for a reason
+        that is not the reason it was kept. So the interrupt goes on its way
+        at once: an observation that was interrupted is not an answer, and
+        it does not become one.
+        """
+
+        def an_interrupt(path, *args, **kwargs):
+            raise InterruptedError(errno.EINTR, 'the look was interrupted')
+
+        monkeypatch.setattr(os, 'lstat', an_interrupt)
+        with pytest.raises(InterruptedError):
+            claims.read_identity(tmp_path / 'heavy')

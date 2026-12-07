@@ -60,7 +60,6 @@ Neither directory is writable by the group, and that is the whole design:
 
 from __future__ import annotations
 
-import contextlib
 import errno
 import fcntl
 import os
@@ -69,12 +68,59 @@ import shutil
 import stat
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import IO
+from typing import IO, NoReturn
 
 from . import renameat2
 from .config import Config
 from .durability import make_a_durable_directory, sync_the_directory
 from .errors import AgentAccountError, eprint
+
+# THE INTERRUPT POLICY OF THIS MODULE, IN ONE PLACE.
+#
+# `InterruptedError` IS an `OSError`, and `KeyboardInterrupt` is not one at
+# all -- so every `except OSError` in this module would read the operator's
+# Ctrl-C as an ordinary failure: a refusal, a look that could not be
+# answered, or a close that failed. There are THREE SCOPES, and one rule
+# each:
+#
+# * an OBSERVATION -- a look that answers a question -- that was interrupted
+#   is NOT an answer: the interrupt goes on its way at once, and the question
+#   is not answered with a guess;
+# * a CLEANUP that has to finish -- a close, a mode that goes back, a
+#   release -- KEEPS the interrupt and raises it when the cleanup is done: an
+#   interrupt is not a reason to leave a descriptor open or a pool locked;
+# * a FAILURE that is already on its way KEEPS ITS PLACE, and the interrupt
+#   that lands in its cleanup is NOT a note of it: it is raised as the
+#   failure's cause, so that it stays an exception and does not become a
+#   piece of text.
+#
+# The three scopes are the same rule seen from three places: an interrupt is
+# never swallowed, and never read as an answer or as a failure.
+
+
+def _the_kernel_is_asked_again[T](
+    look: Callable[[], T], remember: Callable[[BaseException], None]
+) -> tuple[T | None, BaseException | None]:
+    """Ask the kernel ONCE more about a look that a signal interrupted.
+
+    A LOOK HAS NO SIDE EFFECT, so it is safe to ask again -- and it is asked
+    ONCE, and not for ever: an operator's interrupt has to go on its way,
+    and a look that keeps being interrupted is an answer that could not be
+    given. The interrupt is KEPT (it goes on its way when the cleanup is
+    done), and the answer is taken from the kernel if the kernel gives it.
+
+    It returns the answer and the error that stopped the ask: the answer is
+    `None` when there is none, and the error is the `InterruptedError` of the
+    second look, or the ordinary error of a look that failed.
+    """
+    try:
+        return look(), None
+    except InterruptedError as interrupt:
+        remember(interrupt)
+        return None, interrupt
+    except OSError as error:
+        return None, error
+
 
 #: The pool's name. `heavy` keeps one directory per pool under `HEAVY_DIR`, so
 #: the pool directory is `<base>/default`.
@@ -659,16 +705,31 @@ def open_a_plain_file(path: Path) -> tuple[int, os.stat_result]:
         raise
     try:
         info = os.fstat(descriptor)
-    except InterruptedError:
+    except InterruptedError as interrupt:
         # AN INTERRUPTED LOOK IS NOT A LOOK THAT FAILED. The descriptor is
         # ours and it is closed here, so that no descriptor is left open
         # with nobody left to close it -- and the interrupt goes on its
         # way, instead of being read as "the file could not be looked at".
-        # The close itself may fail: the number may be open still, and the
-        # interrupt may not take the place of that fact -- but the interrupt
-        # is the operator's and it goes on its way.
-        with contextlib.suppress(OSError):
-            os.close(descriptor)
+        #
+        # THE CLOSE ITSELF MAY BE INTERRUPTED TOO, AND THAT IS NOT A CLOSE
+        # THAT HAPPENED: the number MAY still be open, and nobody but the
+        # kernel knows it. So the second interrupt is not swallowed either:
+        # it goes on its way with the first one, and the operator is told
+        # that the descriptor may still be open. A close that failed in any
+        # other way is the kernel's own business: it lets go of the number
+        # all the same, and there is nothing left to let go of.
+        interrupts: list[BaseException] = []
+        leftover = close_without_failing(descriptor, interrupts.append)
+        if interrupts:
+            # BOTH INTERRUPTS GO ON THEIR WAY. The one that landed in the
+            # close is the one that is raised, and the one that landed in
+            # the look is its cause: neither of them is a piece of text.
+            again = interrupts[0]
+            if leftover is not None:
+                again.add_note(leftover)
+            raise again from interrupt
+        if leftover is not None:
+            interrupt.add_note(leftover)
         raise
     except OSError as error:
         os.close(descriptor)
@@ -1784,6 +1845,24 @@ class Retirement:
         self._interrupts.clear()
         return interrupt
 
+    def _raise_the_failure(self, failure: BaseException, cause: BaseException | None = None) -> NoReturn:
+        """Raise the failure that is on its way, and take the interrupt with it.
+
+        THE FAILURE KEEPS ITS PLACE. It is the failure the operator has to
+        see, and the cleanup is not allowed to replace it.
+
+        AND AN INTERRUPT THAT LANDED IN THE CLEANUP IS NOT A NOTE OF IT. A
+        note is text, and the operator's Ctrl-C has to stay an exception: so
+        the interrupt is raised as the failure's CAUSE, and both of them are
+        in the chain the operator is shown.
+        """
+        interrupt = self._take_the_interrupt()
+        if interrupt is not None:
+            raise failure from interrupt
+        if cause is not None:
+            raise failure from cause
+        raise failure
+
     def close(self) -> None:
         """Close every slot to new participants, and prove nobody is inside."""
         self._lock_the_pool()
@@ -1798,6 +1877,14 @@ class Retirement:
             # that takes its place.
             try:
                 self.release()
+            except (InterruptedError, KeyboardInterrupt) as interrupt:
+                # AN INTERRUPT LANDED IN THE CLEANUP. It is not a cleanup
+                # failure, and it is not a NOTE either: a note is text, and
+                # the operator's Ctrl-C must stay an exception. The failure
+                # that is on its way KEEPS ITS PLACE, and the interrupt is
+                # raised as its cause -- so that both are exceptions, and
+                # neither of them is swallowed.
+                raise failure from interrupt
             except BaseException as cleanup:
                 failure.add_note(
                     f"the retirement could not let go of everything it held: {cleanup}"
@@ -1886,7 +1973,7 @@ class Retirement:
             leftover = self._let_go_of_the_pool()
             if leftover is not None:
                 interrupt.add_note(leftover)
-            raise
+            self._raise_the_failure(interrupt)
         except OSError as error:
             leftover = self._let_go_of_the_pool()
             refusal = None
@@ -1905,7 +1992,7 @@ class Retirement:
                 )
             if leftover is not None:
                 refusal.add_note(leftover)
-            raise refusal from error
+            self._raise_the_failure(refusal, error)
         except BaseException as failure:
             # AN INTERRUPT LANDED IN THE LOCK. The descriptor is closed here,
             # so that the pool is not left locked by a retirement that never
@@ -1916,7 +2003,7 @@ class Retirement:
             leftover = self._let_go_of_the_pool()
             if leftover is not None:
                 failure.add_note(leftover)
-            raise
+            self._raise_the_failure(failure)
         try:
             identity = identity_of(os.fstat(descriptor))
         except InterruptedError as interrupt:
@@ -1933,7 +2020,7 @@ class Retirement:
             leftover = self._let_go_of_the_pool()
             if leftover is not None:
                 interrupt.add_note(leftover)
-            raise
+            self._raise_the_failure(interrupt)
         except OSError as error:
             # THE IDENTITY OF THE POOL'S DIRECTORY COULD NOT BE READ. The
             # retirement cannot prove which directory it locked, so it does
@@ -1952,7 +2039,7 @@ class Retirement:
             )
             if leftover is not None:
                 refusal.add_note(leftover)
-            raise refusal from error
+            self._raise_the_failure(refusal, error)
         except BaseException as failure:
             # AN INTERRUPT LANDED IN THE IDENTITY READ. The lock is already
             # taken, and the descriptor is let go of here, so that the pool
@@ -1965,7 +2052,7 @@ class Retirement:
             leftover = self._let_go_of_the_pool()
             if leftover is not None:
                 failure.add_note(leftover)
-            raise
+            self._raise_the_failure(failure)
         self._pool_identity = identity
 
     def _let_go_of_the_pool(self) -> str | None:
@@ -1986,6 +2073,26 @@ class Retirement:
         """
         try:
             failures = self.release()
+        except (InterruptedError, KeyboardInterrupt) as interrupt:
+            # AN INTERRUPT LANDED IN THE RELEASE. It is not a cleanup
+            # failure, and it is not swallowed: it is KEPT on the
+            # retirement, and the caller raises the failure that is on its
+            # way WITH it: the interrupt stays an exception, and it does
+            # not become a note of the failure -- and the failure keeps its
+            # place, because the release is not allowed to replace it.
+            #
+            # The pool's directory was let go of by the release: the
+            # release lets go of it whatever happened, and a problem that
+            # is found there is in the retirement's own report -- unless
+            # the release was interrupted before it could let go of the
+            # directory, and the ownership is kept: then the lock may
+            # still be held, and that is said.
+            self._remember_the_interrupt(interrupt)
+            if self._pool is not None:
+                return (
+                    "the pool's directory could not be let go of, so its lock may still be held"
+                )
+            return None
         except BaseException as error:
             return (
                 f"the pool's directory could not be let go of ({error}), so its lock may still be "
@@ -2057,6 +2164,12 @@ class Retirement:
                 # pool is let go of, and the interrupt goes on its way.
                 try:
                     self.release()
+                except (InterruptedError, KeyboardInterrupt) as cleanup:
+                    # AN INTERRUPT LANDED IN THE CLEANUP. It is not a note:
+                    # the interrupt that is on its way KEEPS ITS PLACE, and
+                    # the one that landed in the cleanup is raised as its
+                    # cause -- so that both are exceptions.
+                    raise interrupt from cleanup
                 except BaseException as cleanup:
                     interrupt.add_note(
                         f"the retirement could not let go of everything it held: {cleanup}"
@@ -2110,6 +2223,12 @@ class Retirement:
                     self._keep_the_descriptor(path, descriptor, info)
                 try:
                     self.release()
+                except (InterruptedError, KeyboardInterrupt) as cleanup:
+                    # AN INTERRUPT LANDED IN THE CLEANUP. It is not a note:
+                    # the failure that is on its way KEEPS ITS PLACE, and
+                    # the interrupt is raised as its cause -- so that both
+                    # are exceptions, and neither of them is swallowed.
+                    raise failure from cleanup
                 except BaseException as cleanup:
                     failure.add_note(
                         f"the retirement could not let go of everything it held: {cleanup}"
@@ -2391,6 +2510,22 @@ class Retirement:
             return
         try:
             self._on_cancelled(path)
+        except (InterruptedError, KeyboardInterrupt) as interrupt:
+            # AN INTERRUPT LANDED IN THE JOURNAL. It is not a failure of
+            # the cleanup and it is not swallowed: the RECORD IS KEPT --
+            # the journal does not know that the file was not closed after
+            # all, and a record that is thrown away is a record about
+            # something that is not there -- and the interrupt is KEPT on
+            # the retirement, so that it goes on its way when the cleanup
+            # that has to finish is done.
+            self._remember_the_interrupt(interrupt)
+            self.failures.append(
+                (
+                    path,
+                    "the record of the intent could not be taken back — the run was interrupted, "
+                    "so the record is kept",
+                )
+            )
         except BaseException as error:
             self.failures.append(
                 (
@@ -2696,6 +2831,45 @@ class Retirement:
             return False
         try:
             handle.close()
+        except (InterruptedError, KeyboardInterrupt) as interrupt:
+            # AN INTERRUPT LANDED IN THE CLOSE. `InterruptedError` IS an
+            # `OSError`, so without this branch it would be read as an
+            # ordinary close failure -- and the operator's Ctrl-C would be
+            # lost. A CLOSE THAT WAS INTERRUPTED IS NOT A CLOSE THAT
+            # HAPPENED: the kernel may not have let go of the number, and
+            # nobody but the kernel knows -- so the kernel is asked again,
+            # and the handle stays in the list unless the kernel says the
+            # number is gone. The interrupt is KEPT: it goes on its way
+            # when the cleanup is done.
+            self._remember_the_interrupt(interrupt)
+            verdict = self._whose_handle_is_this(handle, identity, path, failures)
+            if verdict == NUMBER_OURS:
+                failures.append(
+                    (
+                        path,
+                        "could not be closed — the close was interrupted, and the descriptor is "
+                        "still open",
+                    )
+                )
+                return False
+            if verdict == NUMBER_UNKNOWN:
+                failures.append(
+                    (
+                        path,
+                        "could not be closed — the close was interrupted, and the file could not "
+                        "be looked at, so it may still be open",
+                    )
+                )
+                return False
+            failures.append(
+                (
+                    path,
+                    "could not be closed — the close was interrupted, and the descriptor was "
+                    "let go of all the same",
+                )
+            )
+            self._forget_the_slot(handle)
+            return True
         except (OSError, ValueError) as error:
             # A CLOSE THAT FAILED IS REPORTED ONCE. A descriptor that is NOT
             # open any more is not a problem: there is nothing left to let
@@ -2801,13 +2975,11 @@ class Retirement:
             failures.append(
                 (path, f"the file could not be looked at ({interrupt}) — the look was interrupted")
             )
-            try:
-                current = identity_of(os.fstat(descriptor))
-            except InterruptedError as again:
-                self._remember_the_interrupt(again)
-                return NUMBER_UNKNOWN
-            except OSError as error:
-                if error.errno == errno.EBADF:
+            current, error = _the_kernel_is_asked_again(
+                lambda: identity_of(os.fstat(descriptor)), self._remember_the_interrupt
+            )
+            if current is None:
+                if isinstance(error, OSError) and error.errno == errno.EBADF:
                     return NUMBER_GONE
                 return NUMBER_UNKNOWN
         except OSError as error:
@@ -3017,13 +3189,13 @@ class Retirement:
                     "interrupted",
                 )
             )
-            try:
-                current = identity_of(os.fstat(descriptor))
-            except InterruptedError as again:
-                self._remember_the_interrupt(again)
+            current, error = _the_kernel_is_asked_again(
+                lambda: identity_of(os.fstat(descriptor)), self._remember_the_interrupt
+            )
+            if current is None:
+                if isinstance(error, OSError):
+                    return self._the_number_could_not_be_looked_at(error, directory, failures)
                 return NUMBER_UNKNOWN
-            except OSError as error:
-                return self._the_number_could_not_be_looked_at(error, directory, failures)
         except OSError as error:
             return self._the_number_could_not_be_looked_at(error, directory, failures)
         if current != identity:
