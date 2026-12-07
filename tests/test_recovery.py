@@ -582,11 +582,15 @@ class TestTheRollbackConfirmsAPendingClaim:
 # ---------------------------------------------------------------------------
 
 
-def _a_closed_slot(tree, store):
+def _a_closed_slot(tree, store, with_the_pool=False):
     """A slot file this apply closed, and the journal that names it.
 
     The journal names the file by its IDENTITY: the mode goes back onto THAT
     file, and not onto whatever the path may point at by then.
+
+    It may also name the POOL the slot was closed in, by its identity: that
+    is what a journal written by this tool does, and it is what lets a
+    rollback prove that the directory it finds later is the same pool.
     """
     pool = tree.tmp / 'state' / 'heavy' / 'default'
     pool.mkdir(parents=True, exist_ok=True)
@@ -594,6 +598,7 @@ def _a_closed_slot(tree, store):
     slot.touch()
     slot.chmod(0o600)
     status = slot.stat()
+    the_pool = pool.stat()
     store.save(
         State(
             owned={'group': 'created'},
@@ -603,6 +608,8 @@ def _a_closed_slot(tree, store):
                     mode=0o644,
                     device=status.st_dev,
                     inode=status.st_ino,
+                    pool_device=the_pool.st_dev if with_the_pool else None,
+                    pool_inode=the_pool.st_ino if with_the_pool else None,
                 )
             ],
         )
@@ -902,6 +909,54 @@ class TestTheClosedSlotIsRestored:
         assert store.exists(), 'the journal was taken away'
         saved = State.from_json(store.path.read_text())
         assert saved.retired != [], 'the journal forgot a slot that may still be there'
+
+    def test_a_pool_that_was_replaced_keeps_the_record_even_when_the_new_one_holds_a_slot(
+        self, tree, capsys
+    ):
+        """THE POOL IS PROVED BY ITS IDENTITY, AND NOT BY WHAT IT HOLDS.
+
+        The pool was moved away and a directory took its place. The new
+        directory holds a file called `slot-1` -- a name of the pool's own --
+        so the older rule, which asks the directory what it holds, would take
+        it for the pool and take the record of the missing `slot-0` back. The
+        record names the identity of the pool, and the directory that is found
+        now carries one of its own: so the record is KEPT, and the file the
+        record named may be there, under another name, in the directory the
+        pool was moved to.
+        """
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store, with_the_pool=True)
+        pool = slot.parent
+        pool.rename(pool.parent / 'moved-away')
+        pool.mkdir(parents=True, exist_ok=True)
+        (pool / 'slot-1').write_text('not the pool\n', encoding='utf-8')
+
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert 'cannot be reached' in err, err
+        assert complete is False, 'the rollback said it was finished while a record was left'
+        assert store.exists(), 'the journal was taken away'
+        saved = State.from_json(store.path.read_text())
+        assert saved.retired != [], 'the journal forgot a slot that may still be there'
+
+    def test_a_slot_that_is_gone_is_forgotten_when_the_pool_is_proved(self, tree, capsys):
+        """THE FILE IS GONE WHEN THE POOL IS THE SAME POOL.
+
+        The record names the identity of the pool, the directory that is found
+        now carries the same one, and the slot file is not there any more: so
+        the file is really gone, and the record of it has nothing left to say.
+        """
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store, with_the_pool=True)
+        slot.unlink()
+
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+
+        assert complete is True, 'the rollback did not finish'
+        saved = State.from_json(store.path.read_text()) if store.exists() else None
+        assert saved is None or saved.retired == [], 'the record of a file that is gone was kept'
 
     def test_the_pool_itself_is_still_the_pool(self, tree, capsys):
         """THE POOL'S OWN FILES SAY THAT IT IS THE POOL.
@@ -1859,7 +1914,7 @@ class TestTheIntentThatIsRecordedFirst:
         ctx = _a_host(tree, roots=(tree.wt,), agent_exists=False)
         store = StateStore(tree.tmp / 'state')
 
-        def failing(self, path, mode, device=None, inode=None):
+        def failing(self, path, mode, device=None, inode=None, pool_device=None, pool_inode=None):
             raise OSError(errno.EIO, 'Input/output error')
 
         monkeypatch.setattr('agent_isolation.state.Journal.retired', failing)
@@ -1884,7 +1939,7 @@ class TestTheIntentThatIsRecordedFirst:
         monkeypatch.setattr(os, 'fchmod', failing)
         retirement = Retirement(
             [slot],
-            on_intent=lambda path, mode, identity: intents.append(path),
+            on_intent=lambda path, mode, identity, pool_identity: intents.append(path),
             on_cancelled=cancelled.append,
         )
         with pytest.raises(AgentAccountError):

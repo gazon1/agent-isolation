@@ -16,7 +16,7 @@ and the stage list there are the same list.
 
 | Stage | What it changes | What the journal says after it | What a failure leaves | What a retry does |
 |---|---|---|---|---|
-| the retirement | the mode of the slot files the budget no longer covers | the INTENT to close each slot, with the mode it has and the identity of the file — written BEFORE the file is closed | the slots closed, and the journal names them; a slot that was not named was not closed | the retirement is repeated, and the FIRST mode and identity are kept |
+| the retirement | the mode of the slot files the budget no longer covers | the INTENT to close each slot, with the mode it has, the identity of the file, and the identity of the POOL it is closed in — written BEFORE the file is closed | the slots closed, and the journal names them; a slot that was not named was not closed | the retirement is repeated, and the FIRST mode and identity are kept |
 | the snapshot | nothing on the host — the ACLs are READ | one snapshot per target | the snapshots taken so far | the first snapshot of a target wins, and the retry finishes the rest |
 | the sudoers rule | the file the rule is installed into | the claim, with the identity of the file | no rule and no claim: the install is taken back | the install is repeated |
 | the heavy directories | the base and the pool are PUBLISHED | the pending claim about each, with the (device, inode) it was created with | the base that was published, named by the journal | the publish is repeated, and a directory that is already there is adopted |
@@ -488,6 +488,23 @@ directory the pool was moved to. So the record is KEPT there too, and the
 operator is told that the slot cannot be reached. The file is gone — and the
 record of it is taken back — when the way to it is open all the way AND the
 directory it was in is still the pool.
+
+AND THE POOL IS PROVED BY ITS IDENTITY, WHEN THE RECORD NAMES IT. The record
+of a closed slot carries the identity of the directory it was closed in — the
+(device, inode) of the pool — and the directory that is found now carries its
+own: they are the same directory when the two agree, and they are not when
+they do not. A path says WHERE and not WHICH, and a directory that took the
+place of the pool has a path of its own and an identity of its own: so the
+record is KEPT, and the file the record named may be there, under another
+name, in the directory the pool was moved to. This is asked of the IDENTITY
+and not of what the directory happens to hold — an unrelated directory that
+holds a file called `slot-1` is not the pool either, and it does not get the
+record of a missing slot taken back.
+
+A RECORD THAT NAMES NO POOL IS ASKED FOR THE POOL'S OWN FILES. A journal
+written before the pool's identity was tracked (version 7) says nothing about
+the pool, and there is nothing to compare: the pool is then the directory
+that holds the pool's own files, which is what it was before.
 
 THE NUMBER OF A SLOT FILE IS AN ASCII ONE, AND IT IS WRITTEN AS THE POOL
 WRITES IT. `str.isdigit()` says yes to the digits of other alphabets, and

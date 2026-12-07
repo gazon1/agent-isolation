@@ -1782,7 +1782,13 @@ class Provisioner:
                 self._the_journal_write_failed(error, settlement_error)
             raise
 
-    def _record_the_intent(self, path: Path, mode: int, identity: tuple[int, int]) -> None:
+    def _record_the_intent(
+        self,
+        path: Path,
+        mode: int,
+        identity: tuple[int, int],
+        pool_identity: tuple[int, int] | None = None,
+    ) -> None:
         """The slot file this run is ABOUT to close, and the mode it has now.
 
         It is called BEFORE the file is closed — a slot that is closed and
@@ -1791,7 +1797,10 @@ class Provisioner:
         and not whatever the path may point at by then.
 
         It names it by its IDENTITY: the mode goes back onto that file, and
-        not onto whatever the path may point at by then.
+        not onto whatever the path may point at by then. And it names the POOL
+        it was closed in by its identity too: a rollback that finds a
+        directory where the pool was has to PROVE that it is the same
+        directory, and not a directory that took the pool's place.
 
         The mode is the one the slot has BEFORE this tool closes it, and the
         FIRST one wins: a later apply that finds the file already closed must
@@ -1799,7 +1808,14 @@ class Provisioner:
         whether the record was NEW, and only a NEW record is one this run
         wrote — and one this run may take back.
         """
-        if self.journal.retired(str(path), mode, identity[0], identity[1]):
+        if self.journal.retired(
+            str(path),
+            mode,
+            identity[0],
+            identity[1],
+            pool_identity[0] if pool_identity else None,
+            pool_identity[1] if pool_identity else None,
+        ):
             self._retired.append(str(path))
 
     def _forget_the_intent(self, path: Path) -> None:

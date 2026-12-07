@@ -436,7 +436,7 @@ class TestTheHomeIsAResourceOfItsOwn:
         store = StateStore(tree.tmp / 'state')
         store.save(State(version=5, owned={'user': 'created', 'group': 'created'}))
         state = store.load()
-        assert state.version == 6
+        assert state.version == 7
         assert state.created_home is False
 
 class TestTheAccountDoesNotTakeThePrivateGroupWithIt:

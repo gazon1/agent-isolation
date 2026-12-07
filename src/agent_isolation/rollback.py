@@ -87,7 +87,7 @@ SLOT_GONE = "gone"
 SLOT_UNREACHABLE = "unreachable"
 
 
-def _where_the_slot_is(path: Path) -> str:
+def _where_the_slot_is(path: Path, pool_identity: tuple[int, int] | None = None) -> str:
     """Where the recorded slot is: it is there, it is gone, or out of reach.
 
     "THE PATH DOES NOT RESOLVE" IS NOT "THE FILE IS GONE". The directory
@@ -100,19 +100,31 @@ def _where_the_slot_is(path: Path) -> str:
     the file is gone, only a proof that the path does not lead to it now.
 
     AND THE FILE IS GONE ONLY WHEN THE DIRECTORY THAT HELD IT IS STILL THE
-    POOL. The pool is the directory that holds the pool's own files -- the
-    budget that counts the slots, or the slot files themselves. A directory
-    that holds none of them may be a directory that TOOK THE PLACE of the
-    pool, and a slot file that is missing under it says nothing about the
-    file the record named: that file may be there, under another name, in
-    the directory the pool was moved to.
+    POOL. The pool is the directory the slot was closed in, and a directory
+    that TOOK THE PLACE of the pool is not the pool: a slot file that is
+    missing under it says nothing about the file the record named -- the file
+    may be there, under another name, in the directory the pool was moved to.
+
+    THE POOL IS PROVED BY ITS IDENTITY, WHEN THE RECORD NAMES IT. The record
+    of a slot carries the identity of the directory it was closed in, and the
+    directory that is found now carries its own: they are the same directory
+    when the two identities agree, and they are not when they do not. A
+    directory that took the pool's place has an identity of its own, and the
+    record is kept.
+
+    A RECORD THAT NAMES NO POOL IS ASKED FOR THE POOL'S OWN FILES. An older
+    journal wrote the retired slots without the identity of the pool, and
+    there is nothing to compare: the pool is then the directory that holds
+    the pool's own files -- the budget that counts the slots, or the slot
+    files themselves. A directory that holds none of them is not the pool,
+    and the record is kept.
     """
     try:
         os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
         if not _the_way_there_is_open(path):
             return SLOT_UNREACHABLE
-        if not _the_directory_is_still_the_pool(path.parent):
+        if not _the_directory_is_the_pool(path.parent, pool_identity):
             return SLOT_UNREACHABLE
         return SLOT_GONE
     except OSError:
@@ -120,6 +132,45 @@ def _where_the_slot_is(path: Path) -> str:
         # not allowed to look. Either way the record is kept.
         return SLOT_THERE
     return SLOT_THERE
+
+
+def _the_pool_of_the_record(slot) -> tuple[int, int] | None:
+    """The identity of the pool the record was written in, when it names it.
+
+    A record written before the pool's identity was tracked names no pool,
+    and there is nothing to compare: the question is then asked of the
+    pool's own files, which is what it was before.
+    """
+    if slot.pool_device is None or slot.pool_inode is None:
+        return None
+    return (slot.pool_device, slot.pool_inode)
+
+
+def _the_directory_is_the_pool(directory: Path, pool_identity: tuple[int, int] | None) -> bool:
+    """Whether the directory that held the slot is still the pool.
+
+    THE PROOF COMES FIRST. When the record names the identity of the pool,
+    the directory that is found now is compared with it: the same directory
+    carries the same identity, and a directory that took the pool's place
+    carries one of its own. So the answer is a fact about the directory, and
+    not a guess about what the directory happens to hold -- an unrelated
+    directory that holds a file with a slot's name is not the pool either.
+
+    AND A RECORD THAT NAMES NO POOL IS ASKED FOR THE POOL'S OWN FILES. An
+    older journal did not record the identity of the pool, and there is
+    nothing to compare -- so the question is asked of the names in the
+    directory, and a directory that holds none of the pool's own files is
+    not the pool.
+    """
+    if pool_identity is not None:
+        try:
+            current = identity_of(os.stat(directory))
+        except OSError:
+            # The directory could not be looked at: it is not known to be
+            # the pool, and the record is kept.
+            return False
+        return current == pool_identity
+    return _the_directory_is_still_the_pool(directory)
 
 
 def _the_directory_is_still_the_pool(directory: Path) -> bool:
@@ -1304,7 +1355,7 @@ class Rollback:
                 # the path says WHERE, not WHICH. So the verdict is UNKNOWN
                 # — the file is left alone, and the record is kept, because
                 # a journal that forgets it cannot explain a closed slot.
-                    where = _where_the_slot_is(path)
+                    where = _where_the_slot_is(path, _the_pool_of_the_record(slot))
                     if where == SLOT_GONE:
                         # A FILE THAT IS GONE NEEDS NOTHING: there is no slot
                         # left to lose, and the record of it has nothing left to
@@ -1338,7 +1389,7 @@ class Rollback:
                 # looked at.
                 descriptor, info = open_a_plain_file(path)
             except FileNotFoundError:
-                if _where_the_slot_is(path) == SLOT_GONE:
+                if _where_the_slot_is(path, _the_pool_of_the_record(slot)) == SLOT_GONE:
                     # The file is gone: it is not closed to anybody any more, so
                     # the record of it is taken back.
                     self._forget_the_retired_slot(slot.path)

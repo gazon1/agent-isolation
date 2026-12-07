@@ -1498,14 +1498,18 @@ class Retirement:
         self,
         paths: Sequence[Path],
         action: str = "shrink",
-        on_intent: Callable[[Path, int, tuple[int, int]], None] | None = None,
+        on_intent: Callable[[Path, int, tuple[int, int], tuple[int, int] | None], None] | None = None,
         on_cancelled: Callable[[Path], None] | None = None,
     ):
         self.paths = list(paths)
         #: What is told about a file BEFORE it is closed: the path, the mode
-        #: it has, and the identity it carries. It is called while the file
-        #: is still open, so the journal names the file that is about to be
-        #: closed and not whatever the path may point at later.
+        #: it has, the identity it carries, and the identity of the POOL it
+        #: is closed in. It is called while the file is still open, so the
+        #: journal names the file that is about to be closed and not whatever
+        #: the path may point at later -- and it names the pool it was closed
+        #: in, so that a rollback can PROVE that the directory it finds
+        #: later is the same pool, and not a directory that took the pool's
+        #: place.
         self._on_intent = on_intent
         #: What is told when the change DID NOT happen, so the record of the
         #: intent goes back — and only then: a record of a change that
@@ -1700,7 +1704,7 @@ class Retirement:
                 # The intent is recorded BEFORE the change: a slot that is
                 # closed and not recorded is a slot nobody can explain.
                 try:
-                    self._on_intent(path, original, identity)
+                    self._on_intent(path, original, identity, self._pool_identity)
                 except BaseException:
                     # Nothing was changed, so there is nothing to put back.
                     os.close(descriptor)
@@ -2030,16 +2034,20 @@ class Retirement:
         try:
             handle.close()
         except (OSError, ValueError) as error:
-            # A CLOSE THAT FAILED IS REPORTED. A descriptor that is NOT open
-            # any more is not a problem: there is nothing left to let go of.
-            if not (descriptor_is_already_gone(error) or the_file_object_is_closed_already(error)):
-                failures.append((path, f"could not be closed ({error})"))
+            # A CLOSE THAT FAILED IS REPORTED ONCE. A descriptor that is NOT
+            # open any more is not a problem: there is nothing left to let
+            # go of. What the kernel says afterwards is part of the SAME
+            # report -- one close, one problem -- and not a second one.
+            said = not (descriptor_is_already_gone(error) or the_file_object_is_closed_already(error))
             verdict = self._whose_handle_is_this(handle, identity)
             if verdict == NUMBER_OURS:
                 # THE CLOSE REPORTED AN ERROR AND THE DESCRIPTOR IS STILL
                 # OPEN. The handle stays in the list, and a later release
                 # tries again: the file is still ours and still open.
-                failures.append((path, "could not be closed, and the descriptor is still open"))
+                if said:
+                    failures.append((path, f"could not be closed ({error}), and the descriptor is still open"))
+                else:
+                    failures.append((path, "could not be closed, and the descriptor is still open"))
                 return False
             if verdict == NUMBER_UNKNOWN:
                 # THE CLOSE REPORTED AN ERROR AND THE QUESTION COULD NOT BE
@@ -2049,11 +2057,19 @@ class Retirement:
                 # in the list, and a later release asks the kernel again.
                 # Forgetting it here would leave a descriptor that nobody
                 # is left to close.
-                failures.append(
-                    (path, "could not be closed, and the file could not be looked at, "
-                          "so it may still be open")
-                )
+                if said:
+                    failures.append(
+                        (path, f"could not be closed ({error}), and the file could not be looked at, "
+                              "so it may still be open")
+                    )
+                else:
+                    failures.append(
+                        (path, "could not be closed, and the file could not be looked at, "
+                              "so it may still be open")
+                    )
                 return False
+            if said:
+                failures.append((path, f"could not be closed ({error})"))
             self._forget_the_slot(handle)
             return True
         except BaseException:

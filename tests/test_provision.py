@@ -2078,6 +2078,33 @@ class TestAShrinkingPool:
             str(pool / 'slot-3'),
         ]
 
+    def test_the_journal_names_the_pool_the_slot_was_closed_in(self, tree, capsys, the_kernel_sees_every_process):
+        """THE JOURNAL NAMES THE POOL, AND NOT ONLY THE FILE.
+
+        A rollback has to PROVE that the directory it finds later is the pool
+        the slot was closed in: a path says WHERE, not WHICH, and a directory
+        that took the pool's place has a path of its own. So the record
+        carries the identity of the pool as well.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        seen = []
+        original = store.save
+
+        def spy(state):
+            seen.append(state.model_copy(deep=True))
+            return original(state)
+
+        store.save = spy
+        build_provisioner(ctx, store).apply()
+        retired = [slot for state in seen for slot in state.retired]
+        assert retired, 'nothing was retired'
+        the_pool = pool.stat()
+        for slot in retired:
+            assert slot.pool_device == the_pool.st_dev, slot
+            assert slot.pool_inode == the_pool.st_ino, slot
+
     def test_the_retirement_happens_before_the_budget_is_written(self, tree, capsys, the_kernel_sees_every_process):
         """A pool that cannot shrink keeps the budget it had: the operator's
         number and the pool's capacity then still agree."""
