@@ -684,6 +684,7 @@ and pinned down here.
 | the POOL is PROVED BY ITS IDENTITY | a path says WHERE and not WHICH: the record of a closed slot carries the (device, inode) of the directory it was closed in, and a directory that took the pool's place carries one of its own — so the record is KEPT even when the directory that is found now holds a file called `slot-1` | `unit`: `test_recovery.py::TestTheClosedSlotIsRestored::test_a_pool_that_was_replaced_keeps_the_record_even_when_the_new_one_holds_a_slot`, `test_a_slot_that_is_gone_is_forgotten_when_the_pool_is_proved` |
 | the journal NAMES THE POOL the slot was closed in | the record is written while the file is still open, and it names the pool by its identity then, so that a rollback can prove the directory it finds later | `unit`: `test_provision.py::TestAShrinkingPool::test_the_journal_names_the_pool_the_slot_was_closed_in` |
 | a record that names NO pool is asked for the pool's OWN FILES | a journal written before version 7 says nothing about the pool, and there is nothing to compare: the older rule is used for those records, and the record is kept when the directory holds none of the pool's own files | `unit`: `test_recovery.py::TestTheClosedSlotIsRestored::test_a_slot_whose_pool_was_replaced_by_another_directory_keeps_its_record` |
+| a MODE IS PUT BACK ONLY ON THE FILE THE RETIREMENT NAMED | the number a handle holds may be another file's by the time the release comes, and a mode put back through it would change a file that has nothing to do with the retirement: so the file behind the number is looked at first, and the answer is compared with the identity the retirement recorded | `unit`: `test_heavy.py::TestTheCloseThatFailed::test_a_mode_is_not_put_back_on_a_descriptor_that_is_another_file_s_now` |
 | the pool's own files are named by the POOL'S OWN RULE | `slot-backup` is not a slot file and a file named `slots` that says no number is not the budget: a directory that holds only such a file is not the pool, and the record is kept | `unit`: `test_recovery.py::TestTheClosedSlotIsRestored::test_a_directory_that_only_looks_like_the_pool_keeps_its_record`, `test_a_directory_with_a_budget_that_says_nothing_keeps_its_record` |
 | a slot file's NUMBER is an ASCII one, written as the pool writes it | `str.isdigit()` says yes to the digits of other alphabets and `int()` does not take them: `slot-²` is answered with "not a slot" and never with an error, and `slot-00` is not a name the pool ever wrote | `unit`: `test_heavy.py::TestTheLayout::test_the_pool_says_which_names_are_its_own` |
 | the pool IS the pool when it holds its own files | the budget that says a number of slots is the pool's own file, and the record of a file that is gone under it is taken back | `unit`: `test_recovery.py::TestTheClosedSlotIsRestored::test_the_pool_itself_is_still_the_pool` |
@@ -724,4 +725,12 @@ These rules are `unit` evidence, and only that: they are about the tool's own
 decisions and about the kernel's answer to a close, and no host claim is made
 here. The host-level evidence for the recovery is the crash battery and the
 guest suite named in §4.
+
+And the proof of the POOL is as good as the number the kernel hands out: the
+identity of the pool is its (device, inode), and the kernel REUSES inode
+numbers. A directory that took the place of the pool AND was given the number
+the pool had would pass the comparison, so the proof holds for as long as
+that number is not given to another file. A pool that cannot be proved keeps
+its records, and the operator is told — so the limitation costs a record that
+is kept, and never a record that is thrown away.
 

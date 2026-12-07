@@ -1834,6 +1834,16 @@ class Retirement:
         file that nobody asked for. The retired mode is the only one this
         retirement may put back.
 
+        AND A MODE IS PUT BACK ONLY ON THE FILE THIS RETIREMENT NAMED. The
+        number the handle holds may be the number of another file by the time
+        the release comes -- the close before it let go of the number, and the
+        kernel handed it out again -- and a mode put back through it would
+        change a file that has nothing to do with this retirement. So the
+        file behind the number is looked at, and the answer is compared with
+        the identity the retirement recorded when it opened the file: a
+        number that is another file's is NOT touched, and the operator is
+        told.
+
         AND A CLOSE THAT FAILED IS REPORTED, AND IT IS NOT TRIED AGAIN. The
         kernel lets go of a descriptor even when the close reports an error,
         and the number it had may be the number of another file by the time
@@ -1899,7 +1909,7 @@ class Retirement:
                 # on to the next one -- the others must be let go of too.
                 for handle, mode, path, identity in reversed(list(self._files)):
                     try:
-                        self._put_the_mode_back(handle, mode, path, failures)
+                        self._put_the_mode_back(handle, mode, path, identity, failures)
                     except BaseException:
                         # THE MODE-BACK DID NOT FINISH. An interrupt landed
                         # in the middle of it, so the mode may still be the
@@ -1931,9 +1941,20 @@ class Retirement:
         handle: IO[bytes],
         mode: int,
         path: Path,
+        identity: tuple[int, int] | None,
         failures: list[tuple[Path, str]],
     ) -> None:
-        """Put the mode of one slot file back, and say what could not be done."""
+        """Put the mode of one slot file back, and say what could not be done.
+
+        THE DESCRIPTOR IS PROVED BEFORE THE MODE IS PUT BACK. The number the
+        handle holds may be the number of another file by the time the
+        release comes -- the close before it let go of the number, and the
+        kernel handed it out again -- and a mode put back through it would
+        change a file that has nothing to do with this retirement. So the
+        file behind the number is looked at, and the answer is compared with
+        the identity the retirement recorded when it opened the file: a
+        number that is another file's is NOT touched.
+        """
         if getattr(handle, "closed", False):
             # THE FILE OBJECT IS CLOSED ALREADY. The mode goes back BEFORE
             # the close, so a file object that is closed has had its mode put
@@ -1950,10 +1971,16 @@ class Retirement:
                             "so the mode was not put back"))
             return
         try:
-            current = stat.S_IMODE(os.fstat(descriptor).st_mode)
+            info = os.fstat(descriptor)
         except (OSError, ValueError) as error:
             failures.append((path, f"could not be looked at ({error})"))
             return
+        if identity is not None and (info.st_dev, info.st_ino) != identity:
+            failures.append(
+                (path, "the descriptor is another file's now — the mode was not put back")
+            )
+            return
+        current = stat.S_IMODE(info.st_mode)
         if current == mode:
             # It already carries the mode it had: there is nothing to put
             # back, and nothing that could have gone wrong.

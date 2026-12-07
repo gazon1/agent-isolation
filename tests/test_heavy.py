@@ -2436,6 +2436,108 @@ class TestTheCloseThatFailed:
             with contextlib.suppress(OSError):
                 handle.close()
 
+    def test_a_mode_is_not_put_back_on_a_descriptor_that_is_another_file_s_now(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A MODE IS PUT BACK ONLY ON THE FILE THIS RETIREMENT NAMED.
+
+        The close let go of the number and reported an error, and then the
+        kernel would not say whose number it was: the handle stayed in the
+        list, and the number was free. ANOTHER file took it -- and it carries
+        the mode this retirement set, so a mode put back through that number
+        would change a file that has nothing to do with this retirement. So
+        the file behind the number is looked at, and the answer is compared
+        with the identity the retirement recorded when it opened the file.
+        """
+
+        state = {'closed': False}
+
+        class _AHandleWhoseNumberWasTaken:
+            """A handle whose number was let go of behind its back.
+
+            The file object does not know that its number is gone -- only
+            the kernel does -- and it says so by holding the number still.
+            """
+
+            def __init__(self, descriptor):
+                self.descriptor = descriptor
+
+            def fileno(self):
+                return self.descriptor
+
+            @property
+            def closed(self):
+                return False
+
+            def close(self):
+                os.close(self.descriptor)
+                state['closed'] = True
+                raise OSError(errno.EIO, 'the file could not be closed')
+
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        handle, mode, path, identity = retirement._files[0]
+        descriptor = handle.fileno()
+
+        retirement._files[:] = [(_AHandleWhoseNumberWasTaken(descriptor), mode, path, identity)]
+
+        real_fstat = os.fstat
+        def a_kernel_that_would_not_say(number):
+            if number == descriptor and state['closed']:
+                raise OSError(errno.EIO, 'the kernel would not say')
+            return real_fstat(number)
+
+        monkeypatch.setattr(os, 'fstat', a_kernel_that_would_not_say)
+        try:
+            problems = retirement.release()
+            assert any('may still be open' in problem for _, problem in problems), problems
+            assert retirement._files, 'the handle was given up on while the kernel said nothing'
+
+            # The file object that owned the descriptor does not know that
+            # the number is gone, and it closes it when it goes away -- and
+            # the number may be another file's by then. So it is closed here,
+            # while the number is still free.
+            with contextlib.suppress(OSError):
+                handle.close()
+
+            # The kernel is asked again now, and it answers.
+            monkeypatch.setattr(os, 'fstat', real_fstat)
+
+            # THE NUMBER IS FREE, AND ANOTHER FILE TAKES IT. The pool's own
+            # number was free too, so files are opened until one of them
+            # holds the number this retirement is holding.
+            fillers = []
+            taken = None
+            for index in range(10):
+                candidate = tmp_path / f'another-file-{index}'
+                candidate.write_text('not a slot\n', encoding='utf-8')
+                # The file has to stay open while the release runs: it is
+                # the file that holds the number.
+                opened = open(candidate, 'rb')  # noqa: SIM115
+                fillers.append(opened)
+                if opened.fileno() == descriptor:
+                    taken = (candidate, opened)
+                    break
+            assert taken is not None, 'the number was not taken by another file'
+            other, _opened = taken
+            # It carries the mode this retirement set, so a mode put back
+            # through that number would change this file.
+            other.chmod(heavy.RETIRED_MODE)
+            try:
+                problems = retirement.release()
+                assert any(
+                    "another file's" in problem for _, problem in problems
+                ), problems
+                assert stat.S_IMODE(other.stat().st_mode) == heavy.RETIRED_MODE, (
+                    'the mode of another file was put back'
+                )
+            finally:
+                for opened in fillers:
+                    opened.close()
+        finally:
+            monkeypatch.setattr(os, 'fstat', real_fstat)
+
     def test_a_close_that_was_interrupted_keeps_the_handle_for_the_next_release(
         self, tmp_path, the_kernel_sees_every_process
     ):

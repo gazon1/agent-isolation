@@ -506,6 +506,14 @@ written before the pool's identity was tracked (version 7) says nothing about
 the pool, and there is nothing to compare: the pool is then the directory
 that holds the pool's own files, which is what it was before.
 
+AND THE PROOF IS AS GOOD AS THE NUMBER THE KERNEL HANDS OUT. The identity
+of the pool is its (device, inode), and the kernel REUSES inode numbers: a
+directory that took the place of the pool AND was given the number the pool
+had would pass the comparison. So the proof holds for as long as that number
+is not given to another file, and a record that is KEPT is never worse off
+for it: a pool that cannot be proved keeps its records, and the operator is
+told.
+
 THE NUMBER OF A SLOT FILE IS AN ASCII ONE, AND IT IS WRITTEN AS THE POOL
 WRITES IT. `str.isdigit()` says yes to the digits of other alphabets, and
 `int()` does not take them: `slot-²` has to be answered with "not a slot",
