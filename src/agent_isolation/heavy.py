@@ -1648,6 +1648,17 @@ class Retirement:
                 "retirement cannot prove which directory it locked, and it will not put modes back "
                 "on a pool it may not own"
             ) from error
+        except BaseException:
+            # AN INTERRUPT LANDED IN THE IDENTITY READ. The lock is already
+            # taken, and the descriptor is closed here, so that the pool is
+            # not left locked by a retirement that never went on -- and the
+            # interrupt goes on its way. The identity is not known, so the
+            # retirement does not go on either: it has not proved which
+            # directory it locked, and it will not put modes back on a pool
+            # it may not own.
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+            raise
         self._pool = descriptor
         self._pool_directory = directory
         self._pool_identity = identity
@@ -1748,6 +1759,20 @@ class Retirement:
                     "has to be closed before it can be taken away, or a participant may open it in the "
                     "gap and wait for a lock nobody will ever give it"
                 ) from error
+            except BaseException:
+                # AN INTERRUPT LANDED IN THE CHANGE. Whether the change
+                # happened or not is not known -- but the descriptor is still
+                # open, so the question can be ASKED: the file is looked at
+                # through the descriptor. If the change happened, the mode
+                # is put back through that same descriptor, so that the pool
+                # is left whole, and the record goes back with it. If the
+                # change did not happen, the record goes back. In any doubt
+                # the record STAYS: a file that might be closed is a file a
+                # rollback has to be able to open again.
+                self._the_change_is_unknown(path, descriptor, original, identity)
+                os.close(descriptor)
+                self.release()
+                raise
             try:
                 # Not a context manager: the file has to stay open (and
                 # locked) until the playbook has removed it.
@@ -1805,6 +1830,56 @@ class Retirement:
             return
         if self._on_cancelled is not None:
             self._on_cancelled(path)
+
+    def _the_change_is_unknown(
+        self, path: Path, descriptor: int, original: int, identity: tuple[int, int]
+    ) -> None:
+        """An interrupt landed in the change -- so it is asked whether it happened.
+
+        The descriptor is still open, so the question can be ASKED of the
+        file itself and not guessed at: the file that answers is the file
+        the record named, and it carries either the mode it had or the
+        retired mode. If it carries the mode it had, the change did not
+        happen and the record goes back. If it carries the retired mode,
+        the change DID happen, and the mode is put back through this very
+        descriptor -- so that the pool is left whole -- and the record goes
+        back with it. In any doubt the record STAYS: a file that might be
+        closed is a file a rollback has to be able to open again.
+        """
+        try:
+            info = os.fstat(descriptor)
+        except OSError as error:
+            self.failures.append(
+                (
+                    path,
+                    f"the closing of the file was interrupted, and the file could not be looked at "
+                    f"({error}) — the record is kept",
+                )
+            )
+            return
+        if (info.st_dev, info.st_ino) != identity:
+            self.failures.append(
+                (path, "the closing of the file was interrupted, and the file is not the one the record named — the record is kept")
+            )
+            return
+        mode = info.st_mode & 0o7777
+        if mode == original:
+            # THE CHANGE DID NOT HAPPEN: the file carries the mode it had.
+            if self._on_cancelled is not None:
+                self._on_cancelled(path)
+            return
+        if mode == RETIRED_MODE:
+            # THE CHANGE DID HAPPEN: the mode goes back through the very
+            # descriptor the change was made on, so the pool is left whole.
+            self._the_mode_goes_back(path, descriptor, original)
+            return
+        self.failures.append(
+            (
+                path,
+                "the closing of the file was interrupted, and the file carries a mode that is "
+                "neither the one it had nor the retired one — the record is kept",
+            )
+        )
 
     def _the_mode_goes_back(self, path: Path, descriptor: int, original: int) -> None:
         """The file was closed, and it is opened again — so the record goes back.

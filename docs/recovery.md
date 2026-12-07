@@ -486,6 +486,25 @@ pool's directory is closed there and then, so that the pool is not left
 locked by a retirement that never happened. A descriptor left open would hold
 the lock for good.
 
+AND AN INTERRUPT IN THE IDENTITY READ LEAVES THE POOL FREE. The lock is
+already taken, and the identity of the directory it was taken on is read at
+that moment. An interrupt that lands in that read must not leave the
+descriptor open — it would hold the lock for good — so the descriptor is
+closed there and then, and the interrupt goes on its way. The retirement does
+not go on either: it has not proved which directory it locked, and it will
+not put modes back on a pool it may not own.
+
+AND AN INTERRUPT IN THE CHANGE LEAVES THE FILE WHOLE. The interrupt landed
+inside the change of the mode, so whether the change happened is not known —
+but the descriptor is still open, so the question is asked of the file
+itself. If the file still carries the mode it had, the change did not happen,
+and the record of the intent goes back. If it carries the retired mode, the
+change DID happen, and the mode is put back through that very descriptor —
+so that the pool is left whole — and the record goes back with it. In any
+doubt the record is KEPT: a file that might be closed is a file a rollback
+has to be able to open again. And the descriptor is closed there and then, so
+that nothing is left open with nobody left to close it.
+
 AND A FILE THAT CANNOT BE THERE IS NOT A FILE THAT IS GONE. When one of the
 parts before the last one is not a directory, the kernel says so — and that
 answer is about the PATH, not about the file the record named: the directory

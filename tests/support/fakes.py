@@ -30,9 +30,10 @@ class CloseThatReleasesAndFails:
     believe that the number is still ours.
 
     So this fake RELEASES the descriptor for real and raises all the same,
-    and it is used for every close that has to fail: the one of a slot file,
-    the one of the pool's directory, and the one of the file a rollback opens
-    again to put a mode back.
+    and it is used for EVERY close that has to fail: the one of a slot file,
+    the one of the pool's directory, the one of the file a rollback opens
+    again to put a mode back, and the one of a handle whose number was taken
+    by another file.
 
     The descriptor may be named by its number, or by the PATH it stands for:
     a path is the honest way to say "the file of this test", because the
@@ -127,22 +128,29 @@ class CloseThatReleasesAndFails:
         monkeypatch.setattr(os, 'close', close)
         return self
 
-    def handle(self):
+    def handle(self, knows_it_is_gone=True):
         """A file handle whose `close()` has these semantics.
 
         A file object closes itself through the C library, and that call
         cannot be patched from here -- so the handle is a small stand-in that
         says the same thing: the descriptor is let go of, and the error is
         reported all the same.
+
+        `knows_it_is_gone=False` is for the file object that does NOT know
+        that its number is gone: only the kernel knows, and the file object
+        says so by holding the number still. A close that lets go of a
+        number and reports an error is exactly the case where the number
+        may be another file's by the time the file object goes away.
         """
-        return _AHandleWhoseCloseReleasesAndFails(self)
+        return _AHandleWhoseCloseReleasesAndFails(self, knows_it_is_gone=knows_it_is_gone)
 
 
 class _AHandleWhoseCloseReleasesAndFails:
     """The handle of one descriptor, closed the way Linux closes it."""
 
-    def __init__(self, closer):
+    def __init__(self, closer, knows_it_is_gone=True):
         self._closer = closer
+        self._knows_it_is_gone = knows_it_is_gone
         #: How many times the close was tried.
         self.calls = 0
 
@@ -156,6 +164,10 @@ class _AHandleWhoseCloseReleasesAndFails:
         A real file object says so itself, and the production code believes
         it: a file object that was closed does not own a descriptor any more.
         """
+        if not self._knows_it_is_gone:
+            # THE FILE OBJECT DOES NOT KNOW: the number was let go of behind
+            # its back, and it says so by holding the number still.
+            return False
         return self._closer.released
 
     def close(self):

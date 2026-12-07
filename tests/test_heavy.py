@@ -1697,6 +1697,118 @@ class TestTheAdmission:
         finally:
             retirement.release()
 
+    def test_an_interrupt_in_the_identity_read_leaves_the_pool_free(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """AN INTERRUPT IN THE IDENTITY READ LEAVES THE POOL FREE.
+
+        The lock is taken, and then the identity of the directory it was
+        taken on is read. An interrupt that lands in that read must not
+        leave the descriptor open: an open descriptor holds the lock for
+        good, and the pool would be locked by a retirement that never went
+        on. So the descriptor is closed there and then, and the interrupt
+        goes on its way.
+        """
+        slot = self._slot(tmp_path)
+        pool = str(tmp_path)
+        real_fstat = os.fstat
+
+        def an_interrupt(number):
+            try:
+                target = os.readlink(f'/proc/self/fd/{number}')
+            except OSError:
+                target = ''
+            if target == pool:
+                raise KeyboardInterrupt('the operator interrupted the run')
+            return real_fstat(number)
+
+        monkeypatch.setattr(os, 'fstat', an_interrupt)
+        before = len(os.listdir('/proc/self/fd'))
+        with pytest.raises(KeyboardInterrupt):
+            heavy.Retirement([slot]).close()
+        assert len(os.listdir('/proc/self/fd')) == before, 'the descriptor of the pool was left open'
+
+        # THE POOL IS FREE: another retirement takes the lock and goes on.
+        monkeypatch.setattr(os, 'fstat', real_fstat)
+        retirement = heavy.Retirement([slot])
+        retirement.close()
+        try:
+            assert stat.S_IMODE(slot.stat().st_mode) == heavy.RETIRED_MODE
+        finally:
+            retirement.release()
+
+    def test_an_interrupt_in_the_change_leaves_the_file_whole(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """AN INTERRUPT IN THE CHANGE LEAVES THE FILE WHOLE.
+
+        The interrupt landed inside the change of the mode, so whether the
+        change happened is not known -- but the descriptor is still open, so
+        the question is asked of the file itself: the mode goes back through
+        that very descriptor, the pool is left whole, and the record of the
+        intent goes back with it. The descriptor is closed as well, so that
+        nothing is left open.
+        """
+        slot = self._slot(tmp_path)
+        real_fchmod = os.fchmod
+        recorded = []
+        cancelled = []
+
+        def an_interrupt(number, mode):
+            if mode == heavy.RETIRED_MODE:
+                real_fchmod(number, mode)
+                raise KeyboardInterrupt('the operator interrupted the run')
+            return real_fchmod(number, mode)
+
+        monkeypatch.setattr(os, 'fchmod', an_interrupt)
+        retirement = heavy.Retirement(
+            [slot],
+            on_intent=lambda path, mode, identity, pool: recorded.append(path),
+            on_cancelled=cancelled.append,
+        )
+        before = len(os.listdir('/proc/self/fd'))
+        with pytest.raises(KeyboardInterrupt):
+            retirement.close()
+        assert len(os.listdir('/proc/self/fd')) == before, 'a descriptor was left open'
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the slot must be as it was'
+        assert recorded == [slot], 'the intent was not recorded before the change'
+        assert cancelled == [slot], 'the record of the intent was not taken back'
+
+    def test_an_interrupt_before_the_change_leaves_the_file_whole(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """AN INTERRUPT BEFORE THE CHANGE LEAVES THE FILE WHOLE.
+
+        The interrupt landed before the mode was changed, so the file still
+        carries the mode it had: the record of the intent goes back, and
+        nothing is left open. A file that was never closed is not a slot the
+        pool has lost, and a record that was taken back on a guess cannot
+        explain it.
+        """
+        slot = self._slot(tmp_path)
+        real_fchmod = os.fchmod
+        recorded = []
+        cancelled = []
+
+        def an_interrupt(number, mode):
+            if mode == heavy.RETIRED_MODE:
+                raise KeyboardInterrupt('the operator interrupted the run')
+            return real_fchmod(number, mode)
+
+        monkeypatch.setattr(os, 'fchmod', an_interrupt)
+        retirement = heavy.Retirement(
+            [slot],
+            on_intent=lambda path, mode, identity, pool: recorded.append(path),
+            on_cancelled=cancelled.append,
+        )
+        before = len(os.listdir('/proc/self/fd'))
+        with pytest.raises(KeyboardInterrupt):
+            retirement.close()
+        assert len(os.listdir('/proc/self/fd')) == before, 'a descriptor was left open'
+        assert stat.S_IMODE(slot.stat().st_mode) == 0o660, 'the slot must be as it was'
+        assert recorded == [slot], 'the intent was not recorded before the change'
+        assert cancelled == [slot], 'the record of the intent was not taken back'
+
     def test_a_retirement_refuses_a_link_and_leaves_its_target_alone(self, tmp_path):
         """`chmod` and `open` both FOLLOW a symlink, so retiring a slot file
         that is a link would change the mode of, and open, whatever it points
@@ -2523,41 +2635,24 @@ class TestTheCloseThatFailed:
         with the identity the retirement recorded when it opened the file.
         """
 
-        state = {'closed': False}
-
-        class _AHandleWhoseNumberWasTaken:
-            """A handle whose number was let go of behind its back.
-
-            The file object does not know that its number is gone -- only
-            the kernel does -- and it says so by holding the number still.
-            """
-
-            def __init__(self, descriptor):
-                self.descriptor = descriptor
-
-            def fileno(self):
-                return self.descriptor
-
-            @property
-            def closed(self):
-                return False
-
-            def close(self):
-                os.close(self.descriptor)
-                state['closed'] = True
-                raise OSError(errno.EIO, 'the file could not be closed')
-
         slots = self._slots(tmp_path)
         retirement = heavy.Retirement(slots)
         retirement.close()
         handle, mode, path, identity = retirement._files[0]
         descriptor = handle.fileno()
 
-        retirement._files[:] = [(_AHandleWhoseNumberWasTaken(descriptor), mode, path, identity)]
+        # The close lets go of the number and reports an error all the same,
+        # and the file object does NOT know that its number is gone: only the
+        # kernel does, and the file object says so by holding the number
+        # still. That is the ONE helper for a close that has to fail.
+        closer = CloseThatReleasesAndFails(descriptor)
+        retirement._files[:] = [
+            (closer.handle(knows_it_is_gone=False), mode, path, identity)
+        ]
 
         real_fstat = os.fstat
         def a_kernel_that_would_not_say(number):
-            if number == descriptor and state['closed']:
+            if number == descriptor and closer.released:
                 raise OSError(errno.EIO, 'the kernel would not say')
             return real_fstat(number)
 
