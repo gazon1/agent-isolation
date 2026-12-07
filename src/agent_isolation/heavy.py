@@ -149,21 +149,6 @@ def slot_names(slots: int) -> list[str]:
     return [f"{SLOT_PREFIX}{slot}" for slot in range(slots)]
 
 
-def is_a_slot_name(name: str) -> bool:
-    """Whether the name is one of the pool's own slot files.
-
-    The pool holds exactly one file per slot -- `slot-0`, `slot-1`, ... --
-    and nothing else with that prefix is a slot of it: `slot-backup` is an
-    ordinary file that happens to share the prefix. So the name is asked in
-    FULL, and not by its beginning: a directory that holds only such a file
-    is not the pool.
-
-    The rule is the pool's own, and it lives with the pool: everybody who
-    asks whether a name is a slot's name asks `slot_number_of`.
-    """
-    return slot_number_of(name) is not None
-
-
 def slot_number_of(name: str) -> int | None:
     """The slot number a name stands for, or None when it is not a slot.
 
@@ -190,38 +175,20 @@ def slot_number_of(name: str) -> int | None:
     return int(number)
 
 
-def is_the_budget_file(path: Path) -> bool:
-    """Whether the path is the pool's own budget file.
-
-    The budget is a PLAIN file that says how many slots there are. A file
-    with the budget's NAME is not the budget when it does not say a number:
-    an ordinary file that happens to have that name is not the pool's own.
-    """
-    try:
-        info = os.lstat(path)
-    except OSError:
-        return False
-    if not stat.S_ISREG(info.st_mode):
-        return False
-    try:
-        text = path.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
-        return False
-    try:
-        slots = int(text)
-    except ValueError:
-        return False
-    return slots > 0
-
-
-#: WHERE A RECORDED SLOT IS: it is there, it is gone, or out of reach.
+#: WHERE A RECORDED SLOT IS: it is there, it is gone, it is out of reach,
+#: or the pool that held it cannot be proved.
 #:
-#: The three answers are about the FILE, not about the path: a path that
-#: does not resolve says nothing about a file that may be there under
-#: another name.
+#: The answers are about the FILE, not about the path: a path that does not
+#: resolve says nothing about a file that may be there under another name.
 SLOT_THERE = "there"
 SLOT_GONE = "gone"
 SLOT_UNREACHABLE = "unreachable"
+#: The file is not there, and the POOL THAT HELD IT CANNOT BE PROVED. An
+#: older journal wrote the record without the identity of the pool, and
+#: there is nothing to compare: the directory that is found now may be the
+#: pool, and it may be a directory that took the pool's place. So the file
+#: is not proved gone -- the record is kept, and the operator is told.
+SLOT_UNKNOWN = "unknown"
 
 
 def where_the_slot_is(path: Path, pool_identity: tuple[int, int] | None = None) -> str:
@@ -256,18 +223,31 @@ def where_the_slot_is(path: Path, pool_identity: tuple[int, int] | None = None) 
     directory that took the pool's place has an identity of its own, and the
     record is kept.
 
-    A RECORD THAT NAMES NO POOL IS ASKED FOR THE POOL'S OWN FILES. An older
-    journal wrote the retired slots without the identity of the pool, and
-    there is nothing to compare: the pool is then the directory that holds
-    the pool's own files -- the budget that counts the slots, or the slot
-    files themselves. A directory that holds none of them is not the pool,
-    and the record is kept.
+    AND A RECORD THAT NAMES NO POOL CANNOT BE PROVED AT ALL. An older journal
+    wrote the retired slots without the identity of the pool, and there is
+    nothing to compare: the directory that is found now may be the pool, and
+    it may be a directory that took the pool's place. What such a directory
+    HOLDS says nothing about it -- a directory that took the pool's place may
+    hold files with the pool's own names -- so the file the record named is
+    not proved gone, and the record is kept. A record that the tool cannot settle
+    is settled by hand; a record that is thrown away is not.
     """
     try:
         os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
         if not _the_way_there_is_open(path):
             return SLOT_UNREACHABLE
+        if pool_identity is None:
+            # A RECORD THAT NAMES NO POOL CANNOT BE PROVED. An older journal
+            # wrote the record without the identity of the pool, and there
+            # is nothing to compare: the directory that is found now may be
+            # the pool, and it may be a directory that TOOK THE POOL'S PLACE
+            # -- and a directory that took the pool's place may hold files
+            # with the pool's own names. So what the directory holds says
+            # nothing about the file the record named: the file may be
+            # there, under another name, in the directory the pool was moved
+            # to. The file is NOT proved gone, and the record is kept.
+            return SLOT_UNKNOWN
         if not the_directory_is_the_pool(path.parent, pool_identity):
             return SLOT_UNREACHABLE
         return SLOT_GONE
@@ -301,73 +281,30 @@ def _the_way_there_is_open(path: Path) -> bool:
     return True
 
 
-def the_directory_is_the_pool(directory: Path, pool_identity: tuple[int, int] | None) -> bool:
+def the_directory_is_the_pool(directory: Path, pool_identity: tuple[int, int]) -> bool:
     """Whether the directory that held the slot is still the pool.
 
-    THE PROOF COMES FIRST. When the record names the identity of the pool,
-    the directory that is found now is compared with it: the same directory
-    carries the same identity, and a directory that took the pool's place
-    carries one of its own. So the answer is a fact about the directory, and
-    not a guess about what the directory happens to hold -- an unrelated
-    directory that holds a file with a slot's name is not the pool either.
+    THE PROOF IS AN IDENTITY, AND NOTHING ELSE. The record names the identity
+    of the pool, and the directory that is found now is compared with it: the
+    same directory carries the same identity, and a directory that took the
+    pool's place carries one of its own. So the answer is a fact about the
+    directory, and not a guess about what the directory happens to hold -- an
+    unrelated directory that holds a file with a slot's name is not the pool
+    either.
 
-    AND A RECORD THAT NAMES NO POOL IS ASKED FOR THE POOL'S OWN FILES. An
-    older journal did not record the identity of the pool, and there is
-    nothing to compare -- so the question is asked of the names in the
-    directory, and a directory that holds none of the pool's own files is
-    not the pool.
-    """
-    if pool_identity is not None:
-        try:
-            current = identity_of(os.stat(directory))
-        except OSError:
-            # The directory could not be looked at: it is not known to be
-            # the pool, and the record is kept.
-            return False
-        return current == pool_identity
-    return _the_directory_is_still_the_pool(directory)
-
-
-def _the_directory_is_still_the_pool(directory: Path) -> bool:
-    """Whether the directory that held the slot is still the pool.
-
-    THE POOL IS THE DIRECTORY THAT HOLDS THE POOL'S OWN FILES: the budget
-    that says how many slots there are, or the slot files themselves. A
-    directory that holds none of them is not the pool the retirement worked
-    on -- it may be a directory that took the place of the pool -- and a
-    slot file that is missing under it says NOTHING about the file the record
-    named: the file may be there, under another name, in the directory the
-    pool was moved to.
-
-    The question is asked of the NAMES in the directory, and the NAMES are
-    asked in full: a link is not a slot file and not the budget, a file that
-    is not there is not there, and a name that only looks like a slot file's
-    name is not one -- the pool's own files are named by the pool's own rule,
-    and that rule lives with the pool, not here.
+    A record that names no pool at all cannot be proved this way: an older
+    journal did not record the identity of the pool, and what such a
+    directory HOLDS says nothing about it -- a directory that took the
+    pool's place may hold files with the pool's own names. So the caller
+    keeps the record of such a slot, and the operator settles it by hand.
     """
     try:
-        entries = list(os.scandir(directory))
+        current = identity_of(os.stat(directory))
     except OSError:
         # The directory could not be looked at: it is not known to be
         # the pool, and the record is kept.
         return False
-    for entry in entries:
-        try:
-            if not entry.is_file(follow_symlinks=False):
-                continue
-        except OSError:
-            continue
-        if is_a_slot_name(entry.name):
-            return True
-    # THE BUDGET IS THE POOL'S OWN TOO. A file with the budget's name is not
-    # the budget when it does not say a number of slots: an ordinary file
-    # that happens to have that name is not the pool's own.
-    try:
-        if is_the_budget_file(directory / BUDGET_NAME):
-            return True
-    except OSError:
-        return False
-    return False
+    return current == pool_identity
 
 
 def read_budget(cfg: Config) -> int | None:
@@ -1746,6 +1683,36 @@ class Retirement:
         #: number of another file by then, and closing that number again
         #: would close a file that has nothing to do with this retirement.
         self._pool_identity: tuple[int, int] | None = None
+        #: The interrupts that landed while this retirement was letting go
+        #: of things. An interrupt is NOT a cleanup failure: it is not
+        #: swallowed, and it goes on its way -- but it goes on its way AFTER
+        #: the cleanup is done, because an interrupt is not a reason to leave
+        #: the pool's lock held.
+        self._interrupts: list[BaseException] = []
+
+    def _remember_the_interrupt(self, interrupt: BaseException) -> None:
+        """Keep an interrupt that landed in the middle of a cleanup.
+
+        The interrupt is kept HERE, and not raised on the spot: the cleanup
+        that was interrupted still has to finish -- a descriptor that is left
+        open holds the pool's lock for good -- and the interrupt goes on its
+        way when the cleanup is done.
+        """
+        self._interrupts.append(interrupt)
+
+    def _take_the_interrupt(self) -> BaseException | None:
+        """The interrupt that has to go on its way, if there is one.
+
+        It is taken, so that the same interrupt is not raised over and over
+        by every release that follows.
+        """
+        if not self._interrupts:
+            return None
+        interrupt = self._interrupts[0]
+        for other in self._interrupts[1:]:
+            interrupt.add_note(f"another interrupt landed while the retirement was letting go: {other}")
+        self._interrupts.clear()
+        return interrupt
 
     def close(self) -> None:
         """Close every slot to new participants, and prove nobody is inside."""
@@ -1831,6 +1798,17 @@ class Retirement:
         self._pool_directory = directory
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except InterruptedError as interrupt:
+            # AN INTERRUPT LANDED IN THE LOCK. `InterruptedError` is an
+            # `OSError`, so without this branch it would be read as an
+            # ordinary refusal -- and the operator's Ctrl-C would be turned
+            # into a pool-lock refusal. The descriptor is let go of HERE, so
+            # that the pool is not left locked by a retirement that never
+            # went on -- and the interrupt goes on its way.
+            leftover = self._let_go_of_the_pool()
+            if leftover is not None:
+                interrupt.add_note(leftover)
+            raise
         except OSError as error:
             leftover = self._let_go_of_the_pool()
             refusal = None
@@ -1863,6 +1841,21 @@ class Retirement:
             raise
         try:
             identity = identity_of(os.fstat(descriptor))
+        except InterruptedError as interrupt:
+            # AN INTERRUPT LANDED IN THE IDENTITY READ. `InterruptedError`
+            # is an `OSError`, so without this branch it would be read as
+            # an ordinary refusal -- and the operator's Ctrl-C would be
+            # turned into a refusal to tell the pool apart. The lock is
+            # already taken, and the descriptor is let go of here, so that
+            # the pool is not left locked by a retirement that never went on
+            # -- and the interrupt goes on its way. The identity is not
+            # known, so the retirement does not go on either: it has not
+            # proved which directory it locked, and it will not put modes
+            # back on a pool it may not own.
+            leftover = self._let_go_of_the_pool()
+            if leftover is not None:
+                interrupt.add_note(leftover)
+            raise
         except OSError as error:
             # THE IDENTITY OF THE POOL'S DIRECTORY COULD NOT BE READ. The
             # retirement cannot prove which directory it locked, so it does
@@ -2438,6 +2431,14 @@ class Retirement:
             return
         try:
             info = os.fstat(descriptor)
+        except InterruptedError as interrupt:
+            # A LOOK THAT WAS INTERRUPTED IS NOT A LOOK THAT FAILED. The
+            # interrupt is kept on the retirement and goes on its way when
+            # the cleanup is done -- and the mode is not put back, because
+            # the file could not be looked at.
+            self._remember_the_interrupt(interrupt)
+            failures.append((path, f"could not be looked at ({interrupt}) — the look was interrupted"))
+            return
         except (OSError, ValueError) as error:
             failures.append((path, f"could not be looked at ({error})"))
             return
@@ -2637,6 +2638,19 @@ class Retirement:
 
     def _release_the_pool(self, failures: list[tuple[Path, str]]) -> None:
         """Let go of the pool's lock, and of the directory that holds it."""
+        try:
+            self._release_the_pool_now(failures)
+        finally:
+            # AN INTERRUPT THAT LANDED IN THE CLEANUP GOES ON ITS WAY --
+            # NOW, AND NOT BEFORE. The cleanup is done: the directory was
+            # closed, and the lock went with it. The interrupt is not a
+            # cleanup failure, and it is not swallowed either.
+            interrupt = self._take_the_interrupt()
+            if interrupt is not None:
+                raise interrupt
+
+    def _release_the_pool_now(self, failures: list[tuple[Path, str]]) -> None:
+        """Let go of the pool's lock, and of the directory that holds it."""
         if self._pool is None:
             return
         descriptor = self._pool
@@ -2679,6 +2693,15 @@ class Retirement:
         try:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
+            except InterruptedError as interrupt:
+                # AN INTERRUPT LANDED IN THE UNLOCK. `InterruptedError` is
+                # an `OSError`, so it would be swallowed by the branch below
+                # -- and the operator's Ctrl-C would be lost. It is kept on
+                # the retirement and goes on its way when the cleanup is
+                # done: the directory is closed all the same, because the
+                # close is what lets go of the lock.
+                self._remember_the_interrupt(interrupt)
+                unlock_error = interrupt
             except Exception as error:
                 # The unlock may fail in more ways than one, and none of them
                 # may keep the directory from being closed: a release that
@@ -2781,17 +2804,31 @@ class Retirement:
             return NUMBER_OURS
         try:
             current = identity_of(os.fstat(descriptor))
+        except InterruptedError as interrupt:
+            # A LOOK THAT WAS INTERRUPTED IS ASKED AGAIN. `InterruptedError`
+            # is an `OSError`, so without this branch the interrupt would be
+            # read as a look that failed -- and the operator's Ctrl-C would
+            # be lost. The look has no side effect, so the kernel is asked
+            # once more: the interrupt is kept on the retirement and goes on
+            # its way when the cleanup is done, and the answer is taken from
+            # the kernel if the kernel gives it.
+            self._remember_the_interrupt(interrupt)
+            failures.append(
+                (
+                    directory,
+                    f"the pool's directory could not be looked at ({interrupt}) — the look was "
+                    "interrupted",
+                )
+            )
+            try:
+                current = identity_of(os.fstat(descriptor))
+            except InterruptedError as again:
+                self._remember_the_interrupt(again)
+                return NUMBER_UNKNOWN
+            except OSError as error:
+                return self._the_number_could_not_be_looked_at(error, directory, failures)
         except OSError as error:
-            if error.errno == errno.EBADF:
-                # The number is not a descriptor any more: there is nothing
-                # to close, and closing the number would close somebody
-                # else's file.
-                return NUMBER_GONE
-            # The directory could not be looked at, and the number is not
-            # known to be anybody else's: it is not closed again, the
-            # ownership is kept, and the operator is told.
-            failures.append((directory, f"the pool's directory could not be looked at ({error})"))
-            return NUMBER_UNKNOWN
+            return self._the_number_could_not_be_looked_at(error, directory, failures)
         if current != identity:
             failures.append(
                 (
@@ -2802,6 +2839,22 @@ class Retirement:
             )
             return NUMBER_ANOTHER
         return NUMBER_OURS
+
+    def _the_number_could_not_be_looked_at(
+        self, error: OSError, directory: Path, failures: list[tuple[Path, str]]
+    ) -> str:
+        """What a look that failed says about the number.
+
+        `EBADF` says the number is not a descriptor any more: there is
+        nothing to close, and closing the number would close somebody else's
+        file. Any other failure says nothing at all about the number: it is
+        not known to be anybody else's, so it is not closed again, the
+        ownership is kept, and the operator is told.
+        """
+        if error.errno == errno.EBADF:
+            return NUMBER_GONE
+        failures.append((directory, f"the pool's directory could not be looked at ({error})"))
+        return NUMBER_UNKNOWN
 
     def _forget_the_pool(self) -> None:
         """Give up the descriptor of the pool's directory, and its name.

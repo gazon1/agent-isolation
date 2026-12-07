@@ -23,6 +23,7 @@ from agent_isolation.acl import (
     dump_paths,
     getfacl_unescape,
     mask_covers,
+    mask_covers_grant,
     may_use,
     parse_getfacl,
     playbook_grants,
@@ -780,6 +781,51 @@ class TestMaskPreservation:
         entries = parse_getfacl('user::rwx\ngroup::rwx\t#effective:r--\nmask::r--\nother::---\n')
         assert unrelated_would_widen(entries, {'user': 'agent'}, 'rX', is_dir=True), 'a DIRECTORY gains execute, so the owning group widens'
         assert unrelated_would_widen(entries, {'user': 'agent'}, 'rX', is_dir=False) == [], 'a FILE needs read, which it already has'
+
+    def test_the_X_bit_is_execute_on_a_file_that_is_already_executable(self):
+        """`X` IS EXECUTE ON A REGULAR FILE THAT IS ALREADY EXECUTABLE.
+
+        POSIX (`acl(5)`) says so, and `setfacl` does it: on an executable
+        regular file, `X` is `x` and not `r`. So the mask that `setfacl`
+        really produces carries that `x` -- and an unrelated named entry
+        under it gains execute. A calculation that resolved `X` to `r` for
+        every regular file would be NARROWER than the kernel's mask, and
+        the widening would happen in silence.
+        """
+        entries = parse_getfacl(
+            'user::rwx\nuser:nobody:rwx\t#effective:r--\ngroup::rwx\t#effective:r--\n'
+            'mask::r--\nother::---\n'
+        )
+        assert unrelated_would_widen(
+            entries, {'user': 'agent'}, 'rX', is_dir=False, mode=0o755
+        ), 'an EXECUTABLE file gains execute, so the unrelated entry widens'
+        assert unrelated_would_widen(
+            entries, {'user': 'agent'}, 'rX', is_dir=False, mode=0o644
+        ) == [], 'a file that is not executable needs read, which it already has'
+
+    def test_a_grant_that_would_widen_an_executable_file_is_refused(self):
+        """THE SAME QUESTION, ASKED THE WAY THE PROVISIONING ASKS IT.
+
+        The calculation is the policy, and the policy is asked through one
+        door: a grant that would grow the mask over an unrelated entry is
+        a refusal that names the entry -- and on an executable regular file
+        the mask does grow, because `X` is execute there.
+        """
+        entries = parse_getfacl(
+            'user::rwx\nuser:nobody:rwx\t#effective:r--\ngroup::rwx\t#effective:r--\n'
+            'mask::r--\nother::---\n'
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            mask_covers_grant(
+                entries,
+                'rX',
+                False,
+                our_entities={'user': 'agent', 'group': 'agent-dev'},
+                mode=0o755,
+            )
+        message = str(caught.value)
+        assert 'widen permissions nobody asked about' in message, message
+        assert 'nobody' in message, message
 
     def test_the_owner_and_other_are_not_reported_because_the_mask_cannot_cap_them(self, tree):
         """`user::` and `other::` sit outside the mask — verified on the kernel:

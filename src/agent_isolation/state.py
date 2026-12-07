@@ -332,9 +332,9 @@ class State(_Model):
         if version in (1, 2, 3, 4, 5, 6):
             # A record written before the POOL'S IDENTITY was tracked comes
             # forward WITHOUT it: the identity of the directory the slot was
-            # closed in was never recorded, and a rollback cannot prove that
-            # directory now -- so it asks the pool's own files for those
-            # records, which is what it did before.
+            # closed in was never recorded, and such a directory cannot be
+            # proved now -- so the record of the slot is kept, and the
+            # operator settles it by hand.
             migrated["version"] = 7
         return migrated
 

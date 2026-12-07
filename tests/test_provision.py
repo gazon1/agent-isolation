@@ -2199,6 +2199,37 @@ class TestTheRetirementIsNotThrownAway:
 
         assert provisioner.journal.state.retired == [], 'the record of a file that is gone was kept'
 
+    def test_the_record_of_a_removed_slot_in_a_replacement_directory_is_kept(self, tree, capsys):
+        """A DIRECTORY THAT TOOK THE POOL'S PLACE MAY HOLD THE POOL'S OWN FILES.
+
+        The pool was moved away, and a directory took its place -- and it
+        holds a file with the pool's own name, `slot-1`. This record names
+        no pool, so nothing about that directory proves that it is the pool:
+        the closed slot the record names may be there, under another name,
+        in the directory the pool was moved to. So the record of the removed
+        slot is KEPT.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        slot = pool / 'slot-2'
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        # A record of the OLD shape: it names no pool.
+        store.save(State(retired=[RetiredSlot(path=str(slot), mode=0o660)]))
+        provisioner = build_provisioner(ctx, store)
+        provisioner._retired = [str(slot)]
+
+        # The pool is moved away, and another directory takes its place -- and
+        # it holds a file with the pool's own name.
+        pool.rename(pool.parent / 'moved-away')
+        pool.mkdir()
+        (pool / 'slot-1').write_text('not the pool\n', encoding='utf-8')
+
+        provisioner._forget_the_removed_slots()
+
+        assert [record.path for record in provisioner.journal.state.retired] == [str(slot)], (
+            'the record of a slot in a directory that cannot be proved to be the pool was taken back'
+        )
+
     def test_the_record_of_a_removed_slot_in_a_directory_that_is_not_the_pool_is_kept(self, tree, capsys):
         """A DIRECTORY THAT TOOK THE PLACE OF THE POOL IS NOT THE POOL.
 

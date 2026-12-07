@@ -539,19 +539,14 @@ mode is not changed, and the operator is told that the slot cannot be
 reached.
 
 AND THE FILE IS GONE ONLY WHEN THE DIRECTORY THAT HELD IT IS STILL THE POOL.
-The pool is the directory that holds the pool's own files — the budget that
-counts the slots, or the slot files themselves. Those files are named by the
-POOL'S OWN RULE: a slot file is `slot-0`, `slot-1`, … and the budget says how
-many slots there are. A file that only LOOKS like one of them — `slot-backup`
-is an ordinary file that happens to share the prefix — is not the pool's own,
-and neither is a file with the budget's name that says no number. A directory
-that holds none of the pool's own files may be a directory that took the place
-of the pool, and a slot file that is missing under it says nothing about the
-file the record named: that file may be there, under another name, in the
-directory the pool was moved to. So the record is KEPT there too, and the
-operator is told that the slot cannot be reached. The file is gone — and the
-record of it is taken back — when the way to it is open all the way AND the
-directory it was in is still the pool.
+The pool is proved by its IDENTITY (below), and not by what the directory
+happens to hold: a directory that took the place of the pool may hold a budget
+and slot files of its own, and a slot file that is missing under it says
+nothing about the file the record named — that file may be there, under
+another name, in the directory the pool was moved to. So the record is KEPT
+there too, and the operator is told that the slot cannot be reached. The file
+is gone — and the record of it is taken back — when the way to it is open
+all the way AND the directory it was in is still the pool.
 
 AND THE MODE GOES BACK ONLY IN THE POOL THE SLOT WAS CLOSED IN. The identity
 of the file is not enough: a hard link carries the same identity, and a file
@@ -572,10 +567,13 @@ and not of what the directory happens to hold — an unrelated directory that
 holds a file called `slot-1` is not the pool either, and it does not get the
 record of a missing slot taken back.
 
-A RECORD THAT NAMES NO POOL IS ASKED FOR THE POOL'S OWN FILES. A journal
-written before the pool's identity was tracked (version 7) says nothing about
-the pool, and there is nothing to compare: the pool is then the directory
-that holds the pool's own files, which is what it was before.
+AND A RECORD THAT NAMES NO POOL CANNOT BE PROVED AT ALL. A journal written
+before the pool's identity was tracked (version 7) says nothing about the
+pool, and there is nothing to compare: what the directory HOLDS says nothing
+about it either — a directory that took the pool's place may hold a budget
+and slot files of its own. So the file is not proved gone, the record is KEPT,
+and the operator is told that the pool cannot be proved. Such a record is
+settled by hand.
 
 AND THE PROOF IS AS GOOD AS THE NUMBER THE KERNEL HANDS OUT. The identity
 of the pool is its (device, inode), and the kernel REUSES inode numbers: a
@@ -607,7 +605,7 @@ link, and not about the file the record named: the link may be repaired, and
 the slot may well be there. So a path that cannot be reached keeps the
 record, and the operator is told that the file cannot be told apart.
 
-AND THE POOL'S LOCK IS TAKED EXCEPTION-SAFE. The descriptor of the pool's
+AND THE POOL'S LOCK IS TAKEN EXCEPTION-SAFE. The descriptor of the pool's
 directory belongs to the RETIREMENT from the moment the open succeeds: a
 retirement that refused to lock the pool, or could not tell which directory
 it locked, let go of that descriptor THROUGH the retirement — and the
@@ -643,14 +641,31 @@ goes out, and not in its place. The journal was kept, so the mode can still
 be put back.
 
 AND ONE RULE ANSWERS "IS THE FILE GONE". The rule belongs to the POOL,
-because the pool's own files are what says which directory is the pool: the
+because the pool's own identity is what says which directory is the pool: the
 file is gone only when the way to it is open all the way, the directory that
-held it is still the pool, and the only thing missing is the file itself. A
-record that names no pool is asked for the pool's own files, and a directory
-that holds none of them is not the pool — so the record is kept. The apply
-and the rollback ask the SAME question of the SAME file, and one answer is
-the one policy: the recovery record of a slot is not thrown away by an apply
+held it is still the pool — proved by the identity the record names — and
+the only thing missing is the file itself. A record that names NO pool
+cannot be proved at all: what such a directory HOLDS says nothing about it
+— a directory that took the pool's place may hold a budget and slot files
+of its own — so the file is not gone, and the record is kept. The apply and
+the rollback ask the SAME question of the SAME file, and one answer is the
+one policy: the recovery record of a slot is not thrown away by an apply
 that is lax where the rollback is strict.
+
+AND AN INTERRUPT IS NOT A REFUSAL. `InterruptedError` is an `OSError`, so a
+lock, an identity read, an unlock or a look that was INTERRUPTED would be
+read as an ordinary failure — and the operator's Ctrl-C would be turned
+into a refusal to lock the pool, or into a cleanup failure that is swallowed
+by the report. So the interrupt is caught BEFORE the ordinary error, and it
+goes on its way: the descriptor is let go of on the way out, the directory
+is closed all the same, and the interrupt is raised when the cleanup is
+done — and never in place of the failure that was on its way.
+
+AND A LOOK THAT WAS INTERRUPTED IS ASKED AGAIN. The look has no side
+effect, so the kernel is asked once more, and the answer is taken from the
+kernel if the kernel gives it. A look that cannot be answered at all keeps
+the ownership — the number may be another file's — and the operator is
+told.
 
 ## What `durable` means here
 

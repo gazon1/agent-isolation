@@ -83,14 +83,15 @@ def _what_a_directory_holds(path: str) -> tuple[str, tuple[str, ...]]:
 SLOT_THERE = heavy.SLOT_THERE
 SLOT_GONE = heavy.SLOT_GONE
 SLOT_UNREACHABLE = heavy.SLOT_UNREACHABLE
+SLOT_UNKNOWN = heavy.SLOT_UNKNOWN
 
 
 def _the_pool_of_the_record(slot) -> tuple[int, int] | None:
     """The identity of the pool the record was written in, when it names it.
 
     A record written before the pool's identity was tracked names no pool,
-    and there is nothing to compare: the question is then asked of the
-    pool's own files, which is what it was before.
+    and there is nothing to compare: such a record cannot be proved, and
+    the record of it is kept.
     """
     if slot.pool_device is None or slot.pool_inode is None:
         return None
@@ -1234,6 +1235,23 @@ class Rollback:
                         )
                         eprint(f"note: {failures[-1]}")
                         continue
+                    if where == SLOT_UNKNOWN:
+                        # THE POOL THAT HELD THE SLOT CANNOT BE PROVED. An
+                        # older journal wrote the record without the pool's
+                        # identity, and the directory that is found now may
+                        # be a directory that took the pool's place -- so
+                        # what it holds says nothing about the file the
+                        # record named. The record is kept, and the operator
+                        # is told: the file may be there, under another name,
+                        # in the directory the pool was moved to.
+                        failures.append(
+                            f"the slot {path} is not there, and the pool that held it cannot be "
+                            "proved — an older journal wrote the record without the pool's "
+                            "identity, so the file may be there, under another name, in the "
+                            "directory the pool was moved to"
+                        )
+                        eprint(f"note: {failures[-1]}")
+                        continue
                     failures.append(
                         f"the record of the slot {path} names no identity — an older journal wrote it "
                         "without one, and the file at that path cannot be told apart from the one this "
@@ -1248,10 +1266,25 @@ class Rollback:
                 # looked at.
                 descriptor, info = open_a_plain_file(path)
             except FileNotFoundError:
-                if heavy.where_the_slot_is(path, _the_pool_of_the_record(slot)) == SLOT_GONE:
+                where = heavy.where_the_slot_is(path, _the_pool_of_the_record(slot))
+                if where == SLOT_GONE:
                     # The file is gone: it is not closed to anybody any more, so
                     # the record of it is taken back.
                     self._forget_the_retired_slot(slot.path)
+                    continue
+                if where == SLOT_UNKNOWN:
+                    # THE POOL THAT HELD THE SLOT CANNOT BE PROVED. The file
+                    # is not there, and a directory that took the pool's place
+                    # may hold files with the pool's own names -- so what the
+                    # directory holds says nothing about the file the record
+                    # named. The record is kept, and the operator is told.
+                    failures.append(
+                        f"the slot {path} is not there, and the pool that held it cannot be "
+                        "proved — an older journal wrote the record without the pool's "
+                        "identity, so the file may be there, under another name, in the "
+                        "directory the pool was moved to"
+                    )
+                    eprint(f"note: {failures[-1]}")
                     continue
                 # THE PATH DOES NOT LEAD TO THE FILE, AND THAT IS NOT A PROOF
                 # THAT THE FILE IS GONE: a part of the path before the last one
@@ -1302,8 +1335,8 @@ class Rollback:
                     # names -- a hard link carries the same identity -- and
                     # the directory it sits in is not the pool: so the mode
                     # is NOT put back, the record is KEPT, and the operator
-                    # is told. A record that names no pool is asked for the
-                    # pool's own files, which is what it was asked before.
+                    # is told. A record that names no pool cannot be proved
+                    # at all, so its record is kept all the same.
                     failures.append(
                         f"the slot {path} is not in the pool this apply closed it in — its mode was "
                         "not changed"

@@ -166,8 +166,8 @@ class TestTheLayout:
         assert heavy.slot_number_of('slot-²') is None
         assert heavy.slot_number_of('slot-') is None
         assert heavy.slot_number_of('slots') is None
-        assert heavy.is_a_slot_name('slot-3')
-        assert not heavy.is_a_slot_name('slot-²')
+        assert heavy.slot_number_of('slot-3') == 3
+        assert heavy.slot_number_of('slot-²') is None
 
     def test_a_file_that_is_not_a_slot_is_not_counted(self, tmp_path):
         """Only `slot-N` is a slot.
@@ -1736,6 +1736,131 @@ class TestTheAdmission:
             assert stat.S_IMODE(slot.stat().st_mode) == heavy.RETIRED_MODE
         finally:
             retirement.release()
+
+    def test_an_interrupted_error_in_the_lock_goes_on_its_way(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """`InterruptedError` IS AN `OSError`, AND AN INTERRUPT IS NOT A REFUSAL.
+
+        The operator's Ctrl-C is not a pool-lock refusal: it goes on its
+        way. So the lock that was interrupted is not reported as "the pool
+        cannot be locked" -- and the descriptor of the pool's directory is
+        closed there and then, so that the pool is not left locked by a
+        retirement that never went on.
+        """
+        slot = self._slot(tmp_path)
+
+        def an_interrupt(number, operation):
+            raise InterruptedError('the operator interrupted the run')
+
+        monkeypatch.setattr(fcntl, 'flock', an_interrupt)
+        before = len(os.listdir('/proc/self/fd'))
+        with pytest.raises(InterruptedError):
+            heavy.Retirement([slot]).close()
+        assert len(os.listdir('/proc/self/fd')) == before, 'the descriptor of the pool was left open'
+
+    def test_an_interrupted_error_in_the_identity_read_goes_on_its_way(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE SAME RULE, WHERE THE IDENTITY IS READ.
+
+        The lock is taken, and then the identity of the directory it was
+        taken on is read. An interrupt that lands in that read is not an
+        ordinary refusal: it goes on its way -- and the descriptor is closed
+        there and then, so that the pool is not left locked by a retirement
+        that never went on.
+        """
+        slot = self._slot(tmp_path)
+        pool = str(tmp_path)
+        real_fstat = os.fstat
+
+        def an_interrupt(number):
+            try:
+                target = os.readlink(f'/proc/self/fd/{number}')
+            except OSError:
+                target = ''
+            if target == pool:
+                raise InterruptedError('the operator interrupted the run')
+            return real_fstat(number)
+
+        monkeypatch.setattr(os, 'fstat', an_interrupt)
+        before = len(os.listdir('/proc/self/fd'))
+        with pytest.raises(InterruptedError):
+            heavy.Retirement([slot]).close()
+        assert len(os.listdir('/proc/self/fd')) == before, 'the descriptor of the pool was left open'
+
+    def test_an_interrupted_error_in_the_unlock_goes_on_its_way(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE INTERRUPT GOES ON ITS WAY -- AND THE POOL IS LET GO OF ALL THE SAME.
+
+        The unlock was interrupted, and the operator's Ctrl-C is not a
+        cleanup failure: it goes on its way. The directory is closed all
+        the same, because the close is what lets go of the lock -- an
+        interrupt is not a reason to leave the pool locked.
+        """
+        slot = self._slot(tmp_path)
+        retirement = heavy.Retirement([slot])
+        retirement.close()
+        real_flock = fcntl.flock
+
+        def an_interrupt(number, operation):
+            if operation & fcntl.LOCK_UN:
+                raise InterruptedError('the operator interrupted the run')
+            return real_flock(number, operation)
+
+        monkeypatch.setattr(fcntl, 'flock', an_interrupt)
+        with pytest.raises(InterruptedError):
+            retirement.release()
+
+        # THE POOL IS FREE: another retirement takes the lock and goes on.
+        monkeypatch.setattr(fcntl, 'flock', real_flock)
+        other = heavy.Retirement([slot])
+        other.close()
+        try:
+            assert stat.S_IMODE(slot.stat().st_mode) == heavy.RETIRED_MODE
+        finally:
+            other.release()
+
+    def test_an_interrupted_look_at_the_pool_is_asked_again(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A LOOK THAT WAS INTERRUPTED IS ASKED AGAIN.
+
+        The look has no side effect, so the kernel is asked once more -- and
+        the interrupt goes on its way when the cleanup is done: an
+        interrupt is not a reason to leave the pool's lock held.
+        """
+        slot = self._slot(tmp_path)
+        pool = str(tmp_path)
+        retirement = heavy.Retirement([slot])
+        retirement.close()
+        real_fstat = os.fstat
+        asked = {'n': 0}
+
+        def an_interrupt_once(number):
+            try:
+                target = os.readlink(f'/proc/self/fd/{number}')
+            except OSError:
+                target = ''
+            if target == pool and asked['n'] == 0:
+                asked['n'] += 1
+                raise InterruptedError('the operator interrupted the run')
+            return real_fstat(number)
+
+        monkeypatch.setattr(os, 'fstat', an_interrupt_once)
+        with pytest.raises(InterruptedError):
+            retirement.release()
+        assert asked['n'] == 1, 'the look at the pool was not asked again'
+
+        # THE POOL IS FREE: another retirement takes the lock and goes on.
+        monkeypatch.setattr(os, 'fstat', real_fstat)
+        other = heavy.Retirement([slot])
+        other.close()
+        try:
+            assert stat.S_IMODE(slot.stat().st_mode) == heavy.RETIRED_MODE
+        finally:
+            other.release()
 
     def test_an_interrupt_in_the_close_of_the_pool_does_not_take_the_place_of_the_failure(
         self, tmp_path, monkeypatch, the_kernel_sees_every_process

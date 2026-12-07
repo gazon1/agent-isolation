@@ -1949,9 +1949,8 @@ class Provisioner:
         """The identity of the pool the record of this slot names.
 
         A record written before the pool's identity was tracked names no
-        pool, and there is nothing to compare: the question is then asked of
-        the directory itself, and a directory that cannot be looked at is
-        not the pool.
+        pool, and there is nothing to compare: such a record cannot be
+        proved, so the record of the slot is kept.
         """
         for slot in self.journal.state.retired:
             if slot.path != path:
