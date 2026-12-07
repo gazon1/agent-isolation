@@ -1742,6 +1742,36 @@ class TestTheCleanupThatDidNotFinish:
         }, saved.retired
         assert stat.S_IMODE((pool / 'slot-2').stat().st_mode) == RETIRED_MODE, 'the slot was opened again'
 
+    def test_a_journal_that_refuses_the_settlement_does_not_replace_the_failure(
+        self, tree, capsys, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A JOURNAL THAT REFUSES THE SETTLEMENT DOES NOT REPLACE THE FAILURE.
+
+        The run failed, and the cleanup put the modes back -- and the journal
+        refused to forget the slots it had closed. The failure of the run is
+        the one the operator has to see, and it carries the traceback that
+        says where it happened -- so the refusal is said WITH it, as the
+        cause of the answer that goes out, and not in its place. The journal
+        was kept, so the mode can still be put back.
+        """
+        _the_pool_of_four_with_a_budget_of_two(tree)
+        ctx = _a_host(tree, roots=(tree.wt,), agent_exists=False)
+        store = StateStore(tree.tmp / 'state')
+        provisioner = build_provisioner(ctx, store)
+        _failing_playbook(ctx, 1)
+
+        def refuse(path):
+            raise OSError(errno.EIO, 'the state directory is read-only')
+
+        monkeypatch.setattr(provisioner.journal, 'unretired', refuse)
+        with pytest.raises(AgentAccountError) as caught:
+            provisioner.apply()
+
+        message = str(caught.value)
+        assert 'the apply failed, and the cleanup did not finish' in message, message
+        assert 'the state directory is read-only' in message, message
+        assert 'the playbook failed' in str(caught.value.__cause__), caught.value.__cause__
+
     def test_a_slot_that_cannot_be_looked_at_keeps_the_record(
         self, tree, capsys, monkeypatch, the_kernel_sees_every_process
     ):

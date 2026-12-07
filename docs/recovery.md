@@ -607,6 +607,51 @@ link, and not about the file the record named: the link may be repaired, and
 the slot may well be there. So a path that cannot be reached keeps the
 record, and the operator is told that the file cannot be told apart.
 
+AND THE POOL'S LOCK IS TAKED EXCEPTION-SAFE. The descriptor of the pool's
+directory belongs to the RETIREMENT from the moment the open succeeds: a
+retirement that refused to lock the pool, or could not tell which directory
+it locked, let go of that descriptor THROUGH the retirement — and the
+retirement asks the kernel whose number it is before it closes it. A
+descriptor left open by a refusal would hold the pool's lock for good, and
+nobody would be left to close it. The refusal itself is the failure the
+operator has to see, and a cleanup that could not be done is said as a NOTE
+of it.
+
+AND A CLOSE THAT A SIGNAL INTERRUPTED IS NOT A CLOSE THAT HAPPENED.
+`InterruptedError` is an `OSError`, and an ordinary close error means the
+kernel let go of the number all the same — but a close that was interrupted
+is a close whose outcome nobody knows. So the number is NOT given up on: the
+owner of it keeps it, the kernel is asked about it later, and the operator is
+told that it may still be open. The same goes for the pool's own directory:
+the close of it was interrupted, so the lock it holds may still be held, and
+the retirement keeps the number so that a later release can ask the kernel
+again.
+
+AND THE APPLY KEEPS WHAT IT STILL OWNS, TOO. A release that could not answer
+whether a number is still ours keeps the ownership — the retirement is the
+only thing that can let go of that number — so the apply does not throw the
+retirement away: it keeps it, and the operator is told that the pool's lock
+may still be held. This is the rule the rollback already follows, and there
+is ONE rule, not one per workflow.
+
+AND A JOURNAL THAT REFUSES THE SETTLEMENT DOES NOT REPLACE THE FAILURE. The
+settlement of the records is a WRITE of the journal, and a write can fail: a
+full disk, a read-only state directory. The failure of the run is the one
+the operator has to see, and it carries the traceback that says where it
+happened — so a refusal is said WITH it, as the cause of the answer that
+goes out, and not in its place. The journal was kept, so the mode can still
+be put back.
+
+AND ONE RULE ANSWERS "IS THE FILE GONE". The rule belongs to the POOL,
+because the pool's own files are what says which directory is the pool: the
+file is gone only when the way to it is open all the way, the directory that
+held it is still the pool, and the only thing missing is the file itself. A
+record that names no pool is asked for the pool's own files, and a directory
+that holds none of them is not the pool — so the record is kept. The apply
+and the rollback ask the SAME question of the SAME file, and one answer is
+the one policy: the recovery record of a slot is not thrown away by an apply
+that is lax where the rollback is strict.
+
 ## What `durable` means here
 
 A `SIGKILL` and a power loss are two different contracts, and the word

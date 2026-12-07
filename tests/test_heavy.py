@@ -1737,6 +1737,82 @@ class TestTheAdmission:
         finally:
             retirement.release()
 
+    def test_an_interrupt_in_the_close_of_the_pool_does_not_take_the_place_of_the_failure(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE FAILURE THAT WAS ON ITS WAY KEEPS ITS PLACE.
+
+        The pool is locked by somebody else, so the retirement is refused --
+        and the descriptor of the pool's directory is let go of on the way
+        out. A close that was INTERRUPTED is not a close that happened, so
+        the interrupt may not take the place of the refusal: the refusal is
+        what the operator has to see, and the operator is told that the
+        lock may still be held. And the retirement KEEPS the number it
+        owns, so that a later release can let go of it.
+        """
+        slot = self._slot(tmp_path)
+        real_close = os.close
+
+        def a_locked_pool(number, operation):
+            raise OSError(errno.EACCES, 'the pool is locked by another retirement')
+
+        def an_interrupt(number):
+            raise KeyboardInterrupt('the operator interrupted the run')
+
+        monkeypatch.setattr(fcntl, 'flock', a_locked_pool)
+        monkeypatch.setattr(os, 'close', an_interrupt)
+        before = len(os.listdir('/proc/self/fd'))
+        retirement = heavy.Retirement([slot])
+        with pytest.raises(AgentAccountError) as caught:
+            retirement.close()
+        assert 'already being retired' in str(caught.value), str(caught.value)
+        assert any('lock may still be held' in note for note in caught.value.__notes__), (
+            caught.value.__notes__
+        )
+        assert retirement.still_owns_something, 'the retirement gave up the number it owns'
+
+        # THE NUMBER IS STILL OURS: a later release closes it, and the pool
+        # is not left locked by a retirement that never went on.
+        monkeypatch.setattr(os, 'close', real_close)
+        retirement.release()
+        assert len(os.listdir('/proc/self/fd')) == before, 'the descriptor of the pool was left open'
+
+    def test_an_interrupt_in_the_close_of_the_pool_does_not_take_the_place_of_the_identity_failure(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE SAME RULE, WHERE THE IDENTITY COULD NOT BE READ.
+
+        The retirement cannot tell the pool's directory apart, so it refuses
+        -- and the descriptor is let go of on the way out. A close that was
+        INTERRUPTED is not a close that happened: the refusal keeps its
+        place, the operator is told that the lock may still be held, and
+        the retirement keeps the number it owns.
+        """
+        slot = self._slot(tmp_path)
+        real_fstat = os.fstat
+        real_close = os.close
+
+        def a_kernel_that_would_not_say(number):
+            raise OSError(errno.EIO, 'the kernel would not say')
+
+        def an_interrupt(number):
+            raise KeyboardInterrupt('the operator interrupted the run')
+
+        monkeypatch.setattr(os, 'fstat', a_kernel_that_would_not_say)
+        monkeypatch.setattr(os, 'close', an_interrupt)
+        retirement = heavy.Retirement([slot])
+        with pytest.raises(AgentAccountError) as caught:
+            retirement.close()
+        assert 'cannot tell the pool directory' in str(caught.value), str(caught.value)
+        assert any('lock may still be held' in note for note in caught.value.__notes__), (
+            caught.value.__notes__
+        )
+        assert retirement.still_owns_something, 'the retirement gave up the number it owns'
+
+        monkeypatch.setattr(os, 'fstat', real_fstat)
+        monkeypatch.setattr(os, 'close', real_close)
+        retirement.release()
+
     def test_an_interrupt_in_the_close_of_the_descriptor_leaves_the_pool_free(
         self, tmp_path, monkeypatch, the_kernel_sees_every_process
     ):
@@ -1782,6 +1858,87 @@ class TestTheAdmission:
             assert stat.S_IMODE(slot.stat().st_mode) == heavy.RETIRED_MODE
         finally:
             retirement.release()
+
+    def test_a_close_that_a_signal_interrupted_leaves_the_descriptor_owned(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A CLOSE THAT A SIGNAL INTERRUPTED IS NOT A CLOSE THAT HAPPENED.
+
+        `InterruptedError` is an `OSError`, and an ordinary close error means
+        the kernel let go of the number all the same -- but a close that was
+        interrupted is a close whose outcome nobody knows. So the number is
+        NOT given up on: the retirement takes it over, the kernel is asked
+        later, and the operator is told that the descriptor may still be
+        open.
+        """
+        slot = self._slot(tmp_path)
+        real_close = os.close
+        real_fchmod = os.fchmod
+        interrupted = []
+
+        def a_change_that_cannot_be_made(descriptor, mode):
+            raise OSError(errno.EACCES, 'the mode could not be changed')
+
+        def a_close_that_is_interrupted(descriptor):
+            # THE FIRST CLOSE IS THE ONE OF THE SLOT'S DESCRIPTOR.
+            if not interrupted:
+                interrupted.append(descriptor)
+                raise InterruptedError(errno.EINTR, 'the close was interrupted')
+            return real_close(descriptor)
+
+        monkeypatch.setattr(os, 'fchmod', a_change_that_cannot_be_made)
+        monkeypatch.setattr(os, 'close', a_close_that_is_interrupted)
+        before = len(os.listdir('/proc/self/fd'))
+        retirement = heavy.Retirement([slot])
+        with pytest.raises(AgentAccountError) as caught:
+            retirement.close()
+        assert 'cannot close' in str(caught.value), str(caught.value)
+        assert any('may still be open' in note for note in caught.value.__notes__), (
+            caught.value.__notes__
+        )
+
+        # THE KERNEL IS ASKED: a later release lets go of the number when it
+        # is still ours, and does not close it when it is not -- so nothing
+        # is left open.
+        monkeypatch.setattr(os, 'close', real_close)
+        monkeypatch.setattr(os, 'fchmod', real_fchmod)
+        retirement.release()
+        assert len(os.listdir('/proc/self/fd')) == before, 'a descriptor was left open'
+
+    def test_a_close_that_a_signal_interrupted_leaves_the_pool_owned(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE POOL'S LOCK IS NOT GIVEN UP ON BY AN INTERRUPTED CLOSE.
+
+        The close of the pool's directory was interrupted, and nobody knows
+        but the kernel whether the number went away -- so the ownership is
+        KEPT, a later release asks the kernel again, and the operator is
+        told that the lock may still be held.
+        """
+        slot = self._slot(tmp_path)
+        real_close = os.close
+
+        def a_close_that_is_interrupted(descriptor):
+            try:
+                target = os.readlink(f'/proc/self/fd/{descriptor}')
+            except OSError:
+                target = ''
+            if target == str(tmp_path):
+                # THE POOL'S DIRECTORY, and not the slot's file.
+                raise InterruptedError(errno.EINTR, 'the close was interrupted')
+            return real_close(descriptor)
+
+        retirement = heavy.Retirement([slot])
+        retirement.close()
+        try:
+            monkeypatch.setattr(os, 'close', a_close_that_is_interrupted)
+            failures = retirement.release()
+            assert retirement.still_owns_something, 'the retirement gave up the number it owns'
+            assert any('interrupted' in problem for _, problem in failures), failures
+        finally:
+            monkeypatch.setattr(os, 'close', real_close)
+            retirement.release()
+        assert not retirement.still_owns_something, 'the retirement still owns something'
 
     def test_an_interrupt_in_the_change_leaves_a_file_that_carries_another_mode_alone(
         self, tmp_path, monkeypatch, the_kernel_sees_every_process

@@ -693,6 +693,11 @@ and pinned down here.
 | an INTERRUPT IN THE CHANGE leaves a file that carries ANOTHER mode alone | the file is looked at through the descriptor that is still open, and the answer decides: the mode it had, the retired mode, or NEITHER of them — and a file that carries neither was changed by somebody else, so it is NOT touched, the record is KEPT, and the operator is told that the file was not put back | `unit`: `test_heavy.py::TestTheAdmission::test_an_interrupt_in_the_change_leaves_a_file_that_carries_another_mode_alone` |
 | an INTERRUPT IN THE CLOSE of a descriptor leaves the pool FREE | a close that was interrupted is not a close that happened: the number may still be open, and that may not take the place of the failure that is on its way — so the descriptor is given to the retirement, the pool is let go of either way, and the operator is told that the descriptor may still be open | `unit`: `test_heavy.py::TestTheAdmission::test_an_interrupt_in_the_close_of_the_descriptor_leaves_the_pool_free` |
 | a retirement that still OWNS something is not thrown away | a release that could not answer whether a number is still ours keeps the ownership, and the retirement is the only thing that can let go of that number: so the caller keeps it, and the operator is told that the pool's lock may still be held | `unit`: `test_provision.py::TestTheRetirementIsNotThrownAway::test_a_retirement_that_still_owns_something_is_not_thrown_away` |
+| the POOL'S LOCK is taken EXCEPTION-SAFE | the descriptor of the pool's directory belongs to the retirement from the moment the open succeeds: a refusal to lock the pool, or a pool whose identity cannot be read, lets go of it THROUGH the retirement — which asks the kernel whose number it is — and the refusal keeps its place | `unit`: `test_heavy.py::TestTheAdmission::test_an_interrupt_in_the_close_of_the_pool_does_not_take_the_place_of_the_failure`, `test_an_interrupt_in_the_close_of_the_pool_does_not_take_the_place_of_the_identity_failure` |
+| a close that a SIGNAL INTERRUPTED is not a close that HAPPENED | `InterruptedError` is an `OSError`, but an interrupted close has an outcome nobody knows: so the number is not given up on, the kernel is asked about it later, and the operator is told that it may still be open | `unit`: `test_heavy.py::TestTheAdmission::test_a_close_that_a_signal_interrupted_leaves_the_descriptor_owned`, `test_a_close_that_a_signal_interrupted_leaves_the_pool_owned` |
+| ONE rule answers "is the file gone" | the rule belongs to the pool, because the pool's own files are what says which directory is the pool — and the apply and the rollback ask the same question of the same file | `unit`: `test_provision.py::TestTheRetirementIsNotThrownAway::test_the_record_of_a_removed_slot_in_a_directory_that_is_not_the_pool_is_kept`, `test_recovery.py::TestTheClosedSlotIsRestored::test_a_slot_whose_pool_was_replaced_by_another_directory_keeps_its_record` |
+| a REMOVED slot is not a slot that is PROVABLY gone | the record of a slot the playbook removed is taken back only when the file is provably gone: a link that points nowhere is an entry all the same, and a directory that was renamed may hold the file under another name | `unit`: `test_provision.py::TestTheRetirementIsNotThrownAway::test_the_record_of_a_removed_slot_that_cannot_be_reached_is_kept`, `test_the_record_of_a_removed_slot_in_a_directory_that_was_renamed_is_kept`, `test_the_record_of_a_removed_slot_that_is_gone_is_taken_back` |
+| a JOURNAL that refuses the SETTLEMENT does not replace the FAILURE | the failure of the run is the one the operator has to see, and it carries the traceback that says where it happened — so the refusal is said WITH it, as the cause of the answer that goes out | `unit`: `test_recovery.py::TestTheCleanupThatDidNotFinish::test_a_journal_that_refuses_the_settlement_does_not_replace_the_failure` |
 | a PATH that cannot be reached is not a file that is gone — for the PROVISIONER too | the record of a slot whose mode could not be put back is taken back only when the file is PROVABLY gone: a link that points nowhere is an entry all the same, and a directory that was renamed may hold the file under another name | `unit`: `test_provision.py::TestTheRetirementIsNotThrownAway::test_the_record_of_a_slot_that_cannot_be_reached_is_kept`, `test_the_record_of_a_slot_in_a_directory_that_was_renamed_is_kept`, `test_the_record_of_a_slot_that_is_gone_is_taken_back` |
 | an IDENTITY that is not a pair of numbers is no identity | `str.isdigit()` is wider than the numbers `int()` reads, so a fact like `²:1` proves nothing and is never an error either: the verdict is UNKNOWN, and the resource it names is kept | `unit`: `test_claims.py::TestTheIdentityOfAProof::test_a_digit_that_is_not_a_number_is_no_identity`, `test_a_fact_that_cannot_be_read_is_unknown` |
 | an INTERRUPT BEFORE THE CHANGE leaves nothing OPEN | nothing was changed, so there is nothing to put back — and the descriptor is closed there and then, so that it is not left open with nobody left to close it | `unit`: `test_heavy.py::TestTheAdmission::test_an_interrupt_before_the_change_leaves_nothing_open` |
@@ -710,7 +715,7 @@ and it behaves the way Linux behaves: the descriptor is released FOR REAL and
 the error is reported all the same. A fake that only raised would leave the
 descriptor open, and the production code — which asks the kernel whether the
 descriptor is still ours — would then be told the truth about a close that
-did not happen. EVERY test that fakes a close uses this one helper — the
+did not happen. EVERY test that fakes a close ERROR uses this one helper — the
 publish, the sudoers rule, the removal of the rule, the slot file and the
 pool's directory — and every one of them checks the descriptor the way its
 own case calls for: a close that failed on Linux RELEASED the number, and
@@ -721,6 +726,11 @@ the two other ways a close can end: an INTERRUPT
 before the descriptor went away (`releases=False`), and a close that fails
 only the first time (`times=1`) — both of them are what the production code
 asks the kernel about.
+
+The tests that fake an INTERRUPT ask for it themselves — an interrupt is not
+a close error, and it may land anywhere — and they say what the interruption
+means for the descriptor: the number is not given up on, the kernel is asked
+about it later, and the owner of it is the one that may close it.
 
 And the FILE OBJECT that owned the descriptor is closed by the test that
 handed the descriptor over to the fake: the fake lets go of the number for

@@ -28,7 +28,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from . import claims, systemd
+from . import claims, heavy, systemd
 from .accounts import (
     LOCKABLE_PASSWORD_STATES,
     PRIVILEGED_GROUPS,
@@ -75,7 +75,6 @@ from .heavy import (
     declared_slot_files,
     effective_slots,
     entries_that_are_not_slots,
-    identity_of,
     pool_dir,
     publish_directory,
     surplus_slots,
@@ -376,7 +375,19 @@ class Provisioner:
         try:
             self._apply()
         except BaseException as error:
-            failures = self._release_surplus_slots()
+            try:
+                failures = self._release_surplus_slots()
+            except BaseException as cleanup:
+                # THE CLEANUP DOES NOT REPLACE THE FAILURE. The failure of
+                # the run is the one the operator has to see, and it carries
+                # the traceback that says where it happened -- so a cleanup
+                # that failed is said with it, as the CAUSE of the answer
+                # that goes out, and not in its place. The journal was kept,
+                # so the mode can still be put back.
+                raise AgentAccountError(
+                    "the apply failed, and the cleanup did not finish: "
+                    f"{cleanup} — the journal was kept, so the mode can still be put back"
+                ) from error
             if failures:
                 # The cleanup did not finish, and the run that failed says
                 # so — with the failure that caused it still as the CAUSE,
@@ -1833,9 +1844,14 @@ class Provisioner:
         self.journal.unretired(key)
 
     def _forget_the_removed_slots(self) -> None:
-        """The retired slots the playbook removed: there is nothing to put back."""
+        """The retired slots the playbook removed: there is nothing to put back.
+
+        THE PATH DOES NOT RESOLVE IS NOT THE FILE IS GONE: the record is
+        taken back only when the file is PROVABLY gone -- the same rule the
+        settlement of a failed restoration uses.
+        """
         for slot in list(self.journal.state.retired):
-            if not os.path.exists(slot.path):
+            if self._the_slot_is_provably_gone(slot.path):
                 self.journal.unretired(slot.path)
 
     def _release_surplus_slots(self) -> list[tuple[Path, str]]:
@@ -1913,6 +1929,10 @@ class Provisioner:
     def _the_slot_is_provably_gone(self, path: str) -> bool:
         """Whether the slot file is PROVABLY gone.
 
+        THE ANSWER COMES FROM THE POOL. The rule is the pool's own, and it
+        lives with the pool: the apply and the rollback ask the same
+        question of the same file, and one answer is the one policy.
+
         THE PATH DOES NOT RESOLVE IS NOT THE FILE IS GONE. The directory
         that held the slot may have been renamed, and the file may well be
         there under another name -- so the file is gone only when the way to
@@ -1923,31 +1943,7 @@ class Provisioner:
         asked about, and not what the name points at. A broken link is not
         a file that is gone.
         """
-        try:
-            os.lstat(path)
-        except (FileNotFoundError, NotADirectoryError):
-            pass
-        except OSError:
-            # The question was not answered: the record is kept.
-            return False
-        else:
-            # The entry is there: the record is kept.
-            return False
-        parent = Path(path).parent
-        try:
-            if not parent.is_dir():
-                # The way to it is not open all the way: the file may be
-                # there, under another name, in the directory the pool was
-                # moved to -- and the record is kept.
-                return False
-            info = os.stat(parent)
-        except OSError:
-            return False
-        pool = self._the_pool_of_the_record(path)
-        # A DIRECTORY THAT TOOK THE PLACE OF THE POOL IS NOT THE POOL. A
-        # slot file that is missing under it says nothing about the file the
-        # record named.
-        return pool is None or identity_of(info) == pool
+        return heavy.where_the_slot_is(Path(path), self._the_pool_of_the_record(path)) == heavy.SLOT_GONE
 
     def _the_pool_of_the_record(self, path: str) -> tuple[int, int] | None:
         """The identity of the pool the record of this slot names.

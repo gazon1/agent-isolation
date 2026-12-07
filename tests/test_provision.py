@@ -2146,6 +2146,88 @@ class TestTheRetirementIsNotThrownAway:
 
         assert provisioner.journal.state.retired == [], 'the record of a file that is gone was kept'
 
+    def test_the_record_of_a_removed_slot_that_cannot_be_reached_is_kept(self, tree, capsys):
+        """A REMOVED SLOT IS NOT A SLOT THAT IS PROVABLY GONE.
+
+        The playbook removed the slot, and the record of it is taken back --
+        but only when the file is PROVABLY gone: a link that points nowhere
+        is an entry all the same, and the file may be there under another
+        name. So the record is kept.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        slot = pool / 'slot-2'
+        provisioner = self._a_recorded_slot(tree, slot)
+        slot.unlink()
+        slot.symlink_to(pool / 'nowhere')
+
+        provisioner._forget_the_removed_slots()
+
+        assert [record.path for record in provisioner.journal.state.retired] == [str(slot)], (
+            'the record of a slot that cannot be reached was taken back'
+        )
+
+    def test_the_record_of_a_removed_slot_in_a_directory_that_was_renamed_is_kept(self, tree, capsys):
+        """THE WAY TO THE FILE IS NOT OPEN ALL THE WAY.
+
+        The directory that held the slot was renamed, and the file may well
+        be there under another name -- so the record of a removed slot is
+        kept, and the next rollback is the one that can tell.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        slot = pool / 'slot-2'
+        provisioner = self._a_recorded_slot(tree, slot)
+        pool.rename(pool.parent / 'moved-away')
+
+        provisioner._forget_the_removed_slots()
+
+        assert [record.path for record in provisioner.journal.state.retired] == [str(slot)], (
+            'the record of a slot that cannot be reached was taken back'
+        )
+
+    def test_the_record_of_a_removed_slot_that_is_gone_is_taken_back(self, tree, capsys):
+        """A REMOVED SLOT THAT IS REALLY GONE NEEDS NO RECORD.
+
+        The playbook removed the file, and there is nothing left to put a
+        mode back on -- so the record of it is taken back.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        slot = pool / 'slot-2'
+        provisioner = self._a_recorded_slot(tree, slot)
+        slot.unlink()
+
+        provisioner._forget_the_removed_slots()
+
+        assert provisioner.journal.state.retired == [], 'the record of a file that is gone was kept'
+
+    def test_the_record_of_a_removed_slot_in_a_directory_that_is_not_the_pool_is_kept(self, tree, capsys):
+        """A DIRECTORY THAT TOOK THE PLACE OF THE POOL IS NOT THE POOL.
+
+        An older journal wrote the retired slots without the identity of the
+        pool, and there is nothing to compare -- so the pool is the
+        directory that holds the pool's own files. A directory that took the
+        pool's place holds none of them, and the record of the slot is kept:
+        the file may be there, under another name, in the directory the pool
+        was moved to.
+        """
+        pool = self._pool_of_four_with_a_budget_of_two(tree)
+        slot = pool / 'slot-2'
+        ctx = tree.context()
+        store = StateStore(tree.tmp / 'state')
+        # A record of the OLD shape: it names no pool.
+        store.save(State(retired=[RetiredSlot(path=str(slot), mode=0o660)]))
+        provisioner = build_provisioner(ctx, store)
+        provisioner._retired = [str(slot)]
+
+        # The pool is moved away, and another directory takes its place.
+        pool.rename(pool.parent / 'moved-away')
+        pool.mkdir()
+
+        provisioner._forget_the_removed_slots()
+
+        assert [record.path for record in provisioner.journal.state.retired] == [str(slot)], (
+            'the record of a slot in a directory that is not the pool was taken back'
+        )
+
 
 class TestAShrinkingPool:
     """A budget that SHRINKS has to take the surplus slot files with it.
