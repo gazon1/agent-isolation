@@ -39,6 +39,13 @@ class CloseThatReleasesAndFails:
     number is not known before the code opens it. It may also be named by a
     PREDICATE, for the case where the descriptor is only known while the
     code runs -- the test says "this one", and the helper says which.
+
+    AND THE FILE OBJECT THAT OWNED THE DESCRIPTOR IS CLOSED BY THE TEST.
+    The fake lets go of the number for real, and the file object still holds
+    it: a file object that goes away LATER would close that number AGAIN --
+    and the number may be another file's by then. So every test that hands a
+    descriptor over to this fake closes the file object it took the
+    descriptor from, and says so where the reader can see it.
     """
 
     def __init__(

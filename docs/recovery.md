@@ -450,6 +450,14 @@ And a close that failed while the descriptor went away all the same is not
 tried again, because the kernel lets go of the descriptor even when the close
 reports an error.
 
+AND A CLOSE THAT FAILED AND A LOOK THAT FAILED KEEPS THE OWNERSHIP TOO. The
+kernel would not say whose number it is, so the answer is neither "the
+number is gone" nor "the number is another file's": the number is not
+closed — it may be another file's by the time the next release comes — and
+the handle stays in the list, so that a later release asks the kernel again.
+A handle given up on there would be a descriptor open with nobody left to
+close it.
+
 AND THE POOL'S NUMBER IS LOOKED AT BEFORE IT IS CLOSED. The number may be the
 number of another file by the time the release comes, so the directory behind
 the number is looked at first: the number is closed only when it is still the
@@ -480,6 +488,13 @@ directory the pool was moved to. So the record is KEPT there too, and the
 operator is told that the slot cannot be reached. The file is gone — and the
 record of it is taken back — when the way to it is open all the way AND the
 directory it was in is still the pool.
+
+THE NUMBER OF A SLOT FILE IS AN ASCII ONE, AND IT IS WRITTEN AS THE POOL
+WRITES IT. `str.isdigit()` says yes to the digits of other alphabets, and
+`int()` does not take them: `slot-²` has to be answered with "not a slot",
+and never with an error, because a rule that raises takes the rollback down
+with it. And the pool never wrote a name with a leading zero — it writes
+`slot-0`, `slot-1`, … — so `slot-00` is not one of its own either.
 
 AND THE ROLLBACK KEEPS WHAT IT STILL OWNS, AND IS NOT FINISHED WHILE THE POOL
 MAY STILL BE LOCKED. A release that could not answer whether a number is still

@@ -154,14 +154,40 @@ def is_a_slot_name(name: str) -> bool:
 
     The pool holds exactly one file per slot -- `slot-0`, `slot-1`, ... --
     and nothing else with that prefix is a slot of it: `slot-backup` is an
-    ordinary file that happens to share the prefix, and `slot-00` is not a
-    name the pool ever had. So the name is asked in FULL, and not by its
-    beginning: a directory that holds only such a file is not the pool.
+    ordinary file that happens to share the prefix. So the name is asked in
+    FULL, and not by its beginning: a directory that holds only such a file
+    is not the pool.
+
+    The rule is the pool's own, and it lives with the pool: everybody who
+    asks whether a name is a slot's name asks `slot_number_of`.
+    """
+    return slot_number_of(name) is not None
+
+
+def slot_number_of(name: str) -> int | None:
+    """The slot number a name stands for, or None when it is not a slot.
+
+    THE POOL'S OWN RULE, in ONE place: a slot file is named `slot-` and a
+    number. `slot-backup` is not a slot -- it is an ordinary file that
+    happens to share the prefix -- and a directory that holds only such a
+    file is not the pool.
+
+    THE NUMBER IS AN ASCII ONE, AND IT IS THE NUMBER AS IT IS WRITTEN.
+    `str.isdigit()` says yes to digits of other alphabets -- `slot-²`
+    passes it -- and `int()` does not take them, so the answer would be an
+    exception instead of an answer. And the pool never had a name with a
+    leading zero: it writes `slot-0`, `slot-1`, ... -- so `slot-00` is not
+    a name of its slots either. A name that is not one of the pool's own is
+    answered with None, and never with an error.
     """
     if not name.startswith(SLOT_PREFIX):
-        return False
+        return None
     number = name[len(SLOT_PREFIX) :]
-    return number.isdigit() and number == str(int(number))
+    if not number or not number.isascii() or not number.isdigit():
+        return None
+    if number != str(int(number)):
+        return None
+    return int(number)
 
 
 def is_the_budget_file(path: Path) -> bool:
@@ -436,7 +462,7 @@ def slot_entries(cfg: Config) -> list[Path]:
     """
     entries: list[Path] = []
     for entry in pool_dir(cfg).glob("slot-*"):
-        if entry.name.removeprefix("slot-").isdigit():
+        if slot_number_of(entry.name) is not None:
             entries.append(entry)
     return entries
 
@@ -540,7 +566,7 @@ def existing_slots(cfg: Config) -> list[int]:
     for entry in slot_entries(cfg):
         if not _is_a_plain_file(entry):
             continue
-        numbers.append(int(entry.name.removeprefix("slot-")))
+        numbers.append(slot_number_of(entry.name))
     return sorted(numbers)
 
 
@@ -1963,6 +1989,13 @@ class Retirement:
         descriptor is STILL OPEN after a close that failed, the close IS
         tried again -- the file is still ours and still open.
 
+        AND A CLOSE THAT FAILED AND A QUESTION THAT COULD NOT BE ANSWERED
+        KEEPS THE OWNERSHIP TOO. The kernel would not say whose number it
+        is, so it is not closed again -- the number may be another file's --
+        and the handle stays in the list, so that a later release asks the
+        kernel again. A handle given up on here would be a descriptor that
+        nobody is left to close.
+
         AN INTERRUPT IS NOT A CLOSE THAT HAPPENED. The handle stays in the
         list, and the kernel is asked again by the next release: it is the
         only one that knows whether the descriptor went away.
@@ -2001,11 +2034,25 @@ class Retirement:
             # any more is not a problem: there is nothing left to let go of.
             if not (descriptor_is_already_gone(error) or the_file_object_is_closed_already(error)):
                 failures.append((path, f"could not be closed ({error})"))
-            if self._whose_handle_is_this(handle, identity) == NUMBER_OURS:
+            verdict = self._whose_handle_is_this(handle, identity)
+            if verdict == NUMBER_OURS:
                 # THE CLOSE REPORTED AN ERROR AND THE DESCRIPTOR IS STILL
                 # OPEN. The handle stays in the list, and a later release
                 # tries again: the file is still ours and still open.
                 failures.append((path, "could not be closed, and the descriptor is still open"))
+                return False
+            if verdict == NUMBER_UNKNOWN:
+                # THE CLOSE REPORTED AN ERROR AND THE QUESTION COULD NOT BE
+                # ANSWERED. The number is not known to be anybody else's,
+                # and it is not known to be ours either -- so it is NOT
+                # closed again, and the ownership is KEPT: the handle stays
+                # in the list, and a later release asks the kernel again.
+                # Forgetting it here would leave a descriptor that nobody
+                # is left to close.
+                failures.append(
+                    (path, "could not be closed, and the file could not be looked at, "
+                          "so it may still be open")
+                )
                 return False
             self._forget_the_slot(handle)
             return True

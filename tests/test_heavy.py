@@ -150,6 +150,25 @@ class TestTheLayout:
             'slot-2',
         ], names
 
+    def test_the_pool_says_which_names_are_its_own(self):
+        """THE POOL'S OWN RULE, IN ONE PLACE.
+
+        `slot-backup` shares the prefix and is not a slot, and `slot-00` is
+        a name the pool never wrote. A number of another alphabet --
+        `slot-²` -- is not a number the pool writes either: it has to be
+        ANSWERED with None, and never with an error, because a rule that
+        raises takes the rollback down with it.
+        """
+        assert heavy.slot_number_of('slot-0') == 0
+        assert heavy.slot_number_of('slot-12') == 12
+        assert heavy.slot_number_of('slot-backup') is None
+        assert heavy.slot_number_of('slot-00') is None
+        assert heavy.slot_number_of('slot-²') is None
+        assert heavy.slot_number_of('slot-') is None
+        assert heavy.slot_number_of('slots') is None
+        assert heavy.is_a_slot_name('slot-3')
+        assert not heavy.is_a_slot_name('slot-²')
+
     def test_a_file_that_is_not_a_slot_is_not_counted(self, tmp_path):
         """Only `slot-N` is a slot.
 
@@ -2367,6 +2386,56 @@ class TestTheCloseThatFailed:
         retirement.release()
         assert the_descriptor_is_gone(descriptor), 'the descriptor was not let go of'
 
+    def test_a_close_that_failed_and_a_look_that_failed_keeps_the_handle(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A CLOSE THAT FAILED AND A LOOK THAT FAILED KEEPS THE OWNERSHIP.
+
+        The close reported an error, and then the kernel would not say whose
+        number it is: the answer is neither "gone" nor "another file's", so
+        the number is NOT closed again -- it may be another file's by now --
+        and the handle stays in the list. A handle given up on here would
+        leave a descriptor open with nobody left to close it.
+        """
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        handle, mode, path, _identity = retirement._files[0]
+        descriptor = handle.fileno()
+
+        # The close fails and does NOT let go of the descriptor: the file
+        # object says it is still open, and the kernel says nothing.
+        closer = CloseThatReleasesAndFails(descriptor, releases=False)
+        retirement._files[:] = [(closer.handle(), mode, path, None)]
+
+        real_fstat = os.fstat
+
+        def a_kernel_that_would_not_say(number):
+            if number == descriptor and closer.calls:
+                raise OSError(errno.EIO, 'the kernel would not say')
+            return real_fstat(number)
+
+        monkeypatch.setattr(os, 'fstat', a_kernel_that_would_not_say)
+        try:
+            problems = retirement.release()
+            assert any('may still be open' in problem for _, problem in problems), problems
+            assert retirement._files, 'the handle was given up on while the kernel said nothing'
+            assert retirement.still_owns_something, 'the retirement says it owns nothing'
+
+            # A LATER RELEASE DOES NOT CLOSE THE NUMBER EITHER: the kernel
+            # will not say whose number it is, and it may be another file's
+            # by now. What it does is keep the handle in the list, so that a
+            # release that CAN establish the ownership closes it.
+            before = closer.calls
+            retirement.release()
+            assert closer.calls == before, 'the number was closed while the kernel said nothing'
+            assert retirement._files, 'the handle was given up on while the kernel said nothing'
+        finally:
+            # The fake did not let go of the descriptor -- that is the whole
+            # point of it -- so the file object that owns it closes it.
+            with contextlib.suppress(OSError):
+                handle.close()
+
     def test_a_close_that_was_interrupted_keeps_the_handle_for_the_next_release(
         self, tmp_path, the_kernel_sees_every_process
     ):
@@ -2391,17 +2460,24 @@ class TestTheCloseThatFailed:
             times=1,
         )
         retirement._files[:] = [(closer.handle(), mode, path, None)]
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                retirement.release()
 
-        with pytest.raises(KeyboardInterrupt):
+            assert retirement._files, 'the handle was given up on although the close did not happen'
+            assert not the_descriptor_is_gone(descriptor), 'the descriptor was closed by the interrupt'
+
+            # THE NEXT RELEASE CLOSES IT: the kernel says the descriptor is
+            # still ours, and the close is tried again.
             retirement.release()
-
-        assert retirement._files, 'the handle was given up on although the close did not happen'
-        assert not the_descriptor_is_gone(descriptor), 'the descriptor was closed by the interrupt'
-
-        # THE NEXT RELEASE CLOSES IT: the kernel says the descriptor is
-        # still ours, and the close is tried again.
-        retirement.release()
-        assert the_descriptor_is_gone(descriptor), 'the descriptor was not let go of'
+            assert the_descriptor_is_gone(descriptor), 'the descriptor was not let go of'
+        finally:
+            # THE FILE OBJECT IS CLOSED, TOO. The fake closed the descriptor
+            # for real, and the file object still holds the number: a file
+            # object that goes away later would close that number AGAIN, and
+            # the number may be another file's by then.
+            with contextlib.suppress(OSError):
+                handle.close()
 
     def test_a_close_that_was_interrupted_after_the_descriptor_went_away_is_not_tried_again(
         self, tmp_path, the_kernel_sees_every_process
