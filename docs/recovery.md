@@ -279,7 +279,11 @@ held the slot was renamed away, or it was replaced by a file, or a link among
 the parts points nowhere — the path does not lead to the file NOW, and that
 is not a proof that the file is gone: it may well be there under another name.
 So the record is KEPT, the mode is not changed, and the operator is told that
-the slot cannot be reached.
+the slot cannot be reached. And the file is gone only when the directory that
+held it is STILL THE POOL — the one that holds the budget that counts the
+slots, or the slot files themselves: a directory that holds none of them may
+be a directory that took the place of the pool, and the file the record named
+may be there under another name.
 
 **The journal is kept while the restoration is unfinished.** A slot file whose
 mode could not be put back, a slot file that could not even be looked at, and
@@ -426,17 +430,43 @@ AND AN INTERRUPT LOSES NOTHING. The operator's Ctrl-C is not a cleanup
 failure, and the release does not swallow it: it goes on its way. The problems
 that were found before it are kept, and the pool's directory is closed all the
 same — an interrupt is not a reason to leave the pool's lock held. The file
-that was being walked is closed all the same: it was taken out of the list, so
-no later release could close it, and the pool's lock is let go of even when
-the interrupt landed before the pool was touched at all.
+that was being walked is closed all the same, and the pool's lock is let go
+of even when the interrupt landed before the pool was touched at all.
 
-AND A FILE THAT CANNOT BE THERE IS A FILE THAT IS GONE. When one of the parts
-before the last one is not a directory, the kernel says so — and there is no
-closed slot left to put a mode back on, so the record of it is taken back. This
-is about the PATH of a slot file, not about the observation of a resource:
-an `ENOTDIR` is an absence here, and so is an `ENOENT` that is not about a
-link — and neither of them can be a file that is still there with the mode
-this apply set.
+AND NOTHING IS GIVEN UP ON BEFORE THE CLOSE THAT PROTECTS IT. The handle of a
+slot file stays in the list until the close was tried, and the number of the
+pool's directory stays where it is until the directory was closed. An
+interrupt in between would leave a descriptor open with nobody left to close
+it, and would leave the pool's lock held for good: the list and the number
+are the only things that remember them. So a close that was INTERRUPTED
+before it was tried is left for a later release, and a close that WAS tried is
+not tried again — the number may belong to another file by then.
+
+AND THE POOL'S NUMBER IS LOOKED AT BEFORE IT IS CLOSED. The number may be the
+number of another file by the time the release comes, so the directory behind
+the number is looked at first: the number is closed only when it is still the
+directory the lock was taken on. And A LOOK THAT FAILED IS NOT AN ANSWER: the
+identity could not be read, so the number is neither the pool's nor another
+file's. The number is not closed, the ownership is KEPT — a later release can
+try again — and the operator is told that the lock may still be held.
+
+AND A FILE THAT CANNOT BE THERE IS NOT A FILE THAT IS GONE. When one of the
+parts before the last one is not a directory, the kernel says so — and that
+answer is about the PATH, not about the file the record named: the directory
+that held the slot may have been renamed, or replaced by a regular file, and
+the slot may well be there under another name. So the record is KEPT, the
+mode is not changed, and the operator is told that the slot cannot be
+reached.
+
+AND THE FILE IS GONE ONLY WHEN THE DIRECTORY THAT HELD IT IS STILL THE POOL.
+The pool is the directory that holds the pool's own files — the budget that
+counts the slots, or the slot files themselves. A directory that holds none
+of them may be a directory that took the place of the pool, and a slot file
+that is missing under it says nothing about the file the record named: that
+file may be there, under another name, in the directory the pool was moved to.
+So the record is KEPT there too, and the operator is told that the slot cannot
+be reached. The file is gone — and the record of it is taken back — when the
+way to it is open all the way AND the directory it was in is still the pool.
 
 AND A PATH THAT CANNOT BE REACHED IS NOT A FILE THAT IS GONE. The parts before
 the last one are FOLLOWED by the kernel, and a link among them that points

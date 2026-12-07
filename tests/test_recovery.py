@@ -793,6 +793,33 @@ class TestTheClosedSlotIsRestored:
         saved = State.from_json(store.path.read_text())
         assert saved.retired != [], 'the journal forgot a slot that may still be there'
 
+    def test_a_slot_whose_pool_was_replaced_by_another_directory_keeps_its_record(
+        self, tree, capsys
+    ):
+        """A DIRECTORY THAT TOOK THE PLACE OF THE POOL IS NOT THE POOL.
+
+        The pool was moved away and an empty directory took its place. The
+        name of the slot is gone -- but the file the record named may well be
+        there, under another name, in the directory the pool was moved to. A
+        directory that holds none of the pool's own files is not the pool the
+        retirement worked on, so the record is KEPT and the operator is told
+        that the slot cannot be reached.
+        """
+        store = StateStore(tree.tmp / 'state')
+        slot = _a_closed_slot(tree, store)
+        pool = slot.parent
+        pool.rename(pool.parent / 'moved-away')
+        pool.mkdir(parents=True, exist_ok=True)
+
+        rollback = build_rollback(_a_host(tree, agent_exists=False), store)
+        complete = rollback.run()
+        err = capsys.readouterr().err
+        assert 'cannot be reached' in err, err
+        assert complete is False, 'the rollback said it was finished while a record was left'
+        assert store.exists(), 'the journal was taken away'
+        saved = State.from_json(store.path.read_text())
+        assert saved.retired != [], 'the journal forgot a slot that may still be there'
+
     def test_a_slot_without_an_identity_whose_directory_was_renamed_away_keeps_its_record(
         self, tree, capsys
     ):
@@ -975,10 +1002,16 @@ class TestTheClosedSlotIsRestored:
         is no slot left to lose: the file is not there, and the record of it
         has nothing left to say. The record is taken back, and the rollback
         finishes.
+
+        THE POOL IS STILL THE POOL: the directory that held the slot still
+        holds the pool's own files -- here the budget that counts the slots
+        -- so a slot file that is missing under it was removed by the
+        playbook and not moved away with the pool.
         """
         store = StateStore(tree.tmp / 'state')
         pool = tree.tmp / 'state' / 'heavy' / 'default'
         pool.mkdir(parents=True, exist_ok=True)
+        (pool / 'slots').write_text('4\n', encoding='utf-8')
         slot = pool / 'slot-0'
         store.save(
             State(

@@ -2336,6 +2336,72 @@ class TestTheCloseThatFailed:
         finally:
             os.close(other)
 
+    def test_a_handle_that_was_not_closed_is_still_in_the_list(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """THE HANDLE IS GIVEN UP ON ONLY WHEN THE CLOSE IS ATTEMPTED.
+
+        An interrupt that lands before the close leaves the handle in the
+        list: a later release can close it, and no descriptor is left open
+        with nobody left to close it.
+        """
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        handle, _mode, _path = retirement._files[0]
+        descriptor = handle.fileno()
+        real = heavy.Retirement._close_the_handle
+
+        def interrupting(self, handle, path, failures):
+            raise KeyboardInterrupt('the operator interrupted the run')
+
+        monkeypatch.setattr(heavy.Retirement, '_close_the_handle', interrupting)
+        with pytest.raises(KeyboardInterrupt):
+            retirement.release()
+        monkeypatch.setattr(heavy.Retirement, '_close_the_handle', real)
+
+        assert retirement._files, 'the handle was given up on before the close was tried'
+        assert not the_descriptor_is_gone(descriptor), 'the descriptor was closed by the interrupt'
+
+        # A LATER RELEASE CLOSES IT: the list is what remembers it.
+        retirement.release()
+        assert the_descriptor_is_gone(descriptor), 'the descriptor was not let go of'
+
+    def test_a_pool_whose_identity_cannot_be_checked_is_not_given_up(
+        self, tmp_path, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A LOOK THAT FAILED IS NOT AN ANSWER.
+
+        The identity of the pool's directory could not be read, so the number
+        is not known to be anybody else's: it is not closed, the ownership is
+        KEPT -- so that a later release can try again -- and the operator is
+        told that the lock may still be held.
+        """
+        slots = self._slots(tmp_path)
+        retirement = heavy.Retirement(slots)
+        retirement.close()
+        pool_descriptor = retirement._pool
+        pool_directory = retirement._pool_directory
+        real_fstat = os.fstat
+
+        def failing_fstat(descriptor):
+            if descriptor == pool_descriptor:
+                raise OSError(errno.EIO, 'Input/output error')
+            return real_fstat(descriptor)
+
+        monkeypatch.setattr(os, 'fstat', failing_fstat)
+        problems = retirement.release()
+
+        assert any('could not be looked at' in problem for _, problem in problems), problems
+        assert retirement._pool == pool_descriptor, 'the descriptor was given up on'
+        assert retirement._pool_directory == pool_directory, 'the name of the pool was given up on'
+        assert not the_descriptor_is_gone(pool_descriptor), 'the descriptor was closed'
+
+        # A LATER RELEASE CLOSES IT: the ownership was kept.
+        monkeypatch.setattr(os, 'fstat', real_fstat)
+        retirement.release()
+        assert the_descriptor_is_gone(pool_descriptor), 'the descriptor was not let go of'
+
     def test_a_pool_whose_lock_could_not_be_released_is_not_locked_after_the_close(
         self, tmp_path, monkeypatch, the_kernel_sees_every_process
     ):

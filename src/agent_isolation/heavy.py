@@ -97,6 +97,10 @@ SLOT_MODE = 0o660
 
 #: The budget file: readable by everybody, writable by root only.
 BUDGET_NAME = "slots"
+
+#: The name every slot file carries: `slot-0`, `slot-1`, ... The pool is
+#: the directory that holds these files and the budget that counts them.
+SLOT_PREFIX = "slot-"
 BUDGET_MODE = 0o644
 
 #: THE THREE ANSWERS to "does one of OUR ancestors really hold a slot of the
@@ -142,7 +146,7 @@ def slot_names(slots: int) -> list[str]:
     `heavy` creates the ones that are missing, and the pool directory is not
     writable by anybody but root.
     """
-    return [f"slot-{slot}" for slot in range(slots)]
+    return [f"{SLOT_PREFIX}{slot}" for slot in range(slots)]
 
 
 def read_budget(cfg: Config) -> int | None:
@@ -1345,6 +1349,16 @@ def sweep_unpublished(directory: Path) -> list[str]:
     return removed
 
 
+#: Whose number a descriptor is. Four answers, because the questions are
+#: different: the number may be the pool's own, a number that is not a
+#: descriptor any more, a number that belongs to another file, or a number
+#: that could not be looked at -- and a LOOK THAT FAILED IS NOT AN ANSWER.
+NUMBER_OURS = "ours"
+NUMBER_GONE = "gone"
+NUMBER_ANOTHER = "another"
+NUMBER_UNKNOWN = "unknown"
+
+
 def descriptor_is_already_gone(error: BaseException) -> bool:
     """Whether the error says the NUMBER is not a descriptor any more.
 
@@ -1778,6 +1792,12 @@ class Retirement:
         be the number of another file by the time the release comes, so the
         directory behind the number is looked at first, and the number is
         closed only when it is still the directory the lock was taken on.
+
+        AND A CLOSE THAT WAS INTERRUPTED IS NOT TRIED AGAIN EITHER. The
+        number of a descriptor that was let go of may be the number of
+        another file by the time the next release comes, and the run that was
+        interrupted is on its way out -- so the handle is forgotten when the
+        close was tried, and the run goes on to its end with what it found.
         """
         failures: list[tuple[Path, str]] = []
         try:
@@ -1794,17 +1814,10 @@ class Retirement:
                         self._put_the_mode_back(handle, mode, path, failures)
                     finally:
                         # THE HANDLE IS CLOSED WHATEVER HAPPENED ABOVE. An
-                        # interrupt before the close would leave the descriptor
-                        # open -- and the handle is still in the list, so a
-                        # later release can close it.
-                        try:
-                            self._close_the_handle(handle, path, failures)
-                        finally:
-                            # The handle is forgotten AFTER the close was
-                            # tried: a close that failed is not tried again,
-                            # because the number may belong to another file
-                            # by then.
-                            self._forget_the_slot(handle)
+                        # interrupt BEFORE the close would leave the
+                        # descriptor open -- and the handle is still in the
+                        # list, so a later release can close it.
+                        self._close_the_handle(handle, path, failures)
             finally:
                 # THE POOL IS LET GO OF WHATEVER HAPPENED ABOVE. An interrupt
                 # in the loop must not leave the pool's lock held: the
@@ -1854,6 +1867,15 @@ class Retirement:
 
     def _close_the_handle(self, handle: IO[bytes], path: Path, failures: list[tuple[Path, str]]) -> None:
         """Close one slot file, and say what could not be done."""
+        # THE HANDLE IS GIVEN UP ON ONLY WHEN THE CLOSE IS ATTEMPTED. An
+        # interrupt that lands before this call leaves the handle in the
+        # list, and a later release can close it; a close that WAS tried is
+        # not tried again, because the number may belong to another file by
+        # then. So the handle is forgotten HERE, and not in a `finally`
+        # around the close: a `finally` runs even when the close was never
+        # entered, and that would leave a descriptor open with nobody left
+        # to close it.
+        self._forget_the_slot(handle)
         try:
             handle.close()
         except (OSError, ValueError) as error:
@@ -1890,16 +1912,34 @@ class Retirement:
         # and not a proof of what the name points at now: a directory that was
         # replaced since is named by the name the lock was taken on.
         directory = self._pool_directory
-        self._pool_directory = None
         if directory is None:
             directory = self.paths[0].parent if self.paths else Path('.')
-        if not self._the_number_is_ours(descriptor, directory, failures):
-            # THE NUMBER IS NOT THE DESCRIPTOR OF THE POOL ANY MORE. It is
-            # not unlocked and not closed: the lock went away with the
-            # descriptor it was taken on, and closing the number would close
-            # a file that has nothing to do with this retirement.
-            self._pool = None
-            self._pool_identity = None
+        verdict = self._whose_number_is_this(descriptor, directory, failures)
+        if verdict == NUMBER_GONE:
+            # THE NUMBER IS NOT A DESCRIPTOR ANY MORE. There is nothing left
+            # to let go of, and the lock went away with the descriptor it was
+            # taken on.
+            self._forget_the_pool()
+            return
+        if verdict == NUMBER_ANOTHER:
+            # THE NUMBER IS ANOTHER FILE'S. It is not unlocked and not
+            # closed: the lock went away with the descriptor this retirement
+            # had, and closing the number would close somebody else's file.
+            self._forget_the_pool()
+            return
+        if verdict == NUMBER_UNKNOWN:
+            # THE QUESTION WAS NOT ANSWERED. The number is not closed -- it
+            # may be another file's -- and the ownership is KEPT, so that a
+            # later release can try again: a release that gave the
+            # descriptor up would hold the lock for good. The operator is
+            # told that the lock may still be held.
+            failures.append(
+                (
+                    directory,
+                    "the pool's directory could not be looked at, so it was not closed and "
+                    "the lock may still be held",
+                )
+            )
             return
         unlock_error: Exception | None = None
         try:
@@ -1915,23 +1955,23 @@ class Retirement:
                 unlock_error = error
         finally:
             try:
-                self._close_the_pool(descriptor, directory, failures)
+                verdict = self._close_the_pool(descriptor, directory, failures)
             except (OSError, ValueError) as error:
                 # The same reason as for a slot file: the number of the
                 # descriptor may belong to somebody else by now, and it is
                 # not closed again.
+                verdict = NUMBER_OURS
                 if not descriptor_is_already_gone(error):
                     failures.append(
                         (directory, f"the pool's directory could not be closed ({error})")
                     )
-            finally:
+            if verdict != NUMBER_UNKNOWN:
                 # THE DESCRIPTOR IS FORGOTTEN ONLY AFTER THE CLOSE WAS
                 # DONE. The number is kept while the close is protected: an
                 # interrupt before the close would let go of a lock that a
                 # later release has to close, and a release that forgot the
                 # number would leave the lock held for good.
-                self._pool = None
-                self._pool_identity = None
+                self._forget_the_pool()
         if unlock_error is not None:
             # THE LOCK IS NOT HELD AFTERWARDS. Closing the directory lets go
             # of the lock, and the kernel lets go of the descriptor even when
@@ -1948,7 +1988,7 @@ class Retirement:
 
     def _close_the_pool(
         self, descriptor: int, directory: Path, failures: list[tuple[Path, str]]
-    ) -> None:
+    ) -> str:
         """Close the pool's directory, if it is still the one that was locked.
 
         THE NUMBER IS CHECKED AGAINST THE IDENTITY FIRST. The descriptor was
@@ -1958,24 +1998,29 @@ class Retirement:
         behind the number is looked at, and the number is closed only when it
         is still the directory the lock was taken on.
         """
-        if not self._the_number_is_ours(descriptor, directory, failures):
-            return
+        verdict = self._whose_number_is_this(descriptor, directory, failures)
+        if verdict != NUMBER_OURS:
+            return verdict
         os.close(descriptor)
+        return NUMBER_OURS
 
-    def _the_number_is_ours(
+    def _whose_number_is_this(
         self, descriptor: int, directory: Path, failures: list[tuple[Path, str]]
-    ) -> bool:
-        """Whether the number is still the descriptor of the pool's directory.
+    ) -> str:
+        """Whose number this is: the pool's, nobody's, another file's, or
+        an answer that could not be given.
 
         The number may be the number of another file by the time the release
         comes, and closing that number would close a file that has nothing to
         do with this retirement. So the directory behind the number is looked
         at, and the answer is compared with the identity the lock was taken
-        on.
+        on. A LOOK THAT FAILED IS NOT AN ANSWER: the number is neither the
+        pool's nor another file's, and the ownership is kept so that a later
+        release can try again.
         """
         identity = self._pool_identity
         if identity is None:
-            return True
+            return NUMBER_OURS
         try:
             current = identity_of(os.fstat(descriptor))
         except OSError as error:
@@ -1983,12 +2028,12 @@ class Retirement:
                 # The number is not a descriptor any more: there is nothing
                 # to close, and closing the number would close somebody
                 # else's file.
-                return False
+                return NUMBER_GONE
             # The directory could not be looked at, and the number is not
-            # known to be anybody else's: it is not closed again, and the
-            # operator is told.
+            # known to be anybody else's: it is not closed again, the
+            # ownership is kept, and the operator is told.
             failures.append((directory, f"the pool's directory could not be looked at ({error})"))
-            return False
+            return NUMBER_UNKNOWN
         if current != identity:
             failures.append(
                 (
@@ -1997,5 +2042,16 @@ class Retirement:
                     "another file's now, and it was not closed again",
                 )
             )
-            return False
-        return True
+            return NUMBER_ANOTHER
+        return NUMBER_OURS
+
+    def _forget_the_pool(self) -> None:
+        """Give up the descriptor of the pool's directory, and its name.
+
+        The name goes WITH the descriptor: a release that forgot the
+        descriptor would hold the lock for good, and a release that forgot
+        the name would name a directory it does not know.
+        """
+        self._pool = None
+        self._pool_identity = None
+        self._pool_directory = None

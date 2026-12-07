@@ -34,7 +34,9 @@ from .ansible import Ansible
 from .config import PRIVATE_DIR_NAMES, Config
 from .errors import AgentAccountError, eprint
 from .heavy import (
+    BUDGET_NAME,
     RETIRED_MODE,
+    SLOT_PREFIX,
     CouldNotBeLookedAt,
     NotAPlainFile,
     Retirement,
@@ -95,16 +97,59 @@ def _where_the_slot_is(path: Path) -> str:
 
     A path that cannot be REACHED keeps the record: there is no proof that
     the file is gone, only a proof that the path does not lead to it now.
+
+    AND THE FILE IS GONE ONLY WHEN THE DIRECTORY THAT HELD IT IS STILL THE
+    POOL. The pool is the directory that holds the pool's own files -- the
+    budget that counts the slots, or the slot files themselves. A directory
+    that holds none of them may be a directory that TOOK THE PLACE of the
+    pool, and a slot file that is missing under it says nothing about the
+    file the record named: that file may be there, under another name, in
+    the directory the pool was moved to.
     """
     try:
         os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
-        return SLOT_GONE if _the_way_there_is_open(path) else SLOT_UNREACHABLE
+        if not _the_way_there_is_open(path):
+            return SLOT_UNREACHABLE
+        if not _the_directory_is_still_the_pool(path.parent):
+            return SLOT_UNREACHABLE
+        return SLOT_GONE
     except OSError:
         # The question was not answered -- the path is there, or we were
         # not allowed to look. Either way the record is kept.
         return SLOT_THERE
     return SLOT_THERE
+
+
+def _the_directory_is_still_the_pool(directory: Path) -> bool:
+    """Whether the directory that held the slot is still the pool.
+
+    THE POOL IS THE DIRECTORY THAT HOLDS THE POOL'S OWN FILES: the budget
+    that says how many slots there are, or the slot files themselves. A
+    directory that holds none of them is not the pool the retirement worked
+    on -- it may be a directory that took the place of the pool -- and a
+    slot file that is missing under it says NOTHING about the file the record
+    named: the file may be there, under another name, in the directory the
+    pool was moved to.
+
+    The question is asked of the NAMES in the directory: a link is not a slot
+    file and not the budget, and a file that is not there is not there.
+    """
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        # The directory could not be looked at: it is not known to be the
+        # pool, and the record is kept.
+        return False
+    for entry in entries:
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        if entry.name == BUDGET_NAME or entry.name.startswith(SLOT_PREFIX):
+            return True
+    return False
 
 
 def _the_way_there_is_open(path: Path) -> bool:
@@ -1252,7 +1297,7 @@ class Rollback:
                 # looked at.
                 descriptor, info = open_a_plain_file(path)
             except FileNotFoundError:
-                if _the_way_there_is_open(path):
+                if _where_the_slot_is(path) == SLOT_GONE:
                     # The file is gone: it is not closed to anybody any more, so
                     # the record of it is taken back.
                     self._forget_the_retired_slot(slot.path)
