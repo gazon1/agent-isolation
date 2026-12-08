@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 
-from . import claims, systemd
+from . import claims, heavy, quarantine, systemd
 from .accounts import (
     LOCKABLE_PASSWORD_STATES,
     AccountUpdate,
@@ -39,6 +39,7 @@ from .heavy import (
     NotAPlainFile,
     Retirement,
     base_dir,
+    descriptor_is_already_gone,
     identity_of,
     open_a_plain_file,
     pool_dir,
@@ -74,6 +75,27 @@ def _what_a_directory_holds(path: str) -> tuple[str, tuple[str, ...]]:
     except OSError:
         return DIRECTORY_UNREADABLE, ()
     return (DIRECTORY_EMPTY if not entries else DIRECTORY_OCCUPIED), entries
+
+
+#: Where a recorded slot is: it is there, it is gone, or the path cannot
+#: reach it. THE ANSWER COMES FROM THE POOL, in `heavy`: the apply and the
+#: rollback ask the same question, and one answer is the one policy.
+SLOT_THERE = heavy.SLOT_THERE
+SLOT_GONE = heavy.SLOT_GONE
+SLOT_UNREACHABLE = heavy.SLOT_UNREACHABLE
+SLOT_UNKNOWN = heavy.SLOT_UNKNOWN
+
+
+def _the_pool_of_the_record(slot) -> tuple[int, int] | None:
+    """The identity of the pool the record was written in, when it names it.
+
+    A record written before the pool's identity was tracked names no pool,
+    and there is nothing to compare: such a record cannot be proved, and
+    the record of it is kept.
+    """
+    if slot.pool_device is None or slot.pool_inode is None:
+        return None
+    return (slot.pool_device, slot.pool_inode)
 
 
 @dataclass(frozen=True)
@@ -178,6 +200,28 @@ class AccountAction:
     #: the same rule the uid of the account follows, and the same window.
     expected_own_gid: int | None = None
     expected_group_gid: int | None = None
+    #: The identity each heavy directory must STILL carry for it to be this
+    #: apply's to remove: the (device, inode) the journal recorded when it
+    #: was created, or — for a record written before the proofs came forward
+    #: — the identity the host carried when the plan was built. It is read
+    #: again right before the removal, so a directory that was replaced in
+    #: between is KEPT instead of removed: a path is not a proof.
+    heavy_pool_identity: tuple[int, int] | None = None
+    heavy_base_identity: tuple[int, int] | None = None
+    #: The MARKER each heavy directory must STILL carry for it to be this
+    #: apply's to remove: the token that was written into the directory
+    #: when it was published. The marker is the proof of ownership; the
+    #: identity above is the check that the object at the path is the one
+    #: the marker was written into. A directory with no marker to expect is
+    #: a directory nobody may remove.
+    heavy_pool_marker: str | None = None
+    heavy_base_marker: str | None = None
+    #: Where the pool and the base were MOVED, when they were moved aside for
+    #: the removal. Empty when nothing was moved: a directory that was not
+    #: confirmed is not moved, and one that is not there is not moved
+    #: either.
+    quarantine_pool: str = ""
+    quarantine_base: str = ""
 
 
 @dataclass(frozen=True)
@@ -207,6 +251,10 @@ class RollbackFacts:
     #: each one carries. It is what tells our pool from a pool somebody else
     #: made at the same path — a path is not a proof, and neither is a name.
     heavy_identity: Mapping[str, tuple[int, int] | None] = field(default_factory=dict)
+    #: The heavy directories' MARKER as it is NOW: the token the directory
+    #: carries, or the answer that it carries none. The marker is the proof
+    #: of ownership; the identity says only which object is there.
+    heavy_markers: Mapping[str, claims.Marker] = field(default_factory=dict)
     #: The heavy directories whose identity could NOT be read. A claim about
     #: one of them is UNKNOWN, never ABSENT: the resource may well be there.
     heavy_unreadable: frozenset[str] = frozenset()
@@ -226,6 +274,7 @@ class RollbackFacts:
         object.__setattr__(self, "target_exists", _freeze_mapping(self.target_exists))
         object.__setattr__(self, "dump_present", _freeze_mapping(self.dump_present))
         object.__setattr__(self, "heavy_identity", _freeze_mapping(self.heavy_identity))
+        object.__setattr__(self, "heavy_markers", _freeze_mapping(self.heavy_markers))
 
 
 @dataclass(frozen=True)
@@ -337,6 +386,7 @@ def plan_rollback(
     sudoers = _plan_sudoers(state, facts, sudoers_path=sudoers_path, sudoers_rule=sudoers_rule)
     verdicts = pending_claims(state, facts, agent=agent, group=group)
     confirmed = frozenset(key for key, verdict in verdicts.items() if verdict == PENDING_CONFIRMED)
+    host = _claim_host(facts, agent=agent, group=group)
     account = _plan_account(
         state,
         facts,
@@ -348,6 +398,7 @@ def plan_rollback(
         heavy_pool=heavy_pool,
         dry_run=dry_run,
     )
+    ours_heavy_pool = _the_resource_is_ours(state, host, verdicts, "heavy-pool", agent=agent, group=group)
     return RollbackPlan(
         agent=agent,
         group=group,
@@ -359,12 +410,15 @@ def plan_rollback(
         owns_own_group=state.owns("own-group"),
         owns_heavy_pool=state.owns("heavy-pool"),
         owns_heavy_base=state.owns("heavy-base"),
-        # The pool is taken away when the journal says this tool made it, or
-        # when the host CONFIRMS a pending claim about it. A pending claim on
-        # its own does not: a pool that cannot be shown to be ours is not
-        # ours to take away.
-        take_pool=state.owns("heavy-pool") or "heavy-pool" in confirmed,
-        pool_paths=facts.pool_paths if (state.owns("heavy-pool") or "heavy-pool" in confirmed) else (),
+        # The pool is taken away when this tool made it AND the host agrees
+        # that the pool at that path is the one it made: the SAME answer the
+        # account's removal gets. The journal's word alone is not enough — a
+        # pool that was replaced at the same path is somebody else's pool,
+        # and taking it away would change the modes of files that are not
+        # this tool's. A pending claim on its own does not either: a pool
+        # that cannot be shown to be ours is not ours to take away.
+        take_pool=ours_heavy_pool,
+        pool_paths=facts.pool_paths if ours_heavy_pool else (),
         targets=targets,
         sudoers=sudoers,
         account=account,
@@ -411,6 +465,7 @@ def _claim_host(facts: RollbackFacts, *, agent: str, group: str) -> claims.Claim
         group_exists={group: facts.group_exists, agent: facts.own_group_exists},
         group_gid=dict(facts.group_gid),
         identity=dict(facts.heavy_identity),
+        markers=dict(facts.heavy_markers),
         unreadable=facts.heavy_unreadable,
     )
 
@@ -443,6 +498,106 @@ def pending_claims(state: State, facts: RollbackFacts, *, agent: str, group: str
         key: claims.check(key, claim.fact, host, agent=agent, group=group)
         for key, claim in state.pending.items()
     }
+
+
+def _the_resource_is_ours(
+    state: State,
+    host: claims.ClaimHost,
+    verdicts: Mapping[str, str],
+    key: str,
+    *,
+    agent: str,
+    group: str,
+) -> bool:
+    """Whether a resource is OURS — the journal says so, and the host AGREES.
+
+    ONE ANSWER, FOR EVERYBODY WHO ASKS. The plan asks it when it decides
+    what to remove, and the pool's own removal asks it again: a pool that is
+    taken away on the journal's word alone, while the account's removal asks
+    the host, is a pool that may belong to somebody else.
+
+    * a claim the host CONFIRMED is ours — the host proved it;
+    * a resource the journal does not claim at all is not ours;
+    * a HEAVY directory whose record carries no proof is NOT ours: the
+      journal says "created" and names a directory, and a name is not a
+      proof — the directory may be one somebody else made, and the
+      filesystem hands an inode number out again, so the journal's own
+      word is not enough for a directory that is about to be removed;
+    * a record of the ACCOUNT or of a GROUP written before the proofs
+      carries no proof, and the journal's own word is the proof it always
+      was;
+    * otherwise the proof is compared with what the host says, and only a
+      CONFIRMED (or an ABSENT — there is nothing to undo) answer is ours.
+    """
+    if verdicts.get(key) == PENDING_CONFIRMED:
+        return True
+    if not state.owns(key):
+        return False
+    proof = state.proofs.get(key)
+    if not proof:
+        # A HEAVY DIRECTORY WITHOUT A PROOF IS NOT OURS. The record says
+        # "created" and names a path: the (device, inode) it does not
+        # carry cannot be asked for, and the marker that would prove it is
+        # not there either — so nothing may be taken away, and the record
+        # stays for the operator to settle by hand.
+        return key not in ("heavy-base", "heavy-pool")
+    verdict = claims.check(key, proof, host, agent=agent, group=group)
+    return verdict in (claims.CONFIRMED, claims.ABSENT)
+
+
+def _the_identity_to_expect(state: State, facts: RollbackFacts, key: str) -> tuple[int, int] | None:
+    """The identity a heavy directory must STILL carry to be ours to remove.
+
+    The journal's proof is the identity the object was CREATED with, and it
+    is what the directory must still carry. A record written before the
+    proofs carries none — and then what the host carried when the plan was
+    built is what the directory must still carry, so a directory that was
+    replaced in between is caught all the same.
+    """
+    proof = _the_fact_the_journal_keeps(state, key)
+    if proof:
+        recorded, _marker = claims.decode_proof(proof)
+        if recorded is not None:
+            return recorded
+    return facts.heavy_identity.get(key)
+
+
+def _the_fact_the_journal_keeps(state: State, key: str) -> str:
+    """The PROOF the journal keeps about a resource -- where it keeps it.
+
+    A resource this apply created is written down TWICE: as a claim, once it
+    is a fact, and as a PENDING claim, from before the object exists. A
+    publish that was killed between the two leaves the pending claim and no
+    fact -- and the pending claim carries the proof all the same, because
+    the proof is written BEFORE the object is published. So the proof is
+    asked for in both places, and the fact wins when both are there.
+    """
+    proof = state.proofs.get(key)
+    if proof:
+        return proof
+    claim = state.pending.get(key)
+    return claim.fact if claim is not None else ""
+
+
+def _the_marker_to_expect(state: State, key: str) -> str | None:
+    """The MARKER a heavy directory must STILL carry to be ours to remove.
+
+    The marker is the proof of ownership: a random token written into the
+    directory when it was published, and kept there in a file only root may
+    write. A directory that took the pool's place carries no marker, and a
+    marker that cannot be read proves nothing.
+
+    A record written before this tool kept markers names NO marker, and
+    there is nothing to fall back on: the identity it does carry says
+    which directory is there now, and not which one was made — and a
+    filesystem hands an inode number out again. So the answer is None, and
+    a directory nobody may prove is KEPT.
+    """
+    proof = _the_fact_the_journal_keeps(state, key)
+    if not proof:
+        return None
+    _recorded, marker = claims.decode_proof(proof)
+    return marker
 
 
 def _plan_sudoers(
@@ -514,15 +669,7 @@ def _plan_account(
         A record written before the proofs carries no proof at all, and the
         journal's own word is the proof it always was.
         """
-        if key in confirmed:
-            return True
-        if not state.owns(key):
-            return False
-        proof = state.proofs.get(key)
-        if not proof:
-            return True
-        verdict = claims.check(key, proof, host, agent=agent, group=group)
-        return verdict in (claims.CONFIRMED, claims.ABSENT)
+        return _the_resource_is_ours(state, host, verdicts, key, agent=agent, group=group)
 
     ours_user = ours("user")
     ours_group = ours("group")
@@ -807,6 +954,10 @@ def _plan_account(
         expected_uid=expected_uid,
         expected_own_gid=expected_own_gid,
         expected_group_gid=expected_group_gid,
+        heavy_pool_identity=_the_identity_to_expect(state, facts, "heavy-pool"),
+        heavy_base_identity=_the_identity_to_expect(state, facts, "heavy-base"),
+        heavy_pool_marker=_the_marker_to_expect(state, "heavy-pool"),
+        heavy_base_marker=_the_marker_to_expect(state, "heavy-base"),
     )
 
 
@@ -884,10 +1035,12 @@ class Rollback:
         # rollback that believes a path removes a directory this tool never
         # made.
         heavy_identity: dict[str, tuple[int, int] | None] = {}
+        heavy_markers: dict[str, claims.Marker] = {}
         heavy_unreadable: set[str] = set()
         for key, path in (("heavy-base", base_dir(cfg)), ("heavy-pool", pool_dir(cfg))):
             found, could_not_read = claims.read_identity(path)
             heavy_identity[key] = found
+            heavy_markers[key] = claims.read_marker(path)
             if could_not_read:
                 heavy_unreadable.add(key)
 
@@ -922,6 +1075,7 @@ class Rollback:
             sudoers_content=sudoers_content,
             pool_paths=pool_paths,
             heavy_identity=heavy_identity,
+            heavy_markers=heavy_markers,
             heavy_unreadable=frozenset(heavy_unreadable),
             home_state=home_state,
             home_entries=home_entries,
@@ -1007,7 +1161,11 @@ class Rollback:
         # pool lost, and the pool belongs to the host.
         slot_failures = self._restore_the_retired_slots()
         if plan.take_pool:
-            self._take_the_pool()
+            pool_take_failures = self._take_the_pool(
+                plan.account.heavy_pool_identity, plan.account.heavy_pool_marker
+            )
+        else:
+            pool_take_failures = []
         try:
             # The roots passed to `rollback` are NOT a licence to clean them: a target is
             # this script's only when the RECORD says so.
@@ -1050,7 +1208,19 @@ class Rollback:
             # still there.
             sudoers_incomplete = self._execute_sudoers(plan.sudoers)
             account_incomplete = self._execute_account(plan.account)
-            complete = account_incomplete is None and sudoers_incomplete is None and not slot_failures
+            # THE POOL IS LET GO OF BEFORE THE COMPLETION IS DECIDED. A pool
+            # whose directory could not be closed may still hold its lock,
+            # and a rollback that called itself finished while the lock is
+            # held would destroy the journal that says what is still there.
+            pool_failures = self._release_pool()
+            pool_outstanding = self._retirement is not None and self._retirement.still_owns_something
+            complete = (
+                account_incomplete is None
+                and sudoers_incomplete is None
+                and not slot_failures
+                and not pool_take_failures
+                and not pool_outstanding
+            )
             # The record is removed LAST: a failed step above (`userdel` refuses an
             # account with running processes) must leave the snapshots in place, or the
             # next rollback falls back to REMOVING entries instead of restoring them.
@@ -1059,6 +1229,11 @@ class Rollback:
             if complete:
                 self.store.destroy()
                 print("=== rolled back; the worktrees, their branches and their git data were not touched ===")
+                # WHAT THE POOL'S RELEASE FOUND is said even when the
+                # rollback is finished: the lock is gone, and the operator
+                # still has to know that the unlock did not work.
+                for problem in pool_failures:
+                    eprint(f"note: {problem}")
             else:
                 # EVERY reason, not only the first one: the operator has to
                 # know what is left, and the first reason alone does not say
@@ -1066,7 +1241,13 @@ class Rollback:
                 # separate steps, and each of them may have its own reason.
                 reasons = [
                     part
-                    for part in (account_incomplete, sudoers_incomplete, *slot_failures)
+                    for part in (
+                        account_incomplete,
+                        sudoers_incomplete,
+                        *slot_failures,
+                        *pool_take_failures,
+                        *pool_failures,
+                    )
                     if part
                 ]
                 reason = "; ".join(reasons) or "a step could not be completed"
@@ -1075,7 +1256,9 @@ class Rollback:
         finally:
             self._release_pool()
 
-    def _take_the_pool(self) -> None:
+    def _take_the_pool(
+        self, expected: tuple[int, int] | None, marker: str | None
+    ) -> list[str]:
         """Close the shared pool to new participants and prove it is empty.
 
         The pool is a directory of slot files the kernel `flock`s, so "taking
@@ -1098,25 +1281,58 @@ class Rollback:
         close. So a dry run that would refuse for real refuses in the plan,
         and a plan that would go through says so. No lock held, no mode
         changed: the host it reports about is the host it leaves.
+
+        THE POOL IS LOOKED AT BEFORE ANY SLOT FILE IS TOUCHED. Taking the
+        pool away means changing the MODE of the slot files inside it, and
+        the files at that path belong to the directory that is there now —
+        not to the directory this tool made. So the pool's identity is read
+        right here, right before the retirement starts: a pool that was
+        replaced is somebody else's pool, its slot files keep their modes,
+        and the rollback says what it kept. The answer is the same answer
+        the account's removal gets — ONE policy, asked in one place.
+
+        The answer is the list of what could not be done — empty when the
+        pool was taken away, and the reason when it was not.
         """
+        verdict, why = self._the_heavy_directory_verdict(
+            pool_dir(self.cfg), expected, marker
+        )
+        if verdict == claims.ABSENT:
+            return []
+        if verdict != claims.CONFIRMED:
+            return [f"the shared pool was not taken away: {why}"]
         paths = slot_files(self.cfg)
         if self.cfg.dry_run:
             prove_the_pool_is_free(paths, "be removed")
-            return
+            return []
         self._retirement = Retirement(paths, action="be removed")
         self._retirement.close()
+        return []
 
-    def _release_pool(self) -> None:
+    def _release_pool(self) -> list[str]:
         """Let go of the shared pool's files.
 
         The modes go back with them: a rollback that did not remove the pool
         must leave a pool that still works, and a closed slot is a slot no
         participant may take.
+
+        THE OWNERSHIP IS KEPT WHEN SOMETHING IS STILL OURS. A release that
+        could not answer whether a number is still ours keeps the descriptor,
+        so that a later release can try again -- and a rollback that threw
+        the retirement away would throw that chance away with it, and the
+        pool's lock would be held for good.
+
+        The answer is the list of what could not be let go of -- empty when
+        the pool was let go of -- and it is said to the operator even when the
+        rollback is finished: the lock is gone, and the operator still has to
+        know that the unlock did not work.
         """
         if self._retirement is None:
-            return
-        self._retirement.release()
-        self._retirement = None
+            return []
+        problems = self._retirement.release()
+        if not self._retirement.still_owns_something:
+            self._retirement = None
+        return [f"{path}: {problem}" for path, problem in problems]
 
     def _restore_the_retired_slots(self) -> list[str]:
         """Put the mode back on the slot files a failed apply closed.
@@ -1157,6 +1373,12 @@ class Rollback:
         every slot was restored.
         """
         failures: list[str] = []
+        #: The interrupts that landed while the slots were walked. An
+        #: interrupt is not an ordinary failure of one slot: it is kept
+        #: here and goes on its way when the slots are walked -- so that
+        #: the other slots are still restored, and the operator's Ctrl-C is
+        #: not swallowed by the report.
+        interrupts: list[BaseException] = []
         for slot in list(self.state.retired):
             path = Path(slot.path)
             if slot.device is None or slot.inode is None:
@@ -1164,8 +1386,58 @@ class Rollback:
                 # the path says WHERE, not WHICH. So the verdict is UNKNOWN
                 # — the file is left alone, and the record is kept, because
                 # a journal that forgets it cannot explain a closed slot.
+                    where = heavy.where_the_slot_is(path, _the_pool_of_the_record(slot))
+                    if where == SLOT_GONE:
+                        # A FILE THAT IS GONE NEEDS NOTHING: there is no slot
+                        # left to lose, and the record of it has nothing left to
+                        # say. And a file that is gone is a file the way to it
+                        # leads to is open all the way, and the file itself is
+                        # not there any more.
+                        self._forget_the_retired_slot(slot.path)
+                        continue
+                    if where == SLOT_UNREACHABLE:
+                        # THE PATH DOES NOT LEAD TO THE FILE, AND THAT IS NOT A
+                        # PROOF THAT THE FILE IS GONE: the directory that held
+                        # it may have been renamed. The record is kept, and the
+                        # operator is told that it cannot be reached.
+                        failures.append(
+                            f"the slot {path} cannot be reached, so the record of it is kept — the "
+                            "directory that held it may have been renamed, and the file may be there"
+                        )
+                        eprint(f"note: {failures[-1]}")
+                        continue
+                    if where == SLOT_UNKNOWN:
+                        # THE POOL THAT HELD THE SLOT CANNOT BE PROVED. An
+                        # older journal wrote the record without the pool's
+                        # identity, and the directory that is found now may
+                        # be a directory that took the pool's place -- so
+                        # what it holds says nothing about the file the
+                        # record named. The record is kept, and the operator
+                        # is told: the file may be there, under another name,
+                        # in the directory the pool was moved to.
+                        failures.append(
+                            f"the slot {path} is not there, and the pool that held it cannot be "
+                            "proved — an older journal wrote the record without the pool's "
+                            "identity, so the file may be there, under another name, in the "
+                            "directory the pool was moved to"
+                        )
+                        eprint(f"note: {failures[-1]}")
+                        continue
+                    failures.append(
+                        f"the record of the slot {path} names no identity — an older journal wrote it "
+                        "without one, and the file at that path cannot be told apart from the one this "
+                        "apply closed, so its mode was not changed"
+                    )
+                    eprint(f"note: {failures[-1]}")
+                    continue
+            if slot.marker is None:
+                # A RECORD WITHOUT A PIN IS NOT A PROOF. The identity says
+                # which file is there now, and a filesystem hands an inode
+                # number out again — so the file at the path may be one
+                # that took the closed file's place. The record is kept,
+                # and the operator is told.
                 failures.append(
-                    f"the record of the slot {path} names no identity — an older journal wrote it "
+                    f"the record of the slot {path} names no marker — an older journal wrote it "
                     "without one, and the file at that path cannot be told apart from the one this "
                     "apply closed, so its mode was not changed"
                 )
@@ -1178,9 +1450,47 @@ class Rollback:
                 # looked at.
                 descriptor, info = open_a_plain_file(path)
             except FileNotFoundError:
-                # The file is gone: it is not closed to anybody any more, so
-                # the record of it is taken back.
-                self._forget_the_retired_slot(slot.path)
+                where = heavy.where_the_slot_is(path, _the_pool_of_the_record(slot))
+                if where == SLOT_GONE:
+                    # The file is gone: it is not closed to anybody any more, so
+                    # the record of it is taken back.
+                    self._forget_the_retired_slot(slot.path)
+                    continue
+                if where == SLOT_UNKNOWN:
+                    # THE POOL THAT HELD THE SLOT CANNOT BE PROVED. The file
+                    # is not there, and a directory that took the pool's place
+                    # may hold files with the pool's own names -- so what the
+                    # directory holds says nothing about the file the record
+                    # named. The record is kept, and the operator is told.
+                    failures.append(
+                        f"the slot {path} is not there, and the pool that held it cannot be "
+                        "proved — an older journal wrote the record without the pool's "
+                        "identity, so the file may be there, under another name, in the "
+                        "directory the pool was moved to"
+                    )
+                    eprint(f"note: {failures[-1]}")
+                    continue
+                # THE PATH DOES NOT LEAD TO THE FILE, AND THAT IS NOT A PROOF
+                # THAT THE FILE IS GONE: a part of the path before the last one
+                # is not a directory that is really there, so the directory
+                # that held the slot may have been renamed. The record is kept,
+                # and the operator is told that it cannot be reached.
+                failures.append(
+                    f"the slot {path} cannot be reached, so its mode was not put back — the "
+                    "directory that held it may have been renamed, and the file may be there"
+                )
+                eprint(f"note: {failures[-1]}")
+                continue
+            except NotADirectoryError:
+                # The same answer, and for the same reason: the kernel says
+                # that one of the parts before the last one is not a directory,
+                # and that is an answer about the PATH — not proof that the
+                # file this apply closed is gone.
+                failures.append(
+                    f"the slot {path} cannot be reached, so its mode was not put back — the "
+                    "directory that held it may have been renamed, and the file may be there"
+                )
+                eprint(f"note: {failures[-1]}")
                 continue
             except NotAPlainFile:
                 failures.append(
@@ -1194,16 +1504,74 @@ class Rollback:
                 )
                 eprint(f"note: {failures[-1]}")
                 continue
+            except InterruptedError:
+                # AN INTERRUPT LANDED IN THE OPEN. `InterruptedError` is an
+                # `OSError`, so without this branch the operator's Ctrl-C
+                # would be read as "the slot could not be reopened" -- an
+                # ordinary failure of one slot, in a rollback that would go
+                # on as if nothing had happened. The interrupt goes on its
+                # way, and the record is kept.
+                raise
             except OSError as error:
                 failures.append(f"the slot {path} could not be reopened ({error.strerror or error})")
                 eprint(f"note: {failures[-1]}; its mode was not put back")
                 continue
             restored = False
             try:
+                pool_identity = _the_pool_of_the_record(slot)
+                if pool_identity is not None and not heavy.the_directory_is_the_pool(
+                    path.parent, pool_identity
+                ):
+                    # THE SLOT WAS NOT FOUND IN THE POOL THIS APPLY CLOSED IT
+                    # IN. The file at the path may be the file the record
+                    # names -- a hard link carries the same identity -- and
+                    # the directory it sits in is not the pool: so the mode
+                    # is NOT put back, the record is KEPT, and the operator
+                    # is told. A record that names no pool cannot be proved
+                    # at all, so its record is kept all the same.
+                    failures.append(
+                        f"the slot {path} is not in the pool this apply closed it in — its mode was "
+                        "not changed"
+                    )
+                    eprint(f"note: {failures[-1]}")
+                    continue
                 if identity_of(info) != (slot.device, slot.inode):
                     failures.append(
                         f"the slot {path} is not the file this apply closed — it was replaced; "
                         "its mode was not changed"
+                    )
+                    eprint(f"note: {failures[-1]}")
+                    continue
+                # THE PIN IS THE PROOF, and it is asked about AFTER the
+                # identity: the identity says which file is there now, and
+                # the pin says whether it is the one that was closed. The
+                # pin holds the closed file's inode alive, so the inode
+                # cannot have been handed out to a stranger — and a file
+                # that took the closed file's place is a different inode,
+                # which the pin says so.
+                pinned, unreadable = claims.read_pin(
+                    claims.pin_dir(self.cfg.state_dir), slot.marker
+                )
+                if unreadable:
+                    failures.append(
+                        f"the slot {path} cannot be proved — the pin that holds the closed file's "
+                        "inode could not be read, so nobody may say what the file at that path is; "
+                        "its mode was not changed"
+                    )
+                    eprint(f"note: {failures[-1]}")
+                    continue
+                if pinned is None:
+                    failures.append(
+                        f"the slot {path} cannot be proved — the pin that holds the closed file's "
+                        "inode is gone, so the file at that path may be one that took its place; "
+                        "its mode was not changed"
+                    )
+                    eprint(f"note: {failures[-1]}")
+                    continue
+                if pinned != (slot.device, slot.inode):
+                    failures.append(
+                        f"the slot {path} is not the file this apply closed — the pin holds another "
+                        "file; its mode was not changed"
                     )
                     eprint(f"note: {failures[-1]}")
                     continue
@@ -1218,6 +1586,12 @@ class Rollback:
                 elif current == RETIRED_MODE:
                     try:
                         os.fchmod(descriptor, slot.mode)
+                    except InterruptedError:
+                        # AN INTERRUPT LANDED IN THE CHANGE THAT PUTS THE
+                        # MODE BACK. The mode may or may not be back, and
+                        # the operator's Ctrl-C is not an ordinary failure
+                        # of one slot: it goes on its way.
+                        raise
                     except OSError as error:
                         failures.append(
                             f"the mode of the slot {path} was not put back ({error.strerror or error})"
@@ -1237,15 +1611,78 @@ class Rollback:
                     eprint(f"note: {failures[-1]}")
                     continue
             finally:
-                os.close(descriptor)
+                # A CLOSE THAT FAILED IS A PROBLEM, NOT A CRASH. The kernel
+                # lets go of the descriptor even when the close reports an
+                # error, so the close is not tried again -- and the error is
+                # reported, because the caller has to know about it: the
+                # error may mean a writeback that failed, and nothing else
+                # says so. The descriptor is NOT held open: the kernel let
+                # go of it all the same.
+                try:
+                    os.close(descriptor)
+                except InterruptedError as error:
+                    # A CLOSE THAT WAS INTERRUPTED IS NOT A CLOSE THAT
+                    # HAPPENED. The descriptor may still be open, and the
+                    # operator has to know that -- the note does NOT say the
+                    # descriptor was let go of all the same, because nobody
+                    # knows that but the kernel.
+                    failures.append(
+                        f"the slot {path} could not be closed ({error}) — the close was "
+                        "interrupted, so the descriptor may still be open"
+                    )
+                    eprint(f"note: {failures[-1]}")
+                    interrupts.append(error)
+                except (OSError, ValueError) as error:
+                    # A descriptor that is NOT open any more is not a
+                    # problem: there is nothing left to let go of, and the
+                    # mode is already back.
+                    if not descriptor_is_already_gone(error):
+                        failures.append(
+                            f"the slot {path} could not be closed ({getattr(error, 'strerror', None) or error}) "
+                            "— the descriptor was let go of all the same, and the error may mean a "
+                            "writeback that failed"
+                        )
+                        eprint(f"note: {failures[-1]}")
             if restored:
                 self._forget_the_retired_slot(slot.path)
+        if interrupts:
+            # THE INTERRUPT GOES ON ITS WAY. The slots are walked first, so
+            # that the pool is left whole as far as it can be -- and the
+            # interrupt is not swallowed by the report: it is raised, and
+            # the journal is kept, because the rollback did not finish.
+            #
+            # AND EVERY INTERRUPT OF THIS WALK GOES ON ITS WAY. When more
+            # than one landed, the others are CHAINED to the one that is
+            # raised and are NOT written into it as notes: a note is prose,
+            # and an interrupt has to stay an exception.
+            interrupt = interrupts[0]
+            for other in interrupts[1:]:
+                # THE CHAIN IS EXCEPTIONS ALL THE WAY DOWN. The cause is used
+                # and not the context, because the context is what Python
+                # fills in for itself when an exception is raised inside a
+                # handler -- and here the raised one IS the one that was
+                # handled, so its context would say it caused itself.
+                other.__cause__ = interrupt
+                interrupt = other
+            raise interrupt
         return failures
 
     def _forget_the_retired_slot(self, path: str) -> None:
         """Take the record of a retired slot back: it is not closed any more."""
+        # THE PIN GOES WITH THE RECORD -- and it goes AFTER the record is
+        # gone. A pin holds the closed file's inode alive, and the record is
+        # what names it: a pin that was let go of first would leave a record
+        # that names a proof which is not there any more, and the next run
+        # would keep a slot it cannot prove. A pin that outlives its record
+        # is debris, and debris is swept.
+        marker = None
+        for slot in self.state.retired:
+            if slot.path == path:
+                marker = slot.marker
+                break
         self.state = unretired(self.state, path)
         self.store.save(self.state)
+        claims.drop_pin(claims.pin_dir(self.cfg.state_dir), marker)
 
     def _restore(self, key: str, record: TargetRecord) -> bool:
         """Put a snapshot back. A path named in the dump may be gone by now — a file
@@ -1404,6 +1841,10 @@ class Rollback:
         remove_user = action.remove_user
         remove_own_group = action.remove_own_group
         remove_group = action.remove_group
+        remove_heavy_base = action.remove_heavy_base
+        remove_heavy_pool = action.remove_heavy_pool
+        quarantine_base = action.quarantine_base
+        quarantine_pool = action.quarantine_pool
 
         if remove_user:
             verdict = self._the_account_verdict(action)
@@ -1458,14 +1899,161 @@ class Rollback:
                         f"the {action.group} group on the host is not the one this apply created"
                     )
 
+        # THE HEAVY DIRECTORIES ARE CHECKED THE SAME WAY, AND LATER: they are
+        # the last things to go, and the check happens right before the
+        # playbook is asked to remove them. A directory that was replaced in
+        # between the plan and the removal is somebody else's directory: it
+        # is KEPT, the playbook is NOT told to remove that path, and the
+        # journal stays.
+        if remove_heavy_pool:
+            verdict, why = self._the_heavy_directory_verdict(
+                Path(action.heavy_pool), action.heavy_pool_identity, action.heavy_pool_marker
+            )
+            if verdict == claims.ABSENT:
+                notes.append("the shared pool is already gone")
+            elif verdict != claims.CONFIRMED:
+                remove_heavy_pool = False
+                notes.append(f"kept the shared pool: {why}")
+                restorable = False
+                incomplete = incomplete or (
+                    "the shared pool on the host is not the one this apply created"
+                )
+            else:
+                moved = self._take_the_directory_aside(
+                    Path(action.heavy_pool), action.heavy_pool_identity, action.heavy_pool_marker
+                )
+                if moved.moved:
+                    quarantine_pool = str(moved.moved_to)
+                else:
+                    remove_heavy_pool = False
+                    notes.append(f"kept the shared pool: {moved.detail}")
+                    restorable = False
+                    incomplete = incomplete or (
+                        "the shared pool could not be taken away, so it was kept"
+                    )
+
+        if remove_heavy_base:
+            verdict, why = self._the_heavy_directory_verdict(
+                Path(action.heavy_base), action.heavy_base_identity, action.heavy_base_marker
+            )
+            if verdict == claims.ABSENT:
+                notes.append("the shared pool's base directory is already gone")
+            elif verdict != claims.CONFIRMED:
+                remove_heavy_base = False
+                notes.append(f"kept the shared pool's base directory: {why}")
+                restorable = False
+                incomplete = incomplete or (
+                    "the shared pool's base directory on the host is not the one this apply created"
+                )
+            else:
+                moved = self._take_the_directory_aside(
+                    Path(action.heavy_base), action.heavy_base_identity, action.heavy_base_marker
+                )
+                if moved.moved:
+                    quarantine_base = str(moved.moved_to)
+                else:
+                    remove_heavy_base = False
+                    notes.append(f"kept the shared pool's base directory: {moved.detail}")
+                    restorable = False
+                    incomplete = incomplete or (
+                        "the shared pool's base directory could not be taken away, so it was kept"
+                    )
+
         return replace(
             action,
             remove_user=remove_user,
             remove_own_group=remove_own_group,
             remove_group=remove_group,
+            remove_heavy_base=remove_heavy_base,
+            remove_heavy_pool=remove_heavy_pool,
+            quarantine_base=quarantine_base,
+            quarantine_pool=quarantine_pool,
             notes=action.notes + tuple(notes),
             restorable=restorable,
             incomplete=incomplete,
+        )
+
+    def _the_heavy_directory_verdict(
+        self, path: Path, expected: tuple[int, int] | None, marker: str | None
+    ) -> tuple[str, str]:
+        """What the host says about a heavy directory RIGHT NOW.
+
+        The MARKER and the identity are read here, at the moment the answer
+        is needed, and not remembered from the plan: the same rule the uid
+        of the account and the gid of the groups follow, and the same
+        window. Four answers:
+
+        * CONFIRMED — the directory carries the marker this apply gave it,
+          and the identity it was created with;
+        * ABSENT — it is not on the host: there is nothing to undo;
+        * FOREIGN — it is there and it is provably somebody else's: it is
+          KEPT, and the operator is told;
+        * UNKNOWN — it is there and it cannot be told apart from ours, or it
+          could not be looked at: it is KEPT, the journal is KEPT, and the
+          operator is told.
+
+        THE MARKER IS THE PROOF, and the identity is the check that the
+        object at the path is the one the marker was written into. A
+        directory that carries no marker is a directory this tool did not
+        make -- the (device, inode) alone says only which directory is
+        there now, and a filesystem hands an inode number out again.
+        A directory whose marker cannot be read is UNKNOWN: nobody may say
+        anything about it.
+
+        A SYMLINK AT THE PATH IS NOT THE DIRECTORY. The name is read with
+        `lstat`, so a link is told apart from the directory it points at —
+        and a link is not a pool, whatever it may lead to.
+
+        A DIRECTORY THAT CANNOT BE READ IS NOT AN EMPTY ONE. The slot files
+        of a pool nobody may list are a pool nobody may confirm the contents
+        of, and the mode of a file that may be in there is not this tool's to
+        change.
+        """
+        identity, unreadable = claims.read_identity(path)
+        if unreadable:
+            return claims.UNKNOWN, f"{path} could not be looked at"
+        if identity is None:
+            return claims.ABSENT, f"{path} is not there any more"
+        if marker is None:
+            return claims.UNKNOWN, (
+                f"no marker of {path} is recorded, so it cannot be confirmed as this tool's — an "
+                "older journal wrote no marker, and a directory nobody may prove is kept"
+            )
+        found = claims.read_marker(path)
+        if found.unreadable:
+            return claims.UNKNOWN, f"the marker of {path} could not be read"
+        if found.absent or found.token != marker:
+            return claims.FOREIGN, f"{path} is not the one this apply created — it was replaced"
+        if expected is None or identity != expected:
+            return claims.FOREIGN, f"{path} is not the one this apply created — it was replaced"
+        try:
+            os.listdir(path)
+        except OSError:
+            return claims.UNKNOWN, f"{path} cannot be read"
+        return claims.CONFIRMED, ""
+
+    def _take_the_directory_aside(
+        self, path: Path, expected: tuple[int, int] | None, marker: str | None
+    ) -> quarantine.Quarantined:
+        """Move the directory aside, so that what is removed is provably ours.
+
+        THE CHECK AND THE REMOVAL ARE NOT ONE STEP. The identity is read,
+        the directory is MOVED into the tool's own quarantine, and the object
+        at its NEW name is looked at again: a name can be taken over between
+        the check and the change, and an object behind a name that is ours is
+        not the object this tool made. The removal that follows is of the
+        object in the quarantine — a place nobody else may write in.
+
+        The dry run changes nothing: the directory is named, and the
+        playbook is asked what it WOULD remove.
+        """
+        if self.cfg.dry_run:
+            return quarantine.Quarantined(path, "")
+        return quarantine.take_the_object_at(
+            path,
+            expected,
+            quarantine=quarantine.quarantine_dir(self.cfg.state_dir),
+            marker=marker,
         )
 
     def _the_account_verdict(self, action: AccountAction) -> tuple[str, str] | None:
@@ -1678,6 +2266,11 @@ class Rollback:
             "agent_heavy_pool": action.heavy_pool,
             "agent_heavy_remove_base": action.remove_heavy_base,
             "agent_heavy_remove_pool": action.remove_heavy_pool,
+            # WHERE THE DIRECTORIES WERE MOVED TO. The playbook removes what
+            # was moved aside — an object in the tool's own quarantine — and
+            # never a path that somebody else may have taken over.
+            "agent_heavy_quarantine_base": action.quarantine_base,
+            "agent_heavy_quarantine_pool": action.quarantine_pool,
             # The baseline the manager is restored to: "no" means the
             # lingering is turned off and the manager stopped, "yes" means
             # both are left alone, and "unknown" means nobody knows what the
@@ -1686,7 +2279,33 @@ class Rollback:
             "agent_linger_marker_path": str(systemd.LINGER_DIR / action.agent),
         }
         self.ansible.run(variables, check=self.cfg.dry_run)
+        for what, moved in (
+            ("shared pool", action.quarantine_pool),
+            ("base directory", action.quarantine_base),
+        ):
+            if moved and not self.cfg.dry_run:
+                print(f"the {what} was moved aside to {moved} and is removed there")
+        self._the_quarantine_is_emptied()
         return action.incomplete
+
+    def _the_quarantine_is_emptied(self) -> None:
+        """The quarantine is this tool's own directory, and it is emptied.
+
+        The playbook removes what was moved aside, and what is left is the
+        empty directory the tool made for it. A directory the tool made is
+        the tool's to remove -- and one that is NOT empty means something is
+        still there, which the operator has to hear about: it is a leftover
+        of this rollback and not of the host.
+        """
+        if self.cfg.dry_run:
+            return
+        directory = quarantine.quarantine_dir(self.cfg.state_dir)
+        try:
+            directory.rmdir()
+        except FileNotFoundError:
+            return
+        except OSError:
+            eprint(f"note: {directory} still holds what was moved aside — remove it by hand")
 
     # Compatibility wrappers used by existing tests/callers.
     def _sudoers(self) -> None:

@@ -157,8 +157,52 @@ class RetiredSlot(_Model):
     #: The identity of the file that was closed: the device and the inode it
     #: carried. The mode goes back onto THAT file, and not onto whatever a
     #: path may point at by then.
+    #:
+    #: THE IDENTITY ALONE IS NOT A PROOF, and the MARKER is. A filesystem
+    #: hands an inode number out again once the file that had it is gone,
+    #: so a file that was deleted and a file that took its place may carry
+    #: the same identity: the identity says which file is there now, and
+    #: not which file was closed. The MARKER is the proof: it is the name
+    #: of a PIN — a hard link to the closed file, kept in a directory only
+    #: root may write in. The link holds the inode alive, so the inode
+    #: cannot be recycled, and the rollback compares the file at the path
+    #: with the pin.
+    #:
+    #: A record written before this fact comes forward WITHOUT it: such a
+    #: record names a path and a number, and it is not a proof of anything.
+    #: The rollback keeps the record, changes no mode, and tells the
+    #: operator.
     device: int | None = None
     inode: int | None = None
+    #: The marker of the closed file: the name of the pin that holds its
+    #: inode. None when no pin was made — a record written before this tool
+    #: kept pins, or a retirement that could not make one.
+    marker: str | None = None
+    #: The identity of the DIRECTORY the slot was closed in -- the pool.
+    #: The pool is the directory the record belongs to, and a directory that
+    #: took its place is not the pool: the file the record named may be there,
+    #: under another name, in the directory the pool was moved to. So the
+    #: rollback PROVES the directory with this identity, and not by what it
+    #: happens to hold -- an unrelated directory that holds a file with a
+    #: slot's name is not the pool either.
+    #:
+    #: A record written before this fact comes forward WITHOUT it: the
+    #: identity of the pool was never recorded, and a rollback that guessed
+    #: it would take back a record of a file that may still be there.
+    pool_device: int | None = None
+    pool_inode: int | None = None
+
+    @field_validator("path")
+    @classmethod
+    def _path_is_absolute_and_storable(cls, path: str) -> str:
+        # A RECORD THAT NAMES A PATH THAT IS NOT A PATH IS REFUSED. The
+        # rollback walks the path the record names, and it does it as root:
+        # a relative path or a path that cannot be recorded exactly is not a
+        # path the journal may name, and it is refused where it is read --
+        # the same rule the grant records follow.
+        _absolute_utf8(Path(path))
+        require_storable(path)
+        return path
 
 
 class GrantRecord(_Model):
@@ -187,7 +231,7 @@ class GrantRecord(_Model):
 
 
 class State(_Model):
-    version: Literal[1, 2, 3, 4, 5, 6] = 6
+    version: Literal[1, 2, 3, 4, 5, 6, 7] = 7
     # user | group | own-group | heavy-pool | heavy-base -> created | adopted
     # "sudoers" was here before version 2: it is MIGRATED into its own field,
     # and the key is only read to do that.
@@ -304,6 +348,13 @@ class State(_Model):
             # rollback keeps a home it cannot prove this apply created.
             migrated["version"] = 6
             migrated["created_home"] = False
+        if version in (1, 2, 3, 4, 5, 6):
+            # A record written before the POOL'S IDENTITY was tracked comes
+            # forward WITHOUT it: the identity of the directory the slot was
+            # closed in was never recorded, and such a directory cannot be
+            # proved now -- so the record of the slot is kept, and the
+            # operator settles it by hand.
+            migrated["version"] = 7
         return migrated
 
     @field_validator("targets")
@@ -627,7 +678,14 @@ def unpending(state: State, key: str) -> State:
 
 
 def record_retired(
-    state: State, path: str, mode: int, device: int | None = None, inode: int | None = None
+    state: State,
+    path: str,
+    mode: int,
+    device: int | None = None,
+    inode: int | None = None,
+    pool_device: int | None = None,
+    pool_inode: int | None = None,
+    marker: str | None = None,
 ) -> tuple[State, bool]:
     """Record a slot file this apply closed, and the mode it had before.
 
@@ -643,7 +701,17 @@ def record_retired(
     if any(slot.path == path for slot in state.retired):
         return _next_state(state), False
     retired = _copy_retired(state.retired)
-    retired.append(RetiredSlot(path=path, mode=mode, device=device, inode=inode))
+    retired.append(
+        RetiredSlot(
+            path=path,
+            mode=mode,
+            device=device,
+            inode=inode,
+            marker=marker,
+            pool_device=pool_device,
+            pool_inode=pool_inode,
+        )
+    )
     return _next_state(state, retired=retired), True
 
 
@@ -953,13 +1021,24 @@ class Journal:
         """Take back a pending claim: the resource is not on the host."""
         self._commit(unpending(self.state, key))
 
-    def retired(self, path: str, mode: int, device: int | None = None, inode: int | None = None) -> bool:
+    def retired(
+        self,
+        path: str,
+        mode: int,
+        device: int | None = None,
+        inode: int | None = None,
+        pool_device: int | None = None,
+        pool_inode: int | None = None,
+        marker: str | None = None,
+    ) -> bool:
         """Record a slot file this apply closed, and the mode it had before.
 
         Returns whether the record was NEW, so a compensation takes back only
         what this run wrote.
         """
-        next_state, is_new = record_retired(self.state, path, mode, device, inode)
+        next_state, is_new = record_retired(
+            self.state, path, mode, device, inode, pool_device, pool_inode, marker
+        )
         self._commit(next_state)
         return is_new
 

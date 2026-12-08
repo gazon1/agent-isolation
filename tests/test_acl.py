@@ -23,9 +23,11 @@ from agent_isolation.acl import (
     dump_paths,
     getfacl_unescape,
     mask_covers,
+    mask_covers_grant,
     may_use,
     parse_getfacl,
     playbook_grants,
+    recalculated_mask,
     revoked_grants,
     system_user_name,
     unrelated_would_widen,
@@ -776,10 +778,162 @@ class TestMaskPreservation:
     def test_the_X_bit_is_resolved_before_the_union(self):
         """`X` is not a bit: it means execute-on-a-directory, read-on-a-file. Compared
         as the letter, `'x' in "rX"` is False and the execute bit vanishes from the
-        calculation — the same shape of hole as the owning-group one."""
-        entries = parse_getfacl('user::rwx\ngroup::rwx\t#effective:r--\nmask::r--\nother::---\n')
-        assert unrelated_would_widen(entries, ('agent',), 'rX', is_dir=True), 'a DIRECTORY gains execute, so the owning group widens'
-        assert unrelated_would_widen(entries, ('agent',), 'rX', is_dir=False) == [], 'a FILE needs read, which it already has'
+        calculation — the same shape of hole as the owning-group one.
+
+        The bit is resolved BEFORE the mask is calculated, and where it shows is
+        the mask that is KEPT: a grant of `rX` on a directory needs the execute
+        bit, the mask does not carry it, and the mask has to be recalculated; on a
+        plain file the grant needs read alone, the mask covers it, and the mask is
+        left exactly as it is.
+        """
+        entries = parse_getfacl('user::rwx\ngroup::r--\t#effective:r--\nmask::r--\nother::---\n')
+        assert not mask_covers_grant(entries, 'rX', is_dir=True), (
+            'a DIRECTORY needs the execute bit, and the mask does not carry it'
+        )
+        assert mask_covers_grant(entries, 'rX', is_dir=False), (
+            'a FILE needs read, which the mask already carries'
+        )
+
+    def test_the_X_bit_is_execute_on_a_file_that_is_already_executable(self):
+        """`X` IS EXECUTE ON A REGULAR FILE THAT IS ALREADY EXECUTABLE.
+
+        POSIX (`acl(5)`) says so, and `setfacl` does it: on an executable
+        regular file, `X` is `x` and not `r`. So the mask that `setfacl`
+        really produces carries that `x`. A calculation that resolved `X` to
+        `r` for every regular file would be NARROWER than the kernel's mask.
+
+        WHERE THE BIT SHOWS IS THE MASK THAT IS KEPT: on an executable file the
+        grant needs the execute bit, the mask does not carry it, and the mask
+        has to be recalculated; on a file that is not executable the grant needs
+        read alone, the mask covers it, and the mask is left exactly as it is.
+        """
+        entries = parse_getfacl(
+            'user::rwx\ngroup::r--\t#effective:r--\n'
+            'mask::r--\nother::---\n'
+        )
+        assert not mask_covers_grant(entries, 'rX', is_dir=False, mode=0o755), (
+            'an EXECUTABLE file gains execute, and the mask does not carry it'
+        )
+        assert mask_covers_grant(entries, 'rX', is_dir=False, mode=0o644), (
+            'a file that is not executable needs read, which the mask already carries'
+        )
+
+    def test_the_X_bit_is_execute_on_a_file_that_is_executable_for_the_other(self):
+        """`X` IS EXECUTE WHEN THE FILE CARRIES EXECUTE FOR SOME USER.
+
+        POSIX (`acl(5)`) asks about SOME user, and not about the owner and
+        the group in particular: a file that is executable for the OTHER
+        and for nobody else carries execute for some user, and `setfacl`
+        answers `x` for `X` on it. Measured on the kernel: a regular file
+        with mode `001` gets `user:1000:--x` from `setfacl -m u:1000:X`.
+
+        A calculation that asked about the owner's and the group's execute
+        bit alone would answer `r` for such a file -- and the mask the
+        kernel really produces carries that `x`.
+        """
+        entries = parse_getfacl(
+            'user::rwx\ngroup::r--\t#effective:r--\n'
+            'mask::r--\nother::---\n'
+        )
+        assert not mask_covers_grant(entries, 'rX', is_dir=False, mode=0o001), (
+            'a file that is executable for the OTHER gains execute'
+        )
+        assert not mask_covers_grant(entries, 'rX', is_dir=False, mode=0o010), (
+            'a file that is executable for the GROUP gains execute'
+        )
+        assert not mask_covers_grant(entries, 'rX', is_dir=False, mode=0o100), (
+            'a file that is executable for the OWNER gains execute'
+        )
+        assert mask_covers_grant(entries, 'rX', is_dir=False, mode=0o000), (
+            'a file that carries no execute at all needs read, which it already has'
+        )
+
+    def test_a_grant_that_would_widen_an_executable_file_is_refused(self):
+        """THE SAME QUESTION, ASKED THE WAY THE PROVISIONING ASKS IT.
+
+        The calculation is the policy, and the policy is asked through one
+        door: a grant that would grow the mask over an unrelated entry is
+        a refusal that names the entry -- and on an executable regular file
+        the mask does grow, because `X` is execute there.
+        """
+        entries = parse_getfacl(
+            'user::rwx\nuser:nobody:rwx\t#effective:r--\ngroup::rwx\t#effective:r--\n'
+            'mask::r--\nother::---\n'
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            mask_covers_grant(
+                entries,
+                'rX',
+                False,
+                our_entities={'user': 'agent', 'group': 'agent-dev'},
+                mode=0o755,
+            )
+        message = str(caught.value)
+        assert 'widen permissions nobody asked about' in message, message
+        assert 'nobody' in message, message
+
+    def test_the_mask_is_recalculated_from_the_group_class_and_not_from_the_old_mask(self):
+        """THE MASK `setfacl` PRODUCES IS THE UNION OF THE GROUP CLASS.
+
+        It is NOT the old mask raised to cover the grant: the kernel recalculates
+        it, and the old mask's bits do not go into the union. Measured on the
+        kernel, one case per line:
+
+        * `user::rw-, user:nobody:rw-, group::r--, mask::r--` plus `u:root:--x`
+          gave `mask::rwx` -- the named entry's own bits are in the union, and the
+          mask grows over them;
+        * `user::rw-, user:nobody:r--, group::r--, mask::rwx` plus `u:root:--x`
+          gave `mask::r-x` -- the old mask's `w` is NOT in the union, and the mask
+          SHRINKS;
+        * `user::rw-, group::rwx, mask::r--` plus `u:root:--x` gave `mask::rwx` --
+          the OWNING GROUP puts its own bits into the union;
+        * `user::rwx, group::---, mask::r--` plus `u:root:--x` gave `mask::--x` --
+          the OWNER does not: `user::` is outside the mask and out of the union.
+        """
+        assert recalculated_mask(
+            parse_getfacl('user::rw-\nuser:nobody:rw-\t#effective:r--\ngroup::r--\t#effective:r--\nmask::r--\nother::---\n'),
+            '--x',
+        ) == 'rwx', 'the named entry\'s own bits are in the union'
+        assert recalculated_mask(
+            parse_getfacl('user::rw-\nuser:nobody:r--\t#effective:r--\ngroup::r--\t#effective:r--\nmask::rwx\nother::---\n'),
+            '--x',
+        ) == 'r-x', 'the old mask is not part of the union, and the mask shrinks'
+        assert recalculated_mask(
+            parse_getfacl('user::rw-\ngroup::rwx\t#effective:r--\nmask::r--\nother::---\n'),
+            '--x',
+        ) == 'rwx', 'the owning group puts its own bits into the union'
+        assert recalculated_mask(
+            parse_getfacl('user::rwx\ngroup::---\t#effective:---\nmask::r--\nother::---\n'),
+            '--x',
+        ) == '--x', 'the owner is outside the mask and out of the union'
+
+    def test_a_grant_that_would_reveal_a_hidden_bit_of_an_unrelated_entry_is_refused(self):
+        """THE HIDDEN BITS OF A THIRD PARTY'S ENTRY ARE THE THIRD PARTY'S OWN.
+
+        Measured on the kernel: `user::rwx, user:nobody:rw-, group::r--, mask::r--`
+        plus `u:root:--x` gave `mask::rwx`, so `nobody` -- whose own entry says
+        `rw-` and whose effective bits were `r--` -- GAINED the write the mask had
+        been hiding. A calculation that took the old mask for granted would say
+        `r-x` here and report nothing, and the third party would gain a write in
+        silence. So it is a refusal, and it names the entry.
+        """
+        entries = parse_getfacl(
+            'user::rwx\nuser:nobody:rw-\t#effective:r--\ngroup::r--\t#effective:r--\n'
+            'mask::r--\nother::---\n'
+        )
+        assert unrelated_would_widen(entries, {'user': 'agent'}, '--x', is_dir=True), (
+            'the write that the mask was hiding would become effective'
+        )
+        with pytest.raises(AgentAccountError) as caught:
+            mask_covers_grant(
+                entries,
+                '--x',
+                True,
+                our_entities={'user': 'agent', 'group': 'agent-dev'},
+            )
+        message = str(caught.value)
+        assert 'widen permissions nobody asked about' in message, message
+        assert 'nobody' in message, message
 
     def test_the_owner_and_other_are_not_reported_because_the_mask_cannot_cap_them(self, tree):
         """`user::` and `other::` sit outside the mask — verified on the kernel:
@@ -827,11 +981,71 @@ class TestMaskPreservation:
             'default:other::---\n'
         )
         # The DEFAULT face is clean: nothing in it would widen, so no refusal.
-        assert unrelated_would_widen(entries, ('agent',), 'rwX', is_dir=True, default=True) == []
+        # `group:agent` is OURS -- our group is named agent -- and a group
+        # entry is exempt only when it names our GROUP.
+        assert unrelated_would_widen(entries, {'group': 'agent'}, 'rwX', is_dir=True, default=True) == []
         # The ACCESS face is the dirty one, and it is the face being asked about.
-        assert unrelated_would_widen(entries, ('agent',), 'rwX', is_dir=True, default=False), (
+        assert unrelated_would_widen(entries, {'group': 'agent'}, 'rwX', is_dir=True, default=False), (
             'the widening IS real for the access face and must be reported there'
         )
+
+    def test_a_user_entry_that_carries_the_name_of_our_group_is_not_ours(self):
+        """A NAMED USER AND A NAMED GROUP ARE TWO NAMESPACES.
+
+        Our group is named `agent-dev`, and somebody else's ACCOUNT is named
+        `agent-dev` too. The entry `user:agent-dev:` is not our group -- it
+        is a third party's user -- and widening the mask over it hands that
+        third party a bit nobody asked for. So it is reported.
+        """
+        entries = parse_getfacl(
+            'user::rwx\n'
+            'user:agent-dev:rwx\t#effective:r--\n'
+            'group::r-x\n'
+            'mask::r--\n'
+            'other::---\n'
+        )
+        widened = unrelated_would_widen(entries, {'group': 'agent-dev'}, 'rwX', is_dir=True)
+        assert widened, 'the third party\'s own entry was not reported'
+        assert any('agent-dev' in report for report in widened), widened
+
+    def test_a_group_entry_that_carries_the_name_of_our_user_is_not_ours(self):
+        """THE OTHER WAY ROUND IS THE SAME.
+
+        Our user is named `agent`, and somebody else's GROUP is named
+        `agent`. The entry `group:agent:` is not our user -- it is a third
+        party's group -- and widening the mask over it is a widening of a
+        third party's rights.
+        """
+        entries = parse_getfacl(
+            'user::rwx\n'
+            'group:agent:rwx\t#effective:r--\n'
+            'group::r-x\n'
+            'mask::r--\n'
+            'other::---\n'
+        )
+        widened = unrelated_would_widen(entries, {'user': 'agent'}, 'rwX', is_dir=True)
+        assert widened, 'the third party\'s own entry was not reported'
+        assert any('group:agent' in report for report in widened), widened
+
+    def test_our_own_entry_in_its_own_namespace_is_not_reported(self):
+        """OUR OWN ENTRIES ARE STILL OURS.
+
+        The exemption is type-aware, not absent: the entry that names our
+        user is ours when it is a USER entry, and the entry that names our
+        group is ours when it is a GROUP entry.
+        """
+        entries = parse_getfacl(
+            'user::rwx\n'
+            'user:agent:rwx\t#effective:r--\n'
+            'group:agent-dev:rwx\t#effective:r--\n'
+            'group::r-x\n'
+            'mask::r--\n'
+            'other::---\n'
+        )
+        widened = unrelated_would_widen(
+            entries, {'user': 'agent', 'group': 'agent-dev'}, 'rwX', is_dir=True
+        )
+        assert not any('agent' in report for report in widened), widened
 
     def test_no_mask_at_all_lets_it_be_created(self, tree):
         ctx = tree.context(roots=(tree.wt,))

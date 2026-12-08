@@ -82,6 +82,7 @@ markers = [
     "vm: needs a booted guest under KVM (opt-in: AGENT_ISOLATION_VM_TEST=1)",
     "container: needs a container runtime (opt-in: AGENT_ISOLATION_CONTAINER_TEST=1)",
     "integration: runs against the live host, not against a fake (opt-in: its own variable)",
+    "network: needs the internet (opt-in: AGENT_ISOLATION_NETWORK_TEST=1)",
     "slow: takes minutes rather than seconds",
 ]
 

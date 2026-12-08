@@ -28,7 +28,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from . import claims, systemd
+from . import claims, heavy, systemd
 from .accounts import (
     LOCKABLE_PASSWORD_STATES,
     PRIVILEGED_GROUPS,
@@ -375,7 +375,19 @@ class Provisioner:
         try:
             self._apply()
         except BaseException as error:
-            failures = self._release_surplus_slots()
+            try:
+                failures = self._release_surplus_slots()
+            except BaseException as cleanup:
+                # THE CLEANUP DOES NOT REPLACE THE FAILURE. The failure of
+                # the run is the one the operator has to see, and it carries
+                # the traceback that says where it happened -- so a cleanup
+                # that failed is said with it, as the CAUSE of the answer
+                # that goes out, and not in its place. The journal was kept,
+                # so the mode can still be put back.
+                raise AgentAccountError(
+                    "the apply failed, and the cleanup did not finish: "
+                    f"{cleanup} — the journal was kept, so the mode can still be put back"
+                ) from error
             if failures:
                 # The cleanup did not finish, and the run that failed says
                 # so — with the failure that caused it still as the CAUSE,
@@ -406,6 +418,14 @@ class Provisioner:
         recorded → the host is verified.
         """
         cfg = self.cfg
+        # THE PINS THAT NO RECORD NAMES ARE SWEPT FIRST. A pin holds a
+        # closed file's inode alive, and a record is what names it: a pin
+        # whose record is gone proves nothing, and it holds an inode for
+        # nothing. The pins the journal DOES name are kept.
+        claims.sweep_pins(
+            claims.pin_dir(cfg.state_dir),
+            {slot.marker for slot in self.journal.state.retired if slot.marker},
+        )
         preflight = self._preflight()
         account = preflight.account
         updates = preflight.updates
@@ -1765,7 +1785,10 @@ class Provisioner:
         # whatever the path may point at by then. A slot that is closed and
         # not recorded is a slot nobody can explain.
         self._retirement = Retirement(
-            paths, on_intent=self._record_the_intent, on_cancelled=self._forget_the_intent
+            paths,
+            on_intent=self._record_the_intent,
+            on_cancelled=self._forget_the_intent,
+            pins=claims.pin_dir(cfg.state_dir),
         )
         try:
             self._retirement.close()
@@ -1782,7 +1805,14 @@ class Provisioner:
                 self._the_journal_write_failed(error, settlement_error)
             raise
 
-    def _record_the_intent(self, path: Path, mode: int, identity: tuple[int, int]) -> None:
+    def _record_the_intent(
+        self,
+        path: Path,
+        mode: int,
+        identity: tuple[int, int],
+        pool_identity: tuple[int, int] | None = None,
+        marker: str | None = None,
+    ) -> None:
         """The slot file this run is ABOUT to close, and the mode it has now.
 
         It is called BEFORE the file is closed — a slot that is closed and
@@ -1791,7 +1821,10 @@ class Provisioner:
         and not whatever the path may point at by then.
 
         It names it by its IDENTITY: the mode goes back onto that file, and
-        not onto whatever the path may point at by then.
+        not onto whatever the path may point at by then. And it names the POOL
+        it was closed in by its identity too: a rollback that finds a
+        directory where the pool was has to PROVE that it is the same
+        directory, and not a directory that took the pool's place.
 
         The mode is the one the slot has BEFORE this tool closes it, and the
         FIRST one wins: a later apply that finds the file already closed must
@@ -1799,7 +1832,15 @@ class Provisioner:
         whether the record was NEW, and only a NEW record is one this run
         wrote — and one this run may take back.
         """
-        if self.journal.retired(str(path), mode, identity[0], identity[1]):
+        if self.journal.retired(
+            str(path),
+            mode,
+            identity[0],
+            identity[1],
+            pool_identity[0] if pool_identity else None,
+            pool_identity[1] if pool_identity else None,
+            marker,
+        ):
             self._retired.append(str(path))
 
     def _forget_the_intent(self, path: Path) -> None:
@@ -1813,13 +1854,56 @@ class Provisioner:
         if key not in self._retired:
             return
         self._retired.remove(key)
+        pin = self._the_pin_of(key)
         self.journal.unretired(key)
+        claims.drop_pin(claims.pin_dir(self.cfg.state_dir), pin)
+
+    def _the_pin_of(self, path: str) -> str | None:
+        """The pin a record of a closed slot names, if it names one.
+
+        A pin holds the closed file's inode alive, and the record names it.
+        When the record goes -- the file was never closed, or the playbook
+        removed it -- the pin has nothing left to prove, and it goes with
+        the record: a pin that outlives its record keeps an inode alive for
+        nothing.
+        """
+        for slot in self.journal.state.retired:
+            if slot.path == path:
+                return slot.marker
+        return None
 
     def _forget_the_removed_slots(self) -> None:
-        """The retired slots the playbook removed: there is nothing to put back."""
+        """The retired slots the playbook removed: there is nothing to put back.
+
+        THE PATH DOES NOT RESOLVE IS NOT THE FILE IS GONE: the record is
+        taken back only when the file is PROVABLY gone -- the same rule the
+        settlement of a failed restoration uses.
+
+        AND A RECORD THAT CANNOT BE PROVED IS KEPT, AND THE OPERATOR IS
+        TOLD WHY. An older journal wrote the record without the pool's
+        identity, and there is nothing to compare: the directory that is
+        found now may be the pool, and it may be a directory that took the
+        pool's place -- so the file the record named is not proved gone, and
+        the record is kept. A run that ends with a record it cannot settle
+        has to say so, and not leave the operator to find the journal and
+        work it out alone: a record the tool cannot settle is settled by
+        hand, and a record that is thrown away is not.
+        """
         for slot in list(self.journal.state.retired):
-            if not os.path.exists(slot.path):
+            where = heavy.where_the_slot_is(
+                Path(slot.path), self._the_pool_of_the_record(slot.path)
+            )
+            if where == heavy.SLOT_GONE:
+                pin = slot.marker
                 self.journal.unretired(slot.path)
+                claims.drop_pin(claims.pin_dir(self.cfg.state_dir), pin)
+                continue
+            if where == heavy.SLOT_UNKNOWN:
+                eprint(
+                    f"note: the record of the retired slot {slot.path} is kept — the pool that "
+                    "held it cannot be proved, so the file may be there under another name, in "
+                    "the directory the pool was moved to. Settle the record by hand."
+                )
 
     def _release_surplus_slots(self) -> list[tuple[Path, str]]:
         """Let go of the slot files this run retired.
@@ -1837,11 +1921,43 @@ class Provisioner:
         """
         if self._retirement is None:
             return []
-        failures = self._retirement.release()
-        self._retirement = None
+        # The list is the retirement's own, and it is kept across releases:
+        # so it is copied before anything is added to it, or the same
+        # problem would be reported twice.
+        failures = list(self._retirement.release())
+        if self._retirement.still_owns_something:
+            # THE OWNERSHIP IS NOT GIVEN UP ON. A retirement that could not
+            # answer whether a number is still ours STILL OWNS that number,
+            # and the retirement is the only thing that can let go of it: so
+            # it is NOT thrown away here -- it stays, so that a later
+            # release can ask the kernel again -- and the operator is told
+            # that the pool's lock may still be held.
+            failures.append(
+                (
+                    self._the_pool_directory(),
+                    "the retirement could not let go of everything it held, so the pool's lock "
+                    "may still be held",
+                )
+            )
+        else:
+            self._retirement = None
         self._forget_the_restored_slots(failures)
         self._retired = []
         return failures
+
+    def _the_pool_directory(self) -> Path:
+        """The directory the pool's lock was taken on.
+
+        The retirement names it, because the paths of the slots may have
+        changed since -- and a directory that cannot be named is the one
+        the slots live in.
+        """
+        directory = self._retirement.pool_directory if self._retirement is not None else None
+        if directory is not None:
+            return directory
+        if self._retirement is not None and self._retirement.paths:
+            return self._retirement.paths[0].parent
+        return Path('.')
 
     def _forget_the_restored_slots(self, failures: list[tuple[Path, str]]) -> None:
         """Take back the records of the slots whose mode was put back.
@@ -1857,9 +1973,45 @@ class Provisioner:
         """
         unrestored = {str(path) for path, _reason in failures}
         for path in self._retired:
-            if path in unrestored and os.path.exists(path):
+            if path in unrestored and not self._the_slot_is_provably_gone(path):
                 continue
+            pin = self._the_pin_of(path)
             self.journal.unretired(path)
+            claims.drop_pin(claims.pin_dir(self.cfg.state_dir), pin)
+
+    def _the_slot_is_provably_gone(self, path: str) -> bool:
+        """Whether the slot file is PROVABLY gone.
+
+        THE ANSWER COMES FROM THE POOL. The rule is the pool's own, and it
+        lives with the pool: the apply and the rollback ask the same
+        question of the same file, and one answer is the one policy.
+
+        THE PATH DOES NOT RESOLVE IS NOT THE FILE IS GONE. The directory
+        that held the slot may have been renamed, and the file may well be
+        there under another name -- so the file is gone only when the way to
+        it is open all the way, the directory that held it is still the
+        pool, and the only thing missing is the file itself.
+
+        A LINK THAT POINTS NOWHERE IS AN ENTRY ALL THE SAME: the NAME is
+        asked about, and not what the name points at. A broken link is not
+        a file that is gone.
+        """
+        return heavy.where_the_slot_is(Path(path), self._the_pool_of_the_record(path)) == heavy.SLOT_GONE
+
+    def _the_pool_of_the_record(self, path: str) -> tuple[int, int] | None:
+        """The identity of the pool the record of this slot names.
+
+        A record written before the pool's identity was tracked names no
+        pool, and there is nothing to compare: such a record cannot be
+        proved, so the record of the slot is kept.
+        """
+        for slot in self.journal.state.retired:
+            if slot.path != path:
+                continue
+            if slot.pool_device is None or slot.pool_inode is None:
+                return None
+            return (slot.pool_device, slot.pool_inode)
+        return None
 
     def _forget_the_empty_journal(self) -> None:
         """A journal that records nothing is not a journal.
@@ -1908,10 +2060,19 @@ class Provisioner:
         ):
             if status != "absent":
                 continue
-            identity = self._publish_the_directory(key, path, mode)
-            self._heavy_identity[key] = claims.encode_identity(*identity)
+            # THE MARKER IS MINE NOW, and it is written into the directory
+            # before it is published: a directory that is visible under its
+            # own name carries it from the moment it is visible. The proof
+            # the journal keeps is the identity AND the marker -- the
+            # identity says which object is there now, and the marker says
+            # which object was made.
+            marker = claims.new_marker()
+            identity = self._publish_the_directory(key, path, mode, marker)
+            self._heavy_identity[key] = claims.encode_proof(*identity, marker)
 
-    def _publish_the_directory(self, key: str, path: Path, mode: int) -> tuple[int, int]:
+    def _publish_the_directory(
+        self, key: str, path: Path, mode: int, marker: str | None = None
+    ) -> tuple[int, int]:
         """Create this pool directory, and record the claim BEFORE it exists.
 
         The claim carries the identity of the object this process created —
@@ -1925,13 +2086,19 @@ class Provisioner:
         that path is not this tool's, it is not changed, and the claim about
         it is taken back.
         """
+        if marker is None:
+            marker = claims.new_marker()
 
         def the_intent_is_recorded(staging: Path, identity: tuple[int, int]) -> None:
-            self.journal.pending(key, claims.encode_identity(*identity))
+            self.journal.pending(key, claims.encode_proof(*identity, marker))
 
         try:
             return publish_directory(
-                self.cfg.state_dir, path, mode, on_prepared=the_intent_is_recorded
+                self.cfg.state_dir,
+                path,
+                mode,
+                on_prepared=the_intent_is_recorded,
+                marker=marker,
             )
         except BaseException as error:
             try:
@@ -2073,10 +2240,12 @@ class Provisioner:
         seam = self.accounts.group(cfg.agent_group)
         own = self.accounts.group(cfg.agent_user)
         identity: dict[str, tuple[int, int] | None] = {}
+        markers: dict[str, claims.Marker] = {}
         unreadable: set[str] = set()
         for key, path in (("heavy-base", base_dir(cfg)), ("heavy-pool", pool_dir(cfg))):
             found, could_not_read = claims.read_identity(path)
             identity[key] = found
+            markers[key] = claims.read_marker(path)
             if could_not_read:
                 unreadable.add(key)
         return claims.ClaimHost(
@@ -2088,6 +2257,7 @@ class Provisioner:
                 cfg.agent_user: own.gid if own is not None else None,
             },
             identity=identity,
+            markers=markers,
             unreadable=frozenset(unreadable),
         )
 

@@ -1,5 +1,6 @@
 """Rollback removes only what the journal says this run created."""
 
+import errno
 import fcntl
 import os
 import pathlib
@@ -11,7 +12,7 @@ import time
 import pytest
 from click.testing import CliRunner
 
-from agent_isolation import bootstrap, heavy, systemd
+from agent_isolation import bootstrap, claims, heavy, quarantine, systemd
 from agent_isolation.accounts import GroupEntry
 from agent_isolation.bootstrap import BuiltConfig, Deps
 from agent_isolation.cli import cli
@@ -30,6 +31,7 @@ from agent_isolation.state import (
     require_restore,
 )
 from support.builders import AGENT, DEV, SEAM, build_provisioner, build_rollback
+from support.markers import a_journal_that_owns
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -561,7 +563,7 @@ class TestTheSharedPool:
     def test_a_pool_this_tool_created_is_removed(self, tree, capsys, the_kernel_sees_every_process):
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        store.save(a_journal_that_owns(ctx.cfg, 'heavy-pool', 'heavy-base'))
         rollback = build_rollback(ctx, store)
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
@@ -585,7 +587,7 @@ class TestTheSharedPool:
         goes; the base stays exactly as it was found."""
         ctx = tree.context()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'adopted'}))
+        store.save(a_journal_that_owns(ctx.cfg, 'heavy-pool', adopted=('heavy-base',)))
         rollback = build_rollback(ctx, store)
         rollback._account_and_groups(ctx.accounts.passwd(AGENT))
         assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
@@ -597,7 +599,7 @@ class TestTheSharedPool:
         ctx = tree.context()
         ctx.accounts.users.pop(AGENT)
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'heavy-pool': 'created'}))
+        store.save(a_journal_that_owns(ctx.cfg, 'heavy-pool'))
         rollback = build_rollback(ctx, store)
         rollback.run()
         out = capsys.readouterr().out
@@ -613,7 +615,12 @@ class TestTheSharedPool:
         # rollback that could not restore the password state keeps the journal
         # on purpose, and this test is about the ORDER of the pool's removal
         # and the record's destruction.
-        store.save(record_linger(State(owned={'heavy-pool': 'created'}, passwd='L'), 'yes'))
+        store.save(
+            record_linger(
+                a_journal_that_owns(ctx.cfg, 'heavy-pool').model_copy(update={'passwd': 'L'}),
+                'yes',
+            )
+        )
         rollback = build_rollback(ctx, store)
         seen = []
         inner = ctx.ansible.run
@@ -642,7 +649,7 @@ class TestTheSharedPool:
         slot = pool / 'slot-0'
         slot.touch()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        store.save(a_journal_that_owns(ctx.cfg, 'heavy-pool', 'heavy-base'))
         handle = open(slot, 'r+')  # noqa: SIM115
         try:
             fcntl.flock(handle, fcntl.LOCK_EX)
@@ -663,10 +670,47 @@ class TestTheSharedPool:
         pool.mkdir(parents=True)
         (pool / 'slot-0').touch()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        store.save(a_journal_that_owns(ctx.cfg, 'heavy-pool', 'heavy-base'))
         rollback = build_rollback(ctx, store)
         rollback.run()
         assert ctx.ansible.variables['agent_heavy_remove_pool'] is True
+
+    def test_the_pool_is_moved_aside_before_it_is_removed(self, tree, capsys, the_kernel_sees_every_process):
+        """THE POOL IS NOT REMOVED WHERE IT STANDS.
+
+        A removal works on a path, and a path is free to mean something else
+        by the time the removal happens. So the pool is MOVED into the tool's
+        own quarantine, the object at its new name is the one that is looked
+        at, and that is what is removed -- and the quarantine is emptied
+        afterwards, so the tool leaves nothing of its own behind.
+        """
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        (pool / 'slot-0').touch()
+        store = StateStore(tree.tmp / 'state')
+        store.save(a_journal_that_owns(ctx.cfg, 'heavy-pool', 'heavy-base'))
+        rollback = build_rollback(ctx, store)
+        rollback.run()
+        moved = ctx.ansible.variables['agent_heavy_quarantine_pool']
+        assert moved, 'the pool was removed where it stood'
+        assert not pool.exists(), 'the pool is still where it was'
+        assert not os.path.exists(moved), 'the object that was moved aside is still there'
+        assert not quarantine.quarantine_dir(ctx.cfg.state_dir).exists(), 'the quarantine was left behind'
+
+    def test_the_base_is_moved_aside_before_it_is_removed(self, tree, capsys, the_kernel_sees_every_process):
+        """The same for the directory that holds the pools."""
+        ctx = tree.context()
+        base = base_dir(ctx.cfg)
+        base.mkdir(parents=True)
+        store = StateStore(tree.tmp / 'state')
+        store.save(a_journal_that_owns(ctx.cfg, 'heavy-base'))
+        rollback = build_rollback(ctx, store)
+        rollback.run()
+        moved = ctx.ansible.variables['agent_heavy_quarantine_base']
+        assert moved, 'the base was removed where it stood'
+        assert not base.exists(), 'the base is still where it was'
+        assert not os.path.exists(moved), 'the object that was moved aside is still there'
 
     def test_the_pool_is_closed_to_new_participants_while_the_playbook_removes_it(
         self, tree, capsys, the_kernel_sees_every_process
@@ -684,12 +728,16 @@ class TestTheSharedPool:
         pool.mkdir(parents=True)
         (pool / 'slot-0').touch()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        store.save(a_journal_that_owns(ctx.cfg, 'heavy-pool', 'heavy-base'))
         seen = {}
         inner = ctx.ansible.run
 
         def watched(variables, check=False):
-            seen['mode'] = stat.S_IMODE((pool / 'slot-0').stat().st_mode)
+            # THE POOL IS MOVED ASIDE BEFORE THE PLAYBOOK REMOVES IT, so the
+            # slot file is looked at where it is NOW: the point of the test
+            # is the mode the slot carries while the pool is being removed.
+            where = pathlib.Path(variables.get('agent_heavy_quarantine_pool') or str(pool))
+            seen['mode'] = stat.S_IMODE((where / 'slot-0').stat().st_mode)
             inner(variables, check=check)
 
         ctx.ansible.run = watched
@@ -707,12 +755,63 @@ class TestTheSharedPool:
         pool.mkdir(parents=True)
         (pool / 'slot-0').touch()
         store = StateStore(tree.tmp / 'state')
-        store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+        store.save(a_journal_that_owns(ctx.cfg, 'heavy-pool', 'heavy-base'))
         rollback = build_rollback(ctx, store)
         with pytest.raises(AgentAccountError) as caught:
             rollback.run()
         assert 'cannot be proven' in str(caught.value), str(caught.value)
         assert not ctx.ansible.calls, 'nothing was played: the host is untouched'
+
+    def test_a_pool_whose_directory_cannot_be_looked_at_is_not_a_finished_rollback(
+        self, tree, capsys, monkeypatch, the_kernel_sees_every_process
+    ):
+        """A LOOK THAT FAILED IS NOT AN ANSWER, AND NOT A FINISHED ROLLBACK.
+
+        The identity of the pool's directory could not be read, so the
+        descriptor is not closed -- it may be another file's -- and the
+        ownership is KEPT, so that a later release can try again. A rollback
+        that called itself finished while the pool may still be locked would
+        destroy the journal that says what is still there, and the operator
+        would never hear that the lock may still be held.
+        """
+        ctx = tree.context()
+        pool = pool_dir(ctx.cfg)
+        pool.mkdir(parents=True)
+        (pool / 'slot-0').touch()
+        store = StateStore(tree.tmp / 'state')
+        # The password baseline is journaled, so the rollback is COMPLETE
+        # apart from the pool: the only reason left is the pool's lock.
+        store.save(
+            a_journal_that_owns(ctx.cfg, 'heavy-pool').model_copy(update={'passwd': 'L'})
+        )
+        real_fstat = os.fstat
+        seen: dict[int, int] = {}
+        # The pool's INODE, not its path: the directory is moved aside before
+        # the playbook removes it, and the descriptor still carries the same
+        # object under its new name.
+        pool_inode = pool.stat().st_ino
+
+        def failing_fstat(descriptor):
+            # The identity of the directory is read ONCE when the lock is
+            # taken; the release asks again, and that is where the answer
+            # fails.
+            seen[descriptor] = seen.get(descriptor, 0) + 1
+            try:
+                info = real_fstat(descriptor)
+            except OSError:
+                return real_fstat(descriptor)
+            if info.st_ino == pool_inode and seen[descriptor] > 1:
+                raise OSError(errno.EIO, 'Input/output error')
+            return info
+
+        monkeypatch.setattr(os, 'fstat', failing_fstat)
+        rollback = build_rollback(ctx, store)
+        complete = rollback.run()
+
+        err = capsys.readouterr().err
+        assert 'could not be looked at' in err, err
+        assert complete is False, 'the rollback said it was finished while the pool may still be locked'
+        assert store.exists(), 'the journal was taken away'
 
     def test_a_participant_that_has_opened_a_slot_is_refused_before_anything_changes(
         self, tree, capsys, monkeypatch
@@ -738,7 +837,7 @@ class TestTheSharedPool:
                 time.sleep(0.1)
             _only_this_process(monkeypatch, holder.pid)
             store = StateStore(tree.tmp / 'state')
-            store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+            store.save(a_journal_that_owns(ctx.cfg, 'heavy-pool', 'heavy-base'))
             rollback = build_rollback(ctx, store)
             with pytest.raises(AgentAccountError) as caught:
                 rollback.run()
@@ -768,7 +867,7 @@ class TestTheSharedPool:
                 time.sleep(0.1)
             _only_this_process(monkeypatch, holder.pid)
             store = StateStore(tree.tmp / 'state')
-            store.save(State(owned={'heavy-pool': 'created', 'heavy-base': 'created'}))
+            store.save(a_journal_that_owns(ctx.cfg, 'heavy-pool', 'heavy-base'))
             rollback = build_rollback(ctx, store)
             with pytest.raises(AgentAccountError) as caught:
                 rollback.run()
@@ -788,7 +887,7 @@ class TestTheSharedPool:
         pool.mkdir(parents=True)
         (pool / 'slot-0').touch()
         store = StateStore(tree.tmp / 'state')
-        state = State(owned={'heavy-pool': 'created', 'heavy-base': 'created'})
+        state = a_journal_that_owns(ctx.cfg, 'heavy-pool', 'heavy-base')
         target = tree.tmp / 'worktree'
         target.mkdir()
         state = record_target(state, str(target), 'tree', None)
@@ -1160,6 +1259,13 @@ class TestRollbackPlanning:
     def test_plan_rollback_plans_created_resources_for_removal(self):
         state = record_linger(State(
             owned={'user': 'created', 'group': 'created', 'own-group': 'created', 'heavy-pool': 'created', 'heavy-base': 'created'},
+            # THE PROOF OF A HEAVY DIRECTORY IS ITS MARKER: a record that
+            # names a directory and not a marker proves nothing, and the
+            # rollback keeps what it cannot prove.
+            proofs={
+                'heavy-pool': claims.encode_proof(0, 0, 'pool token'),
+                'heavy-base': claims.encode_proof(0, 0, 'base token'),
+            },
             passwd='L',
         ), 'no')
         plan = plan_rollback(

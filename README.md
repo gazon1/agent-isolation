@@ -281,6 +281,15 @@ is either the object that was audited or a refusal. What the audit cannot read i
 skipped either — a directory it may not list, or a path whose ACL it cannot read, is a
 refusal in `apply` and UNVERIFIED in `check`, never a silent pass.
 
+**`X` is `x` on a file that is ALREADY executable, and `r` on one that is not.** POSIX
+(`acl(5)`) says so, and `setfacl` does it: on a **regular file** the `X` of `rX` means
+*execute* when the file carries an execute bit for **somebody** — the owner, the group
+or the other — and *read* when it carries none at all. A **directory** always gets `x`,
+because a directory nobody may enter is of no use. So `rX` on a toolchain means
+"read everywhere, and execute on the programs" — and the tool measures the mask it is
+about to write against the mode the file really carries, so a grant that would widen an
+executable file is seen as the widening it is, and is refused.
+
 A shared resource may not be a directory that **contains** the developer's home.
 The grant on a toolchain is recursive, so `--toolchain /` would hand the agent `rX`
 over the whole filesystem, the home's readable dotfiles included — and the removal
@@ -1547,6 +1556,16 @@ a pool that still works. A **dry run** changes nothing, so it cannot close the p
 the same question read-only (the kernel's lock table and the open descriptors) and refuses
 the same pools.
 
+The pool is taken away only when the host **confirms** it is this tool's pool: the identity
+the journal carries is compared with the one the directory carries now, and the answer is
+asked again right before the retirement starts, because the plan may be a moment older than
+the change. A pool that was replaced at the same path is somebody else's pool — its slot
+files keep their modes, its name stays where it is, and the journal is kept. And a directory
+is not removed where it stands: the pool (and the base) are **moved** into the tool's own
+quarantine — a root-owned directory, mode 0700, inside its own state directory — and the
+object **at its new name** is the one that is looked at and removed. So the removal can never
+act on a path that somebody else took over in the meantime.
+
 `check` verifies all of it: the ownership, the modes, the slot numbering, the budget, and —
 with the kernel rather than with the modes — that the agent can really open a slot read/write
 and really **read the budget**: the budget is the file both identities count against, and a
@@ -1927,6 +1946,90 @@ there.
 | **the agent uid is shared** | two agent sessions are two scopes, but they are the **same uid**: the cgroup bounds each session, while the filesystem cannot tell the two apart. A second session of that uid reads what the first one wrote wherever the ACLs allow it — and the same holds for the files either of them creates. The dedicated uid is the isolation from the *developer*; it was never isolation between agents |
 | **the scope is not a sandbox** | it bounds resources and tracks the process tree; it grants no permission of its own. What the agent may *reach* is still the ACL layer's business, and what it may *see* is still Bubblewrap's |
 | **the developer's own work is not capped** | the scope covers the agent's session. The developer's own builds are bounded by the **pool**, not by a cgroup |
+
+## Recovery of a partly executed apply
+
+An `apply` that dies half way leaves the host in a state the journal describes, and
+`rollback` undoes exactly what the journal says this tool made — and nothing else.
+
+A rollback is **not** "the host as it was". A claim the host **confirms** is this
+tool's, and the rollback removes the resource; a claim the host proves is somebody
+else's is kept; and a claim the host cannot tell apart from ours is kept as well —
+the journal is kept, and the operator is told. "I could not tell" is not "it is
+mine": a claim that cannot be proven never becomes an action.
+
+The proof is what makes a claim actable: the journal keeps the uid of the account,
+the gid of each group, and the device and the inode of the shared directories. A
+resource that carries **another** number is not this tool's, whoever made it: it is
+kept, it is named, and the journal is kept until the operator has looked at it. The
+identity of a resource is read **again right before the removal**, because a number
+is an identity check at the moment it is observed and not a proof of ownership.
+
+The shared directories are **published**, not created in place: a directory that was
+already there is adopted, a directory that appears while the apply is running is a
+refusal and stays THEIRS — not chmodded, not claimed, not removed — and only a
+published directory is ours, because the journal names the inode it really is.
+
+The **slot files** a retirement closes are named in the journal BEFORE they are
+closed, with the mode they had and the identity of the file they are: a file that is
+closed and not named is a slot the pool lost and nobody can explain. The record is
+taken back only when the change provably did not happen — in any doubt it STAYS, and
+the run ends with an error.
+
+The **private group** of the agent is a resource of its account: it is the primary
+group of the account and the owner of its files. So the group is taken away only
+when the account goes in the same run, and the account is moved onto the
+collaboration group before it goes — `userdel` removes the group named after the
+account it removes, and that group is not this tool's to take when it was adopted.
+
+The **home** of the agent is a resource of its own: it goes on its own, with an
+`rmdir`, and only while it is empty. Data in it is data this tool never wrote, and
+data in the home is data the rollback may not delete.
+
+The **ACL snapshots** are not obligations: the obligation to put an ACL back is
+recorded before the phase that writes the ACLs starts, and the rollback restores a
+snapshot only where the obligation says so. Everywhere else it leaves the ACLs alone
+— a change the operator made inside a marked target is lost, and a change made
+outside the marked targets survives.
+
+The **sudoers rule** this tool wrote is gone only when the file that holds it is
+gone, or was never this tool's file. Nothing is removed on a guess: the journal is
+kept, and the operator is told what was left alone.
+
+The **pool** is closed and taken away only when the directory on the host is the one
+this tool made: a pool that was replaced — by a link to somebody else's directory,
+or by another directory — is left exactly as it is, and its slot files are not
+touched.
+
+| Situation | What is left on the host | What the operator does |
+|---|---|---|
+| The apply was refused before its first change | nothing: the host is as it was found | do what the refusal named, and run the apply again |
+| The apply died in the middle of the identity phase | the account and the groups that are really there | run the rollback: the resources the host confirms are removed, and the ones it proves are somebody else's are left alone and named |
+| The apply died after the identity phase, and a shared directory is there | the account, the groups, and the shared directory | the directory carries no number, so nothing says this apply made it: it is kept, the journal is kept, and the operator takes it away by hand before running the rollback again |
+| The apply died during the ACL phase | the grants it may have written | run the rollback: the targets it marked go back to the ACL they had before the first apply, and every other path is left alone |
+| The apply died, and a resource could not be attributed to it | the resource itself, untouched, and the journal | the journal is kept on purpose: look at the resource the refusal named, settle it, and run the rollback again |
+| The account on the host carries another number | the account, the private group it wears, and its memberships | the rollback kept the account and its group: the identity is in conflict, so the group is not taken away from it — settle the conflict by hand, and run the rollback again |
+| The path of the sudoers rule is taken by somebody else | the file that is there now, and the journal | the rule was not confirmed as gone: look at the path the rollback named, and run the rollback again |
+| A slot file could not be opened again | the slot, closed to new participants, and the journal | the record of the slot is kept, because it is the only thing that says what has to be put back: put the mode back by hand, and run the rollback again |
+| A close reported an error | an ordinary close that reported an error lets go of the descriptor all the same: Linux closes it and says what went wrong — a writeback that failed, most of the time. A close that was INTERRUPTED is a different case — by a signal or by the operator: the number may still be open, and the tool asks the kernel about it | read what the report says about the MODE: a mode that was put back stays put back, and a mode that was not is still closed to new participants and is named. The pool's lock is not held either — the closing of its directory lets go of it — **unless the close of the pool's directory was interrupted too**: then the kernel may not have let go of the number, and the tool says so and keeps it, so the lock MAY still be held. Check with the recovery procedure in `docs/recovery.md` before starting another run against that pool |
+| The rollback itself could not finish | the host as far as the rollback got, and the journal | the journal is kept on purpose — run the rollback again |
+
+A retry **converges**, or it **refuses with a concrete reason**: what is on the host,
+and what the operator has to do about it. It never claims something it did not do,
+and it never removes a resource it did not make.
+
+The tool **trusts the host it is given**: a resource that carries the number this
+apply reserved **and** the identity the journal recorded is this tool's, and a
+rollback removes it, whatever made it. Changes made from outside this tool — a
+`useradd` that took the number, a `groupadd`, a path somebody else replaced — are
+outside the responsibility of this tool, and the tool does not defend against them.
+That is a **limitation of security**, and it is stated here rather than left to be
+discovered.
+
+The contract of every stage — what it changes, what the journal says afterwards,
+what a failure after it leaves, what a retry does — is written down in
+[`docs/recovery.md`](docs/recovery.md). How each of those lines is proven is in
+[`docs/verification.md`](docs/verification.md).
 
 ## Install
 
@@ -2385,6 +2488,28 @@ swallowed.
 
 `apply` needs root and is not covered by that suite; `check` is the verdict you run on a
 real host.
+
+### Writing tests here
+
+A test depends on the behavior it needs, and on nothing else. That is the whole rule, and
+the ways it is broken are specific:
+
+- **Ask for what the test needs, not what the fixture has.** The shared builders
+  (`make_context()`, `Host`) are used by many tests, so a field added to them for one test
+  becomes a field every test carries. A test that needs one more thing on the host builds
+  that thing itself, or asks for a narrow helper of its own.
+- **Do not grow a shared fixture for a one-off convenience.** A field nobody else reads is
+  a field nobody else has to understand, and a test that depends on it is a test that
+  cannot be read on its own. The exception is a fact about the HOST that every test of
+  that host needs.
+- **Simplify the helpers a test touches.** When a test has to work around a shared
+  helper, the helper is usually the thing to fix — but only for the tests that touch it.
+  The others are left alone.
+- **A test does not migrate the suite.** The rule is about the test being written now.
+  Rewriting every other test to match it is a campaign, and a campaign nobody asked for is
+  a change nobody can review.
+- **`Host` and `make_context()` stay.** They are the shared language of the suite. The
+  rule is about what a new test adds to them, not about removing them.
 
 ### The launcher, on a real host
 

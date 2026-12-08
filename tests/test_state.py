@@ -454,6 +454,33 @@ class TestGrantRecords:
             )
 
 
+class TestTheRetiredSlots:
+    """The journal keeps the slots it closed, so a rollback can open them again.
+
+    The record names the file that was closed -- by its identity, and by the
+    mode it had -- and it names a PATH. The rollback walks that path as root,
+    so a path that is not a path is refused where it is read: the same rule
+    the grant records follow.
+    """
+
+    def test_a_relative_path_is_refused(self):
+        """A path that cannot be walked as it is written is refused up front."""
+        with pytest.raises(AgentAccountError):
+            State.from_json(
+                '{"version": 7, "retired": [{"path": "slot-0", "mode": 420}]}'
+            )
+
+    def test_an_absolute_path_survives_the_round_trip(self, tree):
+        store = StateStore(tree.tmp / 'state')
+        journal = Journal(store, State())
+        journal.retired('/var/lib/agent-isolation/heavy/default/slot-0', 0o644)
+        saved = State.from_json(store.path.read_text())
+        assert [record.path for record in saved.retired] == [
+            '/var/lib/agent-isolation/heavy/default/slot-0',
+        ]
+        assert saved.retired[0].mode == 0o644
+
+
 class TestTheSudoersRecord:
     """The claim for the sudoers file has its own field, and it names the file.
 
@@ -467,7 +494,7 @@ class TestTheSudoersRecord:
 
     def test_a_record_written_before_version_two_is_migrated(self):
         state = State.from_json('{"version": 1, "owned": {"sudoers": "created", "user": "adopted"}}')
-        assert state.version == 6
+        assert state.version == 7
         assert state.sudoers is not None
         assert state.sudoers.ownership == 'created'
         assert state.owned.get('sudoers') is None, 'the old key is only read to migrate it'
@@ -540,14 +567,14 @@ class TestTheLingerBaseline:
         """A record from before this field existed is brought forward with no
         baseline — and "no" would be a claim nobody made."""
         state = State.from_json('{"version": 2, "owned": {"user": "created"}}')
-        assert state.version == 6
+        assert state.version == 7
         assert state.linger == 'unknown'
         assert state.linger_baseline == 'unknown'
         assert state.owns('user'), 'the claims of the old record are kept'
 
     def test_a_record_written_before_the_sudoers_field_is_migrated_too(self):
         state = State.from_json('{"version": 1, "owned": {"sudoers": "created", "user": "adopted"}}')
-        assert state.version == 6
+        assert state.version == 7
         assert state.linger == 'unknown'
         assert state.sudoers is not None
         assert state.sudoers.ownership == 'created'
@@ -584,7 +611,7 @@ class TestEveryOldRecordComesForward:
     def test_every_old_version_is_brought_forward_to_the_current_one(self):
         for version in (1, 2, 3, 4, 5):
             state = State.from_json(f'{{"version": {version}, "owned": {{"user": "created"}}}}')
-            assert state.version == 6, version
+            assert state.version == 7, version
             assert state.created_home is False, 'an old record says nothing about the home'
             assert state.linger_baseline == 'unknown', 'an old record has no lingering baseline'
             assert state.pending == {}, 'an old record has no pending claim'
@@ -602,7 +629,7 @@ class TestTheHomeFact:
 
     def test_a_record_written_before_the_fact_is_migrated(self):
         state = State.from_json('{"version": 5, "owned": {"user": "created"}}')
-        assert state.version == 6
+        assert state.version == 7
         assert state.created_home is False
         assert state.owns('user'), 'the claims of the old record are kept'
 

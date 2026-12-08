@@ -16,10 +16,10 @@ and the stage list there are the same list.
 
 | Stage | What it changes | What the journal says after it | What a failure leaves | What a retry does |
 |---|---|---|---|---|
-| the retirement | the mode of the slot files the budget no longer covers | the INTENT to close each slot, with the mode it has and the identity of the file — written BEFORE the file is closed | the slots closed, and the journal names them; a slot that was not named was not closed | the retirement is repeated, and the FIRST mode and identity are kept |
+| the retirement | the mode of the slot files the budget no longer covers | the INTENT to close each slot, with the mode it has, the identity of the file, and the identity of the POOL it is closed in — written BEFORE the file is closed | the slots closed, and the journal names them; a slot that was not named was not closed | the retirement is repeated, and the FIRST mode and identity are kept |
 | the snapshot | nothing on the host — the ACLs are READ | one snapshot per target | the snapshots taken so far | the first snapshot of a target wins, and the retry finishes the rest |
 | the sudoers rule | the file the rule is installed into | the claim, with the identity of the file | no rule and no claim: the install is taken back | the install is repeated |
-| the heavy directories | the base and the pool are PUBLISHED | the pending claim about each, with the (device, inode) it was created with | the base that was published, named by the journal | the publish is repeated, and a directory that is already there is adopted |
+| the heavy directories | the base and the pool are PUBLISHED | the pending claim about each, with the MARKER it carries and the (device, inode) it was created with | the base that was published, named by the journal | the publish is repeated, and a directory that is already there is adopted |
 | phase 1 | the account, the groups, the home, the memberships | PENDING claims, each with the proof that tells our resource from somebody else's | the resources it managed to create, named by the pending claims | the playbook is repeated, and the pending claims become facts |
 | the ownership record | nothing on the host | the claims, now as facts, with their proofs | the pending claims stay pending | the claims are written |
 | the audit | nothing on the host | nothing | the host is provisioned, and the audit says it is not clean | the audit is repeated |
@@ -48,29 +48,42 @@ waiting, and the file that answers the open has to be a regular file. A
 slot file that became a link or a FIFO is refused, and the refusal says
 so instead of hanging.
 
+AND THE PATH A RECORD NAMES IS A PATH. The rollback walks the path the
+record names, and it walks it as root: a relative path is not a path the
+journal may name, and it is refused where the journal is read — the same
+rule the grant records follow. A path that cannot be recorded exactly is
+refused too.
+
 The pool directories are created by `apply` itself, before the playbook runs,
-and not by the playbook: the IDENTITY of what this tool created is the proof
-that tells our pool from a pool somebody else made at the same path — and a
-playbook cannot say WHICH object it made.
+and not by the playbook: the MARKER this tool writes into the directory it
+creates is the proof that tells our pool from a pool somebody else made at
+the same path — and a playbook cannot say WHICH object it made.
 
 ## The pool directories are PUBLISHED, not created in place
 
 `mkdir` with `exist_ok` says "the directory is there" — and a directory
 somebody else made between the preflight and the creation would be chmodded,
 claimed as ours, and taken away by a later rollback. So the creation is a
-PUBLISH, and it is three steps in this order:
+PUBLISH, and it is four steps in this order:
 
 1. **PREPARE.** The directory is created under a name of its own —
    `.publish-<token>` inside the tool's own root-owned state directory — and
    its mode is set through a descriptor opened with `O_NOFOLLOW`. The name is
-   the ownership marker: an entry in the tool's own state directory is the
-   tool's, and the next run sweeps it.
-2. **RECORD.** The claim about the directory — its (device, inode) — is
-   written to the journal BEFORE the publish. A rename does not change what
-   the object IS, so the journal knows the pool's inode before the pool is
-   visible under its own name: a claim written after the publish is a claim
-   a `kill -9` can take with it.
-3. **PUBLISH.** The prepared directory is renamed onto its own name with
+   the tool's own: an entry in the tool's own state directory is the tool's,
+   and the next run sweeps it.
+2. **MARK.** The directory carries a **marker**: a random token, written
+   into a file INSIDE it, in a file only root may write. The marker is the
+   PROOF of ownership — the (device, inode) of a directory says which
+   directory is there NOW, and not which one was made, because a filesystem
+   hands an inode number out again. The marker is written BEFORE the
+   publish, so a directory that is visible under its own name carries it
+   from the moment it is visible.
+3. **RECORD.** The claim about the directory — its marker AND its
+   (device, inode) — is written to the journal BEFORE the publish. A rename
+   does not change what the object IS, so the journal knows the pool's
+   inode before the pool is visible under its own name: a claim written
+   after the publish is a claim a `kill -9` can take with it.
+4. **PUBLISH.** The prepared directory is renamed onto its own name with
    `renameat2(RENAME_NOREPLACE)`, so the publish never replaces a name
    somebody else took in the meantime.
 
@@ -112,7 +125,57 @@ this apply created the resource AS.
 | the account | the uid this apply reserved |
 | the private group | the gid this apply reserved |
 | the collaboration group | the gid this apply reserved |
-| the shared pool's base and pool | the (device, inode) this apply created the directory with |
+| the shared pool's base and pool | the MARKER this apply wrote into the directory, and the (device, inode) it was created with |
+| a closed slot file | the PIN this apply made for it — a hard link that holds its inode alive — and the (device, inode) it was closed with |
+
+THE MARKER IS THE PROOF, AND THE IDENTITY IS THE CHECK. The (device, inode)
+of an object says WHICH object is there now; it does not say WHICH object was
+made, because a filesystem hands an inode number out again once the file
+that had it is gone. So a file that was deleted, and another file the
+filesystem gave the same number to, carry the same identity — and an
+identity alone would tell a rollback that the stranger's file is the one
+this tool closed.
+
+So the two heavy directories carry a MARKER: a random token, written into a
+file inside the directory when it was published, in a place the agent cannot
+write — the pool and the base are root's, and not group-writable. The
+journal keeps the token, and the check compares the token in the directory
+with the token in the journal: the same token says this is the object that
+was made, and the same (device, inode) says the object at the path is the
+one the token was written into.
+
+A SLOT FILE IS A FILE, AND A FILE THAT IS DELETED FREES ITS INODE. So the
+marker of a closed slot is a PIN: a hard link to the closed file, kept in a
+directory only root may write in, inside the tool's own state directory. The
+link holds the inode alive, so the inode cannot be handed out to a stranger,
+and the rollback compares the file at the path with the pin — and not with
+a number the filesystem may recycle. A slot's marker is NOT the pool's
+marker: the pool's marker says the directory is ours, and it says nothing
+about whether the file inside it is the one that was closed.
+
+AND A MARKER THAT CANNOT BE READ IS NOT A MARKER THAT IS ABSENT. A marker
+that is there and cannot be read is UNKNOWN: nobody may say anything about
+the object, so it is KEPT, the journal is KEPT, and the operator is told.
+The same goes for a marker that is simply not there: that is FOREIGN — the
+object is provably not the one this tool made.
+
+AND NOT AN EXTENDED ATTRIBUTE, BECAUSE A SLOT FILE IS THE AGENT'S TO WRITE. A
+root-controlled xattr (`user.*`) would hold the token of a file neatly, and
+for the pool and the base it would do: those are root's alone, so the
+attribute cannot be forged. But a closed slot file is 0660 — the agent may
+write it, and a file the agent may write may carry an attribute the agent
+put there. The attribute would then be only as trustworthy as the file it is
+pinned to, and that file is the very thing in question. The hard link has
+the opposite property: it lives in a directory only root may write in, it
+is made through the descriptor and not through the path, and it is kept for
+as long as the journal names it.
+
+AND A JOURNAL THAT NAMES NO MARKER CANNOT PROVE ANYTHING. A record written
+before this tool kept markers says “created” and names a directory and its
+(device, inode): a name and a number, not a proof. Such a record is
+UNKNOWN — the resource is kept, the journal is kept, and the operator is
+told. A migration that turned such a record into a confirmed one would hand
+a stranger's directory to a rollback.
 
 The proof is asked about in ONE place — `agent_isolation.claims` — and the
 apply and the rollback both ask it there, so the two cannot drift apart. It
@@ -128,6 +191,14 @@ has four answers, and only one of them permits an action:
 
 "I could not tell" is not "it is mine": a claim that cannot be proven never
 becomes an action, and an UNKNOWN never becomes an APPLIED.
+
+AND A LOOK THAT WAS INTERRUPTED IS NOT AN UNKNOWN. `InterruptedError` is an
+`OSError`, so the read of an identity that was interrupted used to be read as
+"could not be told" — and the claim would be UNKNOWN, and the resource would
+be KEPT for a reason that is not the reason it was kept. So the interrupt
+goes on its way at once: an observation that was interrupted is not an answer,
+and it does not become one. The run stops where the operator asked it to
+stop, and the journal is kept.
 
 ## A pending claim is not a fact
 
@@ -261,8 +332,29 @@ kept — cannot be acted on at all: a path says WHERE, not WHICH, and the file
 at that path cannot be told apart from the one this apply closed. The verdict
 is UNKNOWN: the mode is not changed, the record is kept, and the operator is
 told.
+
 * the lingering it enabled, when it was the apply that enabled it — an account
   that already lingered keeps its lingering and its manager.
+
+Unless there is NOTHING at that path: a file that is gone needs nothing put
+back — there is no slot left to lose, and the record of it has nothing left
+to say — so the record is taken back. The NAME is asked about, and not what a
+link points at: a link that is broken is an entry all the same, and it keeps
+the record.
+
+**A PATH THAT CANNOT BE REACHED IS NOT A FILE THAT IS GONE.** A file is gone
+only when the way to it is open all the way: every part of the path before
+the last one is a directory that is really there, and then the only thing
+missing is the file itself. When the way is NOT open — the directory that
+held the slot was renamed away, or it was replaced by a file, or a link among
+the parts points nowhere — the path does not lead to the file NOW, and that
+is not a proof that the file is gone: it may well be there under another name.
+So the record is KEPT, the mode is not changed, and the operator is told that
+the slot cannot be reached. And the file is gone only when the directory that
+held it is STILL THE POOL — the one that holds the budget that counts the
+slots, or the slot files themselves: a directory that holds none of them may
+be a directory that took the place of the pool, and the file the record named
+may be there under another name.
 
 **The journal is kept while the restoration is unfinished.** A slot file whose
 mode could not be put back, a slot file that could not even be looked at, and
@@ -333,6 +425,42 @@ identity check AT THE MOMENT it is observed, not a proof of ownership — and
 no protection is promised against changes made outside this tool's own
 admission lock.
 
+WHAT THE GUARANTEE DOES NOT COVER, AND WHAT IT DOES. The tool protects the
+pool from the AGENT: the pool and the base are root's and are not
+group-writable, and the marker inside them is a file only root may write — so
+the agent can neither replace the pool, nor put a marker of its own where the
+marker is, nor take a slot file out of the pool and leave another in its
+place. A closed slot file is not safe from the agent either, because the slot
+is the agent's to open — so the PIN, and not the mode of the file, is what
+proves that the file at the path is the one this apply closed.
+
+It does NOT protect the pool from ROOT. An administrator who replaces the
+pool, reads the marker, or edits the journal can make this tool believe
+anything, and no proof in the journal can tell the difference. So the
+contract is: the tool proves what the HOST says about an object, and the
+host's word is the root's word.
+
+## The pool is OURS only when the host says so, and it is MOVED before it goes
+
+The pool is taken away BEFORE anything else, and taking it away means changing
+the mode of the slot files inside it. So the pool is asked the same question
+the account is asked — the one policy in `claims`, with the proof the journal
+carries — and a pool that cannot be shown to be this tool's is not taken away
+at all: its slot files keep the modes they have, its name stays where it is,
+and the journal is kept with it. The identity is asked AGAIN right before the
+retirement starts, because the plan may be a moment older than the change.
+
+And a directory is not removed where it stands. A removal works on a PATH,
+and a path is free to mean something else by the time the removal happens — so
+the pool (and the base that holds it) are MOVED into the tool's own
+quarantine: a root-owned directory, mode 0700, inside its own state
+directory. The move never replaces a name, the object AT ITS NEW NAME is the
+one that is looked at, and the playbook is given the name inside the
+quarantine and never the name somebody else may have taken over. An object
+that is not the one that was named goes BACK where it was; when even that
+cannot be done, it stays in the quarantine and the operator is told where it
+is.
+
 ## The private group belongs to the account
 
 The group that carries the account's own name is the account's group: an
@@ -371,6 +499,334 @@ So the release REPORTS what it could not do, the record of the slot is KEPT,
 and the run says "the cleanup did not finish". When the run had already
 failed, the failure that caused it is kept as the CAUSE of that message: the
 first error is not lost by being said twice.
+
+AND A CLOSE THAT FAILED IS REPORTED, AND IT IS NOT TRIED AGAIN. The kernel
+lets go of a descriptor even when the close reports an error, and the number
+it had may be the number of another file by the time the next release comes:
+closing that number again would close a file that has nothing to do with this
+retirement. So the close is tried ONCE, the problem is kept, and every release
+that follows reports it — the operator has to know that a close failed, and the
+process goes on to its end. The error is NOT a proof that the file is still
+held open: the descriptor is let go of even then, and what the error may mean
+is a writeback that failed. The same goes for the close of the file the
+rollback opens again to put a mode back: the error is reported, and the mode
+that was put back stays put back.
+
+AND THE POOL'S LOCK IS NOT REPORTED AS HELD AFTER THE DIRECTORY WAS CLOSED.
+The lock is let go of by the closing of the directory, and the kernel lets go
+of the descriptor even when the close reports an error: the unlock failed,
+and that is said — but the pool is not locked, and the operator is not sent to
+a lock that is not there. The unlock that failed is REPORTED all the same: a
+release that swallowed it would look exactly like a release that succeeded.
+
+AND THE POOL'S DIRECTORY IS CLOSED WHATEVER THE UNLOCK DID. The close of the
+directory is not skipped because the unlock failed, and it is not tried again
+afterwards: a release that gave up on the directory would leave it open, and
+the lock it holds would never be let go of.
+
+AND A DESCRIPTOR THAT IS NOT OPEN ANY MORE IS NOT A PROBLEM. `EBADF` says the
+number is not a descriptor: there is nothing left to let go of, and a report
+would send the operator after a descriptor that is not open. A file object
+that was closed already says the same thing, and for the same reason. The
+mode that could not be put back is a problem, and it is reported as one. A
+CLOSE THAT FAILED IN ANY OTHER WAY IS A CLOSE THAT FAILED: a `ValueError`
+from `os.close()` is not a file object, and the number it was given may be the
+number of another file — so it is reported.
+
+AND AN INTERRUPT LOSES NOTHING. The operator's Ctrl-C is not a cleanup
+failure, and the release does not swallow it: it goes on its way. The problems
+that were found before it are kept, and the pool's directory is closed all the
+same — an interrupt is not a reason to leave the pool's lock held. The file
+that was being walked is closed all the same, and the pool's lock is let go
+of even when the interrupt landed before the pool was touched at all.
+
+AND "CLOSED ALL THE SAME" MEANS "THE CLOSE IS TRIED ALL THE SAME". A
+CLOSE THAT WAS ITSELF INTERRUPTED is not a close that happened: the kernel
+may not have let go of the number, and nobody but the kernel knows. So when
+the close of the pool's directory is interrupted, the number is KEPT, the
+lock it holds may still be held, and a later release asks the kernel again.
+The statements below that say the directory is closed all the same are true
+of the ATTEMPT — and nobody says the pool is free when the kernel has not
+said so.
+
+AND THE KERNEL DECIDES WHETHER A DESCRIPTOR IS STILL OURS. The handle of a
+slot file stays in the list until the kernel says the number is not a
+descriptor any more, and the number of the pool's directory stays where it is
+until the directory was closed. A handle given up on BEFORE the close would
+leave a descriptor open with nobody left to close it, and a handle given up
+on after a close that DID NOT HAPPEN would leave a descriptor open for good:
+the list and the number are the only things that remember them.
+
+So an interrupted close is ASKED ABOUT AGAIN, not tried again blindly. The
+kernel is the only one that knows whether the descriptor went away: a number
+that is not a descriptor any more is not closed again — it may be the number
+of another file by the time the next release comes — and a number that is
+still this file's IS closed, because the file is still open and still ours.
+And a close that failed while the descriptor went away all the same is not
+tried again, because the kernel lets go of the descriptor even when the close
+reports an error.
+
+AND A CLOSE THAT FAILED AND A LOOK THAT FAILED KEEPS THE OWNERSHIP TOO. The
+kernel would not say whose number it is, so the answer is neither "the
+number is gone" nor "the number is another file's": the number is not
+closed — it may be another file's by the time the next release comes — and
+the handle stays in the list, so that a later release asks the kernel again.
+A handle given up on there would be a descriptor open with nobody left to
+close it.
+
+AND THE POOL'S NUMBER IS LOOKED AT BEFORE IT IS CLOSED. The number may be the
+number of another file by the time the release comes, so the directory behind
+the number is looked at first: the number is closed only when it is still the
+directory the lock was taken on. And A LOOK THAT FAILED IS NOT AN ANSWER: the
+identity could not be read, so the number is neither the pool's nor another
+file's. The number is not closed, the ownership is KEPT — a later release can
+try again — and the operator is told that the lock may still be held.
+
+AND THE POOL'S IDENTITY IS READ AT THE MOMENT THE LOCK IS TAKEN. The
+retirement cannot go on without knowing WHICH directory it locked: a
+retirement that cannot prove the pool it locked would put modes back on a
+pool it may not own. So the identity is asked for right there, and a kernel
+that would not say ends the retirement at that point — with the descriptor
+closed there and then, so that the lock is not held for good, and with the
+operator told which directory could not be told apart.
+
+AND AN INTERRUPT IN THE LOCK LEAVES THE POOL FREE. The interrupt landed
+inside the lock, so the retirement never went on — and the descriptor of the
+pool's directory is closed there and then, so that the pool is not left
+locked by a retirement that never happened. A descriptor left open would hold
+the lock for good — unless the close of it was interrupted too, and then the
+number is kept and the kernel is asked about it later.
+
+AND AN INTERRUPT IN THE IDENTITY READ LEAVES THE POOL FREE. The lock is
+already taken, and the identity of the directory it was taken on is read at
+that moment. An interrupt that lands in that read must not leave the
+descriptor open — it would hold the lock for good — so the descriptor is
+closed there and then, and the interrupt goes on its way. A close that was
+interrupted itself is not a close that happened: the number is kept, and the
+kernel is asked about it later. The retirement does not go on either: it has
+not proved which directory it locked, and it will not put modes back on a
+pool it may not own.
+
+AND AN INTERRUPT IN THE CHANGE LEAVES THE FILE WHOLE. The interrupt landed
+inside the change of the mode, so whether the change happened is not known —
+but the descriptor is still open, so the question is asked of the file
+itself. If the file still carries the mode it had, the change did not happen,
+and the record of the intent goes back. If it carries the retired mode, the
+change DID happen, and the mode is put back through that very descriptor —
+so that the pool is left whole — and the record goes back with it. In any
+doubt the record is KEPT: a file that might be closed is a file a rollback
+has to be able to open again. And the descriptor is closed there and then, so
+that nothing is left open with nobody left to close it — unless the close of
+it was interrupted too, and then the number is kept and the kernel is asked
+about it later.
+
+“WHOLE” IS WHAT THE COMPENSATION ACHIEVED, NOT A GUARANTEE. The file is
+looked at through the descriptor that is still open, and the answer decides:
+the mode it had, the retired mode, or neither of them. A file that carries
+NEITHER is not touched — somebody else changed it, and a mode this tool did
+not ask for is not overwritten — and the same goes for a file that cannot be
+looked at and for a descriptor that is not the file the record named. In all
+three cases the record is KEPT and the operator is told that the file was not
+put back.
+
+AND AN INTERRUPT BEFORE THE CHANGE LEAVES NOTHING OPEN. The interrupt landed
+before the mode was changed — while the mode the file had was being read —
+so nothing was changed, and there is nothing to put back. The descriptor is
+closed there and then, so that it is not left open with nobody left to close
+it.
+
+AND A JOURNAL THAT REFUSES DOES NOT TAKE THE CLEANUP WITH IT. The record of
+the intent is taken back by a write to the journal, and a write that failed
+means the record is still there: the file is whole, but the journal does not
+know it. So the record is KEPT and the operator is told — and the refusal
+does not replace the failure that is on its way, and it does not take the
+cleanup with it: the descriptor is closed and the pool is let go of whatever
+the journal says. And the mode is put back through the descriptor it was
+changed on WHEN THE CHANGE HAPPENED; when it did not happen, the file still
+carries the mode it had, and there is nothing to put back.
+
+AND A FILE THAT CANNOT BE THERE IS NOT A FILE THAT IS GONE. When one of the
+parts before the last one is not a directory, the kernel says so — and that
+answer is about the PATH, not about the file the record named: the directory
+that held the slot may have been renamed, or replaced by a regular file, and
+the slot may well be there under another name. So the record is KEPT, the
+mode is not changed, and the operator is told that the slot cannot be
+reached.
+
+AND THE FILE IS GONE ONLY WHEN THE DIRECTORY THAT HELD IT IS STILL THE POOL.
+The pool is proved by its IDENTITY (below), and not by what the directory
+happens to hold: a directory that took the place of the pool may hold a budget
+and slot files of its own, and a slot file that is missing under it says
+nothing about the file the record named — that file may be there, under
+another name, in the directory the pool was moved to. So the record is KEPT
+there too, and the operator is told that the slot cannot be reached. The file
+is gone — and the record of it is taken back — when the way to it is open
+all the way AND the directory it was in is still the pool.
+
+AND THE MODE GOES BACK ONLY IN THE POOL THE SLOT WAS CLOSED IN. The identity
+of the file is not enough: a hard link carries the same identity, and a file
+the record names may sit in a directory that is not the pool. So the
+directory the slot is found in is proved against the identity the record
+names, and a slot that is found somewhere else is NOT touched: its mode is
+not put back, the record is KEPT, and the operator is told.
+
+AND THE POOL IS PROVED BY ITS IDENTITY, WHEN THE RECORD NAMES IT. The record
+of a closed slot carries the identity of the directory it was closed in — the
+(device, inode) of the pool — and the directory that is found now carries its
+own: they are the same directory when the two agree, and they are not when
+they do not. A path says WHERE and not WHICH, and a directory that took the
+place of the pool has a path of its own and an identity of its own: so the
+record is KEPT, and the file the record named may be there, under another
+name, in the directory the pool was moved to. This is asked of the IDENTITY
+and not of what the directory happens to hold — an unrelated directory that
+holds a file called `slot-1` is not the pool either, and it does not get the
+record of a missing slot taken back.
+
+AND A RECORD THAT NAMES NO POOL CANNOT BE PROVED AT ALL. A journal written
+before the pool's identity was tracked (version 7) says nothing about the
+pool, and there is nothing to compare: what the directory HOLDS says nothing
+about it either — a directory that took the pool's place may hold a budget
+and slot files of its own. So the file is not proved gone, the record is KEPT,
+and the operator is told that the pool cannot be proved. Such a record is
+settled by hand.
+
+AND THE NUMBER THE KERNEL HANDS OUT IS NOT A PROOF, AND THE MARKER IS. The
+identity of the pool is its (device, inode), and the kernel REUSES inode
+numbers: a directory that took the place of the pool AND was given the
+number the pool had would pass the comparison on the identity alone. That is
+why the pool and the base carry a MARKER — a random token, written inside
+the directory when it was published, in a file only root may write — and why
+the token is compared with the token the journal keeps. The identity is
+still checked, and it still has to agree: the marker says the directory was
+made by this apply, and the identity says the object at the path is the one
+the marker was written into. Neither of them is the proof alone.
+
+AND THE PIN OF A SLOT IS WHAT HOLDS ITS INODE. A closed slot file is a file,
+and a file that is deleted frees its inode for the next one: the same
+number may be handed to a stranger. So the slot's marker is a hard link to
+the closed file, kept in a directory only root may write in: the link holds
+the inode alive, so the number cannot be recycled while the journal names
+ours, and the rollback compares the file at the path with the pin. A slot
+whose pin is gone — or whose record names no pin at all — is not proved, is
+KEPT, and is reported to the operator: the file at that path cannot be told
+apart from the one this apply closed, and nothing about its mode is changed.
+
+THE NUMBER OF A SLOT FILE IS AN ASCII ONE, AND IT IS WRITTEN AS THE POOL
+WRITES IT. `str.isdigit()` says yes to the digits of other alphabets, and
+`int()` does not take them: `slot-²` has to be answered with "not a slot",
+and never with an error, because a rule that raises takes the rollback down
+with it. And the pool never wrote a name with a leading zero — it writes
+`slot-0`, `slot-1`, … — so `slot-00` is not one of its own either.
+
+AND THE ROLLBACK KEEPS WHAT IT STILL OWNS, AND IS NOT FINISHED WHILE THE POOL
+MAY STILL BE LOCKED. A release that could not answer whether a number is still
+the pool's keeps the descriptor, so that a later release can try again — and
+the rollback keeps that retirement instead of throwing it away, because a
+rollback that threw it away would throw the chance away with it. While the
+pool may still be locked, the rollback is NOT finished: it says so, it keeps
+the journal, and the operator hears what could not be let go of.
+
+AND A PATH THAT CANNOT BE REACHED IS NOT A FILE THAT IS GONE. The parts before
+the last one are FOLLOWED by the kernel, and a link among them that points
+nowhere makes the whole path answer `ENOENT` — and that answer is about the
+link, and not about the file the record named: the link may be repaired, and
+the slot may well be there. So a path that cannot be reached keeps the
+record, and the operator is told that the file cannot be told apart.
+
+AND THE POOL'S LOCK IS TAKEN EXCEPTION-SAFE. The descriptor of the pool's
+directory belongs to the RETIREMENT from the moment the open succeeds: a
+retirement that refused to lock the pool, or could not tell which directory
+it locked, let go of that descriptor THROUGH the retirement — and the
+retirement asks the kernel whose number it is before it closes it. A
+descriptor left open by a refusal would hold the pool's lock for good, and
+nobody would be left to close it. The refusal itself is the failure the
+operator has to see, and a cleanup that could not be done is said as a NOTE
+of it.
+
+AND A CLOSE THAT A SIGNAL INTERRUPTED IS NOT A CLOSE THAT HAPPENED.
+`InterruptedError` is an `OSError`, and an ordinary close error means the
+kernel let go of the number all the same — but a close that was interrupted
+is a close whose outcome nobody knows. So the number is NOT given up on: the
+owner of it keeps it, the kernel is asked about it later, and the operator is
+told that it may still be open. The same goes for the pool's own directory:
+the close of it was interrupted, so the lock it holds may still be held, and
+the retirement keeps the number so that a later release can ask the kernel
+again.
+
+AND THE APPLY KEEPS WHAT IT STILL OWNS, TOO. A release that could not answer
+whether a number is still ours keeps the ownership — the retirement is the
+only thing that can let go of that number — so the apply does not throw the
+retirement away: it keeps it, and the operator is told that the pool's lock
+may still be held. This is the rule the rollback already follows, and there
+is ONE rule, not one per workflow.
+
+AND A JOURNAL THAT REFUSES THE SETTLEMENT DOES NOT REPLACE THE FAILURE. The
+settlement of the records is a WRITE of the journal, and a write can fail: a
+full disk, a read-only state directory. The failure of the run is the one
+the operator has to see, and it carries the traceback that says where it
+happened — so a refusal is said WITH it, as the cause of the answer that
+goes out, and not in its place. The journal was kept, so the mode can still
+be put back.
+
+AND ONE RULE ANSWERS "IS THE FILE GONE". The rule belongs to the POOL,
+because the pool's own identity is what says which directory is the pool: the
+file is gone only when the way to it is open all the way, the directory that
+held it is still the pool — proved by the identity the record names — and
+the only thing missing is the file itself. A record that names NO pool
+cannot be proved at all: what such a directory HOLDS says nothing about it
+— a directory that took the pool's place may hold a budget and slot files
+of its own — so the file is not gone, and the record is kept. The apply and
+the rollback ask the SAME question of the SAME file, and one answer is the
+one policy: the recovery record of a slot is not thrown away by an apply
+that is lax where the rollback is strict.
+
+AND AN INTERRUPT IS NOT A REFUSAL. `InterruptedError` is an `OSError`, so a
+lock, an identity read, an unlock or a look that was INTERRUPTED would be
+read as an ordinary failure — and the operator's Ctrl-C would be turned
+into a refusal to lock the pool, or into a cleanup failure that is swallowed
+by the report. So the interrupt is caught BEFORE the ordinary error, and it
+goes on its way: the descriptor is let go of on the way out, the directory
+is closed all the same, and the interrupt is raised when the cleanup is
+done — and never in place of the failure that was on its way. The close is
+TRIED all the same: a close that was interrupted itself is not a close that
+happened, so the number is kept and the kernel is asked about it later.
+
+AND AN INTERRUPT IS NEVER TEXT. There are three scopes, and one rule each:
+
+* an OBSERVATION — a look that answers a question — that was interrupted is
+  NOT an answer: the interrupt goes on its way at once, and the question is
+  not answered with a guess. A claim whose identity could not be read
+  because of an interrupt is not UNKNOWN: the interrupt goes on its way,
+  and the claim is asked again by the run that follows;
+* a CLEANUP that has to finish — a close, a mode that goes back, a release —
+  KEEPS the interrupt and raises it when the cleanup is done: an interrupt
+  is not a reason to leave a descriptor open or a pool locked;
+* a FAILURE that is already on its way KEEPS ITS PLACE, and the interrupt
+  that lands in its cleanup is NOT a note of it: a note is text, and the
+  operator's Ctrl-C has to stay an exception. So the interrupt is raised as
+  the failure's CAUSE, and both of them are in the chain the operator is
+  shown.
+
+So an interrupt that lands in the cleanup of a failure is never turned into a
+sentence of a report: it is the cause of that failure, and the failure is
+still the answer the operator reads.
+
+AND AN INTERRUPTED LOOK IS NOT AN ANSWER EITHER. The rule that says "is the
+file gone" is asked of the kernel, and so is the question "is this
+directory the pool": an interrupt that lands in either of them is not "the
+file is there" and not "this is not the pool" — it is the operator's Ctrl-C,
+and it goes on its way. There is no cleanup here that must not be skipped, so
+the interrupt is not held back for one: the record is kept, and the run stops
+where the operator asked it to stop.
+
+AND A LOOK THAT WAS INTERRUPTED IS ASKED AGAIN. The look has no side
+effect, so the kernel is asked once more, and the answer is taken from the
+kernel if the kernel gives it. A look that cannot be answered at all keeps
+the ownership — the number may be another file's — and the operator is
+told. It is asked ONCE more, and not for ever: an operator's interrupt has
+to go on its way, and a look that keeps being interrupted is an answer that
+could not be given. Both interrupts are kept, and both go on their way when
+the cleanup is done.
 
 ## What `durable` means here
 

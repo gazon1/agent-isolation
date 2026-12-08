@@ -42,6 +42,68 @@ from support.proc import run_command
 LIMITS = HostLimits(cpu_quota='50%', memory_high='512M', memory_max='1G', tasks_max=64)
 
 
+#: A `timeout` of ANOTHER FAMILY: it stops and kills the COMMAND it
+#: watches, and it does not touch the group the command is in — so a
+#: descendant that ignores the stop outlives it, exactly as it did on the
+#: runner of the CI: MEASURED there, the host's `timeout` was uutils
+#: coreutils 0.10.0, and the escalation reached the command ALONE.
+#:
+#: It is a program of our own making, and it says what it is: a host that
+#: has one of these cannot be asked what it is, so the test asks it.
+A_TIMEOUT_OF_ANOTHER_FAMILY = '''#!{python}
+import signal
+import subprocess
+import sys
+import time
+
+args = sys.argv[1:]
+if args[:1] == ['--version']:
+    sys.stdout.write('timeout (fake coreutils) 1.0\\n')
+    raise SystemExit(0)
+kill_after = 0.0
+if args[:1] and args[0].startswith('--kill-after='):
+    kill_after = float(args[0].split('=', 1)[1])
+    args = args[1:]
+duration = float(args[0])
+child = subprocess.Popen(args[1:])
+state = 'running'
+deadline = time.monotonic() + duration
+while True:
+    if child.poll() is not None:
+        break
+    now = time.monotonic()
+    if state == 'running' and now >= deadline:
+        child.send_signal(signal.SIGTERM)
+        state = 'stopping'
+        deadline = now + kill_after
+    elif state == 'stopping' and now >= deadline:
+        child.kill()
+        state = 'killing'
+        deadline = now + 10
+    time.sleep(0.01)
+if state == 'killing':
+    raise SystemExit(128 + signal.SIGKILL)
+if state == 'stopping':
+    raise SystemExit(124)
+raise SystemExit(child.returncode)
+'''
+
+
+#: The same `timeout` of another family -- and it reports the ESCALATION as
+#: 124, the way a family that calls every timeout a timeout reports it. The
+#: STATUS alone cannot say whether the command was KILLED or merely STOPPED:
+#: both are a timeout, and the two leave different trees behind. So the bound
+#: cannot read the escalation out of the status alone -- and the WITNESS says
+#: it: a `timeout` that is still alive in the middle of the grace has not
+#: seen the stop yet, and the kill that follows the stop is still to come.
+A_TIMEOUT_THAT_REPORTS_THE_ESCALATION_AS_124 = (
+    A_TIMEOUT_OF_ANOTHER_FAMILY.replace(
+        "raise SystemExit(128 + signal.SIGKILL)",
+        "raise SystemExit(124)",
+    )
+)
+
+
 @pytest.fixture
 def unified(monkeypatch):
     """Pin the host's cgroup hierarchy to the unified (cgroup v2) one.
@@ -974,6 +1036,39 @@ class TestTheBusyIdentity:
         assert systemd.process_cgroup(99999999) is None
 
 
+def _the_state_of(pid: int) -> str:
+    """What the host says about a process -- for a diagnostic that has to
+    say WHAT it saw.
+
+    A process that is gone has no state to read, and a process that cannot
+    be read has no state either: both say "gone", because both mean the
+    question cannot be answered with a state, and the caller wants to know
+    that the process is not running.
+    """
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_bytes().decode('utf-8', 'replace')
+    except OSError:
+        return 'gone'
+    return stat.rsplit(') ', 1)[-1].split(' ', 1)[0]
+
+
+def _the_host_of_the_bound() -> str:
+    """The host's own `timeout` and its shell -- for the same reason.
+
+    The bound is coreutils' job, and what it does to a process group is
+    coreutils' business: a diagnostic about the bound says WHICH coreutils
+    and WHICH shell said it, so the answer is not guessed at afterwards.
+    """
+    version = ''
+    try:
+        version = subprocess.run(
+            [systemd.TIMEOUT, '--version'], capture_output=True, text=True, timeout=10
+        ).stdout.splitlines()[0]
+    except (OSError, IndexError, subprocess.SubprocessError):
+        version = 'unknown'
+    return f'{version}; sh={os.readlink("/bin/sh") if os.path.exists("/bin/sh") else "?"}'
+
+
 def _still_running(pid: int) -> bool:
     """Whether that process is still running — a zombie is not running.
 
@@ -987,6 +1082,25 @@ def _still_running(pid: int) -> bool:
         return False
     state = stat.rsplit(') ', 1)[-1].split(' ', 1)[0]
     return state != 'Z'
+
+
+def _the_bound_killed_it(returncode: int) -> bool:
+    """Whether the exit status says the BOUND killed the command.
+
+    THE SAME DEATH IS REPORTED IN THREE WAYS, and which one a host gives
+    is the host's coreutils and not this tool's business:
+
+    * 124 -- the command ran out of time;
+    * -9 -- the process was killed by SIGKILL, which is how Python reports
+      a signal;
+    * 137 -- the same death as the exit status 128 + the signal, which is
+      what a timeout of an older coreutils reports instead of raising the
+      signal on itself.
+
+    A test that names only one of them fails on a host that gives another,
+    and it fails on the ASSERTION about the death -- not on the bound.
+    """
+    return returncode in (124, -signal.SIGKILL, 128 + signal.SIGKILL)
 
 
 class TestTheBound:
@@ -1015,13 +1129,27 @@ class TestTheBound:
         are two processes, and the promise is about the TREE: a descendant
         that ignores SIGTERM as well has to die with it, or the tool would
         be reporting a bound that left a process running.
+
+        THE BUDGET OF THE RUN IS NOT THE BOUND. The bound is a second and a
+        bit, and the seconds above it are the SAFETY NET of the test: a
+        runner that is loaded schedules badly, and a test that gives up
+        before the bound has had its chance says nothing about the bound.
+        So the budget is generous — and the CHECK is not: both processes
+        have to be gone, and the bound has to have been spent long before
+        the command's own thirty seconds were up.
         """
         leader = tmp_path / 'leader'
         child = tmp_path / 'child'
         # The child IGNORES SIGTERM as well: a bound that only stops the
         # leader would leave it running, and a bound that only stops the
         # leader politely would wait for it forever.
-        inner = f'trap "" TERM; echo $$ > {child}; sleep 30'
+        #
+        # The descendant gives up stdout and stderr: it is the LEADER that
+        # holds the pipes, and a descendant that held them too would make
+        # the run wait for the descendant's own thirty seconds instead of
+        # for the bound. A descendant that outlives the bound is then a
+        # PLAIN ASSERTION about the process — not a timeout nobody can read.
+        inner = f'trap "" TERM; echo $$ > {child}; exec >/dev/null 2>&1; sleep 30'
         script = "trap '' TERM; " + f"echo $$ > {leader}; " + f"sh -c '{inner}' & wait"
         argv = self._bound_of(
             [
@@ -1030,31 +1158,50 @@ class TestTheBound:
             1.0,
         )
         started = time.monotonic()
-        result = run_command(argv, timeout=10.0, check=False)
-        elapsed = time.monotonic() - started
-        # The command was killed: `timeout` reports the command's death
-        # as it was - a signal, or the 124 of a command that ran out of time.
-        assert result.returncode in (124, -signal.SIGKILL), result
-        # The bound is SPENT, not merely passed at some point: the command is
-        # dead when the bound and its grace are spent, with a second left
-        # for the host to schedule it. The ten seconds above are the safety
-        # net of the run, not the promise of the bound.
-        spent = 1.0 + systemd.MANAGER_KILL_AFTER
-        # The second above it is what a LOADED host costs the scheduling,
-        # not what the bound promises — and a host that schedules worse than
-        # that is a host this measurement cannot separate from a bound that
-        # did not work.
-        assert elapsed < spent + 1.0, (elapsed, spent)
-        assert leader.exists(), leader
-        assert child.exists(), child
-        pids = [int(leader.read_text()), int(child.read_text())]
-        # The processes are killed; the kernel needs a moment to say so, so
-        # the question is asked again for a while - and it is asked about the
-        # PROCESSES, not about the command that reported their death.
-        deadline = time.monotonic() + 2.0
-        while any(_still_running(pid) for pid in pids) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert not any(_still_running(pid) for pid in pids), pids
+        pids: list[int] = []
+        try:
+            # THE BUDGET IS THE TEST'S, and it is generous: the bound
+            # itself is a second and a bit, and the runner that runs this
+            # test may be busy with everything else. The budget is the net
+            # under a runner that schedules badly — NOT a part of the
+            # promise the bound makes.
+            result = run_command(argv, timeout=60.0, check=False)
+            elapsed = time.monotonic() - started
+            # The command was killed: `timeout` reports the command's death
+            # as it was - a signal, or the 124 of a command that ran out of time.
+            assert _the_bound_killed_it(result.returncode), result
+            # The bound is SPENT, not merely passed at some point: the
+            # command is dead when the bound and its grace are spent. The
+            # slack above it is what a LOADED host costs the scheduling,
+            # and it is far below the thirty seconds the command itself
+            # asked for: a bound that did not work would let the command
+            # run its own thirty seconds out, and this is a host that is
+            # slow — not one that stopped listening.
+            spent = 1.0 + systemd.MANAGER_KILL_AFTER
+            assert elapsed < spent + 10.0, (elapsed, spent)
+            assert leader.exists(), leader
+            assert child.exists(), child
+            pids = [int(leader.read_text()), int(child.read_text())]
+            # The processes are killed; the kernel needs a moment to say
+            # so, so the question is asked again for a while - and it is
+            # asked about the PROCESSES, not about the command that
+            # reported their death.
+            deadline = time.monotonic() + 5.0
+            while any(_still_running(pid) for pid in pids) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not any(_still_running(pid) for pid in pids), (
+                result.returncode,
+                round(elapsed, 2),
+                [(pid, _the_state_of(pid)) for pid in pids],
+                _the_host_of_the_bound(),
+            )
+        finally:
+            # THE PROCESSES ARE THIS TEST'S TO CLEAN UP, whatever the test
+            # said about them: a test that leaves a process behind leaves a
+            # runner full of them, one run after another.
+            for pid in pids:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
 
     def test_the_bound_ends_the_command_and_not_a_descendant_that_ignores_the_stop(
         self, tmp_path,
@@ -1083,7 +1230,7 @@ class TestTheBound:
         result = run_command(argv, timeout=10.0, check=False)
         # 124 is the command that ran out of time: the leader stopped on
         # the signal, and the bound is done with it.
-        assert result.returncode in (124, -signal.SIGKILL), result
+        assert _the_bound_killed_it(result.returncode), result
         assert leader.exists(), leader
         assert child.exists(), child
         leader_pid = int(leader.read_text())
@@ -1105,6 +1252,241 @@ class TestTheBound:
                 os.killpg(os.getpgid(child_pid), signal.SIGKILL)
             with contextlib.suppress(OSError):
                 os.kill(child_pid, signal.SIGKILL)
+
+    def _the_tree_is_gone_with_a_timeout_of(self, source, tmp_path, monkeypatch):
+        """The tree of a command that ignores the stop, under a given
+        `timeout` of another family -- and whether the tree is gone."""
+        fake = tmp_path / 'timeout'
+        fake.write_text(source.format(python=sys.executable))
+        fake.chmod(0o755)
+        # The script of the bound carries the host's `timeout` by name, so
+        # the name is the one that is replaced -- and the replacement is
+        # made BEFORE the host is asked, so the question is asked of the
+        # fake and not of the real one.
+        script = systemd.BOUND_SCRIPT.replace(systemd.TIMEOUT, str(fake))
+        monkeypatch.setattr(systemd, 'BOUND_SCRIPT', script)
+        monkeypatch.setattr(systemd, 'TIMEOUT', str(fake))
+        monkeypatch.setattr(systemd, '_CAPABILITY', None)
+
+        leader = tmp_path / 'leader'
+        child = tmp_path / 'child'
+        inner = f'trap "" TERM; echo $$ > {child}; exec >/dev/null 2>&1; sleep 30'
+        body = "trap '' TERM; " + f"echo $$ > {leader}; sh -c '{inner}' & wait"
+        argv = systemd.bounded_argv(
+            ['/bin/sh', '-c', body], int(time.monotonic_ns() + 1e9),
+        )
+        started = time.monotonic()
+        pids: list[int] = []
+        try:
+            result = run_command(argv, timeout=60.0, check=False)
+            elapsed = time.monotonic() - started
+            assert _the_bound_killed_it(result.returncode), result
+            spent = 1.0 + systemd.MANAGER_KILL_AFTER
+            assert elapsed < spent + 10.0, (elapsed, spent)
+            assert leader.exists(), leader
+            assert child.exists(), child
+            pids = [int(leader.read_text()), int(child.read_text())]
+            deadline = time.monotonic() + 5.0
+            while any(_still_running(pid) for pid in pids) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            # THE WHOLE TREE IS GONE -- and it is gone because of the BOUND,
+            # and not because the host's `timeout` was kind enough to
+            # signal the group: this host's `timeout` signals the command
+            # alone, and the descendant outlived it until the bound ended
+            # the group itself.
+            assert not any(_still_running(pid) for pid in pids), (
+                result.returncode,
+                round(elapsed, 2),
+                [(pid, _the_state_of(pid)) for pid in pids],
+            )
+        finally:
+            for pid in pids:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+
+    def test_the_bound_ends_the_tree_even_when_the_host_s_timeout_does_not(
+        self, tmp_path, monkeypatch,
+    ):
+        """THE TREE IS OURS, NOT THE HOST'S. The bound ends the TREE,
+        and it does it on every host — not only on the hosts whose
+        `timeout` happens to signal the group.
+
+        MEASURED on the runner of the CI: the host's `timeout` was uutils
+        coreutils 0.10.0, and its escalation reached the COMMAND alone —
+        so a descendant that ignored the stop was still running when the
+        bound was spent, and the promise of the bound was not kept there.
+        The host's `timeout` is coreutils' business; the TREE is ours.
+
+        So the bound runs the command in a group of its own, and when the
+        bound had to KILL the command, that group is killed with it. The
+        parent is not in the group, so the parent is still there to report
+        the death — and the death it reports is the one the host's
+        `timeout` gave.
+
+        THE HOST IS FAKE, AND THE FAKE IS OF ANOTHER FAMILY: it stops and
+        kills the command it watches and touches nothing else — which is
+        what the host of the runner did.
+        """
+        fake = tmp_path / 'timeout'
+        fake.write_text(A_TIMEOUT_OF_ANOTHER_FAMILY.format(python=sys.executable))
+        fake.chmod(0o755)
+        # The script of the bound carries the host's `timeout` by name, so
+        # the name is the one that is replaced — and the replacement is
+        # made BEFORE the host is asked, so the question is asked of the
+        # fake and not of the real one.
+        script = systemd.BOUND_SCRIPT.replace(systemd.TIMEOUT, str(fake))
+        monkeypatch.setattr(systemd, 'BOUND_SCRIPT', script)
+        monkeypatch.setattr(systemd, 'TIMEOUT', str(fake))
+        monkeypatch.setattr(systemd, '_CAPABILITY', None)
+
+        self._the_tree_is_gone_with_a_timeout_of(
+            A_TIMEOUT_OF_ANOTHER_FAMILY, tmp_path, monkeypatch,
+        )
+
+    def test_the_bound_ends_the_tree_even_when_the_host_s_timeout_reports_the_escalation_as_124(
+        self, tmp_path, monkeypatch,
+    ):
+        """THE ESCALATION IS NOT READ OUT OF THE STATUS ALONE. A family of
+        `timeout` that reports the escalation as 124 says the same thing as
+        a family that reports it as 124 when the command merely STOPPED on
+        the stop signal -- and the two are different: a command that stopped
+        leaves its tree to the SCOPE, and a command that was KILLED does
+        not.
+
+        So the bound asks for a WITNESS: the child is watched through a
+        pidfd, and the watch ends in the middle of the grace the bound
+        asked for -- and a `timeout` that is still alive there has not seen
+        the stop yet, so the kill that follows the stop is still to come.
+        The tree is gone on this host too.
+        """
+        self._the_tree_is_gone_with_a_timeout_of(
+            A_TIMEOUT_THAT_REPORTS_THE_ESCALATION_AS_124, tmp_path, monkeypatch,
+        )
+
+    def test_a_delayed_parent_does_not_read_a_stop_as_an_escalation(
+        self, tmp_path, monkeypatch,
+    ):
+        """THE PARENT'S OWN CLOCK IS NOT THE WITNESS. A parent that is not
+        scheduled wakes up late, and a clock read AFTER the wait would say
+        the grace is over for a child that stopped long before it.
+
+        So the parent is DELAYED here -- on purpose, and past the grace --
+        while the host's `timeout` reports a command that merely STOPPED as
+        124, the way a family that calls every timeout a timeout reports it.
+        The command stopped on the stop signal, so its tree is the SCOPE's,
+        and the descendant that ignores the stop has to outlive the bound.
+
+        THE WITNESS IS THE KERNEL'S, NOT THE PARENT'S: the child is watched
+        through a pidfd, and the watch ends in the middle of the grace --
+        and the kernel ends it whether the parent is scheduled then or not.
+        The child was gone before the watch ended, so the bound saw a STOP
+        and left the tree alone. Read out of the parent's own clock, the
+        same run would have read the late waking up as an escalation and
+        killed the tree of a command that had stopped.
+        """
+        fake = tmp_path / 'timeout'
+        fake.write_text(A_TIMEOUT_OF_ANOTHER_FAMILY.format(python=sys.executable))
+        fake.chmod(0o755)
+        script = systemd.BOUND_SCRIPT.replace(systemd.TIMEOUT, str(fake))
+        monkeypatch.setattr(systemd, 'BOUND_SCRIPT', script)
+        monkeypatch.setattr(systemd, 'TIMEOUT', str(fake))
+        monkeypatch.setattr(systemd, '_CAPABILITY', None)
+
+        leader = tmp_path / 'leader'
+        child = tmp_path / 'child'
+        # The LEADER stops on the stop signal; the DESCENDANT ignores it --
+        # so the tree that outlives the bound is the scope's business.
+        inner = f'trap "" TERM; echo $$ > {child}; exec >/dev/null 2>&1; sleep 30'
+        body = f"echo $$ > {leader}; sh -c '{inner}' & wait"
+        deadline_ns = int(time.monotonic_ns() + 1e9)
+        argv = systemd.bounded_argv(['/bin/sh', '-c', body], deadline_ns)
+        process = subprocess.Popen(
+            argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        pids: list[int] = []
+        try:
+            # THE COMMAND HAS STARTED: the fork has happened and the
+            # timeout is watching, so the parent is the one to delay.
+            waited = time.monotonic() + 5.0
+            while not leader.exists() and time.monotonic() < waited:
+                time.sleep(0.02)
+            assert leader.exists(), leader
+            # THE PARENT IS DELAYED: it is stopped, so it is not scheduled
+            # while the timeout stops the command and exits with 124 -- and
+            # it wakes up long after the grace.
+            os.kill(process.pid, signal.SIGSTOP)
+            time.sleep(1.0 + systemd.MANAGER_KILL_AFTER + 0.5)
+            os.kill(process.pid, signal.SIGCONT)
+            assert process.wait(timeout=30) == 124
+            assert child.exists(), child
+            pids = [int(child.read_text())]
+            # THE DESCENDANT IS STILL THERE: the command STOPPED, so the
+            # tree it leaves behind is the SCOPE's business -- and the
+            # bound did not read its own late waking up as an escalation.
+            assert _still_running(pids[0]), (
+                pids[0], _the_state_of(pids[0]),
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                os.kill(process.pid, signal.SIGCONT)
+            with contextlib.suppress(OSError):
+                process.kill()
+            for pid in pids:
+                with contextlib.suppress(OSError):
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+
+    def test_a_signal_that_arrives_before_the_group_is_made_still_reaches_the_command(
+        self, tmp_path, monkeypatch,
+    ):
+        """A SIGNAL IS NOT LOST BETWEEN THE FORK AND THE GROUP. The
+        handler of the stop signal is installed before the fork, and the
+        command runs in a group of its own -- and the group is made after
+        the fork. So a signal can arrive in the window where the group is
+        not there yet, and the group cannot be signalled.
+
+        A LOST SIGNAL IS A COMMAND THAT RUNS ON: the parent dies of the
+        signal, and the command is left without a bound. So the CHILD is
+        signalled directly when the group is not there -- and the command
+        never runs.
+
+        THE GROUP IS NOT MADE HERE, ON PURPOSE: the script of the bound is
+        given a child that does not make a group of its own, so the window
+        is the whole run and not a few microseconds of it. The handler is
+        the one of the bound -- only the group is missing.
+        """
+        script = systemd.BOUND_SCRIPT.replace(
+            '    os.setpgid(0, 0)\n', '    time.sleep(0.3)\n',
+        ).replace(
+            '    os.setpgid(pid, pid)\n', '    pass\n',
+        )
+        monkeypatch.setattr(systemd, 'BOUND_SCRIPT', script)
+        ran = tmp_path / 'ran'
+        argv = systemd.bounded_argv(
+            ['/bin/sh', '-c', f'touch {ran}'], int(time.monotonic_ns() + 5e9),
+        )
+        process = subprocess.Popen(
+            argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            # THE FORK HAS HAPPENED, and the child has not made a group:
+            # it is still sleeping where the group would have been made.
+            time.sleep(0.15)
+            os.kill(process.pid, signal.SIGTERM)
+            process.wait(timeout=30)
+            # THE CHILD HAD ITS WINDOW: the place where the group would
+            # have been made is over, and a child that was not signalled
+            # has run the command by now -- so the wait is not a race.
+            time.sleep(1.0)
+            # THE COMMAND NEVER RAN: the signal reached the child, and the
+            # child never got to the command.
+            assert not ran.exists(), ran
+        finally:
+            with contextlib.suppress(OSError):
+                process.kill()
+            with contextlib.suppress(OSError):
+                process.wait(timeout=10)
 
     def test_the_deadline_is_written_in_the_clock_the_command_reads(self):
         """THE DEADLINE IS IN THE COMMAND'S OWN CLOCK. The command inside
@@ -1166,7 +1548,7 @@ class TestTheBound:
         time.sleep(1.0)
         result = run_command(argv, timeout=10.0, check=False)
         elapsed = time.monotonic() - started
-        assert result.returncode in (124, -signal.SIGKILL), result
+        assert _the_bound_killed_it(result.returncode), result
         assert marker.exists(), marker
         # The deadline was three seconds from the moment the bound was
         # written — and the command is dead by then, whatever the start

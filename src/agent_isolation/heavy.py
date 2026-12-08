@@ -60,7 +60,6 @@ Neither directory is writable by the group, and that is the whole design:
 
 from __future__ import annotations
 
-import contextlib
 import errno
 import fcntl
 import os
@@ -69,12 +68,59 @@ import shutil
 import stat
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import IO
+from typing import IO, NoReturn
 
-from . import renameat2
+from . import claims, renameat2
 from .config import Config
 from .durability import make_a_durable_directory, sync_the_directory
 from .errors import AgentAccountError, eprint
+
+# THE INTERRUPT POLICY OF THIS MODULE, IN ONE PLACE.
+#
+# `InterruptedError` IS an `OSError`, and `KeyboardInterrupt` is not one at
+# all -- so every `except OSError` in this module would read the operator's
+# Ctrl-C as an ordinary failure: a refusal, a look that could not be
+# answered, or a close that failed. There are THREE SCOPES, and one rule
+# each:
+#
+# * an OBSERVATION -- a look that answers a question -- that was interrupted
+#   is NOT an answer: the interrupt goes on its way at once, and the question
+#   is not answered with a guess;
+# * a CLEANUP that has to finish -- a close, a mode that goes back, a
+#   release -- KEEPS the interrupt and raises it when the cleanup is done: an
+#   interrupt is not a reason to leave a descriptor open or a pool locked;
+# * a FAILURE that is already on its way KEEPS ITS PLACE, and the interrupt
+#   that lands in its cleanup is NOT a note of it: it is raised as the
+#   failure's cause, so that it stays an exception and does not become a
+#   piece of text.
+#
+# The three scopes are the same rule seen from three places: an interrupt is
+# never swallowed, and never read as an answer or as a failure.
+
+
+def _the_kernel_is_asked_again[T](
+    look: Callable[[], T], remember: Callable[[BaseException], None]
+) -> tuple[T | None, BaseException | None]:
+    """Ask the kernel ONCE more about a look that a signal interrupted.
+
+    A LOOK HAS NO SIDE EFFECT, so it is safe to ask again -- and it is asked
+    ONCE, and not for ever: an operator's interrupt has to go on its way,
+    and a look that keeps being interrupted is an answer that could not be
+    given. The interrupt is KEPT (it goes on its way when the cleanup is
+    done), and the answer is taken from the kernel if the kernel gives it.
+
+    It returns the answer and the error that stopped the ask: the answer is
+    `None` when there is none, and the error is the `InterruptedError` of the
+    second look, or the ordinary error of a look that failed.
+    """
+    try:
+        return look(), None
+    except InterruptedError as interrupt:
+        remember(interrupt)
+        return None, interrupt
+    except OSError as error:
+        return None, error
+
 
 #: The pool's name. `heavy` keeps one directory per pool under `HEAVY_DIR`, so
 #: the pool directory is `<base>/default`.
@@ -98,6 +144,10 @@ SLOT_MODE = 0o660
 
 #: The budget file: readable by everybody, writable by root only.
 BUDGET_NAME = "slots"
+
+#: The name every slot file carries: `slot-0`, `slot-1`, ... The pool is
+#: the directory that holds these files and the budget that counts them.
+SLOT_PREFIX = "slot-"
 BUDGET_MODE = 0o644
 
 #: THE THREE ANSWERS to "does one of OUR ancestors really hold a slot of the
@@ -143,7 +193,190 @@ def slot_names(slots: int) -> list[str]:
     `heavy` creates the ones that are missing, and the pool directory is not
     writable by anybody but root.
     """
-    return [f"slot-{slot}" for slot in range(slots)]
+    return [f"{SLOT_PREFIX}{slot}" for slot in range(slots)]
+
+
+def slot_number_of(name: str) -> int | None:
+    """The slot number a name stands for, or None when it is not a slot.
+
+    THE POOL'S OWN RULE, in ONE place: a slot file is named `slot-` and a
+    number. `slot-backup` is not a slot -- it is an ordinary file that
+    happens to share the prefix -- and a directory that holds only such a
+    file is not the pool.
+
+    THE NUMBER IS AN ASCII ONE, AND IT IS THE NUMBER AS IT IS WRITTEN.
+    `str.isdigit()` says yes to digits of other alphabets -- `slot-²`
+    passes it -- and `int()` does not take them, so the answer would be an
+    exception instead of an answer. And the pool never had a name with a
+    leading zero: it writes `slot-0`, `slot-1`, ... -- so `slot-00` is not
+    a name of its slots either. A name that is not one of the pool's own is
+    answered with None, and never with an error.
+    """
+    if not name.startswith(SLOT_PREFIX):
+        return None
+    number = name[len(SLOT_PREFIX) :]
+    if not number or not number.isascii() or not number.isdigit():
+        return None
+    if number != str(int(number)):
+        return None
+    return int(number)
+
+
+#: WHERE A RECORDED SLOT IS: it is there, it is gone, it is out of reach,
+#: or the pool that held it cannot be proved.
+#:
+#: The answers are about the FILE, not about the path: a path that does not
+#: resolve says nothing about a file that may be there under another name.
+SLOT_THERE = "there"
+SLOT_GONE = "gone"
+SLOT_UNREACHABLE = "unreachable"
+#: The file is not there, and the POOL THAT HELD IT CANNOT BE PROVED. An
+#: older journal wrote the record without the identity of the pool, and
+#: there is nothing to compare: the directory that is found now may be the
+#: pool, and it may be a directory that took the pool's place. So the file
+#: is not proved gone -- the record is kept, and the operator is told.
+SLOT_UNKNOWN = "unknown"
+
+
+def where_the_slot_is(path: Path, pool_identity: tuple[int, int] | None = None) -> str:
+    """Where the recorded slot is: it is there, it is gone, or out of reach.
+
+    ONE ANSWER, IN ONE PLACE, FOR EVERYBODY WHO ASKS. The apply asks it
+    before it takes a record of a slot back, and the rollback asks it before
+    it does anything with the file the record names. Two answers would be two
+    policies -- and the one that is too sure is the one that throws a
+    recovery record away. The rule belongs to the POOL, because the pool's
+    own files are what says which directory is the pool.
+
+    "THE PATH DOES NOT RESOLVE" IS NOT "THE FILE IS GONE". The directory
+    that held the slot may have been renamed, and the file may well be there
+    under another name -- so the file is gone only when the way to it is open
+    all the way: every part of the path before the last one is a directory
+    that is really there, and then the only thing missing is the file itself.
+
+    A path that cannot be REACHED keeps the record: there is no proof that
+    the file is gone, only a proof that the path does not lead to it now.
+
+    AND THE FILE IS GONE ONLY WHEN THE DIRECTORY THAT HELD IT IS STILL THE
+    POOL. The pool is the directory the slot was closed in, and a directory
+    that TOOK THE PLACE of the pool is not the pool: a slot file that is
+    missing under it says nothing about the file the record named -- the file
+    may be there, under another name, in the directory the pool was moved to.
+
+    THE POOL IS PROVED BY ITS IDENTITY, WHEN THE RECORD NAMES IT. The record
+    of a slot carries the identity of the directory it was closed in, and the
+    directory that is found now carries its own: they are the same directory
+    when the two identities agree, and they are not when they do not. A
+    directory that took the pool's place has an identity of its own, and the
+    record is kept.
+
+    AND A RECORD THAT NAMES NO POOL CANNOT BE PROVED AT ALL. An older journal
+    wrote the retired slots without the identity of the pool, and there is
+    nothing to compare: the directory that is found now may be the pool, and
+    it may be a directory that took the pool's place. What such a directory
+    HOLDS says nothing about it -- a directory that took the pool's place may
+    hold files with the pool's own names -- so the file the record named is
+    not proved gone, and the record is kept. A record that the tool cannot settle
+    is settled by hand; a record that is thrown away is not.
+    """
+    try:
+        os.lstat(path)
+    except InterruptedError:
+        # AN INTERRUPTED LOOK IS NOT AN ANSWER, AND NOT A REFUSAL EITHER.
+        # `InterruptedError` is an `OSError`, so without this branch the
+        # operator's Ctrl-C would be read as an ordinary failure of the
+        # look -- and the question would be answered with an ordinary
+        # answer ("the slot is there"), which is a guess about a file
+        # nobody proved. The look has no side effect, so the kernel COULD
+        # be asked once more -- but there is no cleanup here that must not
+        # be skipped, and the interrupt is the operator's: it goes on its
+        # way, and the record is kept, which is the safe side.
+        raise
+    except (FileNotFoundError, NotADirectoryError):
+        if not _the_way_there_is_open(path):
+            return SLOT_UNREACHABLE
+        if pool_identity is None:
+            # A RECORD THAT NAMES NO POOL CANNOT BE PROVED. An older journal
+            # wrote the record without the identity of the pool, and there
+            # is nothing to compare: the directory that is found now may be
+            # the pool, and it may be a directory that TOOK THE POOL'S PLACE
+            # -- and a directory that took the pool's place may hold files
+            # with the pool's own names. So what the directory holds says
+            # nothing about the file the record named: the file may be
+            # there, under another name, in the directory the pool was moved
+            # to. The file is NOT proved gone, and the record is kept.
+            return SLOT_UNKNOWN
+        if not the_directory_is_the_pool(path.parent, pool_identity):
+            return SLOT_UNREACHABLE
+        return SLOT_GONE
+    except OSError:
+        # The question was not answered -- the path is there, or we were not
+        # allowed to look. Either way the record is kept.
+        return SLOT_THERE
+    return SLOT_THERE
+
+
+def _the_way_there_is_open(path: Path) -> bool:
+    """Whether every part of the path before the last one is a directory.
+
+    The parts before the last one are followed by the kernel, so a link among
+    them is followed too: a link that points to a directory is a directory,
+    and a link that points nowhere is not one at all -- and neither is a part
+    that is not there. So the question is asked of every part, and the file
+    the record named is gone only when the way to it is open all the way.
+    """
+    parts = path.parts
+    for index in range(1, len(parts)):
+        ancestor = Path(*parts[:index])
+        try:
+            info = os.stat(ancestor)
+        except InterruptedError:
+            # AN INTERRUPTED LOOK IS NOT AN ANSWER. The way to the file is
+            # not known to be open, and a way that is not known to be open
+            # is not a way that is closed: the file may be there all the
+            # same. So the interrupt goes on its way, and the record is
+            # kept -- an interrupt is never a proof that the file is gone.
+            raise
+        except OSError:
+            # The part could not be looked at, or it is not there: the way to
+            # the file is not open, and the file may be behind it all the same.
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+    return True
+
+
+def the_directory_is_the_pool(directory: Path, pool_identity: tuple[int, int]) -> bool:
+    """Whether the directory that held the slot is still the pool.
+
+    THE PROOF IS AN IDENTITY, AND NOTHING ELSE. The record names the identity
+    of the pool, and the directory that is found now is compared with it: the
+    same directory carries the same identity, and a directory that took the
+    pool's place carries one of its own. So the answer is a fact about the
+    directory, and not a guess about what the directory happens to hold -- an
+    unrelated directory that holds a file with a slot's name is not the pool
+    either.
+
+    A record that names no pool at all cannot be proved this way: an older
+    journal did not record the identity of the pool, and what such a
+    directory HOLDS says nothing about it -- a directory that took the
+    pool's place may hold files with the pool's own names. So the caller
+    keeps the record of such a slot, and the operator settles it by hand.
+    """
+    try:
+        current = identity_of(os.stat(directory))
+    except InterruptedError:
+        # AN INTERRUPTED LOOK IS NOT AN ANSWER. The directory could not be
+        # told apart from the pool, and the interrupt is the operator's: it
+        # goes on its way, and the record is kept. A look that failed would
+        # have said "this is not the pool" -- which is an ordinary answer
+        # about a pool nobody proved.
+        raise
+    except OSError:
+        # The directory could not be looked at: it is not known to be
+        # the pool, and the record is kept.
+        return False
+    return current == pool_identity
 
 
 def read_budget(cfg: Config) -> int | None:
@@ -156,6 +389,11 @@ def read_budget(cfg: Config) -> int | None:
     """
     try:
         text = budget_path(cfg).read_text(encoding="utf-8").strip()
+    except InterruptedError:
+        # AN INTERRUPT IS NOT AN ANSWER. The budget could not be read because
+        # the operator's signal landed, and "the budget is not there" is not
+        # what that says. The interrupt goes on its way.
+        raise
     except (OSError, UnicodeDecodeError):
         return None
     try:
@@ -181,6 +419,10 @@ def budget_entry(cfg: Config) -> os.stat_result | None:
         entry = os.lstat(budget_path(cfg))
     except FileNotFoundError:
         return None
+    except InterruptedError:
+        # The look was interrupted: it is not an answer, and it is not a
+        # refusal either. The interrupt goes on its way.
+        raise
     except OSError as error:
         raise AgentAccountError(
             f"cannot inspect the slot budget {budget_path(cfg)}: {error.strerror or error}. A budget "
@@ -225,6 +467,10 @@ def pool_entry_at(path: Path) -> os.stat_result | None:
         entry = os.lstat(path)
     except FileNotFoundError:
         return None
+    except InterruptedError:
+        # The look was interrupted: it is not an answer, and it is not a
+        # refusal either. The interrupt goes on its way.
+        raise
     except OSError as error:
         raise AgentAccountError(
             f"cannot inspect the shared heavy pool {path}: {error.strerror or error}. A pool "
@@ -394,7 +640,7 @@ def slot_entries(cfg: Config) -> list[Path]:
     """
     entries: list[Path] = []
     for entry in pool_dir(cfg).glob("slot-*"):
-        if entry.name.removeprefix("slot-").isdigit():
+        if slot_number_of(entry.name) is not None:
             entries.append(entry)
     return entries
 
@@ -409,6 +655,12 @@ def _is_a_plain_file(path: Path) -> bool:
     """
     try:
         info = os.lstat(path)
+    except InterruptedError:
+        # AN INTERRUPTED LOOK IS NOT AN ANSWER. "This is not a regular
+        # file" would be a refusal about a file nobody looked at, and the
+        # operator's Ctrl-C would be turned into one. So the interrupt goes
+        # on its way, and the file is not judged at all.
+        raise
     except OSError:
         return False
     return stat.S_ISREG(info.st_mode)
@@ -455,9 +707,43 @@ def open_a_plain_file(path: Path) -> tuple[int, os.stat_result]:
     the change are the same file, and the caller does not have to look it
     up a second time.
     """
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except InterruptedError:
+        # AN INTERRUPTED OPEN IS NOT A REFUSAL. `InterruptedError` is an
+        # `OSError`, so a caller that catches the ordinary error would turn
+        # the operator's Ctrl-C into "this file cannot be closed to new
+        # participants". There is no descriptor yet, so there is nothing to
+        # let go of: the interrupt goes on its way.
+        raise
     try:
         info = os.fstat(descriptor)
+    except InterruptedError as interrupt:
+        # AN INTERRUPTED LOOK IS NOT A LOOK THAT FAILED. The descriptor is
+        # ours and it is closed here, so that no descriptor is left open
+        # with nobody left to close it -- and the interrupt goes on its
+        # way, instead of being read as "the file could not be looked at".
+        #
+        # THE CLOSE ITSELF MAY BE INTERRUPTED TOO, AND THAT IS NOT A CLOSE
+        # THAT HAPPENED: the number MAY still be open, and nobody but the
+        # kernel knows it. So the second interrupt is not swallowed either:
+        # it goes on its way with the first one, and the operator is told
+        # that the descriptor may still be open. A close that failed in any
+        # other way is the kernel's own business: it lets go of the number
+        # all the same, and there is nothing left to let go of.
+        interrupts: list[BaseException] = []
+        leftover = close_without_failing(descriptor, interrupts.append)
+        if interrupts:
+            # BOTH INTERRUPTS GO ON THEIR WAY. The one that landed in the
+            # close is the one that is raised, and the one that landed in
+            # the look is its cause: neither of them is a piece of text.
+            again = interrupts[0]
+            if leftover is not None:
+                again.add_note(leftover)
+            raise again from interrupt
+        if leftover is not None:
+            interrupt.add_note(leftover)
+        raise
     except OSError as error:
         os.close(descriptor)
         raise CouldNotBeLookedAt(str(error)) from error
@@ -481,6 +767,65 @@ def mode_of(info: os.stat_result) -> int:
     return stat.S_IMODE(info.st_mode)
 
 
+def close_without_failing(
+    descriptor: int, remember: Callable[[BaseException], None] | None = None
+) -> str | None:
+    """Close a descriptor, and never raise.
+
+    THE CLEANUP IS NOT LEFT TO THE LAST THING THAT HAPPENS. A close that
+    reports an error let go of the descriptor all the same on Linux, so the
+    error is not a reason to keep the number -- and it is not a reason to
+    raise either: the failure that is on its way keeps its place.
+
+    An INTERRUPT inside the close says that the number MAY still be open,
+    and that is said rather than raised: the interrupt of the cleanup must
+    not take the place of the failure that is on its way, and the operator
+    is told that the descriptor may still be open. But it is NOT SWALLOWED:
+    the owner of the descriptor is told about it, so that the interrupt goes
+    on its way when the cleanup is done -- a cleanup that swallowed the
+    operator's Ctrl-C would look exactly like a cleanup that succeeded.
+
+    A CLOSE THAT WAS INTERRUPTED BY A SIGNAL IS NOT A CLOSE THAT HAPPENED
+    EITHER. `InterruptedError` is an `OSError`, and an ordinary close error
+    means the kernel let go of the number all the same -- but a close that
+    was interrupted is a close whose outcome nobody knows: so the number is
+    not given up on, and the owner of it is told that it may still be open.
+    The kernel is the only one that knows, and it is asked later.
+    """
+    try:
+        os.close(descriptor)
+    except InterruptedError as interrupt:
+        # The close was interrupted: the number may be open and may not be,
+        # and the only one that knows is the kernel. The interrupt is KEPT:
+        # it is not a cleanup failure, and it is not a reason to swallow the
+        # operator's Ctrl-C either.
+        if remember is not None:
+            remember(interrupt)
+        return (
+            f"the descriptor {descriptor} could not be closed (the close was interrupted), so it "
+            "may still be open"
+        )
+    except OSError:
+        # The kernel let go of the number all the same: there is nothing
+        # left to close, and the error is not a proof that it is open.
+        return None
+    except KeyboardInterrupt as interrupt:
+        # THE OPERATOR'S Ctrl-C IS NOT A CLEANUP FAILURE. It is not
+        # swallowed either: it is kept, so that it goes on its way when the
+        # cleanup is done, and the descriptor may still be open is said.
+        if remember is not None:
+            remember(interrupt)
+        return (
+            f"the descriptor {descriptor} could not be closed (the close was interrupted), so it "
+            "may still be open"
+        )
+    except BaseException as error:
+        return (
+            f"the descriptor {descriptor} could not be closed ({error}), so it may still be open"
+        )
+    return None
+
+
 def existing_slots(cfg: Config) -> list[int]:
     """The slot numbers whose slot file is actually there.
 
@@ -498,7 +843,7 @@ def existing_slots(cfg: Config) -> list[int]:
     for entry in slot_entries(cfg):
         if not _is_a_plain_file(entry):
             continue
-        numbers.append(int(entry.name.removeprefix("slot-")))
+        numbers.append(slot_number_of(entry.name))
     return sorted(numbers)
 
 
@@ -626,6 +971,10 @@ def flock_claims() -> list[tuple[int, int, bool]] | None:
     claims: list[tuple[int, int, bool]] = []
     try:
         lines = Path("/proc/locks").read_text(encoding="utf-8").splitlines()
+    except InterruptedError:
+        # The kernel was asked and the ask was interrupted: the answer is not
+        # "there are none". The interrupt goes on its way.
+        raise
     except OSError:
         return None
     for line in lines:
@@ -673,6 +1022,11 @@ def _descriptor_identities(pid: int) -> set[tuple[int, int]] | None:
     """
     try:
         entries = os.listdir(f"/proc/{pid}/fd")
+    except InterruptedError:
+        # The look was interrupted: it is not an answer, and it is not the
+        # "cannot be told" of an unreadable directory either. The interrupt
+        # goes on its way.
+        raise
     except OSError as error:
         if error.errno in (errno.ENOENT, errno.ESRCH):
             # Gone: it cannot be holding anything.
@@ -682,6 +1036,8 @@ def _descriptor_identities(pid: int) -> set[tuple[int, int]] | None:
     for entry in entries:
         try:
             info = os.stat(f"/proc/{pid}/fd/{entry}")
+        except InterruptedError:
+            raise
         except OSError as error:
             if error.errno in (errno.ENOENT, errno.ESRCH):
                 # The descriptor was closed while the list was read: it holds
@@ -712,6 +1068,11 @@ def holds_open(pid: int, path: Path) -> bool | None:
         return None
     try:
         info = os.stat(path)
+    except InterruptedError:
+        # The look was interrupted: it is not an answer, and it is not the
+        # "cannot be told" of a file this reader may not look at either. The
+        # interrupt goes on its way.
+        raise
     except OSError as error:
         if error.errno in (errno.ENOENT, errno.ESRCH):
             # The file is not there: nobody has it open.
@@ -737,6 +1098,11 @@ def _starttime(pid: int) -> str | None:
     """
     try:
         text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except InterruptedError:
+        # AN INTERRUPT IS NOT AN IDENTITY. The start time could not be read
+        # because the operator's signal landed, and an unknown identity is
+        # not a changed one. The interrupt goes on its way.
+        raise
     except OSError:
         return None
     fields = text.rsplit(")", 1)[-1].split()
@@ -784,6 +1150,8 @@ def _parent_pid(pid: int) -> int | None:
     """
     try:
         text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except InterruptedError:
+        raise
     except OSError:
         return None
     fields = text.rsplit(")", 1)[-1].split()
@@ -817,7 +1185,12 @@ def reservation_outcome(cfg: Config) -> str:
     * `RESERVATION_ABSENT` — the kernel was asked and named nobody of ours;
     * `RESERVATION_UNKNOWN` — the kernel could not be asked (`/proc/locks` is
       not readable), the ancestor chain could not be walked, or the holder
-      could not be confirmed because its descriptors are not readable.
+      could not be confirmed because its descriptors are not readable -- and
+      also when the IDENTITY of the holder could not be proved: its start time
+      could not be read on one side of the question, or a slot file could not
+      be looked at. An identity that could not be read is not an identity that
+      changed, and a slot that could not be looked at is not a slot that is
+      free.
 
     `UNKNOWN` is not `ABSENT`. A caller that treats "I could not ask" as
     "there is none" concludes that a busy pool is free — and a session that
@@ -860,12 +1233,35 @@ def reservation_outcome(cfg: Config) -> str:
             # `stat`, and not `lstat`: the kernel names the inode of the file
             # that is LOCKED, and a lock follows the link to its target.
             inode = os.stat(slot).st_ino
+        except FileNotFoundError:
+            # The slot file is not there: there is nothing to hold a lock on.
+            continue
+        except InterruptedError:
+            # The look was interrupted: it is not an answer, and a slot that
+            # could not be looked at may be a slot an ancestor holds. The
+            # interrupt goes on its way.
+            raise
         except OSError:
+            # The slot file could not be looked at, and it is not known to be
+            # gone: an ancestor may hold a lock on it, and the kernel named
+            # that ancestor. So nothing is proven, and the answer is UNKNOWN.
+            unknown = True
             continue
         for pid in ancestors:
             if (pid, inode) not in locks:
                 continue
-            if _starttime(pid) != started[pid]:
+            now = _starttime(pid)
+            if started[pid] is None or now is None:
+                # THE IDENTITY OF THE PROCESS COULD NOT BE PROVED. The start
+                # time is the part of the identity the kernel does not reuse,
+                # and one of the two reads of it could not be made -- the
+                # process may be gone, or it may be a process this reader is
+                # not allowed to look at. An identity that could not be read
+                # is NOT an identity that changed: the lock the kernel names
+                # may be our ancestor's, and nothing is proven either way.
+                unknown = True
+                continue
+            if now != started[pid]:
                 # The pid names a DIFFERENT process than the one this chain
                 # walked: ours is gone and the pid has been given to somebody
                 # else, so the lock the kernel names is not ours. Our ancestor
@@ -943,6 +1339,8 @@ def _holds_one_of(pid: int, targets: set[tuple[int, int]]) -> bool | None:
     """
     try:
         entries = list(os.scandir(f"/proc/{pid}/fd"))
+    except InterruptedError:
+        raise
     except OSError as error:
         if _is_gone(error):
             # The process is gone: it holds nothing, and the claim in the
@@ -999,6 +1397,8 @@ def prove_the_kernel_has_no_claim(paths: Sequence[Path], action: str) -> None:
     for path in paths:
         try:
             info = os.stat(path)
+        except InterruptedError:
+            raise
         except OSError as error:
             if _is_gone(error):
                 # The file is not there: nobody can hold it.
@@ -1170,6 +1570,7 @@ def publish_directory(
     target: Path,
     mode: int,
     on_prepared: Callable[[Path, tuple[int, int]], None] | None = None,
+    marker: str | None = None,
 ) -> tuple[int, int]:
     """Create `target` and PROVE that this process created it.
 
@@ -1181,6 +1582,13 @@ def publish_directory(
       created it — and the name is the ownership marker: a `.publish-`
       entry in the tool's own root-owned state directory is this tool's,
       and the next run sweeps it;
+    * MARK — the directory carries a MARKER: a random token in a file
+      inside it, root's alone. The (device, inode) of a directory says
+      which directory is there now, and not which one was made — a
+      filesystem hands an inode number out again — so the marker is what
+      tells this directory from one that took its place. It is written
+      BEFORE the publish, so a directory that is visible under its own
+      name always carries it;
     * RECORD — `on_prepared` is called with the identity of the prepared
       directory, BEFORE it is published. The journal therefore knows the
       inode the pool will carry before the pool is visible under its own
@@ -1223,6 +1631,20 @@ def publish_directory(
         sync_the_directory(staging_parent)
         descriptor = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         os.fchmod(descriptor, mode)
+        if marker is not None:
+            # THE MARKER GOES IN BEFORE THE PUBLISH, and it goes in through
+            # the directory itself: a directory that is visible under its
+            # own name has to carry its marker from the moment it is
+            # visible, and a marker written after the publish would leave a
+            # window in which the pool is there and cannot be told apart
+            # from a stranger's.
+            claims.write_marker(staging, marker)
+            # The marker's ENTRY lives in the prepared directory, so the
+            # prepared directory has to know about it. The descriptor of
+            # the prepared directory is already open, and syncing THAT is
+            # the same sync through another door -- and it keeps the path
+            # out of the picture after the descriptor was taken.
+            os.fsync(descriptor)
         info = os.fstat(descriptor)
         identity = (info.st_dev, info.st_ino)
         if on_prepared is not None:
@@ -1346,6 +1768,46 @@ def sweep_unpublished(directory: Path) -> list[str]:
     return removed
 
 
+#: Whose number a descriptor is. Four answers, because the questions are
+#: different: the number may be the pool's own, a number that is not a
+#: descriptor any more, a number that belongs to another file, or a number
+#: that could not be looked at -- and a LOOK THAT FAILED IS NOT AN ANSWER.
+NUMBER_OURS = "ours"
+NUMBER_GONE = "gone"
+NUMBER_ANOTHER = "another"
+NUMBER_UNKNOWN = "unknown"
+
+
+def descriptor_is_already_gone(error: BaseException) -> bool:
+    """Whether the error says the NUMBER is not a descriptor any more.
+
+    `EBADF` says the number is not a descriptor. That is not a cleanup
+    problem: there is nothing left to let go of, and a report that says
+    "could not be closed" would send the operator after a descriptor that
+    is not open.
+
+    The kernel lets go of a descriptor even when the close reports an
+    error, so a close that failed is NOT a proof that a file is still held
+    open -- but `EBADF` is the one error that says the opposite: the
+    descriptor was never open, or is not open any more.
+    """
+    return getattr(error, 'errno', None) == errno.EBADF
+
+
+def the_file_object_is_closed_already(error: BaseException) -> bool:
+    """Whether the error says the FILE OBJECT is closed already.
+
+    A file object that was closed already says so with `ValueError`, and
+    that is the same situation as a number that is not a descriptor: there
+    is nothing left to let go of.
+
+    It is a different thing from a `ValueError` raised by `os.close()`,
+    which is not the file object at all: there the number is a number, and
+    a close that failed in any other way is a close that failed.
+    """
+    return isinstance(error, ValueError)
+
+
 class Retirement:
     """The admission lock the pool's own maintenance takes before it takes a
     slot away.
@@ -1390,19 +1852,41 @@ class Retirement:
         self,
         paths: Sequence[Path],
         action: str = "shrink",
-        on_intent: Callable[[Path, int, tuple[int, int]], None] | None = None,
+        on_intent: Callable[
+            [Path, int, tuple[int, int], tuple[int, int] | None, str | None], None
+        ]
+        | None = None,
         on_cancelled: Callable[[Path], None] | None = None,
+        pins: Path | None = None,
     ):
         self.paths = list(paths)
         #: What is told about a file BEFORE it is closed: the path, the mode
-        #: it has, and the identity it carries. It is called while the file
-        #: is still open, so the journal names the file that is about to be
-        #: closed and not whatever the path may point at later.
+        #: it has, the identity it carries, and the identity of the POOL it
+        #: is closed in. It is called while the file is still open, so the
+        #: journal names the file that is about to be closed and not whatever
+        #: the path may point at later -- and it names the pool it was closed
+        #: in, so that a rollback can PROVE that the directory it finds
+        #: later is the same pool, and not a directory that took the pool's
+        #: place. The MARKER is the last of them: the name of the pin that
+        #: holds the closed file's inode, and the proof that the file at the
+        #: path is the one that was closed.
         self._on_intent = on_intent
         #: What is told when the change DID NOT happen, so the record of the
         #: intent goes back — and only then: a record of a change that
         #: happened is the record of a closed slot.
         self._on_cancelled = on_cancelled
+        #: WHERE THE PINS ARE MADE, when the caller wants them. A pin is a
+        #: hard link to the closed file, in a directory only root may write
+        #: in: it holds the inode alive, so the filesystem cannot hand that
+        #: inode number out to a stranger, and a rollback can tell the file
+        #: this tool closed from one that took its place.
+        #:
+        #: A caller that asks for no pins gets none, and the records it
+        #: writes name no marker -- which a rollback reads as "this cannot
+        #: be proven", and keeps. That is the safe direction: a record
+        #: without a proof is kept, and a file nobody may prove is not
+        #: touched.
+        self._pins = pins
         #: What the maintenance is doing, in the words of the refusal: the pool
         #: cannot "shrink", and it cannot "be removed". The same three facts,
         #: said about the two operations that need them.
@@ -1411,7 +1895,12 @@ class Retirement:
         #: before it was closed. The mode is kept next to the DESCRIPTOR it
         #: belongs to, so it goes back onto the file that was closed and never
         #: onto whatever a path may point at by then.
-        self._files: list[tuple[IO[bytes], int, Path]] = []
+        # The files this retirement holds open, each with the mode it had
+        # before it was closed and the IDENTITY it had when it was opened.
+        # The identity is what tells a later release whether the number
+        # behind the handle is still this file's: the number may have been
+        # let go of by somebody else and handed out again.
+        self._files: list[tuple[IO[bytes], int, Path, tuple[int, int] | None]] = []
         #: Every file whose mode this retirement could NOT put back, and why.
         #: The list GROWS: a release that is called twice — once when the
         #: retirement gives up, once when the run ends — must not lose what
@@ -1422,6 +1911,78 @@ class Retirement:
         #: once would close each other's files and put the modes back in the
         #: wrong order.
         self._pool: int | None = None
+        #: The directory the pool's lock was taken on. It is kept WITH the
+        #: descriptor, because the release has to name the directory the
+        #: lock was taken on -- and the paths of the retirement may have
+        #: changed since, so the directory cannot be guessed from them.
+        self._pool_directory: Path | None = None
+        #: The identity of the DIRECTORY the pool's lock was taken on, read
+        #: from the descriptor itself. It is checked again before the
+        #: descriptor is closed: a number that has been let go of may be the
+        #: number of another file by then, and closing that number again
+        #: would close a file that has nothing to do with this retirement.
+        self._pool_identity: tuple[int, int] | None = None
+        #: The interrupts that landed while this retirement was letting go
+        #: of things. An interrupt is NOT a cleanup failure: it is not
+        #: swallowed, and it goes on its way -- but it goes on its way AFTER
+        #: the cleanup is done, because an interrupt is not a reason to leave
+        #: the pool's lock held.
+        self._interrupts: list[BaseException] = []
+
+    def _remember_the_interrupt(self, interrupt: BaseException) -> None:
+        """Keep an interrupt that landed in the middle of a cleanup.
+
+        The interrupt is kept HERE, and not raised on the spot: the cleanup
+        that was interrupted still has to finish -- a descriptor that is left
+        open holds the pool's lock for good -- and the interrupt goes on its
+        way when the cleanup is done.
+        """
+        self._interrupts.append(interrupt)
+
+    def _take_the_interrupt(self) -> BaseException | None:
+        """The interrupt that has to go on its way, if there is one.
+
+        It is taken, so that the same interrupt is not raised over and over
+        by every release that follows.
+
+        AND EVERY INTERRUPT STAYS AN EXCEPTION. When more than one landed,
+        the others are CHAINED to the one that is raised and are NOT written
+        into it as notes: a note is prose, and the operator's second Ctrl-C
+        has to stay an exception -- one the traceback shows, and one a caller
+        can catch by its type.
+        """
+        if not self._interrupts:
+            return None
+        interrupts = list(self._interrupts)
+        self._interrupts.clear()
+        interrupt = interrupts[0]
+        for other in interrupts[1:]:
+            # The chain is exceptions all the way down: the one that is
+            # raised carries the one before it as its cause, so the traceback
+            # shows every interrupt of this cleanup. The cause is used and not
+            # the context, because the context is what Python fills in for
+            # itself when an exception is raised inside a handler.
+            other.__cause__ = interrupt
+            interrupt = other
+        return interrupt
+
+    def _raise_the_failure(self, failure: BaseException, cause: BaseException | None = None) -> NoReturn:
+        """Raise the failure that is on its way, and take the interrupt with it.
+
+        THE FAILURE KEEPS ITS PLACE. It is the failure the operator has to
+        see, and the cleanup is not allowed to replace it.
+
+        AND AN INTERRUPT THAT LANDED IN THE CLEANUP IS NOT A NOTE OF IT. A
+        note is text, and the operator's Ctrl-C has to stay an exception: so
+        the interrupt is raised as the failure's CAUSE, and both of them are
+        in the chain the operator is shown.
+        """
+        interrupt = self._take_the_interrupt()
+        if interrupt is not None:
+            raise failure from interrupt
+        if cause is not None:
+            raise failure from cause
+        raise failure
 
     def close(self) -> None:
         """Close every slot to new participants, and prove nobody is inside."""
@@ -1430,9 +1991,47 @@ class Retirement:
             self._close_the_files()
             self._lock_the_files()
             self._prove_it_is_empty()
-        except BaseException:
-            self.release()
+        except BaseException as failure:
+            # THE CLEANUP DOES NOT REPLACE THE FAILURE. The failure that is
+            # on its way is the one the operator has to see, and a cleanup
+            # that failed is said as a NOTE of it -- not as a new failure
+            # that takes its place.
+            try:
+                self.release()
+            except (InterruptedError, KeyboardInterrupt) as interrupt:
+                # AN INTERRUPT LANDED IN THE CLEANUP. It is not a cleanup
+                # failure, and it is not a NOTE either: a note is text, and
+                # the operator's Ctrl-C must stay an exception. The failure
+                # that is on its way KEEPS ITS PLACE, and the interrupt is
+                # raised as its cause -- so that both are exceptions, and
+                # neither of them is swallowed.
+                raise failure from interrupt
+            except BaseException as cleanup:
+                failure.add_note(
+                    f"the retirement could not let go of everything it held: {cleanup}"
+                )
             raise
+
+    @property
+    def still_owns_something(self) -> bool:
+        """Whether a descriptor of ours is still open.
+
+        A release that could not answer whether a number is still ours keeps
+        the ownership, so that a later release can try again. A caller that
+        throws the retirement away would throw that chance away with it, so
+        the caller asks this question first.
+        """
+        return bool(self._files) or self._pool is not None
+
+    @property
+    def pool_directory(self) -> Path | None:
+        """The directory the pool's lock was taken on, while it is held.
+
+        It is named by the retirement and not guessed: the paths of the
+        slots may have changed since the lock was taken, and a name that is
+        guessed may be a different directory now.
+        """
+        return self._pool_directory
 
     def _lock_the_pool(self) -> None:
         """Take the pool's own lock, so only ONE retirement runs at a time.
@@ -1460,29 +2059,169 @@ class Retirement:
         directory = self.paths[0].parent
         try:
             descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except InterruptedError:
+            # AN INTERRUPT LANDED IN THE OPEN. `InterruptedError` is an
+            # `OSError`, so without this branch it would be read as an
+            # ordinary refusal -- and the operator's Ctrl-C would be turned
+            # into "the pool directory cannot be locked". There is no
+            # descriptor yet, so there is nothing to let go of: the
+            # interrupt goes on its way, and the pool is not locked.
+            raise
         except OSError as error:
             raise AgentAccountError(
                 f"cannot lock the pool directory {directory} ({error.strerror or error}): one "
                 "retirement at a time is what keeps the slot files' modes true, so a pool that "
                 "cannot be locked cannot be retired"
             ) from error
+        # THE DESCRIPTOR IS OURS FROM HERE ON, AND THE RETIREMENT OWNS IT.
+        # A cleanup that could not close it must not leave it open with
+        # nobody left to close it -- and a pool that is left locked is a pool
+        # that nobody may use. So the descriptor is given to the retirement
+        # BEFORE anything that may fail, and every way out of here lets go
+        # of it through the retirement, which asks the kernel whose number
+        # it is before it closes it.
+        self._pool = descriptor
+        self._pool_directory = directory
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except InterruptedError as interrupt:
+            # AN INTERRUPT LANDED IN THE LOCK. `InterruptedError` is an
+            # `OSError`, so without this branch it would be read as an
+            # ordinary refusal -- and the operator's Ctrl-C would be turned
+            # into a pool-lock refusal. The descriptor is let go of HERE, so
+            # that the pool is not left locked by a retirement that never
+            # went on -- and the interrupt goes on its way.
+            leftover = self._let_go_of_the_pool()
+            if leftover is not None:
+                interrupt.add_note(leftover)
+            self._raise_the_failure(interrupt)
         except OSError as error:
-            os.close(descriptor)
+            leftover = self._let_go_of_the_pool()
+            refusal = None
             if error.errno in (errno.EACCES, errno.EAGAIN):
-                raise AgentAccountError(
+                refusal = AgentAccountError(
                     f"the shared pool is already being retired — the pool directory {directory} is "
                     "locked by another retirement, and two retirements at once would put the slot "
                     "files' modes back in the wrong order. Wait for the other one to finish and try "
                     "again."
-                ) from error
-            raise AgentAccountError(
-                f"cannot lock the pool directory {directory} ({error.strerror or error}): one "
-                "retirement at a time is what keeps the slot files' modes true, so a pool that "
-                "cannot be locked cannot be retired"
-            ) from error
-        self._pool = descriptor
+                )
+            else:
+                refusal = AgentAccountError(
+                    f"cannot lock the pool directory {directory} ({error.strerror or error}): one "
+                    "retirement at a time is what keeps the slot files' modes true, so a pool that "
+                    "cannot be locked cannot be retired"
+                )
+            if leftover is not None:
+                refusal.add_note(leftover)
+            self._raise_the_failure(refusal, error)
+        except BaseException as failure:
+            # AN INTERRUPT LANDED IN THE LOCK. The descriptor is closed here,
+            # so that the pool is not left locked by a retirement that never
+            # went on -- and the interrupt goes on its way. A close that was
+            # INTERRUPTED may not have closed anything, and that is said
+            # rather than raised: the interrupt keeps its place, and the
+            # operator is told that the lock may still be held.
+            leftover = self._let_go_of_the_pool()
+            if leftover is not None:
+                failure.add_note(leftover)
+            self._raise_the_failure(failure)
+        try:
+            identity = identity_of(os.fstat(descriptor))
+        except InterruptedError as interrupt:
+            # AN INTERRUPT LANDED IN THE IDENTITY READ. `InterruptedError`
+            # is an `OSError`, so without this branch it would be read as
+            # an ordinary refusal -- and the operator's Ctrl-C would be
+            # turned into a refusal to tell the pool apart. The lock is
+            # already taken, and the descriptor is let go of here, so that
+            # the pool is not left locked by a retirement that never went on
+            # -- and the interrupt goes on its way. The identity is not
+            # known, so the retirement does not go on either: it has not
+            # proved which directory it locked, and it will not put modes
+            # back on a pool it may not own.
+            leftover = self._let_go_of_the_pool()
+            if leftover is not None:
+                interrupt.add_note(leftover)
+            self._raise_the_failure(interrupt)
+        except OSError as error:
+            # THE IDENTITY OF THE POOL'S DIRECTORY COULD NOT BE READ. The
+            # retirement cannot prove which directory it locked, so it does
+            # not go on: the descriptor is let go of HERE, and the lock goes
+            # with it -- a descriptor left open would hold the lock for
+            # good, and a retirement that cannot prove the pool it locked
+            # would put modes back on a pool it may not own.
+            # The descriptor could not be let go of either: the retirement
+            # keeps it, a later release tries again, and the operator is
+            # told by the note below.
+            leftover = self._let_go_of_the_pool()
+            refusal = AgentAccountError(
+                f"cannot tell the pool directory {directory} apart ({error.strerror or error}): the "
+                "retirement cannot prove which directory it locked, and it will not put modes back "
+                "on a pool it may not own"
+            )
+            if leftover is not None:
+                refusal.add_note(leftover)
+            self._raise_the_failure(refusal, error)
+        except BaseException as failure:
+            # AN INTERRUPT LANDED IN THE IDENTITY READ. The lock is already
+            # taken, and the descriptor is let go of here, so that the pool
+            # is not left locked by a retirement that never went on -- and the
+            # interrupt goes on its way. The identity is not known, so the
+            # retirement does not go on either: it has not proved which
+            # directory it locked, and it will not put modes back on a pool
+            # it may not own. A close that was INTERRUPTED may not have
+            # closed anything, and that is said rather than raised.
+            leftover = self._let_go_of_the_pool()
+            if leftover is not None:
+                failure.add_note(leftover)
+            self._raise_the_failure(failure)
+        self._pool_identity = identity
+
+    def _let_go_of_the_pool(self) -> str | None:
+        """Let go of the pool's lock, and say what could not be done.
+
+        THE DESCRIPTOR IS LET GO OF THROUGH THE RETIREMENT. The lock is
+        taken on the pool's own directory, and a descriptor left open would
+        hold that lock for good -- so every way out of the lock lets go of
+        it here, and the retirement keeps the ownership while it is not
+        sure: a release that could not answer whose number it is keeps
+        the descriptor, so that a later release can try again, and a
+        release that knows the number is another file's does not close it.
+
+        THE FAILURE THAT IS ON ITS WAY KEEPS ITS PLACE. The cleanup is not
+        allowed to replace the failure -- and a cleanup that could not be
+        done is said as a note of it, so that the operator is told that the
+        lock may still be held.
+        """
+        try:
+            failures = self.release()
+        except (InterruptedError, KeyboardInterrupt) as interrupt:
+            # AN INTERRUPT LANDED IN THE RELEASE. It is not a cleanup
+            # failure, and it is not swallowed: it is KEPT on the
+            # retirement, and the caller raises the failure that is on its
+            # way WITH it: the interrupt stays an exception, and it does
+            # not become a note of the failure -- and the failure keeps its
+            # place, because the release is not allowed to replace it.
+            #
+            # The pool's directory was let go of by the release: the
+            # release lets go of it whatever happened, and a problem that
+            # is found there is in the retirement's own report -- unless
+            # the release was interrupted before it could let go of the
+            # directory, and the ownership is kept: then the lock may
+            # still be held, and that is said.
+            self._remember_the_interrupt(interrupt)
+            if self._pool is not None:
+                return (
+                    "the pool's directory could not be let go of, so its lock may still be held"
+                )
+            return None
+        except BaseException as error:
+            return (
+                f"the pool's directory could not be let go of ({error}), so its lock may still be "
+                "held"
+            )
+        if not failures:
+            return None
+        return "; ".join(f"{path}: {problem}" for path, problem in failures)
 
     def _close_the_files(self) -> None:
         """Make the files owner-only, so no participant can open them.
@@ -1537,6 +2276,26 @@ class Retirement:
                 )
             try:
                 descriptor, info = open_a_plain_file(path)
+            except InterruptedError as interrupt:
+                # AN INTERRUPT LANDED IN THE OPEN. `InterruptedError` is an
+                # `OSError`, so without this branch the operator's Ctrl-C
+                # would be read as "cannot close this file to new
+                # participants". The descriptor is not ours -- the open
+                # did not answer -- so there is nothing to let go of: the
+                # pool is let go of, and the interrupt goes on its way.
+                try:
+                    self.release()
+                except (InterruptedError, KeyboardInterrupt) as cleanup:
+                    # AN INTERRUPT LANDED IN THE CLEANUP. It is not a note:
+                    # the interrupt that is on its way KEEPS ITS PLACE, and
+                    # the one that landed in the cleanup is raised as its
+                    # cause -- so that both are exceptions.
+                    raise interrupt from cleanup
+                except BaseException as cleanup:
+                    interrupt.add_note(
+                        f"the retirement could not let go of everything it held: {cleanup}"
+                    )
+                raise
             except NotAPlainFile as error:
                 self.release()
                 raise AgentAccountError(
@@ -1557,52 +2316,208 @@ class Retirement:
                     "has to be closed before it can be taken away, or a participant may open it in the "
                     "gap and wait for a lock nobody will ever give it"
                 ) from error
-            original = mode_of(info)
-            identity = identity_of(info)
-            if self._on_intent is not None:
-                # The intent is recorded BEFORE the change: a slot that is
-                # closed and not recorded is a slot nobody can explain.
+            # FROM HERE THE DESCRIPTOR IS OURS, AND SO IS THE POOL. Whatever
+            # happens below -- a refusal, an error, or an interrupt -- the
+            # descriptor is closed and the pool is let go of before the
+            # failure goes on its way. A cleanup that could FAIL would leave
+            # a descriptor open with nobody left to close it, and a pool
+            # locked by a retirement that gave up: so the cleanup is not left
+            # to the last thing that happens, and a failure of the cleanup
+            # does not replace the failure that is on its way.
+            try:
+                self._close_the_slot(path, descriptor, info)
+            except BaseException as failure:
+                # THE DESCRIPTOR AND THE POOL ARE TWO OBLIGATIONS, AND
+                # NEITHER IS LEFT TO THE LAST THING THAT HAPPENS. A close
+                # that was INTERRUPTED is not a close that happened, so the
+                # number may still be open -- but that may not take the
+                # place of the failure that is on its way, and it may not
+                # skip the release of the pool either.
+                leftover = close_without_failing(descriptor, self._remember_the_interrupt)
+                if leftover is not None:
+                    failure.add_note(leftover)
+                    # THE DESCRIPTOR IS GIVEN TO THE RETIREMENT. The list
+                    # is the only thing that remembers an open descriptor,
+                    # and this one may still be open: so the retirement
+                    # takes it over, and the release -- which asks the
+                    # kernel whose number it is -- is what lets go of it.
+                    self._keep_the_descriptor(path, descriptor, info)
                 try:
-                    self._on_intent(path, original, identity)
-                except BaseException:
-                    # Nothing was changed, so there is nothing to put back.
-                    os.close(descriptor)
                     self.release()
-                    raise
-            try:
-                os.fchmod(descriptor, RETIRED_MODE)
-            except OSError as error:
-                self._the_change_did_not_happen(path, descriptor, original, identity)
-                os.close(descriptor)
-                self.release()
-                raise AgentAccountError(
-                    f"cannot close {path} to new participants ({error.strerror or error}): the file "
-                    "has to be closed before it can be taken away, or a participant may open it in the "
-                    "gap and wait for a lock nobody will ever give it"
-                ) from error
-            try:
-                # Not a context manager: the file has to stay open (and
-                # locked) until the playbook has removed it.
-                handle = os.fdopen(descriptor, "rb")
-            except OSError as error:
-                # The mode is ALREADY changed on this descriptor: put it back
-                # through the descriptor, before the descriptor goes away — or
-                # the file stays closed to new participants for good, and the
-                # pool has lost a slot it never took.
-                self._the_mode_goes_back(path, descriptor, original)
-                os.close(descriptor)
-                self.release()
-                raise AgentAccountError(
-                    f"cannot read {path} for the retirement ({error.strerror or error}): the file has "
-                    "to be held open until it is taken away, or a participant may open it in the gap "
-                    "and wait for a lock nobody will ever give it"
-                ) from error
-            except BaseException:
-                self._the_mode_goes_back(path, descriptor, original)
-                os.close(descriptor)
-                self.release()
+                except (InterruptedError, KeyboardInterrupt) as cleanup:
+                    # AN INTERRUPT LANDED IN THE CLEANUP. It is not a note:
+                    # the failure that is on its way KEEPS ITS PLACE, and
+                    # the interrupt is raised as its cause -- so that both
+                    # are exceptions, and neither of them is swallowed.
+                    raise failure from cleanup
+                except BaseException as cleanup:
+                    failure.add_note(
+                        f"the retirement could not let go of everything it held: {cleanup}"
+                    )
                 raise
-            self._files.append((handle, original, path))
+
+    def _keep_the_descriptor(
+        self, path: Path, descriptor: int, info: os.stat_result
+    ) -> None:
+        """Give the retirement a descriptor that may still be open.
+
+        THE LIST IS THE ONLY THING THAT REMEMBERS AN OPEN DESCRIPTOR. A
+        descriptor that is closed here and forgotten may still be open when
+        the close was interrupted -- and then nobody is left to close it.
+        So the number is given to the retirement as a handle, and the
+        release is what lets go of it: the kernel is asked whose number it
+        is, and a number that is not this file's any more is not closed
+        again.
+        """
+        try:
+            handle = os.fdopen(descriptor, "rb")
+        except OSError:
+            # THE NUMBER IS NOT A DESCRIPTOR ANY MORE. The close did go
+            # through after all, and there is nothing left to close.
+            return
+        except BaseException:
+            # THE HANDLE COULD NOT BE MADE, AND THE NUMBER IS NOT GIVEN TO
+            # ANYBODY. It is closed once more -- carefully -- and the fact
+            # that it may still be open is said by the caller.
+            close_without_failing(descriptor, self._remember_the_interrupt)
+            return
+        self._files.append((handle, mode_of(info), path, identity_of(info)))
+
+    def _close_the_slot(self, path: Path, descriptor: int, info: os.stat_result) -> None:
+        """Close ONE slot file to new participants, and hold it open for us.
+
+        The descriptor is ours, and the caller closes it and lets go of the
+        pool whatever happens here: so every step of this method may fail,
+        and every failure is a failure of the retirement.
+
+        THE INTENT IS RECORDED BEFORE THE MODE IS CHANGED. A slot that is
+        closed and not recorded is a slot nobody can explain, so the record
+        is written first — and nothing is changed when it is written, so
+        there is nothing to put back if the writing fails.
+
+        THE CHANGE MAY FAIL, AND MAY BE INTERRUPTED. A change that failed is
+        a change that provably did not happen, and the record goes back. A
+        change that was interrupted may have happened and may not have
+        happened, and the question is asked of the file itself, through the
+        descriptor that is still open.
+
+        THE HANDLE TAKES THE DESCRIPTOR OVER at the end. It is not a context
+        manager: the file has to stay open (and locked) until the playbook
+        has removed it.
+        """
+        original = mode_of(info)
+        identity = identity_of(info)
+        # THE PIN IS MADE BEFORE THE CHANGE, and it is made through the
+        # descriptor that is open: the pin holds the inode of the file that
+        # was opened, so the inode cannot be handed out to another file
+        # while the journal names ours. A retirement that cannot pin the
+        # file does not close it: a closed slot nobody may prove is a slot
+        # a rollback cannot explain.
+        marker = self._pin_the_file(path, descriptor)
+        if self._on_intent is not None:
+            # The intent is recorded BEFORE the change: a slot that is closed
+            # and not recorded is a slot nobody can explain.
+            try:
+                self._on_intent(path, original, identity, self._pool_identity, marker)
+            except BaseException:
+                # The record was not written, so the pin names nothing: it
+                # is debris, and debris is swept by the next run.
+                claims.drop_pin(self._pins, marker)
+                raise
+        try:
+            os.fchmod(descriptor, RETIRED_MODE)
+        except InterruptedError:
+            # AN INTERRUPT LANDED IN THE CHANGE. `InterruptedError` is an
+            # `OSError`, so without this branch it would be read as an
+            # ordinary failure of the change -- and the change would be
+            # treated as one that PROVABLY DID NOT HAPPEN, which is a guess:
+            # a change that was interrupted may have happened all the same.
+            # The descriptor is still open, so the question is ASKED of the
+            # file, and the interrupt goes on its way.
+            self._the_change_is_unknown(path, descriptor, original, identity)
+            raise
+        except OSError as error:
+            self._the_change_did_not_happen(path, descriptor, original, identity)
+            raise AgentAccountError(
+                f"cannot close {path} to new participants ({error.strerror or error}): the file "
+                "has to be closed before it can be taken away, or a participant may open it in the "
+                "gap and wait for a lock nobody will ever give it"
+            ) from error
+        except BaseException:
+            # AN INTERRUPT LANDED IN THE CHANGE. Whether the change happened
+            # or not is not known -- but the descriptor is still open, so the
+            # question can be ASKED: the file is looked at through the
+            # descriptor. If the change happened, the mode is put back
+            # through that same descriptor, so that the pool is left whole,
+            # and the record goes back with it. If the change did not happen,
+            # the record goes back. In any doubt the record STAYS: a file
+            # that might be closed is a file a rollback has to be able to
+            # open again.
+            self._the_change_is_unknown(path, descriptor, original, identity)
+            raise
+        try:
+            # Not a context manager: the file has to stay open (and locked)
+            # until the playbook has removed it.
+            handle = os.fdopen(descriptor, "rb")
+        except InterruptedError:
+            # AN INTERRUPT LANDED IN THE OPEN OF THE HANDLE. The mode is
+            # ALREADY changed on this descriptor, so it is put back through
+            # the descriptor, before the descriptor goes away -- and the
+            # interrupt goes on its way, instead of being read as "cannot
+            # read this file for the retirement".
+            self._the_mode_goes_back(path, descriptor, original)
+            raise
+        except OSError as error:
+            # The mode is ALREADY changed on this descriptor: put it back
+            # through the descriptor, before the descriptor goes away — or
+            # the file stays closed to new participants for good, and the
+            # pool has lost a slot it never took.
+            self._the_mode_goes_back(path, descriptor, original)
+            raise AgentAccountError(
+                f"cannot read {path} for the retirement ({error.strerror or error}): the file has "
+                "to be held open until it is taken away, or a participant may open it in the gap "
+                "and wait for a lock nobody will ever give it"
+            ) from error
+        except BaseException:
+            self._the_mode_goes_back(path, descriptor, original)
+            raise
+        try:
+            self._files.append((handle, original, path, identity))
+        except BaseException:
+            # The handle is CLOSED before it is given up on: the list is the
+            # only thing that remembers an open handle, and a handle that is
+            # not in it is closed by nobody.
+            handle.close()
+            raise
+
+    def _pin_the_file(self, path: Path, descriptor: int) -> str | None:
+        """Pin the file this descriptor names, and return the marker's name.
+
+        THE PIN IS A HARD LINK to the file, in a directory only root may
+        write in. It is what makes the closed file PROVABLE later: the link
+        holds the inode alive, so the filesystem cannot hand that inode
+        number out to another file — and a file that took the slot's place
+        is a different inode, and the rollback can say so.
+
+        A RETIREMENT THAT WAS NOT ASKED FOR PINS MAKES NONE, and says so
+        with None: the record it writes then names no proof, and a rollback
+        reads that as "this cannot be proven" and keeps the file.
+
+        A PIN THAT CANNOT BE MADE IS A REFUSAL, and not a note: the file is
+        left exactly as it was found — open to participants, with its mode
+        — because a closed slot nobody may prove is a slot nobody may
+        explain.
+        """
+        if self._pins is None:
+            return None
+        try:
+            return claims.pin_a_descriptor(self._pins, descriptor)
+        except OSError as error:
+            raise AgentAccountError(
+                f"cannot pin {path} for the retirement ({error.strerror or error}): the file has "
+                "to be provable afterwards, or a rollback cannot tell it from a file that took "
+                "its place"
+            ) from error
 
     def _the_change_did_not_happen(
         self, path: Path, descriptor: int, original: int, identity: tuple[int, int]
@@ -1617,18 +2532,105 @@ class Retirement:
         """
         try:
             info = os.fstat(descriptor)
+        except InterruptedError as interrupt:
+            # AN INTERRUPTED LOOK IS NOT A LOOK THAT FAILED. The question
+            # -- did the change happen? -- is not answered, so the record
+            # is KEPT, and the interrupt is kept on the retirement: it goes
+            # on its way when the cleanup is done.
+            self._remember_the_interrupt(interrupt)
+            self.failures.append(
+                (path, f"could not be closed, and the look was interrupted ({interrupt}) — the record is kept")
+            )
+            return
         except OSError as error:
             self.failures.append(
                 (path, f"could not be closed, and could not be looked at ({error}) — the record is kept")
             )
             return
-        if (info.st_dev, info.st_ino) != identity or (info.st_mode & 0o7777) != original:
+        if (info.st_dev, info.st_ino) != identity:
             self.failures.append(
                 (path, "could not be closed, and the file is not the one the record named — the record is kept")
             )
             return
+        if (info.st_mode & 0o7777) != original:
+            # THE FILE IS THE ONE THE RECORD NAMED, AND IT CARRIES A MODE
+            # THAT IS NOT THE MODE IT HAD. Somebody else changed it, and
+            # the mode that is there now is not this retirement's to put
+            # back -- so the record is KEPT, and the operator is told what
+            # the file carries.
+            self.failures.append(
+                (
+                    path,
+                    f"could not be closed, and the file carries mode {info.st_mode & 0o7777:04o}, "
+                    "which is not the mode it had — the record is kept",
+                )
+            )
+            return
         if self._on_cancelled is not None:
-            self._on_cancelled(path)
+            self._the_record_goes_back(path)
+
+    def _the_change_is_unknown(
+        self, path: Path, descriptor: int, original: int, identity: tuple[int, int]
+    ) -> None:
+        """An interrupt landed in the change -- so it is asked whether it happened.
+
+        The descriptor is still open, so the question can be ASKED of the
+        file itself and not guessed at: the file that answers is the file
+        the record named, and it carries either the mode it had or the
+        retired mode. If it carries the mode it had, the change did not
+        happen and the record goes back. If it carries the retired mode,
+        the change DID happen, and the mode is put back through this very
+        descriptor -- so that the pool is left whole -- and the record goes
+        back with it. In any doubt the record STAYS: a file that might be
+        closed is a file a rollback has to be able to open again.
+        """
+        try:
+            info = os.fstat(descriptor)
+        except InterruptedError as interrupt:
+            # AN INTERRUPTED LOOK IS NOT A LOOK THAT FAILED. Whether the
+            # change happened is not known, so the record is KEPT, and the
+            # interrupt is kept on the retirement: it goes on its way when
+            # the cleanup is done.
+            self._remember_the_interrupt(interrupt)
+            self.failures.append(
+                (
+                    path,
+                    f"the closing of the file was interrupted, and the look was interrupted "
+                    f"too ({interrupt}) — the record is kept",
+                )
+            )
+            return
+        except OSError as error:
+            self.failures.append(
+                (
+                    path,
+                    f"the closing of the file was interrupted, and the file could not be looked at "
+                    f"({error}) — the record is kept",
+                )
+            )
+            return
+        if (info.st_dev, info.st_ino) != identity:
+            self.failures.append(
+                (path, "the closing of the file was interrupted, and the file is not the one the record named — the record is kept")
+            )
+            return
+        mode = info.st_mode & 0o7777
+        if mode == original:
+            # THE CHANGE DID NOT HAPPEN: the file carries the mode it had.
+            self._the_record_goes_back(path)
+            return
+        if mode == RETIRED_MODE:
+            # THE CHANGE DID HAPPEN: the mode goes back through the very
+            # descriptor the change was made on, so the pool is left whole.
+            self._the_mode_goes_back(path, descriptor, original)
+            return
+        self.failures.append(
+            (
+                path,
+                "the closing of the file was interrupted, and the file carries a mode that is "
+                "neither the one it had nor the retired one — the record is kept",
+            )
+        )
 
     def _the_mode_goes_back(self, path: Path, descriptor: int, original: int) -> None:
         """The file was closed, and it is opened again — so the record goes back.
@@ -1638,17 +2640,77 @@ class Retirement:
         """
         try:
             os.fchmod(descriptor, original)
+        except InterruptedError as interrupt:
+            # AN INTERRUPT LANDED IN THE CHANGE THAT PUTS THE MODE BACK.
+            # `InterruptedError` is an `OSError`, so without this branch it
+            # would be read as an ordinary failure of the change -- and the
+            # operator's Ctrl-C would be swallowed by the report. The mode
+            # may or may not be back: so the record is KEPT, the operator is
+            # told, and the interrupt goes on its way when the cleanup is
+            # done.
+            self._remember_the_interrupt(interrupt)
+            self.failures.append(
+                (path, f"could not be put back ({interrupt}) — the change was interrupted")
+            )
+            return
         except OSError as error:
             self.failures.append((path, f"could not be put back ({error})"))
             return
-        if self._on_cancelled is not None:
+        self._the_record_goes_back(path)
+
+    def _the_record_goes_back(self, path: Path) -> None:
+        """The record of the intent goes back — and a journal that refuses is TOLD.
+
+        The journal is the tool's own memory of what it did, and a write that
+        failed means the record is still there: the file is whole, but the
+        journal does not know it, and a rollback would find a record of a
+        slot that was never closed. So the problem is KEPT and the operator
+        is told — and it is NOT allowed to replace the failure that is
+        already on its way: the mode of the file and the lock of the pool do
+        not depend on the journal, and they are cleaned up either way.
+        """
+        if self._on_cancelled is None:
+            return
+        try:
             self._on_cancelled(path)
+        except (InterruptedError, KeyboardInterrupt) as interrupt:
+            # AN INTERRUPT LANDED IN THE JOURNAL. It is not a failure of
+            # the cleanup and it is not swallowed: the RECORD IS KEPT --
+            # the journal does not know that the file was not closed after
+            # all, and a record that is thrown away is a record about
+            # something that is not there -- and the interrupt is KEPT on
+            # the retirement, so that it goes on its way when the cleanup
+            # that has to finish is done.
+            self._remember_the_interrupt(interrupt)
+            self.failures.append(
+                (
+                    path,
+                    "the record of the intent could not be taken back — the run was interrupted, "
+                    "so the record is kept",
+                )
+            )
+        except BaseException as error:
+            self.failures.append(
+                (
+                    path,
+                    f"the record of the intent could not be taken back ({error}) — the record is kept",
+                )
+            )
 
     def _lock_the_files(self) -> None:
         """Take the exclusive lock on every file: a held file is a refusal."""
-        for path, (handle, _, _) in zip(self.paths, self._files, strict=True):
+        for path, (handle, _, _, _) in zip(self.paths, self._files, strict=True):
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except InterruptedError:
+                # AN INTERRUPT LANDED IN THE LOCK. `InterruptedError` is an
+                # `OSError`, so without this branch it would be read as an
+                # ordinary refusal -- "the pool cannot be retired while a
+                # participant holds it" -- and the operator's Ctrl-C would
+                # be turned into a refusal. The retirement does not go on,
+                # and the interrupt goes on its way: the caller lets go of
+                # the pool before it does.
+                raise
             except OSError as error:
                 raise AgentAccountError(
                     f"the shared pool cannot {self.action} while {path.name} is in use — a participant "
@@ -1684,35 +2746,655 @@ class Retirement:
         own lock keeps out), and overwriting that would put a mode on the
         file that nobody asked for. The retired mode is the only one this
         retirement may put back.
+
+        AND A MODE IS PUT BACK ONLY ON THE FILE THIS RETIREMENT NAMED. The
+        number the handle holds may be the number of another file by the time
+        the release comes -- the close before it let go of the number, and the
+        kernel handed it out again -- and a mode put back through it would
+        change a file that has nothing to do with this retirement. So the
+        file behind the number is looked at, and the answer is compared with
+        the identity the retirement recorded when it opened the file: a
+        number that is another file's is NOT touched, and the operator is
+        told.
+
+        AND A CLOSE THAT FAILED IS REPORTED, AND IT IS NOT TRIED AGAIN. The
+        kernel lets go of a descriptor even when the close reports an error,
+        and the number it had may be the number of another file by the time
+        the next release comes: closing that number again would close a file
+        that has nothing to do with this retirement. So the close is tried
+        ONCE, the problem is kept, and every release that follows reports
+        it — the operator has to know that a close failed, and the process
+        goes on to its end. The error is NOT a proof that the file is still
+        held open: the descriptor is let go of even then, and what the error
+        may mean is a writeback that failed.
+
+        AND THE POOL'S LOCK IS NOT REPORTED AS HELD AFTER THE DIRECTORY WAS
+        CLOSED. The lock is let go of by the closing of the directory, and
+        the kernel lets go of the descriptor even when the close reports an
+        error: the unlock failed, and the pool is not locked. The operator
+        is not sent to a lock that is not there -- but the unlock that
+        failed is still REPORTED, because a release that swallowed it would
+        look exactly like a release that succeeded.
+
+        AND A DESCRIPTOR THAT IS NOT OPEN ANY MORE IS NOT A PROBLEM. `EBADF`
+        says the number is not a descriptor, and a file object that was
+        closed already says the same: there is nothing left to let go of,
+        and a report would send the operator after a descriptor that is not
+        open.
+
+        AND THE POOL'S DIRECTORY IS ALWAYS CLOSED. The unlock is tried
+        first, and the close of the directory happens whatever the unlock
+        did: a release that gave up on the directory would leave it open,
+        and the lock it holds would never be let go of.
+
+        AND THE KERNEL DECIDES WHETHER A DESCRIPTOR IS STILL OURS. The handle
+        of a slot file stays in the list until the kernel says the number is
+        not a descriptor any more, and the number of the pool's directory
+        stays where it is until the directory is closed: an interrupt
+        between taking a descriptor out of the list and closing it would
+        leave a descriptor open with nobody left to close it, and a pool
+        whose number was forgotten before the close would hold its lock for
+        good. So the ownership of a descriptor is given up only after the
+        close that lets go of it -- and a close that was INTERRUPTED is not
+        a close that happened: the handle stays in the list, and the next
+        release asks the kernel again, because the kernel is the only one
+        that knows.
+
+        AND THE POOL'S NUMBER IS CHECKED BEFORE IT IS CLOSED. The number may
+        be the number of another file by the time the release comes, so the
+        directory behind the number is looked at first, and the number is
+        closed only when it is still the directory the lock was taken on.
+
+        AND A CLOSE THAT WAS INTERRUPTED IS ASKED ABOUT AGAIN, NOT TRIED
+        AGAIN. An interrupt inside a close says nothing about whether the
+        descriptor went away, so the kernel is asked: a number that is not a
+        descriptor any more is not closed again -- it may be the number of
+        another file by the time the next release comes -- and a number that
+        is still this file's IS closed, because the file is still open and
+        still ours.
         """
         failures: list[tuple[Path, str]] = []
-        while self._files:
-            handle, mode, path = self._files.pop()
+        try:
             try:
-                current = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
-            except (OSError, ValueError) as error:
-                failures.append((path, f"could not be looked at ({error})"))
-            else:
-                if current == mode:
-                    # It already carries the mode it had: there is nothing
-                    # to put back, and nothing that could have gone wrong.
-                    pass
-                elif current == RETIRED_MODE:
+                # THE LIST KEEPS THE HANDLE UNTIL THE CLOSE IS DONE. Every
+                # handle is walked ONCE: a handle that could not be closed
+                # stays in the list for a later release, and the walk goes
+                # on to the next one -- the others must be let go of too.
+                for handle, mode, path, identity in reversed(list(self._files)):
                     try:
-                        os.fchmod(handle.fileno(), mode)
-                    except (OSError, ValueError) as error:
-                        failures.append((path, f"could not be put back ({error})"))
+                        self._put_the_mode_back(handle, mode, path, identity, failures)
+                    except BaseException:
+                        # THE MODE-BACK DID NOT FINISH. An interrupt landed
+                        # in the middle of it, so the mode may still be the
+                        # retired one -- and the slot is closed to new
+                        # participants until the rollback puts it back. It
+                        # is said, and the interrupt goes on its way.
+                        failures.append((path, "could not be put back — the run was interrupted"))
+                        raise
+                    finally:
+                        # THE HANDLE IS CLOSED WHATEVER HAPPENED ABOVE. An
+                        # interrupt BEFORE the close would leave the
+                        # descriptor open -- and the handle is still in the
+                        # list, so a later release can close it.
+                        self._close_the_handle(handle, path, identity, failures)
+            finally:
+                # THE POOL IS LET GO OF WHATEVER HAPPENED ABOVE. An interrupt
+                # in the loop must not leave the pool's lock held: the
+                # directory is closed, and the lock goes with it.
+                self._release_the_pool(failures)
+        finally:
+            # The report is kept even when the release was INTERRUPTED: the
+            # problems that were found are the operator's, and an interrupt is
+            # not a reason to lose them.
+            self.failures.extend(failures)
+        return self.failures
+
+    def _put_the_mode_back(
+        self,
+        handle: IO[bytes],
+        mode: int,
+        path: Path,
+        identity: tuple[int, int] | None,
+        failures: list[tuple[Path, str]],
+    ) -> None:
+        """Put the mode of one slot file back, and say what could not be done.
+
+        THE DESCRIPTOR IS PROVED BEFORE THE MODE IS PUT BACK. The number the
+        handle holds may be the number of another file by the time the
+        release comes -- the close before it let go of the number, and the
+        kernel handed it out again -- and a mode put back through it would
+        change a file that has nothing to do with this retirement. So the
+        file behind the number is looked at, and the answer is compared with
+        the identity the retirement recorded when it opened the file: a
+        number that is another file's is NOT touched.
+        """
+        if getattr(handle, "closed", False):
+            # THE FILE OBJECT IS CLOSED ALREADY. The mode goes back BEFORE
+            # the close, so a file object that is closed has had its mode put
+            # back already -- and there is no descriptor left to put a mode
+            # back through. Nothing is said about it: there is nothing wrong
+            # with it.
+            return
+        try:
+            descriptor = handle.fileno()
+        except ValueError:
+            # The file object is closed already: there is no descriptor,
+            # and no mode to put back through it.
+            failures.append((path, "could not be looked at — the descriptor is not open any more, "
+                            "so the mode was not put back"))
+            return
+        try:
+            info = os.fstat(descriptor)
+        except InterruptedError as interrupt:
+            # A LOOK THAT WAS INTERRUPTED IS NOT A LOOK THAT FAILED. The
+            # interrupt is kept on the retirement and goes on its way when
+            # the cleanup is done -- and the mode is not put back, because
+            # the file could not be looked at.
+            self._remember_the_interrupt(interrupt)
+            failures.append((path, f"could not be looked at ({interrupt}) — the look was interrupted"))
+            return
+        except (OSError, ValueError) as error:
+            failures.append((path, f"could not be looked at ({error})"))
+            return
+        if identity is not None and (info.st_dev, info.st_ino) != identity:
+            failures.append(
+                (path, "the descriptor is another file's now — the mode was not put back")
+            )
+            return
+        current = stat.S_IMODE(info.st_mode)
+        if current == mode:
+            # It already carries the mode it had: there is nothing to put
+            # back, and nothing that could have gone wrong.
+            return
+        if current == RETIRED_MODE:
+            try:
+                os.fchmod(descriptor, mode)
+            except InterruptedError as interrupt:
+                # AN INTERRUPT LANDED IN THE CHANGE THAT PUTS THE MODE
+                # BACK. `InterruptedError` is an `OSError`, so without this
+                # branch it would be read as an ordinary failure of the
+                # change -- and the operator's Ctrl-C would be swallowed by
+                # the report. The mode may or may not be back: so it is
+                # said, and the interrupt is kept on the retirement: it goes
+                # on its way when the cleanup is done.
+                self._remember_the_interrupt(interrupt)
+                failures.append(
+                    (path, f"could not be put back ({interrupt}) — the change was interrupted")
+                )
+                return
+            except (OSError, ValueError) as error:
+                failures.append((path, f"could not be put back ({error})"))
+            return
+        failures.append(
+            (path, f"carries mode {current:04o}, which this retirement did not set")
+        )
+
+    def _close_the_handle(
+        self,
+        handle: IO[bytes],
+        path: Path,
+        identity: tuple[int, int] | None,
+        failures: list[tuple[Path, str]],
+    ) -> bool:
+        """Close one slot file, and say what could not be done.
+
+        THE KERNEL DECIDES WHETHER THE DESCRIPTOR IS STILL OURS. The handle
+        stays in the list until the kernel says the number is not a
+        descriptor any more: a handle given up on BEFORE the close is a
+        descriptor nobody is left to close, and a handle given up on after a
+        close that DID NOT HAPPEN is a descriptor that stays open for good.
+        So the number is looked at first, the close is tried, and the number
+        is looked at again: gone means the handle is let go of, still ours
+        means the handle STAYS in the list and a later release tries again.
+
+        A CLOSE THAT FAILED IS NOT TRIED AGAIN WHEN THE KERNEL LET GO OF THE
+        DESCRIPTOR: the number it had may be the number of another file by
+        the time the next release comes, and closing that number again would
+        close a file that has nothing to do with this retirement. When the
+        descriptor is STILL OPEN after a close that failed, the close IS
+        tried again -- the file is still ours and still open.
+
+        AND A CLOSE THAT FAILED AND A QUESTION THAT COULD NOT BE ANSWERED
+        KEEPS THE OWNERSHIP TOO. The kernel would not say whose number it
+        is, so it is not closed again -- the number may be another file's --
+        and the handle stays in the list, so that a later release asks the
+        kernel again. A handle given up on here would be a descriptor that
+        nobody is left to close.
+
+        AN INTERRUPT IS NOT A CLOSE THAT HAPPENED. The handle stays in the
+        list, and the kernel is asked again by the next release: it is the
+        only one that knows whether the descriptor went away.
+
+        The answer is whether the handle was let go of: True when it is out
+        of the list, False when it is still ours and still open.
+        """
+        verdict = self._whose_handle_is_this(handle, identity, path, failures)
+        if verdict == NUMBER_GONE:
+            # THE NUMBER IS NOT A DESCRIPTOR ANY MORE. There is nothing left
+            # to close, and closing the number would close somebody else's
+            # file.
+            self._forget_the_slot(handle)
+            return True
+        if verdict == NUMBER_ANOTHER:
+            # THE NUMBER IS ANOTHER FILE'S. It is not closed: the file this
+            # retirement opened is gone, and closing the number would close
+            # somebody else's file.
+            self._forget_the_slot(handle)
+            failures.append(
+                (path, "could not be closed, and the file is not the one the record named — the record is kept")
+            )
+            return True
+        if verdict == NUMBER_UNKNOWN:
+            # THE QUESTION WAS NOT ANSWERED. The descriptor is not closed --
+            # it may be another file's -- and the ownership is KEPT, so that
+            # a later release can try again. The operator is told.
+            failures.append(
+                (path, "the file could not be looked at, so it was not closed and may still be open")
+            )
+            return False
+        try:
+            handle.close()
+        except (InterruptedError, KeyboardInterrupt) as interrupt:
+            # AN INTERRUPT LANDED IN THE CLOSE. `InterruptedError` IS an
+            # `OSError`, so without this branch it would be read as an
+            # ordinary close failure -- and the operator's Ctrl-C would be
+            # lost. A CLOSE THAT WAS INTERRUPTED IS NOT A CLOSE THAT
+            # HAPPENED: the kernel may not have let go of the number, and
+            # nobody but the kernel knows -- so the kernel is asked again,
+            # and the handle stays in the list unless the kernel says the
+            # number is gone. The interrupt is KEPT: it goes on its way
+            # when the cleanup is done.
+            self._remember_the_interrupt(interrupt)
+            verdict = self._whose_handle_is_this(handle, identity, path, failures)
+            if verdict == NUMBER_OURS:
+                failures.append(
+                    (
+                        path,
+                        "could not be closed — the close was interrupted, and the descriptor is "
+                        "still open",
+                    )
+                )
+                return False
+            if verdict == NUMBER_UNKNOWN:
+                failures.append(
+                    (
+                        path,
+                        "could not be closed — the close was interrupted, and the file could not "
+                        "be looked at, so it may still be open",
+                    )
+                )
+                return False
+            failures.append(
+                (
+                    path,
+                    "could not be closed — the close was interrupted, and the descriptor was "
+                    "let go of all the same",
+                )
+            )
+            self._forget_the_slot(handle)
+            return True
+        except (OSError, ValueError) as error:
+            # A CLOSE THAT FAILED IS REPORTED ONCE. A descriptor that is NOT
+            # open any more is not a problem: there is nothing left to let
+            # go of. What the kernel says afterwards is part of the SAME
+            # report -- one close, one problem -- and not a second one.
+            said = not (descriptor_is_already_gone(error) or the_file_object_is_closed_already(error))
+            verdict = self._whose_handle_is_this(handle, identity, path, failures)
+            if verdict == NUMBER_OURS:
+                # THE CLOSE REPORTED AN ERROR AND THE DESCRIPTOR IS STILL
+                # OPEN. The handle stays in the list, and a later release
+                # tries again: the file is still ours and still open.
+                if said:
+                    failures.append((path, f"could not be closed ({error}), and the descriptor is still open"))
+                else:
+                    failures.append((path, "could not be closed, and the descriptor is still open"))
+                return False
+            if verdict == NUMBER_UNKNOWN:
+                # THE CLOSE REPORTED AN ERROR AND THE QUESTION COULD NOT BE
+                # ANSWERED. The number is not known to be anybody else's,
+                # and it is not known to be ours either -- so it is NOT
+                # closed again, and the ownership is KEPT: the handle stays
+                # in the list, and a later release asks the kernel again.
+                # Forgetting it here would leave a descriptor that nobody
+                # is left to close.
+                if said:
+                    failures.append(
+                        (path, f"could not be closed ({error}), and the file could not be looked at, "
+                              "so it may still be open")
+                    )
                 else:
                     failures.append(
-                        (path, f"carries mode {current:04o}, which this retirement did not set")
+                        (path, "could not be closed, and the file could not be looked at, "
+                              "so it may still be open")
                     )
-            with contextlib.suppress(OSError, ValueError):
-                handle.close()
-        if self._pool is not None:
-            descriptor, self._pool = self._pool, None
-            with contextlib.suppress(OSError):
+                return False
+            if said:
+                # THE CLOSE REPORTED AN ERROR, AND THE DESCRIPTOR WAS LET
+                # GO OF ALL THE SAME. The kernel closes the number even when
+                # the close says so, so the operator is told what the error
+                # may mean -- a writeback that failed -- and not that a
+                # descriptor is held open.
+                failures.append(
+                    (
+                        path,
+                        f"could not be closed ({error}) — the descriptor was let go of all the "
+                        "same, and the error may mean a writeback that failed",
+                    )
+                )
+            self._forget_the_slot(handle)
+            return True
+        except BaseException:
+            # AN INTERRUPT. The close may or may not have happened, so the
+            # handle stays in the list and the kernel is asked again.
+            raise
+        self._forget_the_slot(handle)
+        return True
+
+    def _whose_handle_is_this(
+        self,
+        handle: IO[bytes],
+        identity: tuple[int, int] | None,
+        path: Path,
+        failures: list[tuple[Path, str]],
+    ) -> str:
+        """Whose number this is: the file's, nobody's, another file's, or an
+        answer that could not be given.
+
+        The number may be the number of another file by the time the release
+        comes -- the handle's own number was let go of by somebody else and
+        the kernel handed it out again -- and closing that number would close
+        a file that has nothing to do with this retirement. So the file
+        behind the number is looked at, and the answer is compared with the
+        identity the retirement recorded when it opened the file.
+
+        A LOOK THAT FAILED IS NOT AN ANSWER: the number is neither the file's
+        nor another file's, and the ownership is kept so that a later release
+        can try again.
+        """
+        if getattr(handle, "closed", False):
+            # THE FILE OBJECT LET GO OF THE DESCRIPTOR, and it says so
+            # itself: a file object that was closed does not own a
+            # descriptor any more, and its number may belong to another file
+            # by now. So there is nothing to close, and closing the number
+            # would close somebody else's file.
+            return NUMBER_GONE
+        try:
+            descriptor = handle.fileno()
+        except ValueError:
+            # The file object is closed already: the descriptor is gone.
+            return NUMBER_GONE
+        try:
+            current = identity_of(os.fstat(descriptor))
+        except InterruptedError as interrupt:
+            # A LOOK THAT WAS INTERRUPTED IS ASKED AGAIN. `InterruptedError`
+            # is an `OSError`, so without this branch the interrupt would be
+            # read as a look that failed -- and the operator's Ctrl-C would
+            # be lost, and the ownership of the descriptor would be given up
+            # on. The look has no side effect, so the kernel is asked once
+            # more: the interrupt is kept on the retirement and goes on its
+            # way when the cleanup is done, and the answer is taken from the
+            # kernel if the kernel gives it.
+            self._remember_the_interrupt(interrupt)
+            failures.append(
+                (path, f"the file could not be looked at ({interrupt}) — the look was interrupted")
+            )
+            current, error = _the_kernel_is_asked_again(
+                lambda: identity_of(os.fstat(descriptor)), self._remember_the_interrupt
+            )
+            if current is None:
+                if isinstance(error, OSError) and error.errno == errno.EBADF:
+                    return NUMBER_GONE
+                return NUMBER_UNKNOWN
+        except OSError as error:
+            if error.errno == errno.EBADF:
+                # The number is not a descriptor any more.
+                return NUMBER_GONE
+            # The question could not be answered: the number is not known to
+            # be anybody else's.
+            return NUMBER_UNKNOWN
+        if identity is not None and current != identity:
+            return NUMBER_ANOTHER
+        return NUMBER_OURS
+
+    def _forget_the_slot(self, handle: IO[bytes]) -> None:
+        """Take the handle out of the list, once it has been closed.
+
+        The handle is taken out by the HANDLE and not by the position: the
+        release that closes it is the release that forgets it, and no other
+        release may close it a second time.
+        """
+        for index, (held, _, _, _) in enumerate(self._files):
+            if held is handle:
+                del self._files[index]
+                return
+
+    def _release_the_pool(self, failures: list[tuple[Path, str]]) -> None:
+        """Let go of the pool's lock, and of the directory that holds it."""
+        try:
+            self._release_the_pool_now(failures)
+        finally:
+            # AN INTERRUPT THAT LANDED IN THE CLEANUP GOES ON ITS WAY --
+            # NOW, AND NOT BEFORE. The cleanup is done: the directory was
+            # closed, and the lock went with it. The interrupt is not a
+            # cleanup failure, and it is not swallowed either.
+            interrupt = self._take_the_interrupt()
+            if interrupt is not None:
+                raise interrupt
+
+    def _release_the_pool_now(self, failures: list[tuple[Path, str]]) -> None:
+        """Let go of the pool's lock, and of the directory that holds it."""
+        if self._pool is None:
+            return
+        descriptor = self._pool
+        # The directory the lock was taken on is kept WITH the descriptor: the
+        # paths of the retirement may have changed since, and the release has
+        # to name the right directory. It is the NAME the lock was taken on,
+        # and not a proof of what the name points at now: a directory that was
+        # replaced since is named by the name the lock was taken on.
+        directory = self._pool_directory
+        if directory is None:
+            directory = self.paths[0].parent if self.paths else Path('.')
+        verdict = self._whose_number_is_this(descriptor, directory, failures)
+        if verdict == NUMBER_GONE:
+            # THE NUMBER IS NOT A DESCRIPTOR ANY MORE. There is nothing left
+            # to let go of, and the lock went away with the descriptor it was
+            # taken on.
+            self._forget_the_pool()
+            return
+        if verdict == NUMBER_ANOTHER:
+            # THE NUMBER IS ANOTHER FILE'S. It is not unlocked and not
+            # closed: the lock went away with the descriptor this retirement
+            # had, and closing the number would close somebody else's file.
+            self._forget_the_pool()
+            return
+        if verdict == NUMBER_UNKNOWN:
+            # THE QUESTION WAS NOT ANSWERED. The number is not closed -- it
+            # may be another file's -- and the ownership is KEPT, so that a
+            # later release can try again: a release that gave the
+            # descriptor up would hold the lock for good. The operator is
+            # told that the lock may still be held.
+            failures.append(
+                (
+                    directory,
+                    "the pool's directory could not be looked at, so it was not closed and "
+                    "the lock may still be held",
+                )
+            )
+            return
+        unlock_error: Exception | None = None
+        try:
+            try:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(descriptor)
-        self.failures.extend(failures)
-        return self.failures
+            except InterruptedError as interrupt:
+                # AN INTERRUPT LANDED IN THE UNLOCK. `InterruptedError` is
+                # an `OSError`, so it would be swallowed by the branch below
+                # -- and the operator's Ctrl-C would be lost. It is kept on
+                # the retirement and goes on its way when the cleanup is
+                # done: the directory is closed all the same, because the
+                # close is what lets go of the lock.
+                self._remember_the_interrupt(interrupt)
+                unlock_error = interrupt
+            except Exception as error:
+                # The unlock may fail in more ways than one, and none of them
+                # may keep the directory from being closed: a release that
+                # gave up on the directory would leave it open, and the lock
+                # it holds would never be let go of. An INTERRUPT is not one of
+                # them: it is not swallowed, it goes on its way -- but the
+                # report of what was found is kept all the same.
+                unlock_error = error
+        finally:
+            try:
+                verdict = self._close_the_pool(descriptor, directory, failures)
+            except InterruptedError as error:
+                # A CLOSE THAT WAS INTERRUPTED IS NOT A CLOSE THAT HAPPENED.
+                # The kernel may not have let go of the number, and nobody
+                # but the kernel knows: so the number is ASKED about again,
+                # and the ownership is kept unless the kernel says the
+                # number is gone or is another file's. A release that gave
+                # the number up here would hold the lock for good.
+                failures.append(
+                    (
+                        directory,
+                        f"the pool's directory could not be closed ({error}) — the close was "
+                        "interrupted, so the descriptor may still be open",
+                    )
+                )
+                verdict = self._whose_number_is_this(descriptor, directory, failures)
+                if verdict == NUMBER_OURS:
+                    # The number is still the pool's and still open: the
+                    # ownership is KEPT, so that a later release asks the
+                    # kernel again.
+                    verdict = NUMBER_UNKNOWN
+            except (OSError, ValueError) as error:
+                # The same reason as for a slot file: the number of the
+                # descriptor may belong to somebody else by now, and it is
+                # not closed again.
+                verdict = NUMBER_OURS
+                if not descriptor_is_already_gone(error):
+                    failures.append(
+                        (
+                            directory,
+                            f"the pool's directory could not be closed ({error}) — the descriptor "
+                            "was let go of all the same, and the error may mean a writeback that failed",
+                        )
+                    )
+            if verdict != NUMBER_UNKNOWN:
+                # THE DESCRIPTOR IS FORGOTTEN ONLY AFTER THE CLOSE WAS
+                # DONE. The number is kept while the close is protected: an
+                # interrupt before the close would let go of a lock that a
+                # later release has to close, and a release that forgot the
+                # number would leave the lock held for good.
+                self._forget_the_pool()
+        if unlock_error is not None:
+            # THE LOCK IS NOT HELD AFTERWARDS. Closing the directory lets go
+            # of the lock, and the kernel lets go of the descriptor even when
+            # the close reports an error: the unlock failed, and that is said
+            # -- but the pool is not locked, and the operator is not sent to a
+            # lock that is not there.
+            failures.append(
+                (
+                    directory,
+                    f"the pool's lock could not be released explicitly ({unlock_error}), but "
+                    "the closing of the directory lets go of it",
+                )
+            )
+
+    def _close_the_pool(
+        self, descriptor: int, directory: Path, failures: list[tuple[Path, str]]
+    ) -> str:
+        """Close the pool's directory, if it is still the one that was locked.
+
+        THE NUMBER IS CHECKED AGAINST THE IDENTITY FIRST. The descriptor was
+        let go of when the unlock failed, and the number may be the number of
+        another file by now: closing that number again would close a file
+        that has nothing to do with this retirement. So the directory that is
+        behind the number is looked at, and the number is closed only when it
+        is still the directory the lock was taken on.
+        """
+        verdict = self._whose_number_is_this(descriptor, directory, failures)
+        if verdict != NUMBER_OURS:
+            return verdict
+        os.close(descriptor)
+        return NUMBER_OURS
+
+    def _whose_number_is_this(
+        self, descriptor: int, directory: Path, failures: list[tuple[Path, str]]
+    ) -> str:
+        """Whose number this is: the pool's, nobody's, another file's, or
+        an answer that could not be given.
+
+        The number may be the number of another file by the time the release
+        comes, and closing that number would close a file that has nothing to
+        do with this retirement. So the directory behind the number is looked
+        at, and the answer is compared with the identity the lock was taken
+        on. A LOOK THAT FAILED IS NOT AN ANSWER: the number is neither the
+        pool's nor another file's, and the ownership is kept so that a later
+        release can try again.
+        """
+        identity = self._pool_identity
+        if identity is None:
+            return NUMBER_OURS
+        try:
+            current = identity_of(os.fstat(descriptor))
+        except InterruptedError as interrupt:
+            # A LOOK THAT WAS INTERRUPTED IS ASKED AGAIN. `InterruptedError`
+            # is an `OSError`, so without this branch the interrupt would be
+            # read as a look that failed -- and the operator's Ctrl-C would
+            # be lost. The look has no side effect, so the kernel is asked
+            # once more: the interrupt is kept on the retirement and goes on
+            # its way when the cleanup is done, and the answer is taken from
+            # the kernel if the kernel gives it.
+            self._remember_the_interrupt(interrupt)
+            failures.append(
+                (
+                    directory,
+                    f"the pool's directory could not be looked at ({interrupt}) — the look was "
+                    "interrupted",
+                )
+            )
+            current, error = _the_kernel_is_asked_again(
+                lambda: identity_of(os.fstat(descriptor)), self._remember_the_interrupt
+            )
+            if current is None:
+                if isinstance(error, OSError):
+                    return self._the_number_could_not_be_looked_at(error, directory, failures)
+                return NUMBER_UNKNOWN
+        except OSError as error:
+            return self._the_number_could_not_be_looked_at(error, directory, failures)
+        if current != identity:
+            failures.append(
+                (
+                    directory,
+                    "the pool's directory was not closed: the number of the descriptor is "
+                    "another file's now, and it was not closed again",
+                )
+            )
+            return NUMBER_ANOTHER
+        return NUMBER_OURS
+
+    def _the_number_could_not_be_looked_at(
+        self, error: OSError, directory: Path, failures: list[tuple[Path, str]]
+    ) -> str:
+        """What a look that failed says about the number.
+
+        `EBADF` says the number is not a descriptor any more: there is
+        nothing to close, and closing the number would close somebody else's
+        file. Any other failure says nothing at all about the number: it is
+        not known to be anybody else's, so it is not closed again, the
+        ownership is kept, and the operator is told.
+        """
+        if error.errno == errno.EBADF:
+            return NUMBER_GONE
+        failures.append((directory, f"the pool's directory could not be looked at ({error})"))
+        return NUMBER_UNKNOWN
+
+    def _forget_the_pool(self) -> None:
+        """Give up the descriptor of the pool's directory, and its name.
+
+        The name goes WITH the descriptor: a release that forgot the
+        descriptor would hold the lock for good, and a release that forgot
+        the name would name a directory it does not know.
+        """
+        self._pool = None
+        self._pool_identity = None
+        self._pool_directory = None

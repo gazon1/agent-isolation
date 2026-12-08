@@ -5,7 +5,11 @@ else. They are deliberately dumb: the behaviour under test lives in the
 production modules, not here.
 """
 
+import contextlib
+import errno
 import os
+import pathlib
+import shutil
 import stat
 
 from agent_isolation.acl import AclEntry, ObjectFacts, parse_getfacl
@@ -16,6 +20,171 @@ from agent_isolation.runner import Result, Runner
 DEV = 'devel'
 AGENT = 'agent'
 SEAM = 'agent-dev'
+
+
+class CloseThatReleasesAndFails:
+    """The Linux close-error semantics, as ONE helper.
+
+    The kernel lets go of a descriptor EVEN WHEN the close reports an error,
+    and the number it had may be the number of another file by the time the
+    next release comes. So a fake that only raised would be a lie: it would
+    leave the descriptor open, and the production code -- which treats a
+    failed close as a descriptor that is gone -- would then be wrong to
+    believe that the number is still ours.
+
+    So this fake RELEASES the descriptor for real and raises all the same,
+    and it is used for EVERY close that has to fail: the one of a slot file,
+    the one of the pool's directory, the one of the file a rollback opens
+    again to put a mode back, and the one of a handle whose number was taken
+    by another file.
+
+    The descriptor may be named by its number, or by the PATH it stands for:
+    a path is the honest way to say "the file of this test", because the
+    number is not known before the code opens it. It may also be named by a
+    PREDICATE, for the case where the descriptor is only known while the
+    code runs -- the test says "this one", and the helper says which.
+
+    AND THE FILE OBJECT THAT OWNED THE DESCRIPTOR IS CLOSED BY THE TEST.
+    The fake lets go of the number for real, and the file object still holds
+    it: a file object that goes away LATER would close that number AGAIN --
+    and the number may be another file's by then. So every test that hands a
+    descriptor over to this fake closes the file object it took the
+    descriptor from, and says so where the reader can see it.
+    """
+
+    def __init__(
+        self,
+        descriptor=None,
+        path=None,
+        message='the file could not be closed',
+        target=None,
+        error=None,
+        releases=True,
+        times=None,
+    ):
+        self.descriptor = descriptor
+        self.path = path
+        self.message = message
+        #: A predicate that says whether a descriptor is THE one. It is
+        #: asked while the code runs, so it may look at a number the test
+        #: only learns while the code is running.
+        self.target = target
+        #: The error to report instead of the usual `OSError`. A close that
+        #: fails in another way is still a close that failed, and the code
+        #: has to report it the same way.
+        self.error = error
+        #: Whether the descriptor is REALLY let go of before the error is
+        #: raised. Linux does let go of it, and a fake that does not would
+        #: be a lie about the kernel. But an INTERRUPT is a different thing:
+        #: a close that was interrupted may have happened and may not have
+        #: happened, and the code has to ask the kernel which it was.
+        self.releases = releases
+        #: How many times the close fails. `None` means it fails every time.
+        self.times = times
+        #: How many times a close of THIS descriptor was tried.
+        self.calls = 0
+        #: Whether the descriptor was REALLY let go of.
+        self.released = False
+        #: Every descriptor this fake was asked to close, in order.
+        self.seen: list[int] = []
+        self._real_close = os.close
+
+    def _is_ours(self, descriptor):
+        if self.target is not None:
+            return bool(self.target(descriptor))
+        if self.descriptor is not None:
+            return descriptor == self.descriptor
+        if self.path is not None:
+            try:
+                return os.readlink(f'/proc/self/fd/{descriptor}') == str(self.path)
+            except OSError:
+                return False
+        return True
+
+    def release_and_fail(self, descriptor):
+        """Let go of the descriptor, and report the error all the same."""
+        self.calls += 1
+        self.seen.append(descriptor)
+        if self.releases:
+            self._real_close(descriptor)
+            self.released = True
+        if self.times is not None and self.calls > self.times:
+            # THE CLOSE BEHAVES NORMALLY FROM NOW ON: the descriptor is let
+            # go of, and nothing is reported.
+            if not self.releases:
+                self._real_close(descriptor)
+                self.released = True
+            return
+        if self.error is not None:
+            raise self.error
+        raise OSError(errno.EIO, self.message)
+
+    def install(self, monkeypatch):
+        """Make `os.close` fail for THIS descriptor, and for nothing else."""
+        real = self._real_close
+
+        def close(descriptor, *args, **kwargs):
+            if self._is_ours(descriptor):
+                self.release_and_fail(descriptor)
+            return real(descriptor, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'close', close)
+        return self
+
+    def handle(self, knows_it_is_gone=True):
+        """A file handle whose `close()` has these semantics.
+
+        A file object closes itself through the C library, and that call
+        cannot be patched from here -- so the handle is a small stand-in that
+        says the same thing: the descriptor is let go of, and the error is
+        reported all the same.
+
+        `knows_it_is_gone=False` is for the file object that does NOT know
+        that its number is gone: only the kernel knows, and the file object
+        says so by holding the number still. A close that lets go of a
+        number and reports an error is exactly the case where the number
+        may be another file's by the time the file object goes away.
+        """
+        return _AHandleWhoseCloseReleasesAndFails(self, knows_it_is_gone=knows_it_is_gone)
+
+
+class _AHandleWhoseCloseReleasesAndFails:
+    """The handle of one descriptor, closed the way Linux closes it."""
+
+    def __init__(self, closer, knows_it_is_gone=True):
+        self._closer = closer
+        self._knows_it_is_gone = knows_it_is_gone
+        #: How many times the close was tried.
+        self.calls = 0
+
+    def fileno(self):
+        return self._closer.descriptor
+
+    @property
+    def closed(self):
+        """Whether the descriptor was really let go of.
+
+        A real file object says so itself, and the production code believes
+        it: a file object that was closed does not own a descriptor any more.
+        """
+        if not self._knows_it_is_gone:
+            # THE FILE OBJECT DOES NOT KNOW: the number was let go of behind
+            # its back, and it says so by holding the number still.
+            return False
+        return self._closer.released
+
+    def close(self):
+        self.calls += 1
+        self._closer.release_and_fail(self._closer.descriptor)
+
+
+def the_descriptor_is_gone(descriptor):
+    """The kernel let go of the descriptor: the number is not a file any more."""
+    try:
+        os.fstat(descriptor)
+    except OSError as error:
+        return error.errno == errno.EBADF
+    return False
 
 
 class FakeAccounts:
@@ -124,7 +293,15 @@ class FakeRunner(Runner):
 
 
 class RecordingAnsible(Ansible):
-    """The declarative half, recorded instead of played."""
+    """The declarative half, recorded instead of played.
+
+    ONE THING IS PLAYED, BECAUSE THE TEST WOULD BE A LIE WITHOUT IT: the
+    removal of what the rollback moved aside. The playbook removes the
+    objects that were moved into the quarantine, and a fake that recorded the
+    request and left the objects where they were would make every test that
+    rolls a pool back leave debris behind -- and would hide the fact that the
+    quarantine is emptied.
+    """
 
     def __init__(self, cfg, runner):
         super().__init__(cfg, runner)
@@ -132,10 +309,31 @@ class RecordingAnsible(Ansible):
 
     def run(self, variables, check=False):
         self.calls.append({'variables': variables, 'check': check})
+        if check:
+            return
+        for key in ('agent_heavy_quarantine_pool', 'agent_heavy_quarantine_base'):
+            path = variables.get(key)
+            if not path:
+                continue
+            _remove_what_the_playbook_would_remove(path)
 
     @property
     def variables(self):
         return self.calls[-1]['variables']
+
+
+def _remove_what_the_playbook_would_remove(path: str) -> None:
+    """What `file: state=absent` does to a path: the path is gone."""
+    target = pathlib.Path(path)
+    try:
+        info = os.lstat(target)
+    except OSError:
+        return
+    if stat.S_ISDIR(info.st_mode):
+        shutil.rmtree(target, ignore_errors=True)
+    else:
+        with contextlib.suppress(OSError):
+            os.unlink(target)
 
 
 class FakeStat:

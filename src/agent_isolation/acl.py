@@ -659,12 +659,65 @@ def hard_linked_paths(facts: Sequence[PathFacts]) -> list[str]:
     ]
 
 
+def recalculated_mask(
+    entries: Sequence[AclEntry],
+    wanted: str,
+    default: bool = False,
+) -> str:
+    """The mask `setfacl --modify` really produces for `wanted`.
+
+    The kernel RECALCULATES the mask: it does not raise the old one, and it does
+    not take the old one for granted. The new mask is the UNION of the GROUP
+    CLASS -- the owning group `group::`, every named user and every named group
+    entry -- together with the entry being added. The OWNER `user::` and the
+    `other::` entry are OUTSIDE the mask and do not go into it.
+
+    Measured on the kernel, because this is exactly the kind of rule that is
+    remembered wrongly:
+
+    * `user::rw-, user:nobody:rw-, group::r--, mask::r--` plus `u:root:--x`
+      gave `mask::rwx` -- so `nobody`, whose own entry says `rw-`, GAINED the
+      write the mask had been hiding;
+    * `user::rw-, user:nobody:r--, group::r--, mask::rwx` plus `u:root:--x`
+      gave `mask::r-x` -- so the mask SHRANK, and the old `rwx` did not go into
+      the union at all;
+    * `user::rw-, group::rwx, mask::r--` plus `u:root:--x` gave `mask::rwx` --
+      the OWNING GROUP puts its own bits into the union;
+    * `user::rwx, group::---, mask::r--` plus `u:root:--x` gave `mask::--x` --
+      the OWNER does not: `user::rwx` stays `rwx` under any mask, so it is not
+      in the union either.
+
+    The union is what makes an UNRELATED entry gain bits: the mask grows to the
+    union, and every named entry under it becomes effective up to its own bits.
+    A calculation that took the old mask for granted would miss that growth
+    (`old | wanted` stays `r--` where the kernel produces `rwx`), and a
+    calculation that used `wanted` alone would report a widening for bits the
+    new mask never grants.
+    """
+    union: set[str] = set()
+    for entry in entries:
+        if entry.default != default:
+            continue
+        if entry.tag == "mask":
+            continue
+        if entry.tag == "other":
+            # `other::` is outside the mask, and contributes nothing to it.
+            continue
+        if entry.tag == "user" and entry.qualifier == "":
+            # `user::` is the OWNER: outside the mask, and not in the union.
+            continue
+        union.update(bit for bit in entry.perms if bit in "rwx")
+    union.update(bit for bit in wanted if bit in "rwx")
+    return "".join(bit if bit in union else "-" for bit in "rwx")
+
+
 def unrelated_would_widen(
     entries: Sequence[AclEntry],
-    our_entities: Sequence[str],
+    our_entities: Mapping[str, str],
     needed: str,
     is_dir: bool,
     default: bool = False,
+    mode: int | None = None,
 ) -> list[str]:
     """Which EXISTING entries would gain effective permissions if the mask grew.
 
@@ -685,10 +738,27 @@ def unrelated_would_widen(
     and `other::rwx` under `mask::r--` stays `rwx`. Reporting them would refuse
     provisioning for an expansion that cannot happen.
 
-    The comparison is against the mask this grant WOULD produce, not against `needed`:
-    `setfacl --modify` raises the mask to cover the union of the existing mask and the
-    bits it adds. Using `needed` alone would report a widening for bits the new mask
+    The comparison is against the mask this grant WOULD produce, and that mask is
+    the one `recalculated_mask` computes: the union of the group class and the bits
+    the grant adds. It is NOT the old mask raised to cover the grant -- the kernel
+    recalculates it, and the old mask's bits do not go into the union. Using the old
+    mask would miss a widening: `user::rw-, user:nobody:rw-, group::r--, mask::r--`
+    plus `u:root:--x` gives `mask::rwx` on the kernel, and `nobody` GAINS the write
+    that `mask::r--` had been hiding -- while `old | wanted` says `r-x` and reports
+    nothing. Using `needed` alone would report a widening for bits the new mask
     never grants.
+
+    AND NO UNRELATED ENTRY CAN LOSE ANYTHING. The new mask is the union of the
+    group class, so it covers every named entry's own bits: an entry that was capped
+    before is capped by a mask that is at least as wide as its own bits. So a change
+    in effective permissions is always a widening, and "would widen" is the whole
+    of it.
+
+    Both sides of the comparison are the KERNEL's own bits -- the entry's bits
+    capped by the mask that is there now -- and not the bits a report CLAIMS are
+    effective: a stale or hand-edited snapshot can claim bits the mask does not
+    imply, and measuring against such a claim can call a narrowing a widening,
+    or let a third party gain a bit in silence.
     """
     mask = find_entry(entries, AclSpec("mask", "", "rwx", default=default))
     if mask is None:
@@ -696,20 +766,32 @@ def unrelated_would_widen(
         # later cannot widen anything — it can only cap.
         return []
     old_ceiling = mask.perms
-    # `X` is not a bit: it means "execute on a directory, read on a regular file", so
-    # it has to be resolved to `x`/`-` BEFORE the union. Left as the letter, `'x' in
-    # "rX"` is False and the execute bit silently vanished from the calculation —
-    # measured, and a hole of the same shape as the one this function was written for.
+    # `X` is not a bit: it has to be resolved to `x`/`-` BEFORE the union. Left as
+    # the letter, `'x' in "rX"` is False and the execute bit silently vanished
+    # from the calculation — measured, and a hole of the same shape as the one
+    # this function was written for.
+    #
+    # AND IT IS EXECUTE ON A REGULAR FILE THAT IS ALREADY EXECUTABLE. POSIX
+    # (`acl(5)`) says so: `X` is execute on a directory, and on a regular file it
+    # is execute only when the file ALREADY carries execute permission. A file
+    # that is not executable gets `r` and not `x` — but a file that IS gets `x`,
+    # and the mask that `setfacl` really produces carries that `x`. A calculation
+    # that resolved `X` to `r` for every regular file would therefore be NARROWER
+    # than the mask the kernel makes — and an unrelated named entry under that
+    # mask would gain execute in silence.
+    x_is_execute = x_means_execute(is_dir, mode)
     wanted = "".join(
-        bit if (bit in needed or (bit == "x" and "X" in needed and is_dir) or (bit == "r" and "X" in needed and not is_dir))
+        bit if (bit in needed or (bit == "x" and "X" in needed and x_is_execute) or (bit == "r" and "X" in needed and not x_is_execute))
         else "-"
         for bit in "rwx"
     )
-    # What `setfacl --modify` will raise the mask to: the union of what it covers now
-    # and the bits our grant needs.
-    new_ceiling = "".join(bit if (bit in old_ceiling or bit in wanted) else "-" for bit in "rwx")
+    # What `setfacl --modify` will REALLY produce: the mask is RECALCULATED, and
+    # the union it is calculated from is the group class -- the owning group and
+    # every named entry -- together with the bits our grant adds. The OLD mask is
+    # not part of that union, and a calculation that took it for granted would miss
+    # a widening the kernel really performs.
+    new_ceiling = recalculated_mask(entries, wanted, default=default)
     widened: list[str] = []
-    entities = set(our_entities)
     for entry in entries:
         if entry.default != default:
             # One widening question is asked per ACL FACE: the access mask and the
@@ -720,20 +802,68 @@ def unrelated_would_widen(
             continue
         if entry.tag == "mask":
             continue
-        # Our own two identities are the point of the grant, not third parties.
-        if entry.qualifier and entry.qualifier in entities:
+        # OUR OWN IDENTITIES ARE THE POINT OF THE GRANT, NOT THIRD PARTIES.
+        # And the exemption is TYPE-AWARE: a named USER and a named GROUP
+        # are two namespaces, and a user entry that happens to carry the
+        # name of our group is not ours -- it is somebody else's entry, and
+        # widening the mask over it hands that somebody a bit nobody asked
+        # for.
+        if entry.qualifier and our_entities.get(entry.tag) == entry.qualifier:
             continue
         # `user::` (owner) and `other::` are outside the mask.
         if entry.tag in ("user", "other") and entry.qualifier == "":
             continue
-        before = entry.effective_perms
+        # The bits the KERNEL grants now: the entry's own bits capped by the
+        # mask that is there NOW. The REPORTED effective bits are not the
+        # yardstick -- a stale or hand-edited snapshot can claim bits the
+        # mask does not imply, and measuring the new bits against such a
+        # claim can call a narrowing a widening, or let a third party gain a
+        # bit in silence. Both sides are computed the same way, so "after"
+        # can only ADD bits to "before".
+        before = "".join(bit if (bit in entry.perms and bit in old_ceiling) else "-" for bit in "rwx")
         after = "".join(bit if (bit in entry.perms and bit in new_ceiling) else "-" for bit in "rwx")
         if after != before:
             widened.append(f"{entry} ({before} -> {after})")
     return widened
 
 
-def mask_covers(entries: Sequence[AclEntry], needed: str, is_dir: bool, default: bool = False) -> bool:
+def x_means_execute(is_dir: bool, mode: int | None = None) -> bool:
+    """Whether the capital `X` of a grant means EXECUTE on this target.
+
+    POSIX (`acl(5)`) says: `X` is execute on a DIRECTORY, and on a regular file
+    it is execute only when the file ALREADY carries execute permission for
+    SOME user. A regular file that is not executable gets `r` and not `x`.
+
+    So the answer is asked of the MODE, and not of the entries: the mode is
+    what the kernel keeps for the file itself, and the entries are what the
+    mask caps. A calculation that resolved `X` to `r` for every regular file
+    would be narrower than the mask `setfacl` really produces — and an
+    unrelated named entry under that mask would gain execute in silence.
+
+    And it is the execute bit of ANY class: a file that carries execute for
+    the owner, or for the group, or for the other -- carries execute for
+    SOME user, and that is what POSIX asks about. Measured on the kernel:
+    a regular file with mode `001` -- execute for the other and for nobody
+    else -- gets `X` as `--x` from `setfacl -m u:1000:X`, and so does a file
+    with mode `100` or `010`. A calculation that looked at the owner's and
+    the group's execute bit alone would answer `r` for a file the kernel
+    answers `x` for -- and the mask that `setfacl` really produces carries
+    that `x`, so an unrelated named entry under it gains execute in silence.
+    """
+    if is_dir:
+        return True
+    if mode is None:
+        return False
+    return bool(mode & 0o111)
+
+
+def mask_covers(
+    entries: Sequence[AclEntry],
+    needed: str,
+    is_dir: bool,
+    default: bool = False,
+    mode: int | None = None,
+) -> bool:
     """Is our grant already inside the path's ACL mask?
 
     When it is, `setfacl --no-mask` adds the entry and leaves the mask alone, so no
@@ -748,7 +878,7 @@ def mask_covers(entries: Sequence[AclEntry], needed: str, is_dir: bool, default:
     ceiling = found.perms if found is not None else None
     if ceiling is None:
         return False
-    return bits_cover(ceiling, needed, is_dir)
+    return bits_cover(ceiling, needed, is_dir, mode)
 
 
 def owner_group_of(path: Path) -> str | None:
@@ -1274,20 +1404,23 @@ def find_entry(entries: Sequence[AclEntry], spec: AclSpec) -> AclEntry | None:
     return None
 
 
-def bits_cover(granted: str, needed: str, is_dir: bool) -> bool:
+def bits_cover(granted: str, needed: str, is_dir: bool, mode: int | None = None) -> bool:
     """Does `granted` (the EFFECTIVE bits) survive `needed`?
 
     `X` is NOT "read or execute". It is chmod's "execute if a DIRECTORY, read if
-    a regular file", and which one it means has to be asked of the target:
-    treating it as "either bit" told a directory with effective `rw-` that it
-    satisfied `rwX`, and a directory without execute cannot be traversed at all.
+    a regular file that is not executable", and which one it means has to be
+    asked of the target: treating it as "either bit" told a directory with
+    effective `rw-` that it satisfied `rwX`, and a directory without execute
+    cannot be traversed at all. A regular file that IS executable gets `x` —
+    POSIX (`acl(5)`) says so, and `setfacl` does it.
     """
+    x_is_execute = x_means_execute(is_dir, mode)
     for bit in needed:
         if bit in "rwx":
             if bit not in granted:
                 return False
         elif bit == "X":
-            if ("x" if is_dir else "r") not in granted:
+            if ("x" if x_is_execute else "r") not in granted:
                 return False
     return True
 
@@ -1386,7 +1519,8 @@ def mask_covers_grant(
     needed: str,
     is_dir: bool,
     default: bool = False,
-    our_entities: Sequence[str] = (),
+    our_entities: Mapping[str, str] = {},
+    mode: int | None = None,
 ) -> bool:
     """Can our grant be added WITHOUT growing the mask over someone else's bits?
 
@@ -1402,11 +1536,16 @@ def mask_covers_grant(
     the grant would need, and the identities that belong to this tool — so it is
     a pure policy question, asked by the boundary that read the entries.
     """
-    if mask_covers(entries, needed, is_dir, default=default):
+    if mask_covers(entries, needed, is_dir, default=default, mode=mode):
         return True
     # BOTH of this tool's identities are exempt in ONE call: a path grants the
     # agent user or the seam group, and capping "the other one" protects nobody.
-    widened = unrelated_would_widen(entries, our_entities, needed, is_dir, default=default)
+    # Each of them is exempt in its OWN namespace: a named user entry is ours
+    # when it names our user, and a named group entry is ours when it names
+    # our group -- never the other way round.
+    widened = unrelated_would_widen(
+        entries, our_entities, needed, is_dir, default=default, mode=mode
+    )
     if widened:
         raise AgentAccountError(
             f"granting {needed} needs a wider ACL mask"
@@ -1625,7 +1764,8 @@ def calculate_grants(
                     "--x",
                     True,
                     default=False,
-                    our_entities=(cfg.agent_user, cfg.agent_group),
+                    our_entities={"user": cfg.agent_user, "group": cfg.agent_group},
+                    mode=fact.mode,
                 ),
                 state=state,
             )
@@ -1653,7 +1793,8 @@ def calculate_grants(
                         "rX",
                         True,
                         default=default,
-                        our_entities=(cfg.agent_user, cfg.agent_group),
+                        our_entities={"user": cfg.agent_user, "group": cfg.agent_group},
+                        mode=fact.mode,
                     ),
                     state=state,
                 )
@@ -1696,7 +1837,8 @@ def calculate_grants(
                         "rwX",
                         True,
                         default=default,
-                        our_entities=(cfg.agent_user, cfg.agent_group),
+                        our_entities={"user": cfg.agent_user, "group": cfg.agent_group},
+                        mode=root_facts.mode,
                     ),
                     state=state,
                 )
@@ -1747,7 +1889,8 @@ def calculate_grants(
                             "rwX",
                             True,
                             default=default,
-                            our_entities=(cfg.agent_user, cfg.agent_group),
+                            our_entities={"user": cfg.agent_user, "group": cfg.agent_group},
+                            mode=directory_facts.mode,
                         ),
                         state=state,
                     )

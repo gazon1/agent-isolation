@@ -68,6 +68,12 @@ BIN = '/usr/local/bin/agent-account'
 BUILDER = 'devel'
 GUEST_SOURCE = f'/home/{BUILDER}/agent-isolation'
 
+#: Where the LOCAL collection artifact is built in the guest. The guest has
+#: no route to Galaxy, and a suite that fails because of that says nothing
+#: about the installer — so the collection comes from an artifact built here,
+#: with the same identity the shipped requirements pin and a fixed digest.
+GUEST_COLLECTION = f'/home/{BUILDER}/collections'
+
 
 #: The suite runs inside a container, so it is marked as such and opted into.
 pytestmark = pytest.mark.container
@@ -188,6 +194,35 @@ def prepare_builder(builder: Container) -> None:
     builder.sh(f'mkdir -p {GUEST_SOURCE} && cp -a /src/. {GUEST_SOURCE}/ && '
                f'rm -rf {GUEST_SOURCE}/.git {GUEST_SOURCE}/build {GUEST_SOURCE}/tests/__pycache__')
     builder.sh(f'chown -R {BUILDER}:{BUILDER} {GUEST_SOURCE}')
+    _prepare_the_local_collection(builder)
+
+
+def _prepare_the_local_collection(builder: Container) -> None:
+    """Build the collection the guest installs, and point the requirements at it.
+
+    The guest cannot reach Galaxy, and the install of the collection is not
+    what these cases are about: the layout, the ownership, the rollback of a
+    failed install and the uninstall are. So the collection is built INSIDE
+    the guest by the same helper the unit suite uses — the same namespace,
+    the same name, the same version, and a fixed digest — and the shipped
+    requirements are replaced by ones that name it.
+
+    The installer is not changed: it still reads the requirements out of the
+    artifact it validated, still checks their digest, and still runs
+    `ansible-galaxy collection install` on them. Only the SOURCE of the
+    collection differs.
+    """
+    script = (
+        'import sys, pathlib; '
+        f"sys.path.insert(0, {GUEST_SOURCE!r} + '/tests'); "
+        'from support.collection import build_artifact, requirements_for; '
+        f'artifact = build_artifact(pathlib.Path({GUEST_COLLECTION!r})); '
+        f"pathlib.Path({GUEST_SOURCE!r} + '/src/agent_isolation/ansible/requirements.yml')"
+        f'.write_text(requirements_for(artifact))'
+    )
+    builder.sh(f'python3 -c {shlex.quote(script)}')
+    builder.sh(f'chown -R {BUILDER}:{BUILDER} {GUEST_COLLECTION} '
+               f'{GUEST_SOURCE}/src/agent_isolation/ansible/requirements.yml')
 
 
 def install(container: Container, *args: str, check: bool = True) -> subprocess.CompletedProcess:

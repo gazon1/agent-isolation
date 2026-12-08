@@ -153,7 +153,7 @@ import click
 from . import bootstrap, systemd
 from .accounts import require_boundary, require_unprivileged_uid
 from .config import DEFAULT_SHARED_ROOT
-from .errors import SELF_NAME, AgentAccountError
+from .errors import SELF_NAME, AgentAccountError, with_the_cause
 from .git import validate_roots
 
 # ---------------------------------------------------------------------------
@@ -178,7 +178,7 @@ class AgentGroup(click.Group):
         try:
             return super().invoke(ctx)
         except AgentAccountError as error:
-            raise Refusal(str(error)) from error
+            raise Refusal(with_the_cause(str(error), error)) from error
 
 
 def agent_options(command: Callable) -> Callable:
