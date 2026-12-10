@@ -725,17 +725,19 @@ class TestInvocationRecoveryLive:
             "d=json.loads(sys.argv[1])\n"
             "marker=Path(d['marker'])\n"
             "ledger=Path(d['ledger'])\n"
+            "launcher_log=open(d['launcher_log'],'ab')\n"
             "env=dict(os.environ)\n"
             "env['PYTHONPATH']=d['src']+os.pathsep+env.get('PYTHONPATH','')\n"
             "env['AGENT_ISOLATION_INVOCATIONS_DIR']=d['invocation_dir']\n"
             "argv=[sys.executable,'-m','agent_isolation.cli','run','--agent-user',d['agent_user'],'--agent-group',d['agent_group'],'--project',d['tree'],'--invocation-id',d['invocation_id'],'--','/bin/sh','-c',d['cmd']]\n"
-            "proc=subprocess.Popen(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env,cwd=d['tree'])\n"
+            "# Launcher must not inherit coordinator pipes: coordinator SIGKILL would leave\n"
+            "# inherited write ends open and make the test driver wait for workload exit.\n"
+            "proc=subprocess.Popen(argv,stdout=launcher_log,stderr=subprocess.STDOUT,text=False,env=env,cwd=d['tree'])\n"
             "# Wait until workload is actually running (scope exists).\n"
             "deadline=time.time()+90\n"
             "while time.time()<deadline and not marker.exists():\n"
             "    if proc.poll() is not None:\n"
-            "        out,err=proc.communicate(timeout=5)\n"
-            "        print(json.dumps({'status':'launcher_exited','rc':proc.returncode,'out':out,'err':err}))\n"
+            "        print(json.dumps({'status':'launcher_exited','rc':proc.returncode}))\n"
             "        sys.exit(2)\n"
             "    time.sleep(0.2)\n"
             "if not marker.exists():\n"
@@ -754,25 +756,65 @@ class TestInvocationRecoveryLive:
             'invocation_dir': str(invocation_dir),
             'marker': str(marker),
             'ledger': str(ledger),
+            'launcher_log': str(tmp_path / 'launcher.log'),
             'cmd': f"printf started > {marker}; exec sleep 60",
         }
-        proc = subprocess.Popen([sys.executable, str(coordinator), json.dumps(payload)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-        out, err = proc.communicate(timeout=120)
-        assert proc.returncode == -signal.SIGKILL, f"coordinator should crash: rc={proc.returncode} out={out} err={err}"
+        coord_out = tmp_path / 'coord.out'
+        coord_err = tmp_path / 'coord.err'
+        recovered_session = None
+        with coord_out.open('wb') as out_f, coord_err.open('wb') as err_f:
+            proc = subprocess.Popen([sys.executable, str(coordinator), json.dumps(payload)], stdout=out_f, stderr=err_f, env=env)
+            try:
+                proc.wait(timeout=120)
+            except subprocess.TimeoutExpired as e:
+                proc.kill()
+                proc.wait(timeout=10)
+                raise AssertionError('coordinator did not exit') from e
+
+        assert proc.returncode == -signal.SIGKILL, (
+            f"coordinator should crash: rc={proc.returncode} "
+            f"out={coord_out.read_text(errors='replace')!r} err={coord_err.read_text(errors='replace')!r}"
+        )
         assert not ledger.exists(), 'coordinator must not have persisted its ledger'
 
         # New coordinator process recovers by invocation id only.
-        recovered = self._run_cli('invocation', invocation_id, '--dir', str(invocation_dir), env=env)
-        assert recovered.returncode == 0, recovered.stdout + recovered.stderr
-        payload_out = json.loads(recovered.stdout.strip())
-        assert payload_out['invocation_id'] == invocation_id
-        assert payload_out['agent_user'] == AGENT_USER
-        recovered_session = payload_out['session_id']
-        assert recovered_session
+        try:
+            recovered = self._run_cli('invocation', invocation_id, '--dir', str(invocation_dir), env=env)
+            assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+            payload_out = json.loads(recovered.stdout.strip())
+            assert payload_out['invocation_id'] == invocation_id
+            assert payload_out['agent_user'] == AGENT_USER
+            recovered_session = payload_out['session_id']
+            assert recovered_session
 
-        stopped = self._run_cli('session', recovered_session, '--stop', '--agent-user', payload_out['agent_user'], env=env)
-        assert stopped.returncode == 0, stopped.stdout + stopped.stderr
-        assert stopped.stdout.strip() == 'stopped', stopped.stdout + stopped.stderr
+            # The workload is still running: recovery must stop a live scope, not a finished one.
+            status = None
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                status = self._run_cli('session', recovered_session, '--agent-user', payload_out['agent_user'], env=env)
+                if status.stdout.strip() == 'running':
+                    break
+                if status.stdout.strip() not in ('unknown', ''):
+                    break
+                time.sleep(0.2)
+            assert status is not None
+            assert status.returncode == 0, status.stdout + status.stderr
+            assert status.stdout.strip() == 'running', status.stdout + status.stderr
 
-        state = self._run_cli('session', recovered_session, '--agent-user', payload_out['agent_user'], env=env)
-        assert state.stdout.strip() == 'stopped', state.stdout + state.stderr
+            stopped = self._run_cli('session', recovered_session, '--stop', '--agent-user', payload_out['agent_user'], env=env)
+            assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+            assert stopped.stdout.strip() == 'stopped', stopped.stdout + stopped.stderr
+
+            state = self._run_cli('session', recovered_session, '--agent-user', payload_out['agent_user'], env=env)
+            assert state.stdout.strip() == 'stopped', state.stdout + state.stderr
+        finally:
+            sid = recovered_session
+            if sid is None:
+                rec = self._run_cli('invocation', invocation_id, '--dir', str(invocation_dir), env=env)
+                if rec.returncode == 0:
+                    try:
+                        sid = json.loads(rec.stdout.strip()).get('session_id')
+                    except Exception:
+                        sid = None
+            if sid:
+                self._run_cli('session', sid, '--kill', '--agent-user', AGENT_USER, env=env)
