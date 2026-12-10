@@ -288,6 +288,67 @@ class TestInvocationSafety:
         assert agent_iso in calls
         assert not (directory / "retry2.json").exists()
 
+    def test_override_under_root_owned_sticky_parent_syncs_parent(self, tmp_path, monkeypatch):
+        """A supported override under /tmp-like sticky root must fsync that parent on mkdir."""
+        # Simulate a root-owned sticky parent (like /tmp) containing our per-user dir.
+        root_parent = tmp_path / "sticky"
+        root_parent.mkdir(mode=0o1777)
+        real_lstat = os.lstat
+
+        def fake_lstat(path, *a, **k):
+            p = Path(path)
+            st = real_lstat(p, *a, **k)
+            if p == root_parent:
+                mode = (st.st_mode & ~0o7777) | stat.S_ISVTX | 0o777
+                return os.stat_result((mode, st.st_ino, st.st_dev, st.st_nlink, 0, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+            return st
+
+        monkeypatch.setattr(os, "lstat", fake_lstat)
+
+        registry = root_parent / "my-private-registry"
+        real_sync = invocations.sync_the_directory
+        synced = []
+
+        def spy(path):
+            synced.append(Path(path))
+            return real_sync(path)
+
+        monkeypatch.setattr(invocations, "sync_the_directory", spy)
+
+        invocations.record_invocation(registry, invocation_id="sticky1", session_id="1" * 32, agent_user="agent")
+        assert root_parent in synced
+        assert (registry / "sticky1.json").exists()
+
+    def test_override_parent_sync_failure_prevents_record(self, tmp_path, monkeypatch):
+        root_parent = tmp_path / "sticky"
+        root_parent.mkdir(mode=0o1777)
+        real_lstat = os.lstat
+
+        def fake_lstat(path, *a, **k):
+            p = Path(path)
+            st = real_lstat(p, *a, **k)
+            if p == root_parent:
+                mode = (st.st_mode & ~0o7777) | stat.S_ISVTX | 0o777
+                return os.stat_result((mode, st.st_ino, st.st_dev, st.st_nlink, 0, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+            return st
+
+        monkeypatch.setattr(os, "lstat", fake_lstat)
+
+        registry = root_parent / "my-private-registry"
+        real_sync = invocations.sync_the_directory
+
+        def flaky(path):
+            if Path(path) == root_parent:
+                raise OSError("simulated sticky parent fsync failure")
+            return real_sync(path)
+
+        monkeypatch.setattr(invocations, "sync_the_directory", flaky)
+
+        with pytest.raises(AgentAccountError, match="sync invocation registry parent"):
+            invocations.record_invocation(registry, invocation_id="sticky2", session_id="2" * 32, agent_user="agent")
+        # mkdir may have happened, but record must not be committed
+        assert not (registry / "sticky2.json").exists()
+
 
     def test_recorded_mapping_can_be_read_while_session_state_is_still_unknown(self, tmp_path, monkeypatch):
         """Models the transition race: mapping is durable, scope not created yet.

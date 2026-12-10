@@ -230,19 +230,22 @@ def ensure_registry_dir(path: Path, *, create: bool) -> Path:
         # Verify before making the name durable.
         if cur == path:
             _check_owner_private_dir(cur, label="invocation registry directory")
+            cst = os.lstat(cur)
         elif created:
             _check_owner_private_dir(cur, label="invocation registry path component")
+            cst = os.lstat(cur)
         else:
             _check_existing_dir_component(cur)
-        # Fsync the parent for every registry-chain component on every call.
-        # Not only when mkdir happened in THIS call: a previous call may have
-        # created the component but crashed before fsyncing its parent, so
-        # "exists now" does not mean "name is durable".
-        try:
-            pst = os.lstat(parent)
-        except OSError as error:
-            raise _fs_error("stat invocation registry parent", parent, error) from error
-        if pst.st_uid == os.geteuid():
+            cst = os.lstat(cur)
+        # Fsync the parent when this create call changed its contents (mkdir),
+        # regardless of owner: root-owned sticky parents like /tmp are
+        # permitted for an override and their directory entry must be durable.
+        # Also fsync on create when the child is euid-owned (retry hole): a
+        # previous create may have mkdir'd this child then failed before
+        # fsyncing the parent, even if the parent is root-owned.
+        # Lookup (create=False) must not be blocked by a durability fsync.
+        must_sync = create and (created or cst.st_uid == os.geteuid())
+        if must_sync:
             try:
                 sync_the_directory(parent)
             except OSError as error:
