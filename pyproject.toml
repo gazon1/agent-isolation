@@ -155,8 +155,9 @@ layers = [
     # because the journal and the protocol have to name the same file and may
     # not import each other. The durability helper sits here too: the journal
     # and the publisher of the pool both need to sync a directory, and they
-    # may not import each other either.
-    "agent_isolation.sudoers_fs | agent_isolation.durability",
+    # may not import each other either. session_id is a pure leaf (id format)
+    # shared by systemd and invocations.
+    "agent_isolation.sudoers_fs | agent_isolation.durability | agent_isolation.session_id",
     "agent_isolation.accounts",
     "agent_isolation.config | agent_isolation.runner",
     "agent_isolation.errors",
@@ -199,6 +200,7 @@ source_modules = [
     "agent_isolation.rollback",
     "agent_isolation.runner",
     "agent_isolation.session",
+    "agent_isolation.session_id",
     "agent_isolation.state",
     "agent_isolation.sudoers",
     "agent_isolation.sudoers_fs",
@@ -333,6 +335,7 @@ source_modules = [
     "agent_isolation.sudoers",
     "agent_isolation.sudoers_fs",
     "agent_isolation.systemd",
+    "agent_isolation.session_id",
 ]
 forbidden_modules = [
     "agent_isolation.bootstrap",

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -192,6 +193,51 @@ class TestInvocationSafety:
         with pytest.raises(AgentAccountError, match="absolute"):
             invocations.record_invocation(Path("relative/dir"), invocation_id="ok3", session_id="3" * 32, agent_user="agent")
 
+    def test_syncs_parent_when_creating_registry_dirs(self, tmp_path, monkeypatch):
+        runtime = tmp_path / "runtime"
+        runtime.mkdir(mode=0o700)
+        monkeypatch.delenv(invocations.REGISTRY_DIR_ENV, raising=False)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+        synced = []
+        real = invocations.sync_the_directory
+        def spy(path):
+            synced.append(Path(path))
+            return real(path)
+        monkeypatch.setattr(invocations, "sync_the_directory", spy)
+        directory = runtime / "agent-isolation" / "invocations"
+        invocations.record_invocation(directory, invocation_id="sync1", session_id="9" * 32, agent_user="agent")
+        # parent of each created dir must be synced: runtime (for agent-isolation) and agent-isolation (for invocations)
+        assert runtime in synced
+        assert (runtime / "agent-isolation") in synced
+
+    def test_mkdir_parent_sync_failure_is_refusal(self, tmp_path, monkeypatch):
+        runtime = tmp_path / "runtime"
+        runtime.mkdir(mode=0o700)
+        monkeypatch.delenv(invocations.REGISTRY_DIR_ENV, raising=False)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+        def boom(path):
+            raise OSError("disk died")
+        monkeypatch.setattr(invocations, "sync_the_directory", boom)
+        directory = runtime / "agent-isolation" / "invocations"
+        with pytest.raises(AgentAccountError, match="sync"):
+            invocations.record_invocation(directory, invocation_id="syncfail", session_id="a" * 32, agent_user="agent")
+        # no record committed
+        assert not (directory / "syncfail.json").exists()
+
+    def test_lookup_rejects_wrong_owner_file(self, tmp_path, monkeypatch):
+        directory = tmp_path / "inv"
+        invocations.record_invocation(directory, invocation_id="ownok", session_id="4" * 32, agent_user="agent")
+        real_fstat = os.fstat
+        def fake_fstat(fd):
+            st = real_fstat(fd)
+            # only fake the record file (regular file in our dir), not dirs
+            if stat.S_ISREG(st.st_mode):
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid + 1, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+            return st
+        monkeypatch.setattr(os, "fstat", fake_fstat)
+        with pytest.raises(AgentAccountError, match="owned by uid"):
+            invocations.lookup_invocation(directory, "ownok")
+
     def test_missing_xdg_runtime_dir_without_override_is_refused(self, tmp_path, monkeypatch):
         monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
         monkeypatch.delenv(invocations.REGISTRY_DIR_ENV, raising=False)
@@ -211,13 +257,6 @@ class TestInvocationSafety:
             launcher.run(("true",))
         assert "called" not in called
 
-    def test_lookup_rejects_wrong_owner_file(self, tmp_path):
-        # We cannot chown in tests, but we can assert the owner check exists via the mode/symlink
-        # protections and verify safe record is readable.
-        directory = tmp_path / "inv"
-        invocations.record_invocation(directory, invocation_id="ownok", session_id="4" * 32, agent_user="agent")
-        rec = invocations.lookup_invocation(directory, "ownok")
-        assert rec.invocation_id == "ownok"
 
 
 class TestInvocationRecoverySemantics:
@@ -303,17 +342,15 @@ except AgentAccountError as e:
 
     def test_dir_fsync_failure_after_link_keeps_record_discoverable(self, tmp_path, monkeypatch):
         directory = tmp_path / "inv"
-        real_fsync = os.fsync
-        calls = {"n": 0}
+        directory.mkdir(mode=0o700)
+        real_sync = invocations.sync_the_directory
 
-        def flaky(fd):
-            calls["n"] += 1
-            # first fsync is the temp file; second is the directory fsync
-            if calls["n"] == 2:
+        def flaky(path):
+            if Path(path) == directory and (directory / "fsynced.json").exists():
                 raise OSError("simulated dir fsync failure")
-            return real_fsync(fd)
+            return real_sync(path)
 
-        monkeypatch.setattr(os, "fsync", flaky)
+        monkeypatch.setattr(invocations, "sync_the_directory", flaky)
         with pytest.raises(AgentAccountError, match="use `agent-account invocation` to confirm before retrying"):
             invocations.record_invocation(directory, invocation_id="fsynced", session_id="8" * 32, agent_user="agent")
         # The record is committed (link happened before dir fsync) — lookup must find it.

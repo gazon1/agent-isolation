@@ -32,7 +32,7 @@ from pathlib import Path
 
 from .durability import sync_the_directory
 from .errors import AgentAccountError
-from .systemd import is_session_id
+from .session_id import is_session_id
 
 #: Schema version of a registry record. Bumped when the record shape changes.
 RECORD_VERSION = 1
@@ -64,7 +64,7 @@ def registry_dir() -> Path:
             f"invocation registry needs $XDG_RUNTIME_DIR (or set {REGISTRY_DIR_ENV} to a safe per-user directory)"
         )
     runtime_path = Path(runtime)
-    _check_safe_dir(runtime_path, label="XDG_RUNTIME_DIR")
+    _check_owner_private_dir(runtime_path, label="XDG_RUNTIME_DIR")
     return runtime_path / "agent-isolation" / "invocations"
 
 
@@ -132,37 +132,6 @@ def _fs_error(action: str, path: Path, error: OSError) -> AgentAccountError:
     return AgentAccountError(f"cannot {action} {path}: {error}")
 
 
-def _check_safe_dir(path: Path, *, label: str) -> None:
-    try:
-        st = os.lstat(path)
-    except OSError as error:
-        raise _fs_error(f"stat {label}", path, error) from error
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise AgentAccountError(f"{label} {path} is not a directory")
-    if st.st_uid != os.geteuid():
-        raise AgentAccountError(f"{label} {path} is owned by uid {st.st_uid}, not uid {os.geteuid()}")
-    if st.st_mode & 0o077:
-        raise AgentAccountError(
-            f"{label} {path} has unsafe permissions {oct(stat.S_IMODE(st.st_mode))}"
-        )
-
-
-def _ensure_private_dir(path: Path, *, label: str, mode: int = 0o700) -> None:
-    try:
-        os.mkdir(path, mode)
-    except FileExistsError:
-        pass
-    except OSError as error:
-        raise _fs_error(f"create {label}", path, error) from error
-    _check_safe_dir(path, label=label)
-    try:
-        current = stat.S_IMODE(os.lstat(path).st_mode)
-    except OSError as error:
-        raise _fs_error(f"stat {label}", path, error) from error
-    if current != mode:
-        raise AgentAccountError(
-            f"{label} {path} has unsafe permissions {oct(current)} (expected {oct(mode)})"
-        )
 
 
 def _reject_symlink_components(path: Path) -> None:
@@ -207,7 +176,17 @@ def _check_existing_dir_component(path: Path) -> None:
 
 
 def _check_owner_private_dir(path: Path, *, label: str) -> None:
-    _check_safe_dir(path, label=label)
+    try:
+        st = os.lstat(path)
+    except OSError as error:
+        raise _fs_error(f"stat {label}", path, error) from error
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise AgentAccountError(f"{label} {path} is not a directory")
+    if st.st_uid != os.geteuid():
+        raise AgentAccountError(f"{label} {path} is owned by uid {st.st_uid}, not uid {os.geteuid()}")
+    mode = stat.S_IMODE(st.st_mode)
+    if mode != 0o700:
+        raise AgentAccountError(f"{label} {path} has unsafe permissions {oct(mode)} (expected 0o700)")
 
 
 def ensure_registry_dir(path: Path, *, create: bool) -> Path:
@@ -242,16 +221,24 @@ def ensure_registry_dir(path: Path, *, create: bool) -> Path:
             continue
         try:
             os.mkdir(cur, 0o700)
+            created = True
         except FileExistsError:
-            # Lost a race; validate what exists now.
-            pass
+            created = False
         except OSError as error:
             raise _fs_error("create invocation registry directory", cur, error) from error
-        # Verify the directory we created (or raced with).
+        # Verify before making the new name durable: never fsync a parent for a
+        # component we would refuse to use.
         if cur == path:
             _check_owner_private_dir(cur, label="invocation registry directory")
+        elif created:
+            _check_owner_private_dir(cur, label="invocation registry path component")
         else:
-            _check_safe_dir(cur, label="invocation registry path component")
+            _check_existing_dir_component(cur)
+        if created:
+            try:
+                sync_the_directory(cur.parent)
+            except OSError as error:
+                raise _fs_error("sync invocation registry parent", cur.parent, error) from error
 
     _check_owner_private_dir(path, label="invocation registry directory")
     return path

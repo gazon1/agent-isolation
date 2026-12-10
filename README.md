@@ -937,15 +937,22 @@ stderr but before it wrote the id down, it can recover the session after restart
 ```console
 $ agent-account invocation ID
 {"agent_user":"agent","created_at":...,"invocation_id":"ID","session_id":"...","version":1}
+$ agent-account session <session_id>   # then check the authoritative systemd scope state
 ```
 
 The record is one JSON file per invocation in `$XDG_RUNTIME_DIR/agent-isolation/invocations/`
 (override with `AGENT_ISOLATION_INVOCATIONS_DIR`, an absolute path to a safe per-user `0700`
 directory; no `/tmp` fallback). Reusing an invocation id is refused, so one name never points
-at two sessions. Records are not auto-deleted (runtime-dir records disappear with the user
-session); a host may delete a record only after it has confirmed the invocation is resolved and
-no recovery is needed. A host that does not pass `--invocation-id` keeps the previous behavior
-(session id on stderr only).
+at two sessions. The registry stores only the stable mapping; **systemd scope state is
+authoritative**. After recovery the host must ask `agent-account session <id>` (or
+`--stop`/`--kill`) and treat `unknown` as uncertainty, **not** as `stopped` and **not** as
+permission to launch a replacement: the mapping may exist while the scope is not created yet,
+or the manager may be temporarily unanswerable. If the original launcher may still be in
+flight, retry the state query with a bounded deadline before taking a destructive fallback;
+if the outcome remains unknown, stay fail-closed. Records are not auto-deleted (runtime-dir
+records disappear with the user session); a host may delete a record only after it has
+confirmed the invocation is resolved and no recovery is needed. A host that does not pass
+`--invocation-id` keeps the previous behavior (session id on stderr only).
 
 The pid is not the handle: it is the launcher's own pid, and a client that took the pid
 of a wrapper instead would name nothing at all.

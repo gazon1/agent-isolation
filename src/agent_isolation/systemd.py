@@ -82,6 +82,8 @@ from .accounts import SystemAccounts
 from .config import QUOTA_PERIOD_US, SUDO_COMMAND, Config, systemd_size_bytes
 from .errors import AgentAccountError
 from .runner import Result, Runner
+from .session_id import SESSION_ID_LENGTH
+from .session_id import is_session_id as _is_session_id
 
 #: The host's own tool. Absolute on purpose: it is the HOST's systemd, never
 #: whatever the agent's PATH would resolve to.
@@ -97,11 +99,6 @@ UNIT_PREFIX = "agent-session"
 #: agent-session-999999.service" — a bare name is resolved as a SERVICE, and
 #: the scope is called `agent-session-999999.scope`.
 SCOPE_SUFFIX = ".scope"
-
-#: The length of a session id, in hexadecimal characters: what `uuid4().hex`
-#: is. The id is the WHOLE of the name, and nothing else is allowed in it, so
-#: a name that reaches systemd cannot carry anything but an id.
-SESSION_ID_LENGTH = 32
 
 #: The journal that remembers the scopes the agent's manager created. The
 #: scope is CREATED DURING the launch, so a scope that is not there yet and a
@@ -287,7 +284,7 @@ def is_session_id(value: str) -> bool:
     name for what it is, so the id is checked BEFORE anything is asked of the
     manager — a name that is not an id never becomes a unit.
     """
-    return len(value) == SESSION_ID_LENGTH and all(character in "0123456789abcdef" for character in value)
+    return _is_session_id(value)
 
 
 @dataclass(frozen=True)
