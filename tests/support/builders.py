@@ -258,7 +258,7 @@ def build_rollback(host, store):
     return Rollback(host.cfg, host.runner, host.accounts, host.ansible, store)
 
 
-def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, git=None, scope=None, limits=None, admission=None):
+def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, git=None, scope=None, limits=None, admission=None, invocation_id=None, invocation_dir=None):
     kwargs = {}
     if execvp is not None:
         kwargs['execvp'] = execvp
@@ -284,6 +284,10 @@ def build_launcher(host, environ=None, execvp=None, plan=None, isolation=None, g
     kwargs['admission'] = admission if admission is not None else (lambda: '')
     if limits is not None:
         kwargs['limits'] = limits
+    if invocation_id is not None:
+        kwargs['invocation_id'] = invocation_id
+    if invocation_dir is not None:
+        kwargs['invocation_dir'] = invocation_dir
     return Launcher(host.cfg, host.accounts, environ or {}, **kwargs)
 
 
