@@ -224,6 +224,127 @@ class TestInvocationSafety:
         # no record committed
         assert not (directory / "syncfail.json").exists()
 
+    def test_retry_after_parent_sync_failure_retries_parent_sync(self, tmp_path, monkeypatch):
+        """A failed parent fsync after mkdir must not be 'healed' by a later call.
+
+        First call: mkdir(agent-isolation) succeeds, fsync(runtime) fails -> refusal.
+        Second call: agent-isolation already exists, but runtime must be fsynced again;
+        if it fails again, no JSON record may be created.
+        """
+        runtime = tmp_path / "runtime"
+        runtime.mkdir(mode=0o700)
+        monkeypatch.delenv(invocations.REGISTRY_DIR_ENV, raising=False)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+        real = invocations.sync_the_directory
+        calls = []
+
+        def flaky(path):
+            calls.append(Path(path))
+            if Path(path) == runtime:
+                raise OSError("simulated parent fsync failure")
+            return real(path)
+
+        monkeypatch.setattr(invocations, "sync_the_directory", flaky)
+        directory = runtime / "agent-isolation" / "invocations"
+
+        with pytest.raises(AgentAccountError, match="sync invocation registry parent"):
+            invocations.record_invocation(directory, invocation_id="retry1", session_id="b" * 32, agent_user="agent")
+        assert not (directory / "retry1.json").exists()
+        calls.clear()
+
+        with pytest.raises(AgentAccountError, match="sync invocation registry parent"):
+            invocations.record_invocation(directory, invocation_id="retry1", session_id="b" * 32, agent_user="agent")
+        assert runtime in calls
+        assert not (directory / "retry1.json").exists()
+
+    def test_retry_when_final_dir_exists_still_syncs_parent(self, tmp_path, monkeypatch):
+        """If final dir exists but its parent name may not be durable, retry must fsync parent."""
+        runtime = tmp_path / "runtime"
+        runtime.mkdir(mode=0o700)
+        monkeypatch.delenv(invocations.REGISTRY_DIR_ENV, raising=False)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+        real = invocations.sync_the_directory
+        directory = runtime / "agent-isolation" / "invocations"
+        agent_iso = runtime / "agent-isolation"
+        calls = []
+
+        def flaky(path):
+            calls.append(Path(path))
+            # Fail when syncing parent of final dir (agent-isolation) after invocations was created.
+            if Path(path) == agent_iso and directory.exists():
+                raise OSError("simulated parent fsync failure")
+            return real(path)
+
+        monkeypatch.setattr(invocations, "sync_the_directory", flaky)
+        with pytest.raises(AgentAccountError, match="sync invocation registry parent"):
+            invocations.record_invocation(directory, invocation_id="retry2", session_id="c" * 32, agent_user="agent")
+        assert directory.exists()
+        assert not (directory / "retry2.json").exists()
+        calls.clear()
+
+        # Second attempt: final dir exists already; must still fsync agent-isolation and fail.
+        with pytest.raises(AgentAccountError, match="sync invocation registry parent"):
+            invocations.record_invocation(directory, invocation_id="retry2", session_id="c" * 32, agent_user="agent")
+        assert agent_iso in calls
+        assert not (directory / "retry2.json").exists()
+
+
+    def test_recorded_mapping_can_be_read_while_session_state_is_still_unknown(self, tmp_path, monkeypatch):
+        """Models the transition race: mapping is durable, scope not created yet.
+
+        A host recovering in this window must see a valid mapping and then get
+        unknown state from systemd (not stopped, not permission to rerun). The
+        mapping remains readable after state becomes known.
+        """
+        from agent_isolation import systemd
+        from agent_isolation.runner import Result
+        from support.fakes import FakeRunner
+
+        class Accounts:
+            def passwd(self, name):
+                assert name == "agent"
+                return type("E", (), {"uid": 2001})()
+
+        directory = tmp_path / "inv"
+        session_id = "e" * 32
+        invocations.record_invocation(directory, invocation_id="race1", session_id=session_id, agent_user="agent")
+
+        # Before scope appears: manager/journal do not know it -> unknown.
+        before_runner = FakeRunner()
+        before_runner.responses = [
+            (systemd.manager_argv(2001, "agent", systemd.scope_show_argv(systemd.unit_name(systemd.SessionId(session_id)))),
+             Result(0, "LoadState=not-found\nActiveState=inactive\nControlGroup=\nTasksCurrent=0\n", "")),
+            (systemd.manager_argv(2001, "agent", systemd.scope_journal_argv(systemd.unit_name(systemd.SessionId(session_id)))),
+             Result(0, "", "")),
+        ]
+        before = systemd.Scopes("agent", Accounts(), before_runner)
+        rec = invocations.lookup_invocation(directory, "race1")
+        assert rec.session_id == session_id
+        assert rec.agent_user == "agent"
+        assert before.state(systemd.SessionId(session_id)) == systemd.STATE_UNKNOWN
+
+        # After scope appears: same mapping resolves to a real scope state.
+        scope = systemd.scope_name(systemd.unit_name(systemd.SessionId(session_id)))
+        loaded = (
+            "LoadState=loaded\n"
+            "ActiveState=active\n"
+            f"ControlGroup=/user.slice/user-2001.slice/{scope}\n"
+            "TasksCurrent=1\n"
+        )
+        runner = FakeRunner()
+        runner.responses = [(
+            systemd.manager_argv(2001, "agent", systemd.scope_show_argv(systemd.unit_name(systemd.SessionId(session_id)))),
+            Result(0, loaded, ""),
+        )]
+        after = systemd.Scopes("agent", Accounts(), runner)
+        state = after.state(systemd.SessionId(session_id))
+        assert state == systemd.STATE_RUNNING
+
+        # Crucially: while/after unknown, rerun with same invocation id is refused.
+        with pytest.raises(AgentAccountError, match="already recorded"):
+            invocations.record_invocation(directory, invocation_id="race1", session_id="f" * 32, agent_user="agent")
+
+
     def test_lookup_rejects_wrong_owner_file(self, tmp_path, monkeypatch):
         directory = tmp_path / "inv"
         invocations.record_invocation(directory, invocation_id="ownok", session_id="4" * 32, agent_user="agent")

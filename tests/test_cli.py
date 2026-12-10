@@ -6,10 +6,13 @@ see it -- the refusal says what could not be done, and the cause says that the
 operator's own Ctrl-C is why.
 """
 
+import json
+
 import click
 from click.testing import CliRunner
 
-from agent_isolation.cli import AgentGroup, with_the_cause
+from agent_isolation import invocations
+from agent_isolation.cli import AgentGroup, cli, with_the_cause
 from agent_isolation.errors import AgentAccountError
 
 
@@ -79,3 +82,19 @@ def test_the_cli_shows_a_refusal_that_has_no_cause():
     assert result.exit_code == 2, result.output
     assert 'the shared pool is busy' in result.output, result.output
     assert 'caused by' not in result.output, result.output
+
+def test_invocation_reports_custom_agent_user(tmp_path):
+    """Recovery must carry agent_user so the host can query the right manager."""
+    directory = tmp_path / "inv"
+    invocations.record_invocation(
+        directory,
+        invocation_id="other-user",
+        session_id="d" * 32,
+        agent_user="custom-agent",
+    )
+    runner = CliRunner()
+    result = runner.invoke(cli, ["invocation", "other-user", "--dir", str(directory)])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["session_id"] == "d" * 32
+    assert payload["agent_user"] == "custom-agent"

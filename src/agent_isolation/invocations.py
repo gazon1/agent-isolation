@@ -195,6 +195,10 @@ def ensure_registry_dir(path: Path, *, create: bool) -> Path:
     The final directory must be a real directory owned by this uid with mode
     0700. Existing components must not be symlinks. Missing components may be
     created as 0700 only when `create` is True.
+
+    Parent directories are fsynced for every component on the registry path
+    (not only components created in this call): a previous call may have
+    created a component but crashed before its name was durable.
     """
     raw = Path(path)
     if not raw.is_absolute():
@@ -202,43 +206,47 @@ def ensure_registry_dir(path: Path, *, create: bool) -> Path:
     path = Path(os.path.abspath(str(raw)))
     _reject_symlink_components(path)
 
-    if path.exists() or path.is_symlink():
-        _check_owner_private_dir(path, label="invocation registry directory")
-        return path
-    if not create:
+    if not (path.exists() or path.is_symlink()) and not create:
         raise AgentAccountError(f"invocation registry directory does not exist: {path}")
 
     cur = Path(path.anchor)
     for part in path.parts[1:]:
+        parent = cur
         cur = cur / part
         if cur.is_symlink():
             raise AgentAccountError(f"invocation registry path component is a symlink: {cur}")
-        if cur.exists():
-            if cur == path:
-                _check_owner_private_dir(cur, label="invocation registry directory")
-            else:
-                _check_existing_dir_component(cur)
-            continue
-        try:
-            os.mkdir(cur, 0o700)
-            created = True
-        except FileExistsError:
+        if not cur.exists():
+            if not create:
+                raise AgentAccountError(f"invocation registry directory does not exist: {path}")
+            try:
+                os.mkdir(cur, 0o700)
+                created = True
+            except FileExistsError:
+                created = False
+            except OSError as error:
+                raise _fs_error("create invocation registry directory", cur, error) from error
+        else:
             created = False
-        except OSError as error:
-            raise _fs_error("create invocation registry directory", cur, error) from error
-        # Verify before making the new name durable: never fsync a parent for a
-        # component we would refuse to use.
+        # Verify before making the name durable.
         if cur == path:
             _check_owner_private_dir(cur, label="invocation registry directory")
         elif created:
             _check_owner_private_dir(cur, label="invocation registry path component")
         else:
             _check_existing_dir_component(cur)
-        if created:
+        # Fsync the parent for every registry-chain component on every call.
+        # Not only when mkdir happened in THIS call: a previous call may have
+        # created the component but crashed before fsyncing its parent, so
+        # "exists now" does not mean "name is durable".
+        try:
+            pst = os.lstat(parent)
+        except OSError as error:
+            raise _fs_error("stat invocation registry parent", parent, error) from error
+        if pst.st_uid == os.geteuid():
             try:
-                sync_the_directory(cur.parent)
+                sync_the_directory(parent)
             except OSError as error:
-                raise _fs_error("sync invocation registry parent", cur.parent, error) from error
+                raise _fs_error("sync invocation registry parent", parent, error) from error
 
     _check_owner_private_dir(path, label="invocation registry directory")
     return path
