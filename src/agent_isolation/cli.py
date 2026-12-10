@@ -310,67 +310,31 @@ def plan(deps: bootstrap.Deps, project: Path) -> None:
 @cli.command(context_settings={"ignore_unknown_options": True, "allow_interspersed_args": False})
 @agent_options
 @project_option()
+@click.option("--invocation-id", "invocation_id", default=None,
+              help="Host-chosen id for durable invocation->session recovery (issue #87).")
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
 @click.pass_obj
-def run(
-    deps: bootstrap.Deps,
-    command: tuple[str, ...],
-    project: Path | None,
-    **identity: object,
-) -> None:
-    """Run COMMAND as the agent (needs no root, gains none): run -- CMD [ARGS...]
-
-    Refuses to start when the agent's sudo rights cannot be INSPECTED — a
-    command-scoped rule would let it become root while a behavioural probe said
-    otherwise. Reading them needs root, so a caller without it gets a refusal
-    pointing at `check`; the developer who ran `apply` has the rights already.
-
-    With `--project`, the agent's PATH and environment come from the resolved
-    plan, so the manifest decides what the launched process may run.
-
-    A worktree inside the developer's home is never launched: the ACL layer
-    refuses that root, and the namespace refuses to bind it writable — the
-    launch says so. There is no opt-in: the home is closed to the agent.
-
-    The session's name is NOT the client's to give: the launcher mints it,
-    and the admission step publishes it FROM INSIDE the scope —
-    `agent-account: session: <id>` — so the id names a session that exists,
-    and a client that names the session itself cannot hand the same name to
-    two launches.
-    """
+def run(deps: bootstrap.Deps, command: tuple[str, ...], project: Path | None, invocation_id: str | None, **identity: object) -> None:
+    """Run COMMAND as the agent (needs no root, gains none): run -- CMD [ARGS...]"""
     plan = bootstrap.project_plan(deps, project, None)
-    built = bootstrap.build_config(
-        deps, roots=(), needs_ansible=False, project=project, plan=plan, **identity
-    )
+    built = bootstrap.build_config(deps, roots=(), needs_ansible=False, project=project, plan=plan, **identity)
     cfg, runner = built.config, built.runner
     # The invariant belongs on the verb that EXECUTES, not only on the one that
     # provisions: `run -- id` must not answer uid 0 — and must not start an agent
     # that acquired `docker` since `apply` ran.
     require_unprivileged_uid(cfg, deps.accounts)
     require_boundary(cfg, deps.accounts, runner)
-    bootstrap.launcher(deps, cfg, os.environ, plan, runner).run(command)
+    bootstrap.launcher(deps, cfg, os.environ, plan, runner, invocation_id=invocation_id).run(command)
 
 
 @cli.command()
 @click.option("--agent-user", envvar="AGENT_USER", default="agent", show_default=True, show_envvar=True)
 @click.argument("session_id")
-@click.option("--stop", "stop_it", is_flag=True, help="Stop the session's scope gracefully (SIGTERM, then its stop timeout), then report.")
-@click.option("--kill", "kill_it", is_flag=True, help="Kill the session's scope outright (SIGKILL to every process in it), then report.")
+@click.option("--stop", "stop_it", is_flag=True, help="Stop the session's scope gracefully, then report.")
+@click.option("--kill", "kill_it", is_flag=True, help="Kill the session's scope outright, then report.")
 @click.pass_obj
 def session(deps: bootstrap.Deps, session_id: str, stop_it: bool, kill_it: bool, agent_user: str) -> None:
-    """The lifecycle of a launched session: session ID [--stop | --kill]
-
-    `run` puts the whole session in ONE systemd scope in the AGENT's own user
-    manager, and that scope is the authority on whether the session's tree is
-    still there. The ID names that session — the launcher mints it — and it is
-    never a process id.
-
-    Prints ONE word — `running`, `stopped` or `unknown` — and `unknown` is
-    never `stopped`, so it exits 3. With `--stop` or `--kill` the scope is
-    acted on FIRST, and the state AFTER the operation is what is reported:
-    the exit code is 0 only when the cleanup is CONFIRMED. The two stops are
-    DIFFERENT verbs, so a client that named both is refused (README.md).
-    """
+    """The lifecycle of a launched session: session ID [--stop | --kill]."""
     identifier = systemd.SessionId(session_id)
     if stop_it and kill_it:
         raise AgentAccountError("a graceful stop and a hard kill are two different stops — ask for one of them")
@@ -406,19 +370,33 @@ def heavy(deps: bootstrap.Deps, command: tuple[str, ...], **identity: object) ->
 @dry_run_option
 @roots_argument
 @click.pass_obj
-def rollback(deps: bootstrap.Deps, dry_run: bool, roots: tuple[Path, ...],
-            **identity: object) -> None:
+def rollback(deps: bootstrap.Deps, dry_run: bool, roots: tuple[Path, ...], **identity: object) -> None:
     """Undo what apply did, from the record it left. Needs root."""
     built = bootstrap.build_config(deps, roots=roots, dry_run=dry_run, **identity)
     cfg, runner = built.config, built.runner
     bootstrap.elevate(deps, cfg, "rollback")
     store = bootstrap.store(cfg)
     with store.lock():
-        complete = bootstrap.rollback(deps, cfg, runner, store).run()
-    if not complete:
-        # An incomplete rollback kept the journal and did not finish: the account may
-        # still be locked, so this is not a success, and the exit code must not lie.
-        click.get_current_context().exit(1)
+        if not bootstrap.rollback(deps, cfg, runner, store).run():
+            click.get_current_context().exit(1)
+
+@cli.command("capabilities")
+@click.pass_obj
+def capabilities_cmd(_deps: bootstrap.Deps) -> None:
+    """Print the launcher's versioned capabilities as JSON."""
+    from . import capabilities as caps
+    click.echo(caps.as_json())
+
+@cli.command("invocation")
+@click.argument("invocation_id")
+@click.option("--dir", "directory", type=click.Path(path_type=Path), default=None,
+              help="Invocation registry dir (default: $XDG_RUNTIME_DIR/agent-isolation/invocations).")
+@click.pass_obj
+def invocation_cmd(_deps: bootstrap.Deps, invocation_id: str, directory: Path | None) -> None:
+    """Resolve an invocation id to its session id (issue #87 recovery)."""
+    from . import invocations
+    record = invocations.lookup_invocation(directory or invocations.registry_dir(), invocation_id)
+    click.echo(invocations.as_json(record))
 
 
 def main() -> None:

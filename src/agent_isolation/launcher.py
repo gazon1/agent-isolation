@@ -11,7 +11,7 @@ from pathlib import Path
 
 from packaging.version import InvalidVersion, Version
 
-from . import executable, heavy, openat2, session, systemd
+from . import executable, heavy, invocations, openat2, session, systemd
 from .accounts import SystemAccounts, agent_home
 from .acl import EXEC, device_problem, may_use
 from .config import SUDO_COMMAND, Config
@@ -172,6 +172,8 @@ class Launcher:
         limits: HostLimits | None = None,
         scope: Callable[[], bool] | None = None,
         admission: Callable[[], str] | None = None,
+        invocation_id: str | None = None,
+        invocation_dir: Path | None = None,
     ):
         self.cfg = cfg
         self.accounts = accounts
@@ -223,6 +225,12 @@ class Launcher:
         #: stops the wrong one. The minted id is practically unique — `uuid4`
         #: is random, not a proof — and it is printed for the client to keep.
         self.session: systemd.SessionId = systemd.SessionId.mint()
+        #: The host-chosen invocation id this launch belongs to, or None when
+        #: the host did not name one. When present, the launcher records the
+        #: invocation->session mapping DURABLY before the transition so a host
+        #: that missed the published session line can recover it after a crash.
+        self.invocation_id = invocation_id
+        self.invocation_dir = invocation_dir
 
     def _writable(self) -> list[Path]:
         """The trees this launch may write: the plan's, or — without a plan —
@@ -1308,6 +1316,34 @@ class Launcher:
             # A deleted working directory: the project tree is the fallback.
             return None
 
+    def _record_invocation(self) -> None:
+        """Persist the invocation -> session mapping before the hand-over.
+
+        This is the durable half of issue #87 (option B): the host can ask for
+        the session of an invocation after a coordinator crash and get the
+        answer from this record, not from the stderr line it missed.
+
+        The record is written BEFORE the transition: after this point either the
+        launch reaches the scope and the step publishes the session id, or it
+        fails before/at the transition — and in both cases the host can resolve
+        the invocation to this session id and stop the scope by it. Writing the
+        record after the transition would keep the same crash window.
+        """
+        if self.invocation_id is None:
+            return
+        invocation_id = invocations.validate_invocation_id(self.invocation_id)
+        directory = self.invocation_dir or invocations.registry_dir()
+        invocations.record_invocation(
+            directory,
+            invocation_id=invocation_id,
+            session_id=self.session.value,
+            agent_user=self.cfg.agent_user,
+        )
+        eprint(
+            f"{SELF_NAME}: invocation: {invocation_id} -> session {self.session.value} "
+            f"(recorded in {directory})"
+        )
+
     def run(self, argv: Sequence[str]) -> None:
         command = self.command(argv)
         # The refusal comes BEFORE the hand-over: a launch that cannot be
@@ -1317,6 +1353,11 @@ class Launcher:
         reason = self.isolation()
         if reason:
             raise AgentAccountError(f"filesystem isolation is not available: {reason}")
+        # Record the invocation -> session mapping BEFORE the transition. The
+        # crash window is "session published on stderr, host not yet written it
+        # down"; persisting the mapping here means the host can recover it by
+        # invocation id even if it never saw the stderr line.
+        self._record_invocation()
         eprint(
             f"{SELF_NAME}: filesystem isolation: {MECHANISM} "
             "(mount namespace: the developer's home is hidden, the approved trees are bound)"

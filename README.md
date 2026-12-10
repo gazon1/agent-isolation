@@ -753,12 +753,24 @@ desktop application, `pi-afk-runner` — may use it as one. This section is the 
 what the client passes, what it gets back, how it cancels, and what it may not assume.
 Nothing in it opens a second way in: `run` stays the only supported transition.
 
+The launcher's capabilities are advertised as versioned JSON, not by parsing help text:
+
+```console
+$ agent-account capabilities
+{"capabilities":{"invocation_registry":true,"session_id_before_command":true},"launcher_version":"0.1.0","version":1}
+```
+
+`invocation_registry` means `run --invocation-id` + `agent-account invocation <id>` are
+available (the durable recovery path for issue #87, capabilities schema version 1). A client
+that does not see it keeps the fail-closed behavior.
+
 ### What the client passes
 
 | What | The contract |
 |---|---|
 | the command | an **argv vector**: `agent-account run --project DIR -- CMD [ARGS...]`. No shell is involved, so nothing is word-split, globbed or interpreted; a client that wants a shell asks for one by name (`-- /bin/sh -c '…'`) |
 | the session | the client does **not** name it: the launcher mints the id — 32 lowercase hexadecimal characters — and it is published on a line of its own (`agent-account: session: <id>`) **by the admission step, from inside the scope** — so the id the client is given names a session that exists. A client that could name the session could hand the same name to two launches, and a name that names two sessions stops the wrong one. The client keeps the id it is given, and that id is the ONLY handle it needs afterwards |
+| the invocation id | optional: `--invocation-id ID` names the host's launch attempt. The launcher records `invocation_id -> session_id` durably **before** the transition (in `$XDG_RUNTIME_DIR/agent-isolation/invocations/` by default, override with `AGENT_ISOLATION_INVOCATIONS_DIR`), so a host that crashed before it wrote the published session id down can recover it with `agent-account invocation ID`. Reusing an invocation id is refused. |
 | the project | `--project DIR` names the ONE authorized worktree the launch is for. It is the tree the manifest is resolved against, and the launch refuses a project the host policy does not authorize (exit `2`) |
 | the working directory | the effective cwd is the **caller's own directory when it is inside a tree this launch may write**, the first such tree otherwise, and `/` when there is none. A client that selects a project therefore starts the launch **with its working directory inside that project**: the cwd is then the project's own path, and it is visible inside the namespace **at that same path**, because the project tree is bound there. MEASURED on this host: `run --project /tmp/probe-wt -- pwd` from `/tmp` printed `/tmp/probe-wt`, and from `/tmp/probe-wt/sub` printed `/tmp/probe-wt/sub` — with the project's own files listed inside the namespace |
 | the environment | the launcher **builds** the environment — `env -i` plus the names the host policy fixes — and the command inherits that. The **PATH** in it is the launcher's own: the executable check is made against the PATH the launcher builds, and the command runs with THAT one — so the host policy may not set a PATH of its own (see [Descriptors are refused](#descriptors-are-refused)). There is deliberately **no** environment passthrough: a client cannot add a variable, and a token in the caller's shell cannot reach a descendant |
@@ -916,6 +928,36 @@ that does not exist has to guess whether to keep polling. Inside the scope the s
 exists, and the agent's command has not started yet: so the id is published before the
 work begins, and a refusal that comes after that (the admission check itself) still
 leaves the client a session it can ask about.
+
+**The invocation registry closes the crash window (issue #87).** A host that names the
+launch with `run --invocation-id ID` gets a durable record `invocation_id -> session_id`
+written **before** the transition. If the host crashes after the session was published on
+stderr but before it wrote the id down, it can recover the session after restart:
+
+```console
+$ agent-account invocation ID
+{"agent_user":"agent","created_at":...,"invocation_id":"ID","session_id":"...","version":1}
+$ agent-account session <session_id> --agent-user <agent_user>         # authoritative systemd state
+$ agent-account session <session_id> --agent-user <agent_user> --stop  # only after state is known
+```
+
+The record is one JSON file per invocation in `$XDG_RUNTIME_DIR/agent-isolation/invocations/`
+(override with `AGENT_ISOLATION_INVOCATIONS_DIR`, an absolute path to a safe per-user `0700`
+directory; no `/tmp` fallback). Reusing an invocation id is refused, so one name never points
+at two sessions. The registry stores only the stable mapping; **systemd scope state is
+authoritative**. After recovery the host must use **both** recovered fields: `session_id` and
+`agent_user` (the session is in that user's systemd manager; a non-default agent account will
+return the wrong answer / miss the scope if `--agent-user` is omitted).
+
+Treat `unknown` as uncertainty, **not** as `stopped` and **not** as permission to launch a
+replacement: the mapping may exist while the scope is not created yet, or the manager may be
+temporarily unanswerable. If the original launcher may still be in flight, retry the state
+query with a bounded deadline before taking a destructive fallback; if the outcome remains
+unknown, stay fail-closed (do not start a second agent for the same invocation). Records are
+not auto-deleted (runtime-dir records disappear with the user session); a host may delete a
+record only after it has confirmed the invocation is resolved and no recovery is needed. A
+host that does not pass `--invocation-id` keeps the previous behavior (session id on stderr
+only).
 
 The pid is not the handle: it is the launcher's own pid, and a client that took the pid
 of a wrapper instead would name nothing at all.

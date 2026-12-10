@@ -305,6 +305,8 @@ def launcher(
     environ: Mapping[str, str],
     plan: ExecutionPlan | None = None,
     runner: Runner | None = None,
+    invocation_id: str | None = None,
+    invocation_dir: Path | None = None,
 ) -> Launcher:
     """The launcher, with the `Git` it needs to find a worktree's boundary.
 
@@ -330,6 +332,8 @@ def launcher(
         plan,
         git(deps, cfg, runner if runner is not None else deps.runner_factory(cfg.dry_run)),
         limits=limits,
+        invocation_id=invocation_id,
+        invocation_dir=invocation_dir,
     )
 
 
