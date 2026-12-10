@@ -563,18 +563,29 @@ from agent_isolation import invocations
 from agent_isolation.errors import AgentAccountError
 d = Path(sys.argv[1])
 deadline = time.time() + 10
-seen = 0
-while time.time() < deadline:
+seen = set()
+expected = {f"r{i}" for i in range(100)}
+while time.time() < deadline and seen != expected:
     for i in range(100):
-        try:
-            rec = invocations.lookup_invocation(d, f"r{i}")
-        except AgentAccountError:
+        name = f"r{i}"
+        if name in seen:
             continue
+        try:
+            rec = invocations.lookup_invocation(d, name)
+        except AgentAccountError as err:
+            # Only "not recorded yet" is tolerable while writer is in progress.
+            # Any corruption/invalid-record/unsafe-path error must fail the reader.
+            if f"no session is recorded for invocation {name!r}" in str(err):
+                continue
+            raise
+        assert rec.invocation_id == name
         assert rec.session_id == ("%032x" % i)
-        seen += 1
-    if seen >= 100:
-        break
-print(seen)
+        assert rec.agent_user == "agent"
+        seen.add(name)
+print(len(seen))
+if seen != expected:
+    missing = sorted(expected - seen)
+    raise SystemExit(f"missing records: {missing[:5]} (total {len(missing)})")
 """
         env = dict(os.environ)
         env["PY"] = str(Path(__file__).resolve().parents[1] / "src")
@@ -584,6 +595,7 @@ print(seen)
         ro, re = rproc.communicate(timeout=30)
         assert w.returncode == 0, we + wo
         assert rproc.returncode == 0, re + ro
+        assert ro.strip() == "100", ro + re
 
 
 class TestCapabilitiesCommand:
