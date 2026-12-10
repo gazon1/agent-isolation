@@ -55,6 +55,13 @@ dev = [
   "pytest>=8.0",
   "pytest-cov>=5.0",
   "ruff>=0.6",
+  # The shared process library, pinned to the immutable release: the wheel of
+  # the release tag, with its digest. The Runner behind runner.py is the
+  # adapter that will use it (issue #86), and the parity tests in
+  # tests/test_process_kit.py use it NOW. A branch or a checkout would make
+  # every answer the answer of whatever that branch said today, and a
+  # dependency that floats would make two installs of one commit disagree.
+  "process-kit @ https://github.com/gazon1/pgroups/releases/download/v0.3.0/process_kit-0.3.0-py3-none-any.whl#sha256=b89255d90edb8e21ecad65ea9c7d886819dc8b56efd5a0e6e3ed2c19402bea9f",
 ]
 
 [tool.pytest.ini_options]
