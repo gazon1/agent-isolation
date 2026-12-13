@@ -7,7 +7,6 @@ public result or an externally visible process lifetime.
 
 from __future__ import annotations
 
-import ctypes
 import json
 import math
 import os
@@ -27,7 +26,7 @@ _SRC = str(Path(__file__).resolve().parents[1] / 'src')
 
 _HELPER_RUNTIME = textwrap.dedent(
     """
-    import ctypes, json, os, signal, sys, time
+    import ctypes, json, os, signal, sys, threading, time
     from pathlib import Path
 
     def _set_subreaper():
@@ -101,6 +100,43 @@ _HELPER_RUNTIME = textwrap.dedent(
         if identity is not None:
             _signal_and_reap(identity)
 
+    def _direct_children(pid):
+        try:
+            text = Path(f'/proc/{pid}/task/{pid}/children').read_text()
+        except OSError:
+            return ()
+        return tuple(int(value) for value in text.split())
+
+    def _cleanup_all_children():
+        for pid in _direct_children(os.getpid()):
+            stat = _stat(pid)
+            if stat is not None:
+                _signal_and_reap((pid, stat[1]))
+
+    def _watchdog(done, seconds, paths):
+        if done.wait(seconds):
+            return
+        failures = []
+        for path in paths:
+            try:
+                _cleanup(path)
+            except Exception as error:
+                failures.append(f'{path}: {error}')
+        try:
+            _cleanup_all_children()
+        except Exception as error:
+            failures.append(f'adopted children: {error}')
+        finally:
+            if failures:
+                print('; '.join(failures), file=sys.stderr, flush=True)
+            os._exit(70)
+
+    def _start_watchdog(seconds, paths):
+        done = threading.Event()
+        thread = threading.Thread(target=_watchdog, args=(done, seconds, paths), daemon=True)
+        thread.start()
+        return done
+
     _set_subreaper()
     """
 )
@@ -111,6 +147,7 @@ _INCOMPLETE_HELPER = _HELPER_RUNTIME + textwrap.dedent(
     from agent_isolation.runner import Runner
 
     command_pid_file, grandchild_pid_file = Path(sys.argv[2]), Path(sys.argv[3])
+    watchdog = _start_watchdog(10.0, [grandchild_pid_file, command_pid_file])
     try:
         result = Runner().capture(
             sys.executable,
@@ -125,6 +162,7 @@ _INCOMPLETE_HELPER = _HELPER_RUNTIME + textwrap.dedent(
     finally:
         _cleanup(grandchild_pid_file)
         _cleanup(command_pid_file)
+        watchdog.set()
     """
 )
 
@@ -134,6 +172,7 @@ _TIMEOUT_HELPER = _HELPER_RUNTIME + textwrap.dedent(
     from agent_isolation.runner import Runner
 
     command_pid_file, grandchild_pid_file = Path(sys.argv[2]), Path(sys.argv[3])
+    watchdog = _start_watchdog(10.0, [grandchild_pid_file, command_pid_file])
     try:
         result = Runner().capture(
             sys.executable,
@@ -149,6 +188,7 @@ _TIMEOUT_HELPER = _HELPER_RUNTIME + textwrap.dedent(
     finally:
         _cleanup(grandchild_pid_file)
         _cleanup(command_pid_file)
+        watchdog.set()
     """
 )
 
@@ -161,6 +201,10 @@ _UNSIGNALABLE_HELPER = _HELPER_RUNTIME + textwrap.dedent(
     release = Path(sys.argv[3])
     mode = sys.argv[4]
     child_script = sys.argv[5]
+    watchdog = _start_watchdog(10.0, [pid_file])
+
+    def stop_watchdog():
+        watchdog.set()
 
     def cleanup_child():
         _cleanup(pid_file)
@@ -179,17 +223,25 @@ _UNSIGNALABLE_HELPER = _HELPER_RUNTIME + textwrap.dedent(
                 observed = 'running'
         pid_file.with_name('after-cleanup').write_text(observed)
 
-    # Registered before Runner, so LIFO order is: Runner cleanup, observe, kill/reap.
+    # Registered before Runner, so LIFO order is:
+    # Runner cleanup, observe, kill/reap, stop watchdog.
+    atexit.register(stop_watchdog)
     atexit.register(cleanup_child)
     atexit.register(observe_after_runner_cleanup)
 
     from agent_isolation.runner import Runner
 
     real_kill = os.kill
+    kill_attempts = 0
 
     def kill(pid, sig):
+        global kill_attempts
         if sig == signal.SIGKILL:
-            raise PermissionError(1, 'Operation not permitted')
+            kill_attempts += 1
+            if kill_attempts == 1:
+                # The deadline's first signal is refused. A second stop signal
+                # would now take, making an incorrect atexit cleanup observable.
+                raise PermissionError(1, 'Operation not permitted')
         return real_kill(pid, sig)
 
     os.kill = kill
@@ -401,60 +453,6 @@ def _cleanup_published(pid_file: Path) -> None:
         _kill_and_wait(identity)
 
 
-def _direct_children(pid: int) -> set[int]:
-    try:
-        text = Path(f'/proc/{pid}/task/{pid}/children').read_text(encoding='utf-8')
-    except OSError:
-        return set()
-    return {int(value) for value in text.split()}
-
-
-def _set_subreaper(enabled: bool) -> None:
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.prctl(36, int(enabled), 0, 0, 0) != 0:
-        raise OSError(ctypes.get_errno(), 'PR_SET_CHILD_SUBREAPER failed')
-
-
-def _get_subreaper() -> bool:
-    libc = ctypes.CDLL(None, use_errno=True)
-    value = ctypes.c_int()
-    if libc.prctl(37, ctypes.byref(value), 0, 0, 0) != 0:
-        raise OSError(ctypes.get_errno(), 'PR_GET_CHILD_SUBREAPER failed')
-    return bool(value.value)
-
-
-def _cleanup_adopted(baseline: set[int], timeout: float = 10.0) -> None:
-    deadline = time.monotonic() + timeout
-    while True:
-        adopted = _direct_children(os.getpid()) - baseline
-        if not adopted:
-            return
-        for pid in adopted:
-            stat = _process_stat(pid)
-            if stat is not None:
-                _kill_and_wait((pid, stat[1]))
-        if time.monotonic() >= deadline:
-            pytest.fail(f'adopted test children were not reaped: {sorted(adopted)}')
-        time.sleep(0.01)
-
-
-@pytest.fixture
-def subreaper():
-    try:
-        previous = _get_subreaper()
-        _set_subreaper(True)
-    except OSError as error:
-        pytest.skip(f'PR_SET_CHILD_SUBREAPER is unavailable: {error}')
-    baseline = _direct_children(os.getpid())
-    try:
-        yield
-    finally:
-        try:
-            _cleanup_adopted(baseline)
-        finally:
-            _set_subreaper(previous)
-
-
 def test_runner_passes_only_its_cleaned_environment(monkeypatch):
     monkeypatch.setenv('HOME', '/home/runner')
     monkeypatch.setenv('PYTHONPATH', '/tmp/injected')
@@ -593,7 +591,7 @@ def test_an_invalid_timeout_is_a_validation_error_without_starting(timeout, tmp_
     assert not marker.exists(), 'an invalid timeout started the command'
 
 
-def test_a_real_timeout_with_a_pipe_holder_is_124_without_partial_output(tmp_path, subreaper):
+def test_a_real_timeout_with_a_pipe_holder_is_124_without_partial_output(tmp_path):
     command_pid_file = tmp_path / 'command.pid'
     grandchild_pid_file = tmp_path / 'grandchild.pid'
     release = tmp_path / 'release'
@@ -633,7 +631,7 @@ def test_a_real_timeout_with_a_pipe_holder_is_124_without_partial_output(tmp_pat
         _cleanup_published(grandchild_pid_file)
 
 
-def test_a_finished_command_with_a_descendant_holding_stdout_is_not_success(tmp_path, subreaper):
+def test_a_finished_command_with_a_descendant_holding_stdout_is_not_success(tmp_path):
     command_pid_file = tmp_path / 'command.pid'
     grandchild_pid_file = tmp_path / 'grandchild.pid'
     release = tmp_path / 'release'
@@ -685,7 +683,7 @@ def test_a_complete_capture_keeps_the_exit_status_and_every_byte():
     assert result == Result(0, payload, ''), (result.rc, len(result.out), result.err)
 
 
-def test_an_unsignalable_child_is_retained_and_reaped_at_the_later_poll(tmp_path, subreaper):
+def test_an_unsignalable_child_is_retained_and_reaped_at_the_later_poll(tmp_path):
     pid_file = tmp_path / 'child.pid'
     release = tmp_path / 'release'
     os.mkfifo(release)
@@ -709,7 +707,7 @@ def test_an_unsignalable_child_is_retained_and_reaped_at_the_later_poll(tmp_path
         _cleanup_published(pid_file)
 
 
-def test_an_unsignalable_child_survives_the_parents_exit_without_being_waited_for(tmp_path, subreaper):
+def test_an_unsignalable_child_survives_the_parents_exit_without_being_waited_for(tmp_path):
     pid_file = tmp_path / 'child.pid'
     release = tmp_path / 'release'
     os.mkfifo(release)
@@ -731,3 +729,49 @@ def test_an_unsignalable_child_survives_the_parents_exit_without_being_waited_fo
         assert not _same_process_exists(identity), 'the helper did not clean its live child'
     finally:
         _cleanup_published(pid_file)
+
+
+def test_parallel_helpers_cleanup_only_their_own_children(tmp_path):
+    scenarios = []
+    for name in ('first', 'second'):
+        directory = tmp_path / name
+        directory.mkdir()
+        pid_file = directory / 'child.pid'
+        release = directory / 'release'
+        os.mkfifo(release)
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                '-c',
+                _UNSIGNALABLE_HELPER,
+                _SRC,
+                str(pid_file),
+                str(release),
+                'live',
+                _WAITING_CHILD,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        scenarios.append((process, pid_file))
+
+    identities = []
+    try:
+        identities = [_identity(pid_file) for _, pid_file in scenarios]
+        for process, _pid_file in scenarios:
+            stdout, stderr = process.communicate(timeout=20)
+            assert process.returncode == 0, stderr
+            assert stdout.strip() == '124', stdout
+
+        for (_process, pid_file), identity in zip(scenarios, identities, strict=True):
+            observed = pid_file.with_name('after-cleanup').read_text(encoding='utf-8')
+            assert observed == 'running', observed
+            assert not _same_process_exists(identity)
+    finally:
+        for process, _pid_file in scenarios:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+        for _process, pid_file in scenarios:
+            _cleanup_published(pid_file)

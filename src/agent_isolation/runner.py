@@ -103,7 +103,7 @@ def _left_running_exited(child: LeftRunning) -> bool:
         # Lost ownership is not proof that this run may report a clean stop.
         # Keep the handle and let the library remain the authority.
         return False
-    return state is not None
+    return state is not None and state.si_pid == child.pid
 
 
 atexit.register(_reap_left_running)
