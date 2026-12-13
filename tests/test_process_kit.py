@@ -17,10 +17,12 @@ import sys
 import textwrap
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from process_kit import Cancelled, Capped, CaptureFailed, Exited, IncompleteCapture, RawResult
 
-from agent_isolation.runner import CAPTURE_FAILED_RC, TRUSTED_PATH, Result, Runner
+from agent_isolation.runner import CAPTURE_FAILED_RC, TRUSTED_PATH, Result, ResultKind, Runner
 
 _SRC = str(Path(__file__).resolve().parents[1] / 'src')
 
@@ -158,7 +160,12 @@ _INCOMPLETE_HELPER = _HELPER_RUNTIME + textwrap.dedent(
             sys.argv[5],
             sys.argv[6],
         )
-        print(json.dumps({'rc': result.rc, 'out': result.out, 'err': result.err}), flush=True)
+        print(
+            json.dumps(
+                {'rc': result.rc, 'out': result.out, 'err': result.err, 'kind': result.kind.value}
+            ),
+            flush=True,
+        )
     finally:
         _cleanup(grandchild_pid_file)
         _cleanup(command_pid_file)
@@ -184,7 +191,12 @@ _TIMEOUT_HELPER = _HELPER_RUNTIME + textwrap.dedent(
             sys.argv[6],
             timeout=2.0,
         )
-        print(json.dumps({'rc': result.rc, 'out': result.out, 'err': result.err}), flush=True)
+        print(
+            json.dumps(
+                {'rc': result.rc, 'out': result.out, 'err': result.err, 'kind': result.kind.value}
+            ),
+            flush=True,
+        )
     finally:
         _cleanup(grandchild_pid_file)
         _cleanup(command_pid_file)
@@ -260,6 +272,24 @@ _UNSIGNALABLE_HELPER = _HELPER_RUNTIME + textwrap.dedent(
             stream.write(b'x')
         pid, _start = _identity(pid_file)
         os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+    elif mode == 'zero-pid':
+        import types
+        from agent_isolation import runner as runner_module
+
+        real_waitid = os.waitid
+        target_pid = _identity(pid_file)[0]
+
+        def waitid_with_zero_pid(idtype, pid, options):
+            if (
+                idtype == os.P_PID
+                and pid == target_pid
+                and options & os.WNOHANG
+                and options & os.WNOWAIT
+            ):
+                return types.SimpleNamespace(si_pid=0)
+            return real_waitid(idtype, pid, options)
+
+        runner_module.os.waitid = waitid_with_zero_pid
     """
 )
 
@@ -545,6 +575,7 @@ def test_dry_run_run_prints_without_executing_but_capture_still_executes(capfd, 
 def test_a_missing_command_is_127_and_a_command_that_cannot_run_is_126(tmp_path):
     missing = Runner().capture('agent-isolation-no-such-command')
     assert missing.rc == 127, missing
+    assert missing.kind is ResultKind.SPAWN_FAILED, missing
     assert 'command not found' in missing.err, missing.err
 
     command = tmp_path / 'not-executable'
@@ -552,6 +583,7 @@ def test_a_missing_command_is_127_and_a_command_that_cannot_run_is_126(tmp_path)
     command.chmod(0o644)
     denied = Runner().capture(str(command))
     assert denied.rc == 126, denied
+    assert denied.kind is ResultKind.SPAWN_FAILED, denied
     assert 'Permission denied' in denied.err, denied.err
 
 
@@ -561,12 +593,14 @@ def test_a_real_child_exit_125_keeps_its_output():
     result = Runner().capture('/bin/sh', '-c', 'printf out; printf err >&2; exit 125')
 
     assert result == Result(125, 'out', 'err'), result
+    assert result.kind is ResultKind.EXITED, result
 
 
 def test_a_normal_nonzero_exit_keeps_its_status_and_output():
     result = Runner().capture('/bin/sh', '-c', 'printf out; printf err >&2; exit 7')
 
     assert result == Result(7, 'out', 'err'), result
+    assert result.kind is ResultKind.EXITED, result
 
 
 @pytest.mark.parametrize('timeout', [0, 0.0, -1, -0.5])
@@ -576,6 +610,7 @@ def test_a_spent_timeout_is_immediate_124_without_starting(timeout, tmp_path):
     result = Runner().capture(sys.executable, '-c', command, timeout=timeout)
 
     assert result.rc == 124, result
+    assert result.kind is ResultKind.TIMED_OUT, result
     assert 'timed out' in result.err, result.err
     assert not marker.exists(), 'a spent deadline started the command'
 
@@ -589,6 +624,71 @@ def test_an_invalid_timeout_is_a_validation_error_without_starting(timeout, tmp_
         Runner().capture(sys.executable, '-c', command, timeout=timeout)
 
     assert not marker.exists(), 'an invalid timeout started the command'
+
+
+@pytest.mark.parametrize(
+    ('outcome', 'kind', 'message'),
+    [
+        (IncompleteCapture(), ResultKind.CAPTURE_INCOMPLETE, 'output capture incomplete'),
+        (CaptureFailed(), ResultKind.CAPTURE_FAILED, 'output capture failed'),
+        (Capped(), ResultKind.CAPPED, 'output capture was capped'),
+    ],
+)
+def test_capture_failures_have_a_machine_readable_kind(monkeypatch, outcome, kind, message):
+    def failed(*args, **kwargs):
+        return RawResult(
+            outcome=outcome,
+            stdout=b'partial stdout',
+            stderr=b'partial stderr',
+            returncode=0,
+        )
+
+    monkeypatch.setattr('agent_isolation.runner.run', failed)
+    result = Runner().capture('/usr/bin/true')
+
+    assert result.rc == CAPTURE_FAILED_RC, result
+    assert result.kind is kind, result
+    assert result.out == '', result
+    assert message in result.err, result.err
+
+
+def test_cancelled_outcome_is_a_diagnostic_error(monkeypatch):
+    def cancelled(*args, **kwargs):
+        return RawResult(outcome=Cancelled())
+
+    monkeypatch.setattr('agent_isolation.runner.run', cancelled)
+    with pytest.raises(RuntimeError, match='Cancelled'):
+        Runner().capture('/usr/bin/true')
+
+
+def test_unknown_outcome_is_an_invariant_error(monkeypatch):
+    def unknown(*args, **kwargs):
+        return SimpleNamespace(
+            outcome=object(),
+            stdout=b'',
+            stderr=b'',
+            returncode=0,
+            left_running=None,
+        )
+
+    monkeypatch.setattr('agent_isolation.runner.run', unknown)
+    with pytest.raises(RuntimeError, match='unknown outcome'):
+        Runner().capture('/usr/bin/true')
+
+
+def test_exited_without_a_status_is_an_invariant_error(monkeypatch):
+    def missing_status(*args, **kwargs):
+        return SimpleNamespace(
+            outcome=Exited(),
+            stdout=b'',
+            stderr=b'',
+            returncode=None,
+            left_running=None,
+        )
+
+    monkeypatch.setattr('agent_isolation.runner.run', missing_status)
+    with pytest.raises(RuntimeError, match='without an exit status'):
+        Runner().capture('/usr/bin/true')
 
 
 def test_a_real_timeout_with_a_pipe_holder_is_124_without_partial_output(tmp_path):
@@ -622,6 +722,7 @@ def test_a_real_timeout_with_a_pipe_holder_is_124_without_partial_output(tmp_pat
 
         assert done.returncode == 0, done.stderr
         assert payload['rc'] == 124, payload
+        assert payload['kind'] == ResultKind.TIMED_OUT.value, payload
         assert payload['out'] == '', payload
         assert 'timed out' in payload['err'], payload
         assert not _same_process_exists(command_identity)
@@ -662,6 +763,7 @@ def test_a_finished_command_with_a_descendant_holding_stdout_is_not_success(tmp_
 
         assert done.returncode == 0, done.stderr
         assert payload['rc'] == CAPTURE_FAILED_RC, payload
+        assert payload['kind'] == ResultKind.CAPTURE_INCOMPLETE.value, payload
         assert payload['out'] == '', payload
         assert payload['err'].endswith(': output capture incomplete'), payload
         assert not _same_process_exists(command_identity)
@@ -681,6 +783,7 @@ def test_a_complete_capture_keeps_the_exit_status_and_every_byte():
     )
 
     assert result == Result(0, payload, ''), (result.rc, len(result.out), result.err)
+    assert result.kind is ResultKind.EXITED, result
 
 
 def test_an_unsignalable_child_is_retained_and_reaped_at_the_later_poll(tmp_path):
@@ -719,6 +822,30 @@ def test_an_unsignalable_child_survives_the_parents_exit_without_being_waited_fo
             str(pid_file),
             str(release),
             'live',
+            _WAITING_CHILD,
+        )
+        identity = _identity(pid_file)
+
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.strip() == '124', done.stdout
+        assert (tmp_path / 'after-cleanup').read_text(encoding='utf-8') == 'running'
+        assert not _same_process_exists(identity), 'the helper did not clean its live child'
+    finally:
+        _cleanup_published(pid_file)
+
+
+def test_zero_pid_from_waitid_does_not_mean_the_live_child_exited(tmp_path):
+    pid_file = tmp_path / 'child.pid'
+    release = tmp_path / 'release'
+    os.mkfifo(release)
+    identity = None
+    try:
+        done = _run_helper(
+            _UNSIGNALABLE_HELPER,
+            _SRC,
+            str(pid_file),
+            str(release),
+            'zero-pid',
             _WAITING_CHILD,
         )
         identity = _identity(pid_file)

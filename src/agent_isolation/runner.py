@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import enum
 import math
 import os
 import shlex
 import stat
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from process_kit import (
@@ -44,11 +45,23 @@ from .errors import AgentAccountError
 CAPTURE_FAILED_RC = 125
 
 
+class ResultKind(enum.Enum):
+    """How Runner obtained a result, independent of the command's exit code."""
+
+    EXITED = "exited"
+    SPAWN_FAILED = "spawn_failed"
+    TIMED_OUT = "timed_out"
+    CAPTURE_INCOMPLETE = "capture_incomplete"
+    CAPTURE_FAILED = "capture_failed"
+    CAPPED = "capped"
+
+
 @dataclass(frozen=True)
 class Result:
     rc: int
     out: str = ""
     err: str = ""
+    kind: ResultKind = field(default=ResultKind.EXITED, compare=False)
 
 
 TRUSTED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
@@ -248,7 +261,12 @@ class Runner:
         elif isinstance(timeout, float):
             expired = math.isfinite(timeout) and timeout <= 0
         if expired:
-            return Result(124, "", f"{shlex.join(argv)}: timed out after {timeout}s")
+            return Result(
+                124,
+                "",
+                f"{shlex.join(argv)}: timed out after {timeout}s",
+                ResultKind.TIMED_OUT,
+            )
         try:
             raw = run(
                 CommandSpec(argv[0], argv[1:], env=self.env),
@@ -269,12 +287,17 @@ class Runner:
         _retain_left_running(raw.left_running)
         if isinstance(raw.outcome, SpawnFailed):
             if raw.outcome.kind is SpawnFailureKind.MISSING_EXECUTABLE:
-                return Result(127, "", f"{argv[0]}: command not found")
-            return Result(126, "", f"{argv[0]}: {raw.outcome.message}")
+                return Result(127, "", f"{argv[0]}: command not found", ResultKind.SPAWN_FAILED)
+            return Result(126, "", f"{argv[0]}: {raw.outcome.message}", ResultKind.SPAWN_FAILED)
         if isinstance(raw.outcome, TimedOut):
             # No partial output on timeout, as before: the deadline is the
             # answer, and the diagnostic names it.
-            return Result(124, "", f"{shlex.join(argv)}: timed out after {timeout}s")
+            return Result(
+                124,
+                "",
+                f"{shlex.join(argv)}: timed out after {timeout}s",
+                ResultKind.TIMED_OUT,
+            )
         if isinstance(raw.outcome, Cancelled):
             # Runner has no cancellation source. A cancelled outcome here is
             # a library/adaptor disagreement, not a timeout and not a result.
@@ -282,14 +305,29 @@ class Runner:
         if isinstance(raw.outcome, IncompleteCapture):
             # The child may have exited 0, but a descendant still held a pipe
             # open: the bytes are a prefix, not the command's answer.
-            return Result(CAPTURE_FAILED_RC, "", f"{shlex.join(argv)}: output capture incomplete")
+            return Result(
+                CAPTURE_FAILED_RC,
+                "",
+                f"{shlex.join(argv)}: output capture incomplete",
+                ResultKind.CAPTURE_INCOMPLETE,
+            )
         if isinstance(raw.outcome, CaptureFailed):
             # A pipe failed under process-kit. The child's exit status, even
             # 0, says nothing about output that never reached us.
-            return Result(CAPTURE_FAILED_RC, "", f"{shlex.join(argv)}: output capture failed")
+            return Result(
+                CAPTURE_FAILED_RC,
+                "",
+                f"{shlex.join(argv)}: output capture failed",
+                ResultKind.CAPTURE_FAILED,
+            )
         if isinstance(raw.outcome, Capped):
             # No cap is set above, but a capped prefix must fail closed too.
-            return Result(CAPTURE_FAILED_RC, "", f"{shlex.join(argv)}: output capture was capped")
+            return Result(
+                CAPTURE_FAILED_RC,
+                "",
+                f"{shlex.join(argv)}: output capture was capped",
+                ResultKind.CAPPED,
+            )
         if not isinstance(raw.outcome, Exited):
             raise RuntimeError(f"process-kit returned an unknown outcome: {raw.outcome!r}")
         if raw.returncode is None:
