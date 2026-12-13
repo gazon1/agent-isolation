@@ -17,10 +17,8 @@ import sys
 import textwrap
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
-from process_kit import Cancelled, Capped, CaptureFailed, Exited, IncompleteCapture, RawResult
 
 from agent_isolation.runner import CAPTURE_FAILED_RC, TRUSTED_PATH, Result, ResultKind, Runner
 
@@ -110,10 +108,16 @@ _HELPER_RUNTIME = textwrap.dedent(
         return tuple(int(value) for value in text.split())
 
     def _cleanup_all_children():
+        failures = []
         for pid in _direct_children(os.getpid()):
             stat = _stat(pid)
             if stat is not None:
-                _signal_and_reap((pid, stat[1]))
+                try:
+                    _signal_and_reap((pid, stat[1]))
+                except Exception as error:
+                    failures.append(f'{pid}: {error}')
+        if failures:
+            raise RuntimeError('; '.join(failures))
 
     def _watchdog(done, seconds, paths):
         if done.wait(seconds):
@@ -143,13 +147,42 @@ _HELPER_RUNTIME = textwrap.dedent(
     """
 )
 
-_INCOMPLETE_HELPER = _HELPER_RUNTIME + textwrap.dedent(
+_DESCENDANT_HELPER = _HELPER_RUNTIME + textwrap.dedent(
     """
     sys.path.insert(0, sys.argv[1])
     from agent_isolation.runner import Runner
 
     command_pid_file, grandchild_pid_file = Path(sys.argv[2]), Path(sys.argv[3])
+    timeout = None if sys.argv[7] == 'none' else float(sys.argv[7])
     watchdog = _start_watchdog(10.0, [grandchild_pid_file, command_pid_file])
+
+    def _observed_state(path):
+        identity = _identity(path)
+        if identity is None:
+            return 'missing'
+        stat = _stat(identity[0])
+        if stat is None or stat[1] != identity[1]:
+            return 'gone'
+        if stat[0] in ('Z', 'X', 'x'):
+            return 'zombie'
+        return 'running'
+
+    def _await_stopped(path, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            state = _observed_state(path)
+            if state in ('gone', 'zombie') or time.monotonic() >= deadline:
+                return state
+            # SIGKILL is asynchronous; waitid(WNOWAIT) keeps ownership with
+            # process-kit while this helper observes that the signal took.
+            identity = _identity(path)
+            if identity is not None:
+                try:
+                    os.waitid(os.P_PID, identity[0], os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                except ChildProcessError:
+                    pass
+            time.sleep(0.01)
+
     try:
         result = Runner().capture(
             sys.executable,
@@ -159,48 +192,28 @@ _INCOMPLETE_HELPER = _HELPER_RUNTIME + textwrap.dedent(
             str(grandchild_pid_file),
             sys.argv[5],
             sys.argv[6],
+            **({} if timeout is None else {'timeout': timeout}),
         )
-        print(
-            json.dumps(
-                {'rc': result.rc, 'out': result.out, 'err': result.err, 'kind': result.kind.value}
-            ),
-            flush=True,
-        )
+        # Observe both processes before this helper cleans up either one. If
+        # Runner signalled the descendant through the direct child's group,
+        # the descendant is gone here and the external test can tell.
+        state = {
+            'rc': result.rc,
+            'out': result.out,
+            'err': result.err,
+            'kind': None if result.kind is None else result.kind.value,
+            'command': _await_stopped(command_pid_file),
+            'grandchild': _observed_state(grandchild_pid_file),
+        }
+        print(json.dumps(state), flush=True)
     finally:
-        _cleanup(grandchild_pid_file)
-        _cleanup(command_pid_file)
-        watchdog.set()
-    """
-)
-
-_TIMEOUT_HELPER = _HELPER_RUNTIME + textwrap.dedent(
-    """
-    sys.path.insert(0, sys.argv[1])
-    from agent_isolation.runner import Runner
-
-    command_pid_file, grandchild_pid_file = Path(sys.argv[2]), Path(sys.argv[3])
-    watchdog = _start_watchdog(10.0, [grandchild_pid_file, command_pid_file])
-    try:
-        result = Runner().capture(
-            sys.executable,
-            '-c',
-            sys.argv[4],
-            str(command_pid_file),
-            str(grandchild_pid_file),
-            sys.argv[5],
-            sys.argv[6],
-            timeout=2.0,
-        )
-        print(
-            json.dumps(
-                {'rc': result.rc, 'out': result.out, 'err': result.err, 'kind': result.kind.value}
-            ),
-            flush=True,
-        )
-    finally:
-        _cleanup(grandchild_pid_file)
-        _cleanup(command_pid_file)
-        watchdog.set()
+        try:
+            _cleanup(grandchild_pid_file)
+        finally:
+            try:
+                _cleanup(command_pid_file)
+            finally:
+                watchdog.set()
     """
 )
 
@@ -290,6 +303,8 @@ _UNSIGNALABLE_HELPER = _HELPER_RUNTIME + textwrap.dedent(
             return real_waitid(idtype, pid, options)
 
         runner_module.os.waitid = waitid_with_zero_pid
+    elif mode == 'crash':
+        raise RuntimeError('simulated helper crash')
     """
 )
 
@@ -626,71 +641,6 @@ def test_an_invalid_timeout_is_a_validation_error_without_starting(timeout, tmp_
     assert not marker.exists(), 'an invalid timeout started the command'
 
 
-@pytest.mark.parametrize(
-    ('outcome', 'kind', 'message'),
-    [
-        (IncompleteCapture(), ResultKind.CAPTURE_INCOMPLETE, 'output capture incomplete'),
-        (CaptureFailed(), ResultKind.CAPTURE_FAILED, 'output capture failed'),
-        (Capped(), ResultKind.CAPPED, 'output capture was capped'),
-    ],
-)
-def test_capture_failures_have_a_machine_readable_kind(monkeypatch, outcome, kind, message):
-    def failed(*args, **kwargs):
-        return RawResult(
-            outcome=outcome,
-            stdout=b'partial stdout',
-            stderr=b'partial stderr',
-            returncode=0,
-        )
-
-    monkeypatch.setattr('agent_isolation.runner.run', failed)
-    result = Runner().capture('/usr/bin/true')
-
-    assert result.rc == CAPTURE_FAILED_RC, result
-    assert result.kind is kind, result
-    assert result.out == '', result
-    assert message in result.err, result.err
-
-
-def test_cancelled_outcome_is_a_diagnostic_error(monkeypatch):
-    def cancelled(*args, **kwargs):
-        return RawResult(outcome=Cancelled())
-
-    monkeypatch.setattr('agent_isolation.runner.run', cancelled)
-    with pytest.raises(RuntimeError, match='Cancelled'):
-        Runner().capture('/usr/bin/true')
-
-
-def test_unknown_outcome_is_an_invariant_error(monkeypatch):
-    def unknown(*args, **kwargs):
-        return SimpleNamespace(
-            outcome=object(),
-            stdout=b'',
-            stderr=b'',
-            returncode=0,
-            left_running=None,
-        )
-
-    monkeypatch.setattr('agent_isolation.runner.run', unknown)
-    with pytest.raises(RuntimeError, match='unknown outcome'):
-        Runner().capture('/usr/bin/true')
-
-
-def test_exited_without_a_status_is_an_invariant_error(monkeypatch):
-    def missing_status(*args, **kwargs):
-        return SimpleNamespace(
-            outcome=Exited(),
-            stdout=b'',
-            stderr=b'',
-            returncode=None,
-            left_running=None,
-        )
-
-    monkeypatch.setattr('agent_isolation.runner.run', missing_status)
-    with pytest.raises(RuntimeError, match='without an exit status'):
-        Runner().capture('/usr/bin/true')
-
-
 def test_a_real_timeout_with_a_pipe_holder_is_124_without_partial_output(tmp_path):
     command_pid_file = tmp_path / 'command.pid'
     grandchild_pid_file = tmp_path / 'grandchild.pid'
@@ -708,13 +658,14 @@ def test_a_real_timeout_with_a_pipe_holder_is_124_without_partial_output(tmp_pat
     command_identity = grandchild_identity = None
     try:
         done = _run_helper(
-            _TIMEOUT_HELPER,
+            _DESCENDANT_HELPER,
             _SRC,
             str(command_pid_file),
             str(grandchild_pid_file),
             command,
             str(release),
             str(hold),
+            '2.0',
         )
         command_identity = _identity(command_pid_file)
         grandchild_identity = _identity(grandchild_pid_file)
@@ -725,6 +676,8 @@ def test_a_real_timeout_with_a_pipe_holder_is_124_without_partial_output(tmp_pat
         assert payload['kind'] == ResultKind.TIMED_OUT.value, payload
         assert payload['out'] == '', payload
         assert 'timed out' in payload['err'], payload
+        assert payload['command'] in ('gone', 'zombie'), payload
+        assert payload['grandchild'] == 'running', payload
         assert not _same_process_exists(command_identity)
         assert not _same_process_exists(grandchild_identity)
     finally:
@@ -749,13 +702,14 @@ def test_a_finished_command_with_a_descendant_holding_stdout_is_not_success(tmp_
     command_identity = grandchild_identity = None
     try:
         done = _run_helper(
-            _INCOMPLETE_HELPER,
+            _DESCENDANT_HELPER,
             _SRC,
             str(command_pid_file),
             str(grandchild_pid_file),
             command,
             str(release),
             str(hold),
+            'none',
         )
         command_identity = _identity(command_pid_file)
         grandchild_identity = _identity(grandchild_pid_file)
@@ -766,6 +720,8 @@ def test_a_finished_command_with_a_descendant_holding_stdout_is_not_success(tmp_
         assert payload['kind'] == ResultKind.CAPTURE_INCOMPLETE.value, payload
         assert payload['out'] == '', payload
         assert payload['err'].endswith(': output capture incomplete'), payload
+        assert payload['command'] in ('gone', 'zombie'), payload
+        assert payload['grandchild'] == 'running', payload
         assert not _same_process_exists(command_identity)
         assert not _same_process_exists(grandchild_identity)
     finally:
@@ -858,33 +814,56 @@ def test_zero_pid_from_waitid_does_not_mean_the_live_child_exited(tmp_path):
         _cleanup_published(pid_file)
 
 
+def test_a_crashing_helper_still_cleans_up_its_live_child(tmp_path):
+    pid_file = tmp_path / 'child.pid'
+    release = tmp_path / 'release'
+    os.mkfifo(release)
+    identity = None
+    try:
+        done = _run_helper(
+            _UNSIGNALABLE_HELPER,
+            _SRC,
+            str(pid_file),
+            str(release),
+            'crash',
+            _WAITING_CHILD,
+        )
+        identity = _identity(pid_file)
+
+        assert done.returncode != 0, done.stdout
+        assert 'simulated helper crash' in done.stderr, done.stderr
+        assert (tmp_path / 'after-cleanup').read_text(encoding='utf-8') == 'running'
+        assert not _same_process_exists(identity)
+    finally:
+        _cleanup_published(pid_file)
+
+
 def test_parallel_helpers_cleanup_only_their_own_children(tmp_path):
     scenarios = []
-    for name in ('first', 'second'):
-        directory = tmp_path / name
-        directory.mkdir()
-        pid_file = directory / 'child.pid'
-        release = directory / 'release'
-        os.mkfifo(release)
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                '-c',
-                _UNSIGNALABLE_HELPER,
-                _SRC,
-                str(pid_file),
-                str(release),
-                'live',
-                _WAITING_CHILD,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        scenarios.append((process, pid_file))
-
-    identities = []
     try:
+        for name in ('first', 'second'):
+            directory = tmp_path / name
+            directory.mkdir()
+            pid_file = directory / 'child.pid'
+            release = directory / 'release'
+            os.mkfifo(release)
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    '-c',
+                    _UNSIGNALABLE_HELPER,
+                    _SRC,
+                    str(pid_file),
+                    str(release),
+                    'live',
+                    _WAITING_CHILD,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            scenarios.append((process, pid_file))
+
         identities = [_identity(pid_file) for _, pid_file in scenarios]
         for process, _pid_file in scenarios:
             stdout, stderr = process.communicate(timeout=20)

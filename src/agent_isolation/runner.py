@@ -61,7 +61,7 @@ class Result:
     rc: int
     out: str = ""
     err: str = ""
-    kind: ResultKind = field(default=ResultKind.EXITED, compare=False)
+    kind: ResultKind | None = field(default=None, compare=False)
 
 
 TRUSTED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
@@ -336,6 +336,7 @@ class Runner:
             raw.returncode,
             raw.stdout.decode("utf-8", "surrogateescape"),
             raw.stderr.decode("utf-8", "surrogateescape"),
+            ResultKind.EXITED,
         )
 
     def plan(self, line: str) -> None:
