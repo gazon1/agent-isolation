@@ -23,6 +23,8 @@ from process_kit import (
     CaptureFailed,
     CommandSpec,
     DirectChildOnly,
+    Exited,
+    IncompleteCapture,
     LeftRunning,
     ProcessPolicy,
     SpawnFailed,
@@ -35,6 +37,11 @@ from process_kit import (
 )
 
 from .errors import AgentAccountError
+
+#: A command that ran but whose captured output is not whole is not a success.
+#: 125 is distinct from the command's own status and from the process-kit
+#: outcomes that already have Runner mappings (124 timeout, 126/127 spawn).
+CAPTURE_FAILED_RC = 125
 
 
 @dataclass(frozen=True)
@@ -232,13 +239,13 @@ class Runner:
                 stdin=data,
                 inherit_stdin=data is None,
             )
-        except Exception as error:
-            # A run that died on its own side may still hand back the child
-            # it could not stop: retain it, never discard it behind a result.
+        except BaseException as error:
+            # process-kit raises for refusals and failures that are not an
+            # ordinary spawn failure: an unsupported host, a broken internal
+            # invariant, an invalid policy. Keep any child the error carries
+            # for later cleanup, but do not disguise the exception as 126.
             _retain_left_running(left_running_of(error))
-            # THE COMMAND COULD NOT BE STARTED (126), as before: a question
-            # that could not be asked is a failed command, not a traceback.
-            return Result(126, "", f"{argv[0]}: {error}")
+            raise
         _retain_left_running(raw.left_running)
         if isinstance(raw.outcome, SpawnFailed):
             if raw.outcome.kind is SpawnFailureKind.MISSING_EXECUTABLE:
@@ -252,22 +259,23 @@ class Runner:
             # No caller here passes a cancel flag, so this is unreachable in
             # practice; a stopped child is still a failed command.
             return Result(124, "", f"{shlex.join(argv)}: timed out after {timeout}s")
+        if isinstance(raw.outcome, IncompleteCapture):
+            # The child may have exited 0, but a descendant still held a pipe
+            # open: the bytes are a prefix, not the command's answer.
+            return Result(CAPTURE_FAILED_RC, "", f"{shlex.join(argv)}: output capture incomplete")
+        if isinstance(raw.outcome, CaptureFailed):
+            # A pipe failed under process-kit. The child's exit status, even
+            # 0, says nothing about output that never reached us.
+            return Result(CAPTURE_FAILED_RC, "", f"{shlex.join(argv)}: output capture failed")
         if isinstance(raw.outcome, Capped):
-            # Unreachable: no cap is ever set above. Hand back what was
-            # captured rather than inventing a status for it.
-            return Result(
-                raw.returncode if raw.returncode is not None else 126,
-                raw.stdout.decode("utf-8", "surrogateescape"),
-                raw.stderr.decode("utf-8", "surrogateescape"),
-            )
-        # Exited, IncompleteCapture, CaptureFailed: the child's own status
-        # when it supplied one, and the captured bytes decoded the way the
-        # old code decoded them.
-        rc = raw.returncode
-        if rc is None:
-            rc = 126 if isinstance(raw.outcome, CaptureFailed) else 0
+            # No cap is set above, but a capped prefix must fail closed too.
+            return Result(CAPTURE_FAILED_RC, "", f"{shlex.join(argv)}: output capture was capped")
+        if not isinstance(raw.outcome, Exited):
+            raise RuntimeError(f"process-kit returned an unknown outcome: {raw.outcome!r}")
+        if raw.returncode is None:
+            raise RuntimeError("process-kit returned Exited without an exit status")
         return Result(
-            rc,
+            raw.returncode,
             raw.stdout.decode("utf-8", "surrogateescape"),
             raw.stderr.decode("utf-8", "surrogateescape"),
         )

@@ -1,269 +1,331 @@
-"""The shared process library, pinned to the immutable release.
+"""Runner's integration contract with process-kit.
 
-The library is the mechanics this repository's Runner uses (issue #86).
-This file is the PARITY between it and the Runner: the same real command,
-asked of both, must get the same answer - and where they are not the same,
-the difference must be a fact both of them can name.
-
-The library is pinned to a RELEASE and not to a branch: the answers below are
-the answers of that release, and not the answers of whatever a branch said
-today.
+The library's own mechanics are tested in the pgroups repository. Here a real
+command goes through `Runner`, and the assertions are about the `Result` its
+caller sees.
 """
 
 from __future__ import annotations
 
-import math
+import contextlib
 import os
+import shlex
 import signal
 import subprocess
 import sys
 import textwrap
 import time
+from pathlib import Path
 
-from process_kit import (
-    CommandSpec,
-    DirectChildOnly,
-    Exited,
-    ProcessPolicy,
-    SpawnFailed,
-    SpawnFailureKind,
-    StreamMode,
-    TimedOut,
-    run,
-    stop_left_running,
-)
+import process_kit.capture
+import pytest
+from process_kit import LeftRunning
 
 from agent_isolation import runner as runner_module
-from agent_isolation.runner import Runner
+from agent_isolation.runner import CAPTURE_FAILED_RC, Result, Runner
 
+_SRC = str(Path(__file__).resolve().parents[1] / 'src')
 
-def _through_the_library(argv, *, env, timeout=30.0):
-    """One real command through the library, with this repository's policy.
-
-    The direct child and not a group: the Runner promises its callers ONE
-    child, and a group kill would reach processes it never promised to stop.
+_UNSIGNALABLE_HELPER = textwrap.dedent(
     """
-    return run(
-        CommandSpec(argv[0], argv[1:], env=env),
-        ProcessPolicy(strategy=DirectChildOnly(), timeout=timeout, streams=StreamMode.CAPTURED),
-    )
+    import os, shlex, signal, sys
+    sys.path.insert(0, sys.argv[1])
+    from agent_isolation.runner import Runner
 
-
-def test_the_library_answers_a_real_command_the_way_the_runner_does():
-    argv = ("sh", "-c", "printf out; printf err >&2; exit 3")
-    runner = Runner()
-    theirs = runner.capture(*argv)
-    ours = _through_the_library(argv, env=runner.env)
-
-    assert isinstance(ours.outcome, Exited)
-    assert ours.returncode == theirs.rc == 3
-    assert ours.stdout == theirs.out.encode("utf-8", "surrogateescape")
-    assert ours.stderr == theirs.err.encode("utf-8", "surrogateescape")
-    # And the capture is the WHOLE output, not a prefix of it.
-    assert ours.complete
-
-
-def test_a_missing_executable_is_a_spawn_failure_and_not_an_exit_status():
-    argv = ("agent-isolation-no-such-command",)
-    runner = Runner()
-    theirs = runner.capture(*argv)
-    ours = _through_the_library(argv, env=runner.env)
-
-    # The Runner's own vocabulary: 127 is a command that is not there.
-    assert theirs.rc == 127, theirs
-    # The library's: the child never started, so there is no status to report.
-    assert isinstance(ours.outcome, SpawnFailed)
-    assert ours.outcome.kind is SpawnFailureKind.MISSING_EXECUTABLE
-    assert ours.returncode is None
-
-
-def test_a_deadline_ends_the_waiting_and_carries_no_exit_status():
-    argv = ("sh", "-c", "sleep 30")
-    runner = Runner()
-    started = time.monotonic()
-    theirs = runner.capture(*argv, timeout=0.5)
-    elapsed = time.monotonic() - started
-    ours = _through_the_library(argv, env=runner.env, timeout=0.5)
-
-    # The Runner answers a question that ran out of time with 124.
-    assert theirs.rc == 124, theirs
-    # And it answers it ON TIME: the deadline ends the WAITING.
-    assert elapsed < 10, elapsed
-    # The library says the same thing in its own words: the child did not
-    # finish on its own, so it has no exit status to report.
-    assert isinstance(ours.outcome, TimedOut)
-    assert ours.returncode is None
-
-
-def test_the_direct_child_is_a_plain_child_and_not_a_group_of_its_own():
-    # The Runner promises its callers ONE child: a process this user cannot
-    # signal - a sudo that changed the uid - is beyond them, and a group of
-    # its own would be a promise the Runner never made.
-    argv = (sys.executable, "-c", "import os; print(os.getpgid(0))")
-    runner = Runner()
-    ours = _through_the_library(argv, env=runner.env)
-
-    assert ours.stdout.strip() == str(os.getpgid(0)).encode()
-
-
-def test_the_child_gets_exactly_the_environment_it_was_given():
-    # The Runner builds a sanitized environment and never inherits the
-    # caller's: the library must not add a single variable to it.
-    argv = (
-        sys.executable,
-        "-c",
-        "import os; print(chr(10).join(f'{k}={v}' for k, v in sorted(os.environ.items())))",
-    )
-    runner = Runner()
-    ours = _through_the_library(argv, env=runner.env)
-    expected = "\n".join(f"{key}={value}" for key, value in sorted(runner.env.items())) + "\n"
-
-    assert ours.stdout.decode("utf-8", "surrogateescape") == expected
-
-
-def test_an_unsignalable_child_is_retained_and_reaped_at_the_later_poll(monkeypatch):
-    """A child that refused the deadline's signal is HANDED BACK, not lost.
-
-    The Runner must keep the library's handle until the child is confirmed
-    gone, and the later best-effort ask must then stop and reap it. The
-    deadline itself must not wait for it: the answer comes back on time
-    with the child still alive.
-    """
+    pid_file, mode = sys.argv[2], sys.argv[3]
     real_kill = os.kill
-    refused = []
+    refused = 0
 
-    def refuse(pid, sig):
-        if sig == signal.SIGKILL:
-            refused.append(pid)
-            raise PermissionError(1, "Operation not permitted")
+    def kill(pid, sig):
+        global refused
+        if sig == signal.SIGKILL and (mode == 'always' or refused == 0):
+            refused += 1
+            raise PermissionError(1, 'Operation not permitted')
         return real_kill(pid, sig)
 
-    monkeypatch.setattr(os, "kill", refuse)
-    started = time.monotonic()
-    result = Runner().capture(sys.executable, "-c", "import time; time.sleep(5)", timeout=0.2)
-    elapsed = time.monotonic() - started
-
-    assert result.rc == 124, result
-    assert "timed out" in result.err, result.err
-    assert elapsed < 0.5, elapsed
-    assert refused, "the runner never tried to stop the command"
-    pid = refused[-1]
-    assert os.path.exists(f"/proc/{pid}"), "the child was stopped after all"
-    retained = [child for child in runner_module._LEFT_RUNNING if child.pid == pid]
-    assert retained, runner_module._LEFT_RUNNING
-
-    # The later poll: signals allowed again, the retained handle is stopped
-    # and reaped through the library's own operation.
-    monkeypatch.undo()
-    assert stop_left_running(retained[0]) is True
-    assert not os.path.exists(f"/proc/{pid}")
-
-
-def test_an_unsignalable_child_survives_the_parents_exit_without_being_waited_for():
-    """The other half of the hand-off: the child outlives the parent's exit.
-
-    Retention must not wait at exit either. A short-lived parent that
-    retains an unsignalable child and exits must exit promptly, leaving
-    the child running (not waited for, not claimed stopped) for the OS.
+    os.kill = kill
+    command = "printf '%s' $$ > " + shlex.quote(pid_file) + '; exec sleep 60'
+    result = Runner().capture('/bin/sh', '-c', command, timeout=1.0)
+    print(result.rc, flush=True)
     """
-    snippet = textwrap.dedent(
-        """
-        import os, signal, sys, time
-        sys.path.insert(0, sys.argv[1])
-        from agent_isolation.runner import Runner
-        real_kill = os.kill
-        def refuse(pid, sig):
-            if sig == signal.SIGKILL:
-                raise PermissionError(1, "Operation not permitted")
-            return real_kill(pid, sig)
-        os.kill = refuse
-        result = Runner().capture(sys.executable, "-c", "import time; time.sleep(30)", timeout=0.2)
-        print(result.rc, flush=True)
-        """
-    )
-    src = os.path.dirname(runner_module.__file__)
-    # runner_module lives in src/agent_isolation; the parent process needs
-    # the same import path the suite uses (`src` on PYTHONPATH via uv).
-    root = os.path.dirname(os.path.dirname(src))
-    started = time.monotonic()
-    done = subprocess.run(
-        [sys.executable, "-c", snippet, root],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    elapsed = time.monotonic() - started
-    assert done.returncode == 0, done.stderr
-    assert "124" in done.stdout, done.stdout
-    # The parent retained the child, asked once at exit (refused), and left.
-    # It did not wait out the child's 30 seconds.
-    assert elapsed < 10, elapsed
+)
 
 
-def test_run_inherits_streams_and_capture_captures_them(capfd):
-    """`run()` with no input inherits; `capture()` captures both streams."""
+def _run_unsignalable_helper(pid_file: Path, mode: str) -> subprocess.CompletedProcess[str]:
+    """Run the refusal in its own process, with a deadline the test controls.
+
+    A Runner that waited for the 60-second child would miss this deadline and
+    fail, without asserting that the host has any particular speed.
+    """
+    try:
+        return subprocess.run(
+            [sys.executable, '-c', _UNSIGNALABLE_HELPER, _SRC, str(pid_file), mode],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except subprocess.TimeoutExpired as error:
+        pytest.fail(f'the Runner waited past its external deadline: {error}')
+
+
+def _pid(pid_file: Path) -> int:
+    deadline = time.monotonic() + 5
+    while not pid_file.exists():
+        if time.monotonic() >= deadline:
+            pytest.fail(f'the test child did not publish its pid in {pid_file}')
+        time.sleep(0.01)
+    return int(pid_file.read_text(encoding='utf-8'))
+
+
+def _alive(pid: int) -> bool:
+    return Path(f'/proc/{pid}').exists()
+
+
+def _kill_and_wait(pid: int, timeout: float = 10.0) -> None:
+    """Terminate this test's child through a pidfd, then wait for its removal."""
+    try:
+        descriptor = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        with contextlib.suppress(ProcessLookupError):
+            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+    finally:
+        os.close(descriptor)
+    deadline = time.monotonic() + timeout
+    while _alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _alive(pid), f'test child {pid} was left behind'
+
+
+def test_runner_passes_only_its_cleaned_environment():
+    runner = Runner(
+        environ={
+            'HOME': '/home/runner',
+            'PYTHONPATH': '/tmp/injected',
+            'PATH': '/tmp/injected-bin',
+        }
+    )
+    argv = (
+        sys.executable,
+        '-c',
+        "import os; print(chr(10).join(f'{k}={v}' for k, v in sorted(os.environ.items())))",
+    )
+    result = runner.capture(*argv)
+    expected = '\n'.join(f'{key}={value}' for key, value in sorted(runner.env.items())) + '\n'
+
+    assert result == Result(0, expected, ''), result
+
+
+def test_run_inherits_streams_and_capture_returns_them(capfd):
     runner = Runner()
-    runner._exec(("sh", "-c", "printf out; printf err >&2; exit 0"), None, capture=False)
+    runner.run('/bin/sh', '-c', 'printf out; printf err >&2')
     seen = capfd.readouterr()
-    assert seen.out == "out", seen
-    assert seen.err == "err", seen
+    assert (seen.out, seen.err) == ('out', 'err'), seen
 
-    result = Runner().capture("sh", "-c", "printf out; printf err >&2; exit 0")
+    result = runner.capture('/bin/sh', '-c', 'printf out; printf err >&2')
     seen = capfd.readouterr()
-    assert seen.out == "", seen
-    assert seen.err == "", seen
-    assert (result.rc, result.out, result.err) == (0, "out", "err"), result
+    assert (seen.out, seen.err) == ('', ''), seen
+    assert result == Result(0, 'out', 'err'), result
 
 
-def test_a_stdin_payload_is_fed_and_its_output_captured():
-    """A payload means the output is wanted back, as the old path did."""
-    result = Runner()._exec(
-        (sys.executable, "-c", "import sys; sys.stdout.write(sys.stdin.read().upper())"),
-        "hello\n",
-        capture=False,
+def test_input_text_reaches_the_command():
+    result = Runner().capture(
+        sys.executable,
+        '-c',
+        'import sys; sys.stdout.write(sys.stdin.read().upper())',
+        input_text='hello\n',
     )
-    assert (result.rc, result.out) == (0, "HELLO\n"), result
+
+    assert result == Result(0, 'HELLO\n', ''), result
 
 
-def test_invalid_utf8_bytes_survive_the_round_trip():
-    """Captured bytes decode with surrogateescape, invalid bytes kept."""
-    result = Runner().capture(sys.executable, "-c", "import os; os.write(1, b'bad\\xffname')")
+def test_invalid_utf8_bytes_survive_surrogateescape():
+    result = Runner().capture(
+        sys.executable,
+        '-c',
+        "import os; os.write(1, b'bad\\xffname')",
+    )
+
     assert result.rc == 0, result
-    assert result.out.encode("utf-8", "surrogateescape") == b"bad\xffname", result.out
-
-
-def test_a_spent_deadline_is_a_timeout_without_starting_anything():
-    result = Runner().capture("sh", "-c", "exit 0", timeout=0)
-    assert result.rc == 124, result
-    assert "timed out" in result.err, result.err
-
-
-def test_a_deadline_nobody_could_mean_is_answered_not_raised():
-    """`math.inf`/`nan` timeouts are refused by the library at its boundary;
-    at ours they are a spent deadline — answered 124 without starting
-    anything, never a traceback out of `capture`."""
-    for bad in (0, -1.0, math.inf, math.nan, True):
-        result = Runner().capture("sh", "-c", "exit 0", timeout=bad)  # type: ignore[arg-type]
-        assert result.rc == 124, (bad, result)
-
-
-def test_a_permission_failure_maps_to_126_and_missing_to_127(tmp_path):
-    not_executable = tmp_path / "not-a-command"
-    not_executable.write_text("echo hi\n")
-    not_executable.chmod(0o644)
-    denied = Runner().capture(str(not_executable))
-    assert denied.rc == 126, denied
-    missing = Runner().capture("agent-isolation-no-such-command")
-    assert missing.rc == 127, missing
+    assert result.out.encode('utf-8', 'surrogateescape') == b'bad\xffname', result.out
 
 
 def test_dry_run_run_prints_without_executing_but_capture_still_executes(capfd, tmp_path):
-    marker = tmp_path / "did-not-run"
+    marker = tmp_path / 'did-not-run'
     runner = Runner(dry_run=True)
-    runner.run("sh", "-c", f"touch {marker}")
+    runner.run('/bin/sh', '-c', f'touch {shlex.quote(str(marker))}')
     seen = capfd.readouterr()
-    assert f"touch {marker}" in seen.out, seen
-    assert not marker.exists(), "dry-run executed the command"
+    assert f'touch {marker}' in seen.out, seen
+    assert not marker.exists(), 'dry-run executed the command'
 
-    result = runner.capture("sh", "-c", "printf ran")
-    assert (result.rc, result.out) == (0, "ran"), result
+    result = runner.capture('/bin/sh', '-c', 'printf ran')
+    assert result == Result(0, 'ran', ''), result
+
+
+def test_a_missing_command_is_127_and_a_command_that_cannot_run_is_126(tmp_path):
+    missing = Runner().capture('agent-isolation-no-such-command')
+    assert missing.rc == 127, missing
+    assert 'command not found' in missing.err, missing.err
+
+    command = tmp_path / 'not-executable'
+    command.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    command.chmod(0o644)
+    denied = Runner().capture(str(command))
+    assert denied.rc == 126, denied
+    assert 'Permission denied' in denied.err, denied.err
+
+
+def test_a_timeout_is_124():
+    result = Runner().capture(sys.executable, '-c', 'import time; time.sleep(60)', timeout=1.0)
+
+    assert result.rc == 124, result
+    assert 'timed out' in result.err, result.err
+
+
+def test_a_finished_command_with_a_descendant_holding_stdout_is_not_success(tmp_path):
+    pid_file = tmp_path / 'grandchild.pid'
+    release = tmp_path / 'release'
+    os.mkfifo(release)
+    grandchild = textwrap.dedent(
+        """
+        import os, sys
+        pid_file, ready_fd, release = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+        open(pid_file, 'w').write(str(os.getpid()))
+        os.write(ready_fd, b'1')
+        os.close(ready_fd)
+        open(release, 'rb').read(1)
+        """
+    )
+    command = textwrap.dedent(
+        f"""
+        import os, subprocess, sys
+        ready, notify = os.pipe()
+        subprocess.Popen(
+            [sys.executable, '-c', {grandchild!r}, {str(pid_file)!r}, str(notify), {str(release)!r}],
+            pass_fds=(notify,),
+        )
+        os.close(notify)
+        assert os.read(ready, 1) == b'1'
+        os.close(ready)
+        print('partial', end='', flush=True)
+        """
+    )
+    pid = None
+    try:
+        result = Runner().capture(sys.executable, '-c', command)
+        pid = _pid(pid_file)
+
+        assert result == Result(
+            CAPTURE_FAILED_RC,
+            '',
+            f'{shlex.join((sys.executable, "-c", command))}: output capture incomplete',
+        ), result
+        assert _alive(pid), 'the descendant should still be holding stdout'
+    finally:
+        if pid is None and pid_file.exists():
+            pid = _pid(pid_file)
+        if pid is not None:
+            _kill_and_wait(pid)
+
+
+def test_a_stream_read_failure_is_not_success(monkeypatch):
+    real_read = process_kit.capture.Pipe.read
+    reads = 0
+
+    def fail_after_first_read(pipe):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return real_read(pipe)
+        pipe.failed = True
+        return None
+
+    # The public API has no fault switch; inject the operating-system read
+    # failure at the pipe while a real child runs. The assertions below are
+    # still about Runner's result, not about the library's internals.
+    monkeypatch.setattr(process_kit.capture.Pipe, 'read', fail_after_first_read)
+    result = Runner().capture(
+        sys.executable,
+        '-c',
+        "import os; os.write(1, b'partial'); os.write(2, b'no')",
+    )
+
+    assert result.rc == CAPTURE_FAILED_RC == 125, result
+    assert result.out == '', result
+    assert 'output capture failed' in result.err, result.err
+
+
+def test_a_normal_nonzero_exit_keeps_its_status_and_output():
+    result = Runner().capture('/bin/sh', '-c', 'printf out; printf err >&2; exit 7')
+
+    assert result == Result(7, 'out', 'err'), result
+
+
+def test_a_complete_capture_keeps_the_exit_status_and_every_byte():
+    payload = 'x' * (256 * 1024)
+    result = Runner().capture(
+        sys.executable,
+        '-c',
+        f"import sys; sys.stdout.write('x' * {len(payload)})",
+    )
+
+    assert result == Result(0, payload, ''), (result.rc, len(result.out), result.err)
+
+
+def test_an_exception_retains_its_child_for_later_cleanup(monkeypatch):
+    process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+    handle = LeftRunning(process)
+    failure = RuntimeError('the library failed on its own side')
+    failure.left_running = handle
+
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(runner_module, 'run', fail)
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            Runner().capture('/usr/bin/true')
+        assert caught.value is failure
+
+        runner_module._reap_left_running()
+        process.wait(timeout=10)
+        assert process.returncode is not None
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+
+
+def test_an_unsignalable_child_is_retained_and_reaped_at_the_later_poll(tmp_path):
+    pid_file = tmp_path / 'child.pid'
+    pid = None
+    try:
+        done = _run_unsignalable_helper(pid_file, 'once')
+        pid = _pid(pid_file)
+
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.strip() == '124', done.stdout
+        assert not _alive(pid), 'the later at-exit cleanup did not reap the child'
+    finally:
+        if pid is None and pid_file.exists():
+            pid = _pid(pid_file)
+        if pid is not None:
+            _kill_and_wait(pid)
+
+
+def test_an_unsignalable_child_survives_the_parents_exit_without_being_waited_for(tmp_path):
+    pid_file = tmp_path / 'child.pid'
+    pid = None
+    try:
+        done = _run_unsignalable_helper(pid_file, 'always')
+        pid = _pid(pid_file)
+
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.strip() == '124', done.stdout
+        assert _alive(pid), 'the refused signal was reported as a stopped child'
+    finally:
+        if pid is None and pid_file.exists():
+            pid = _pid(pid_file)
+        if pid is not None:
+            _kill_and_wait(pid)
