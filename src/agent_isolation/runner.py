@@ -99,11 +99,9 @@ def _left_running_exited(child: LeftRunning) -> bool:
             child.pid,
             os.WEXITED | os.WNOHANG | os.WNOWAIT,
         )
-    except ChildProcessError:
-        # The child is no longer waitable, so process-kit can report the
-        # ownership as lost without touching a pid. It sends no signal.
-        return True
-    except OSError:
+    except (ChildProcessError, OSError):
+        # Lost ownership is not proof that this run may report a clean stop.
+        # Keep the handle and let the library remain the authority.
         return False
     return state is not None
 
@@ -241,18 +239,15 @@ class Runner:
             if not capture and data is None
             else StreamMode.CAPTURED
         )
-        # A spent deadline is a timeout that was never asked: process-kit
-        # refuses a non-positive timeout, and the old path's `communicate`
-        # with one expired at once. Say so without starting anything. The
-        # same translation covers the non-numbers process-kit refuses at its
-        # own boundary (NaN, infinity, a bool): a deadline nobody could mean
-        # is answered, never raised — as the old `communicate` answered it.
-        if timeout is not None and not (
-            isinstance(timeout, (int, float))
-            and not isinstance(timeout, bool)
-            and math.isfinite(timeout)
-            and timeout > 0
-        ):
+        # A zero or negative number is the old immediate-timeout contract.
+        # Other invalid values are validation errors: process-kit raises for
+        # them, and Runner must not disguise that exception as a timeout.
+        expired = False
+        if isinstance(timeout, int) and not isinstance(timeout, bool):
+            expired = timeout <= 0
+        elif isinstance(timeout, float):
+            expired = math.isfinite(timeout) and timeout <= 0
+        if expired:
             return Result(124, "", f"{shlex.join(argv)}: timed out after {timeout}s")
         try:
             raw = run(

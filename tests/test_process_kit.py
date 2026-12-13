@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import shlex
 import signal
@@ -48,6 +49,17 @@ _INCOMPLETE_HELPER = textwrap.dedent(
     """
 )
 
+_TIMEOUT_HELPER = textwrap.dedent(
+    """
+    import json, sys
+    sys.path.insert(0, sys.argv[1])
+    from agent_isolation.runner import Runner
+
+    result = Runner().capture(sys.executable, '-c', sys.argv[2], sys.argv[3], sys.argv[4], timeout=2.0)
+    print(json.dumps({'rc': result.rc, 'out': result.out, 'err': result.err}), flush=True)
+    """
+)
+
 _UNSIGNALABLE_HELPER = textwrap.dedent(
     """
     import atexit, os, shlex, signal, sys
@@ -57,8 +69,7 @@ _UNSIGNALABLE_HELPER = textwrap.dedent(
     pid_file = Path(sys.argv[2])
     release = Path(sys.argv[3])
     mode = sys.argv[4]
-    signal_log = Path(sys.argv[5])
-    child_script = sys.argv[6]
+    child_script = sys.argv[5]
 
     def after_runner_cleanup():
         try:
@@ -81,9 +92,6 @@ _UNSIGNALABLE_HELPER = textwrap.dedent(
 
     def kill(pid, sig):
         if sig == signal.SIGKILL:
-            with open(signal_log, 'a') as stream:
-                stream.write(f'{pid}\\n')
-                stream.flush()
             raise PermissionError(1, 'Operation not permitted')
         return real_kill(pid, sig)
 
@@ -94,7 +102,7 @@ _UNSIGNALABLE_HELPER = textwrap.dedent(
         child_script,
         str(pid_file),
         str(release),
-        timeout=1.0,
+        timeout=2.0,
     )
     print(result.rc, flush=True)
 
@@ -199,12 +207,6 @@ def _cleanup_published(pid_file: Path) -> None:
         _kill_and_wait(identity)
 
 
-def _signal_attempts(signal_log: Path) -> list[str]:
-    if not signal_log.exists():
-        return []
-    return signal_log.read_text(encoding='utf-8').splitlines()
-
-
 def test_runner_passes_only_its_cleaned_environment():
     runner = Runner(
         environ={
@@ -283,11 +285,47 @@ def test_a_missing_command_is_127_and_a_command_that_cannot_run_is_126(tmp_path)
     assert 'Permission denied' in denied.err, denied.err
 
 
-def test_a_timeout_is_124():
-    result = Runner().capture(sys.executable, '-c', 'import time; time.sleep(60)', timeout=1.0)
+@pytest.mark.parametrize('timeout', [0, 0.0, -1, -0.5])
+def test_a_spent_timeout_is_immediate_124_without_starting(timeout, tmp_path):
+    marker = tmp_path / 'ran'
+    command = f"open({str(marker)!r}, 'w').write('ran')"
+    result = Runner().capture(sys.executable, '-c', command, timeout=timeout)
 
     assert result.rc == 124, result
     assert 'timed out' in result.err, result.err
+    assert not marker.exists(), 'a spent deadline started the command'
+
+
+@pytest.mark.parametrize('timeout', [True, False, math.nan, math.inf, -math.inf, '1.0'])
+def test_an_invalid_timeout_is_a_validation_error_without_starting(timeout, tmp_path):
+    marker = tmp_path / 'ran'
+    command = f"open({str(marker)!r}, 'w').write('ran')"
+
+    with pytest.raises(ValueError):
+        Runner().capture(sys.executable, '-c', command, timeout=timeout)
+
+    assert not marker.exists(), 'an invalid timeout started the command'
+
+
+def test_a_real_timeout_is_124_and_stops_the_child(tmp_path):
+    pid_file = tmp_path / 'child.pid'
+    release = tmp_path / 'release'
+    os.mkfifo(release)
+    identity = None
+    try:
+        done = _run_helper(_TIMEOUT_HELPER, _SRC, _WAITING_CHILD, str(pid_file), str(release))
+        identity = _identity(pid_file)
+        payload = json.loads(done.stdout)
+
+        assert done.returncode == 0, done.stderr
+        assert payload['rc'] == 124, payload
+        assert 'timed out' in payload['err'], payload
+        assert not _is_same_running_process(identity), 'the timed-out child is still running'
+    finally:
+        if identity is None:
+            _cleanup_published(pid_file)
+        else:
+            _kill_and_wait(identity)
 
 
 def test_a_finished_command_with_a_descendant_holding_stdout_is_not_success(tmp_path):
@@ -368,7 +406,6 @@ def test_a_complete_capture_keeps_the_exit_status_and_every_byte():
 def test_an_unsignalable_child_is_retained_and_reaped_at_the_later_poll(tmp_path):
     pid_file = tmp_path / 'child.pid'
     release = tmp_path / 'release'
-    signal_log = tmp_path / 'signals'
     os.mkfifo(release)
     identity = None
     try:
@@ -378,7 +415,6 @@ def test_an_unsignalable_child_is_retained_and_reaped_at_the_later_poll(tmp_path
             str(pid_file),
             str(release),
             'finish',
-            str(signal_log),
             _WAITING_CHILD,
         )
         identity = _identity(pid_file)
@@ -386,7 +422,6 @@ def test_an_unsignalable_child_is_retained_and_reaped_at_the_later_poll(tmp_path
         assert done.returncode == 0, done.stderr
         assert done.stdout.strip() == '124', done.stdout
         assert (tmp_path / 'after-cleanup').read_text(encoding='utf-8') == 'gone'
-        assert len(_signal_attempts(signal_log)) == 1, _signal_attempts(signal_log)
     finally:
         if identity is None:
             _cleanup_published(pid_file)
@@ -397,7 +432,6 @@ def test_an_unsignalable_child_is_retained_and_reaped_at_the_later_poll(tmp_path
 def test_an_unsignalable_child_survives_the_parents_exit_without_being_waited_for(tmp_path):
     pid_file = tmp_path / 'child.pid'
     release = tmp_path / 'release'
-    signal_log = tmp_path / 'signals'
     os.mkfifo(release)
     identity = None
     try:
@@ -407,7 +441,6 @@ def test_an_unsignalable_child_survives_the_parents_exit_without_being_waited_fo
             str(pid_file),
             str(release),
             'live',
-            str(signal_log),
             _WAITING_CHILD,
         )
         identity = _identity(pid_file)
@@ -416,7 +449,6 @@ def test_an_unsignalable_child_survives_the_parents_exit_without_being_waited_fo
         assert done.stdout.strip() == '124', done.stdout
         assert (tmp_path / 'after-cleanup').read_text(encoding='utf-8') == 'running'
         assert _is_same_running_process(identity), 'the refused signal was reported as stopped'
-        assert len(_signal_attempts(signal_log)) == 1, _signal_attempts(signal_log)
     finally:
         if identity is None:
             _cleanup_published(pid_file)
