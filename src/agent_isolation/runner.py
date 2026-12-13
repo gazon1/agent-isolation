@@ -8,14 +8,31 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import math
 import os
 import shlex
 import stat
-import subprocess
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+from process_kit import (
+    Cancelled,
+    Capped,
+    CaptureFailed,
+    CommandSpec,
+    DirectChildOnly,
+    LeftRunning,
+    ProcessPolicy,
+    SpawnFailed,
+    SpawnFailureKind,
+    StreamMode,
+    TimedOut,
+    left_running_of,
+    run,
+    stop_left_running,
+)
 
 from .errors import AgentAccountError
 
@@ -32,59 +49,45 @@ TRUSTED_TMP_PARENT = Path("/var/lib/agent-isolation")
 
 #: Children this user cannot signal, kept until they die on their own.
 #:
-#: They are NOT forgotten: a forgotten `Popen` is a warning at collection
-#: time, and a warning is not a lifecycle. So they stay here — and they are
-#: looked at at exit: a child of ours that has died is a ZOMBIE until
-#: somebody waits for it, and the only somebody here is us. That look is ONE
-#: poll, and it is not a wait: a child that is still running at exit is left
-#: to the OS, not waited for here.
-_ABANDONED: list[subprocess.Popen] = []
+#: process-kit hands a child that refused the signal back as a closed
+#: `LeftRunning` handle: the process inside it is not ours to poll, signal
+#: or reap directly, because the library keeps the child's number reserved
+#: while the handle holds it. So the handle itself is retained here, and
+#: the only end it is given is the library's own `stop_left_running`.
+#:
+#: They are NOT forgotten: look-at-exit below asks each handle once,
+#: best-effort. A child that died by then is reaped by that ask; a child
+#: that is still running is left to the OS — exit is not a place to wait,
+#: and a failed stop is never reported as a stopped child.
+_LEFT_RUNNING: list[LeftRunning] = []
 
 
-def _reap_abandoned() -> None:
-    """Reap the children we could not kill, IF they are gone.
+def _reap_left_running() -> None:
+    """Ask once, at exit, whether each retained child is gone.
 
-    One poll each, at exit: the ones that have died by then are reaped, and
-    the ones that have not are left alone — this never waits for a process
-    that is still running, because exit is not the place to wait.
+    `stop_left_running` stops and reaps what it can and says, truthfully,
+    whether everything the handle held is gone. One ask per handle: the
+    library gives a signalled child a bounded moment to be gone and then
+    leaves it — exit never waits out a child that is still running, and
+    this never claims a child was stopped when it was not.
     """
-    for proc in _ABANDONED:
+    for child in list(_LEFT_RUNNING):
         with contextlib.suppress(Exception):
-            proc.poll()
+            stop_left_running(child)
 
 
-atexit.register(_reap_abandoned)
+atexit.register(_reap_left_running)
 
 
-def _give_up(proc: subprocess.Popen) -> None:
-    """Stop waiting for a command that ran out of time.
+def _retain_left_running(child: LeftRunning | None) -> None:
+    """Keep a handed-back child as an owned resource until it is gone.
 
-    THE CHILD IS KILLED WHEN IT CAN BE. A process this user does not own —
-    a `sudo` that changed the uid — refuses the signal, and asking twice
-    does not help: so it is left to die on its own.
-
-    THE DEADLINE IS SPENT ONCE. There is NO grace period after the timeout:
-    the caller's deadline is the moment the tool stops waiting, and a wait
-    for a process it may not even be able to signal would push the answer
-    PAST that moment. The child is reaped if it is already gone, and a child
-    that is still there is KEPT — not forgotten, and not renumbered.
-
-    THE PIPES ARE CLOSED, NOT WAITED FOR. A descendant that inherited stdout
-    keeps it open, and reading it to the end would hold the tool here long
-    after the question ran out of time.
+    The deadline is already spent, so nothing here waits: the handle is
+    retained for the best-effort ask at exit, and it is not discarded just
+    because a stop did not take.
     """
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        proc.kill()
-    if proc.poll() is None:
-        # The child is still there and it is not ours to kill: it is KEPT,
-        # with the exit code it really has — which is none yet. The result
-        # of the CALL is the timeout, and that is a different fact, told to
-        # the caller in the `Result`, not written onto the process.
-        _ABANDONED.append(proc)
-    for pipe in (proc.stdout, proc.stderr):
-        if pipe is not None:
-            with contextlib.suppress(OSError):
-                pipe.close()
+    if child is not None:
+        _LEFT_RUNNING.append(child)
 
 
 def trusted_tmp_parent() -> Path:
@@ -190,88 +193,83 @@ class Runner:
         caller that asked a question with a deadline gets an answer it can
         act on. 124 is the exit code a timeout is reported as.
 
-        THE DEADLINE IS A WAIT, NOT A KILL. `subprocess` cannot interrupt
-        the creation of a process, and the process it started may be one
-        this user cannot signal — a `sudo` that changed the uid is ROOT's
-        from the first instruction. So the deadline ends the WAITING: the
-        child is killed when it can be, and the pipes are closed rather
-        than waited for, because a descendant that inherited stdout would
-        otherwise hold the tool here long after the question ran out of
-        time.
+        THE DEADLINE IS A WAIT, NOT A KILL. The shared process library (process-kit)
+        runs the direct child under DirectChildOnly: the child is killed when it can
+        be, and the answer returns on time. A child this user cannot signal is left
+        to die on its own and retained for best-effort later polling/reaping (including
+        the existing one-poll-at-exit behavior).
         """
         data = None if input_text is None else input_text.encode("utf-8", "surrogateescape")
-        if timeout is not None:
-            return self._exec_bounded(list(argv), data, timeout)
-        try:
-            proc = subprocess.run(
-                list(argv),
-                input=data,
-                env=self.env,
-                stdout=subprocess.PIPE if (capture or data is not None) else None,
-                stderr=subprocess.PIPE if (capture or data is not None) else None,
-                check=False,
-            )
-        except FileNotFoundError:
-            return Result(127, "", f"{argv[0]}: command not found")
-        except OSError as error:
-            # THE COMMAND COULD NOT BE STARTED: a permission that was taken
-            # away, a filesystem mounted `noexec`, a name that is not a
-            # command at all. A question that could not be asked is a
-            # FAILED question and not a traceback: the caller gets an
-            # answer it can act on, and the tool does not die on a host that
-            # is misconfigured. 126 is what a command that cannot be run
-            # is reported as.
-            return Result(126, "", f"{argv[0]}: {error}")
-        # Decode with surrogateescape: a path byte that is not valid UTF-8 must not
-        # be dropped from `getfacl`'s output on the way to a snapshot.
-        return Result(
-            proc.returncode,
-            proc.stdout.decode("utf-8", "surrogateescape") if proc.stdout is not None else "",
-            proc.stderr.decode("utf-8", "surrogateescape") if proc.stderr is not None else "",
+        # The streams the old code chose: inherited only for a plain `run`
+        # with nothing to feed it. As soon as output is wanted back — by
+        # `capture`, or by a stdin payload the old unbounded path captured
+        # alongside — both streams are pipes.
+        streams = (
+            StreamMode.INHERITED
+            if not capture and data is None
+            else StreamMode.CAPTURED
         )
-
-    def _exec_bounded(self, argv: list[str], data: bytes | None, timeout: float) -> Result:
-        """Run a command that has a deadline, and stop waiting when it is spent.
-
-        THE CHILD IS KILLED WHEN IT CAN BE, AND THE WAIT ENDS ANYWAY. A
-        descendant that inherited the pipes — a grandchild that keeps stdout
-        open — would keep `communicate` waiting long after the child is
-        gone, so the pipes are CLOSED rather than waited for: the caller is
-        told the answer it asked for, and the tool stops waiting.
-
-        A CHILD THIS USER CANNOT SIGNAL IS LEFT TO DIE ON ITS OWN. The
-        signal is refused (a `sudo` that changed the uid is ROOT's), and a
-        process that ignores a signal cannot be made to leave by asking
-        twice: so it is abandoned, and the answer is still the answer.
-        """
-        try:
-            proc = subprocess.Popen(
-                argv,
-                stdin=subprocess.PIPE if data is not None else None,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=self.env,
-            )
-        except FileNotFoundError:
-            return Result(127, "", f"{argv[0]}: command not found")
-        except OSError as error:
-            # THE SAME RULE AS THE UNBOUNDED PATH: a command that cannot be
-            # started is a failed command, and the deadline this path was
-            # given is the deadline of a QUESTION — a question that could
-            # not be asked is `unknown`, never a traceback.
-            return Result(126, "", f"{argv[0]}: {error}")
-        try:
-            out, err = proc.communicate(data, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            _give_up(proc)
-            # The command did not answer in time. It is a failed command, and
-            # the caller is told so — the deadline was the question, and the
-            # answer is "it did not answer".
+        # A spent deadline is a timeout that was never asked: process-kit
+        # refuses a non-positive timeout, and the old path's `communicate`
+        # with one expired at once. Say so without starting anything. The
+        # same translation covers the non-numbers process-kit refuses at its
+        # own boundary (NaN, infinity, a bool): a deadline nobody could mean
+        # is answered, never raised — as the old `communicate` answered it.
+        if timeout is not None and not (
+            isinstance(timeout, (int, float))
+            and not isinstance(timeout, bool)
+            and math.isfinite(timeout)
+            and timeout > 0
+        ):
             return Result(124, "", f"{shlex.join(argv)}: timed out after {timeout}s")
+        try:
+            raw = run(
+                CommandSpec(argv[0], argv[1:], env=self.env),
+                # DirectChildOnly, explicitly: no new session or process
+                # group, best-effort direct-child signal only, and no cap —
+                # nothing here turns on a byte limit the old code did not have.
+                ProcessPolicy(strategy=DirectChildOnly(), timeout=timeout, streams=streams),
+                stdin=data,
+                inherit_stdin=data is None,
+            )
+        except Exception as error:
+            # A run that died on its own side may still hand back the child
+            # it could not stop: retain it, never discard it behind a result.
+            _retain_left_running(left_running_of(error))
+            # THE COMMAND COULD NOT BE STARTED (126), as before: a question
+            # that could not be asked is a failed command, not a traceback.
+            return Result(126, "", f"{argv[0]}: {error}")
+        _retain_left_running(raw.left_running)
+        if isinstance(raw.outcome, SpawnFailed):
+            if raw.outcome.kind is SpawnFailureKind.MISSING_EXECUTABLE:
+                return Result(127, "", f"{argv[0]}: command not found")
+            return Result(126, "", f"{argv[0]}: {raw.outcome.message}")
+        if isinstance(raw.outcome, TimedOut):
+            # No partial output on timeout, as before: the deadline is the
+            # answer, and the diagnostic names it.
+            return Result(124, "", f"{shlex.join(argv)}: timed out after {timeout}s")
+        if isinstance(raw.outcome, Cancelled):
+            # No caller here passes a cancel flag, so this is unreachable in
+            # practice; a stopped child is still a failed command.
+            return Result(124, "", f"{shlex.join(argv)}: timed out after {timeout}s")
+        if isinstance(raw.outcome, Capped):
+            # Unreachable: no cap is ever set above. Hand back what was
+            # captured rather than inventing a status for it.
+            return Result(
+                raw.returncode if raw.returncode is not None else 126,
+                raw.stdout.decode("utf-8", "surrogateescape"),
+                raw.stderr.decode("utf-8", "surrogateescape"),
+            )
+        # Exited, IncompleteCapture, CaptureFailed: the child's own status
+        # when it supplied one, and the captured bytes decoded the way the
+        # old code decoded them.
+        rc = raw.returncode
+        if rc is None:
+            rc = 126 if isinstance(raw.outcome, CaptureFailed) else 0
         return Result(
-            proc.returncode,
-            out.decode("utf-8", "surrogateescape") if out is not None else "",
-            err.decode("utf-8", "surrogateescape") if err is not None else "",
+            rc,
+            raw.stdout.decode("utf-8", "surrogateescape"),
+            raw.stderr.decode("utf-8", "surrogateescape"),
         )
 
     def plan(self, line: str) -> None:

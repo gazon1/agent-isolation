@@ -5,7 +5,6 @@ import os
 import pathlib
 import pwd
 import signal
-import subprocess
 import sys
 import tempfile
 import time
@@ -977,20 +976,14 @@ class TestADeadlineIsAQuestionWithAnAnswer:
         assert refused, 'the tool never tried to stop the command'
         pid = refused[-1]
         assert pathlib.Path(f'/proc/{pid}').exists(), 'the command was stopped after all'
-        # AND IT IS KEPT, WITH THE EXIT CODE IT REALLY HAS — which is none
-        # yet: the tool does not invent one to make the child look finished.
-        abandoned = [proc for proc in runner_module._ABANDONED if proc.pid == pid]
-        assert abandoned, runner_module._ABANDONED
-        assert abandoned[0].returncode is None, 'the exit code was invented'
+        # AND THE HANDLE IS KEPT: a failed stop is not permission to discard
+        # the child — the Runner retains the library's handle for it.
+        retained = [child for child in runner_module._LEFT_RUNNING if child.pid == pid]
+        assert retained, runner_module._LEFT_RUNNING
         # AND THE TEST LEAVES NO ZOMBIE: the signal is allowed again, the
-        # child is taken down, and it is reaped.
+        # child is taken down through the library's own stop, and reaped.
         monkeypatch.undo()
-        real_kill(pid, signal.SIGKILL)
-        for _ in range(50):
-            if abandoned[0].poll() is not None:
-                break
-            time.sleep(0.05)
-        assert abandoned[0].poll() is not None, 'the child was not reaped'
+        assert runner_module.stop_left_running(retained[0]) is True
         assert not pathlib.Path(f'/proc/{pid}').exists(), 'the child is still there'
 
 class TestACommandThatCannotStart:
@@ -1009,13 +1002,17 @@ class TestACommandThatCannotStart:
         raise PermissionError(13, 'Permission denied')
 
     def test_the_bounded_path_reports_a_command_that_could_not_be_started(self, monkeypatch):
-        monkeypatch.setattr(subprocess, 'Popen', self._refuse)
+        def _refuse(*args, **kwargs):
+            raise PermissionError(13, 'Permission denied')
+        monkeypatch.setattr('agent_isolation.runner.run', _refuse)
         result = Runner().capture('/usr/bin/sudo', 'true', timeout=5)
         assert result.rc == 126, result
         assert 'Permission denied' in result.err, result.err
 
     def test_the_unbounded_path_reports_a_command_that_could_not_be_started(self, monkeypatch):
-        monkeypatch.setattr(subprocess, 'run', self._refuse)
+        def _refuse(*args, **kwargs):
+            raise PermissionError(13, 'Permission denied')
+        monkeypatch.setattr('agent_isolation.runner.run', _refuse)
         result = Runner().capture('/usr/bin/sudo', 'true')
         assert result.rc == 126, result
         assert 'Permission denied' in result.err, result.err
