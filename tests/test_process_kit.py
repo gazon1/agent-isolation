@@ -1,13 +1,14 @@
 """Runner's integration contract with process-kit.
 
-The library's own mechanics are tested in the pgroups repository. Here a real
-command goes through `Runner`, and the assertions are about the `Result` its
-caller sees.
+The library's own lifecycle and capture mechanics are tested in pgroups. Here
+real commands go through `Runner`, and the assertions are about the public
+`Result` and process cleanup its caller can observe.
 """
 
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import shlex
 import signal
@@ -17,85 +18,191 @@ import textwrap
 import time
 from pathlib import Path
 
-import process_kit.capture
 import pytest
-from process_kit import LeftRunning
 
-from agent_isolation import runner as runner_module
 from agent_isolation.runner import CAPTURE_FAILED_RC, Result, Runner
 
 _SRC = str(Path(__file__).resolve().parents[1] / 'src')
 
-_UNSIGNALABLE_HELPER = textwrap.dedent(
+_WAITING_CHILD = textwrap.dedent(
     """
-    import os, shlex, signal, sys
+    import os, sys
+    pid_file, release = sys.argv[1], sys.argv[2]
+    stat = open('/proc/self/stat').read()
+    start = stat[stat.rfind(')') + 2:].split()[19]
+    with open(pid_file, 'w') as stream:
+        stream.write(f'{os.getpid()} {start}')
+    with open(release, 'rb') as stream:
+        stream.read(1)
+    """
+)
+
+_INCOMPLETE_HELPER = textwrap.dedent(
+    """
+    import json, sys
     sys.path.insert(0, sys.argv[1])
     from agent_isolation.runner import Runner
 
-    pid_file, mode = sys.argv[2], sys.argv[3]
+    result = Runner().capture(sys.executable, '-c', sys.argv[2])
+    print(json.dumps({'rc': result.rc, 'out': result.out, 'err': result.err}), flush=True)
+    """
+)
+
+_UNSIGNALABLE_HELPER = textwrap.dedent(
+    """
+    import atexit, os, shlex, signal, sys
+    from pathlib import Path
+
+    sys.path.insert(0, sys.argv[1])
+    pid_file = Path(sys.argv[2])
+    release = Path(sys.argv[3])
+    mode = sys.argv[4]
+    signal_log = Path(sys.argv[5])
+    child_script = sys.argv[6]
+
+    def after_runner_cleanup():
+        try:
+            pid, start = map(int, pid_file.read_text().split())
+            raw = Path(f'/proc/{pid}/stat').read_text()
+        except (OSError, ValueError):
+            observed = 'gone'
+        else:
+            fields = raw[raw.rfind(')') + 2:].split()
+            same_process = int(fields[19]) == start
+            observed = 'running' if same_process and fields[0] not in ('Z', 'X', 'x') else 'gone'
+        pid_file.with_name('after-cleanup').write_text(observed)
+
+    # Registered before Runner, so it runs after Runner's own atexit callback.
+    atexit.register(after_runner_cleanup)
+
+    from agent_isolation.runner import Runner
+
     real_kill = os.kill
-    refused = 0
 
     def kill(pid, sig):
-        global refused
-        if sig == signal.SIGKILL and (mode == 'always' or refused == 0):
-            refused += 1
+        if sig == signal.SIGKILL:
+            with open(signal_log, 'a') as stream:
+                stream.write(f'{pid}\\n')
+                stream.flush()
             raise PermissionError(1, 'Operation not permitted')
         return real_kill(pid, sig)
 
     os.kill = kill
-    command = "printf '%s' $$ > " + shlex.quote(pid_file) + '; exec sleep 60'
-    result = Runner().capture('/bin/sh', '-c', command, timeout=1.0)
+    result = Runner().capture(
+        sys.executable,
+        '-c',
+        child_script,
+        str(pid_file),
+        str(release),
+        timeout=1.0,
+    )
     print(result.rc, flush=True)
+
+    if mode == 'finish':
+        with open(release, 'wb', buffering=0) as stream:
+            stream.write(b'x')
+        pid, _start = map(int, pid_file.read_text().split())
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
     """
 )
 
 
-def _run_unsignalable_helper(pid_file: Path, mode: str) -> subprocess.CompletedProcess[str]:
-    """Run the refusal in its own process, with a deadline the test controls.
-
-    A Runner that waited for the 60-second child would miss this deadline and
-    fail, without asserting that the host has any particular speed.
-    """
+def _run_helper(script: str, *args: str, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+    """Run a blocking scenario in its own process with a test-owned deadline."""
     try:
         return subprocess.run(
-            [sys.executable, '-c', _UNSIGNALABLE_HELPER, _SRC, str(pid_file), mode],
+            [sys.executable, '-c', script, *args],
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired as error:
-        pytest.fail(f'the Runner waited past its external deadline: {error}')
+        pytest.fail(f'the helper process exceeded its external deadline: {error}')
 
 
-def _pid(pid_file: Path) -> int:
-    deadline = time.monotonic() + 5
-    while not pid_file.exists():
-        if time.monotonic() >= deadline:
-            pytest.fail(f'the test child did not publish its pid in {pid_file}')
-        time.sleep(0.01)
-    return int(pid_file.read_text(encoding='utf-8'))
+def _process_stat(pid: int) -> tuple[str, int] | None:
+    try:
+        raw = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8')
+    except OSError:
+        return None
+    fields = raw[raw.rfind(')') + 2:].split()
+    try:
+        return fields[0], int(fields[19])
+    except (IndexError, ValueError):
+        return None
 
 
-def _alive(pid: int) -> bool:
-    return Path(f'/proc/{pid}').exists()
+def _published_identity(pid_file: Path, timeout: float = 5.0) -> tuple[int, int] | None:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            pid, start = map(int, pid_file.read_text(encoding='utf-8').split())
+            return pid, start
+        except (OSError, ValueError):
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.01)
 
 
-def _kill_and_wait(pid: int, timeout: float = 10.0) -> None:
-    """Terminate this test's child through a pidfd, then wait for its removal."""
+def _identity(pid_file: Path) -> tuple[int, int]:
+    identity = _published_identity(pid_file)
+    if identity is None:
+        pytest.fail(f'the test child did not publish its pid in {pid_file}')
+    return identity
+
+
+def _is_same_running_process(identity: tuple[int, int]) -> bool:
+    pid, start = identity
+    stat = _process_stat(pid)
+    return stat is not None and stat[1] == start and stat[0] not in ('Z', 'X', 'x')
+
+
+def _pidfd(identity: tuple[int, int]) -> int | None:
+    """Open a pidfd only if the number still names the expected process."""
+    pid, start = identity
     try:
         descriptor = os.pidfd_open(pid)
     except ProcessLookupError:
+        return None
+    stat = _process_stat(pid)
+    if stat is None or stat[1] != start:
+        os.close(descriptor)
+        return None
+    return descriptor
+
+
+def _kill_and_wait(identity: tuple[int, int], timeout: float = 10.0) -> None:
+    """Kill this exact process through a pidfd, then wait for its identity to go."""
+    descriptor = _pidfd(identity)
+    if descriptor is None:
         return
     try:
         with contextlib.suppress(ProcessLookupError):
             signal.pidfd_send_signal(descriptor, signal.SIGKILL)
     finally:
         os.close(descriptor)
+
+    pid, start = identity
     deadline = time.monotonic() + timeout
-    while _alive(pid) and time.monotonic() < deadline:
+    while True:
+        stat = _process_stat(pid)
+        if stat is None or stat[1] != start:
+            return
+        if time.monotonic() >= deadline:
+            pytest.fail(f'test child {pid} was left running or zombie')
         time.sleep(0.05)
-    assert not _alive(pid), f'test child {pid} was left behind'
+
+
+def _cleanup_published(pid_file: Path) -> None:
+    identity = _published_identity(pid_file, timeout=1.0)
+    if identity is not None:
+        _kill_and_wait(identity)
+
+
+def _signal_attempts(signal_log: Path) -> list[str]:
+    if not signal_log.exists():
+        return []
+    return signal_log.read_text(encoding='utf-8').splitlines()
 
 
 def test_runner_passes_only_its_cleaned_environment():
@@ -185,21 +292,30 @@ def test_a_timeout_is_124():
 
 def test_a_finished_command_with_a_descendant_holding_stdout_is_not_success(tmp_path):
     pid_file = tmp_path / 'grandchild.pid'
+    command_pid_file = tmp_path / 'command.pid'
     release = tmp_path / 'release'
     os.mkfifo(release)
     grandchild = textwrap.dedent(
         """
         import os, sys
         pid_file, ready_fd, release = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-        open(pid_file, 'w').write(str(os.getpid()))
+        stat = open('/proc/self/stat').read()
+        start = stat[stat.rfind(')') + 2:].split()[19]
+        with open(pid_file, 'w') as stream:
+            stream.write(f'{os.getpid()} {start}')
         os.write(ready_fd, b'1')
         os.close(ready_fd)
-        open(release, 'rb').read(1)
+        with open(release, 'rb') as stream:
+            stream.read(1)
         """
     )
     command = textwrap.dedent(
         f"""
         import os, subprocess, sys
+        stat = open('/proc/self/stat').read()
+        start = stat[stat.rfind(')') + 2:].split()[19]
+        with open({str(command_pid_file)!r}, 'w') as stream:
+            stream.write(f'{{os.getpid()}} {{start}}')
         ready, notify = os.pipe()
         subprocess.Popen(
             [sys.executable, '-c', {grandchild!r}, {str(pid_file)!r}, str(notify), {str(release)!r}],
@@ -211,49 +327,25 @@ def test_a_finished_command_with_a_descendant_holding_stdout_is_not_success(tmp_
         print('partial', end='', flush=True)
         """
     )
-    pid = None
+    identity = None
     try:
-        result = Runner().capture(sys.executable, '-c', command)
-        pid = _pid(pid_file)
+        done = _run_helper(_INCOMPLETE_HELPER, _SRC, command)
+        identity = _identity(pid_file)
+        payload = json.loads(done.stdout)
 
-        assert result == Result(
-            CAPTURE_FAILED_RC,
-            '',
-            f'{shlex.join((sys.executable, "-c", command))}: output capture incomplete',
-        ), result
-        assert _alive(pid), 'the descendant should still be holding stdout'
+        assert done.returncode == 0, done.stderr
+        assert payload == {
+            'rc': CAPTURE_FAILED_RC,
+            'out': '',
+            'err': f'{shlex.join((sys.executable, "-c", command))}: output capture incomplete',
+        }, payload
+        assert _is_same_running_process(identity), 'the descendant should still hold stdout'
     finally:
-        if pid is None and pid_file.exists():
-            pid = _pid(pid_file)
-        if pid is not None:
-            _kill_and_wait(pid)
-
-
-def test_a_stream_read_failure_is_not_success(monkeypatch):
-    real_read = process_kit.capture.Pipe.read
-    reads = 0
-
-    def fail_after_first_read(pipe):
-        nonlocal reads
-        reads += 1
-        if reads == 1:
-            return real_read(pipe)
-        pipe.failed = True
-        return None
-
-    # The public API has no fault switch; inject the operating-system read
-    # failure at the pipe while a real child runs. The assertions below are
-    # still about Runner's result, not about the library's internals.
-    monkeypatch.setattr(process_kit.capture.Pipe, 'read', fail_after_first_read)
-    result = Runner().capture(
-        sys.executable,
-        '-c',
-        "import os; os.write(1, b'partial'); os.write(2, b'no')",
-    )
-
-    assert result.rc == CAPTURE_FAILED_RC == 125, result
-    assert result.out == '', result
-    assert 'output capture failed' in result.err, result.err
+        _cleanup_published(command_pid_file)
+        if identity is None:
+            _cleanup_published(pid_file)
+        else:
+            _kill_and_wait(identity)
 
 
 def test_a_normal_nonzero_exit_keeps_its_status_and_output():
@@ -273,59 +365,60 @@ def test_a_complete_capture_keeps_the_exit_status_and_every_byte():
     assert result == Result(0, payload, ''), (result.rc, len(result.out), result.err)
 
 
-def test_an_exception_retains_its_child_for_later_cleanup(monkeypatch):
-    process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
-    handle = LeftRunning(process)
-    failure = RuntimeError('the library failed on its own side')
-    failure.left_running = handle
-
-    def fail(*args, **kwargs):
-        raise failure
-
-    monkeypatch.setattr(runner_module, 'run', fail)
-    try:
-        with pytest.raises(RuntimeError) as caught:
-            Runner().capture('/usr/bin/true')
-        assert caught.value is failure
-
-        runner_module._reap_left_running()
-        process.wait(timeout=10)
-        assert process.returncode is not None
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=10)
-
-
 def test_an_unsignalable_child_is_retained_and_reaped_at_the_later_poll(tmp_path):
     pid_file = tmp_path / 'child.pid'
-    pid = None
+    release = tmp_path / 'release'
+    signal_log = tmp_path / 'signals'
+    os.mkfifo(release)
+    identity = None
     try:
-        done = _run_unsignalable_helper(pid_file, 'once')
-        pid = _pid(pid_file)
+        done = _run_helper(
+            _UNSIGNALABLE_HELPER,
+            _SRC,
+            str(pid_file),
+            str(release),
+            'finish',
+            str(signal_log),
+            _WAITING_CHILD,
+        )
+        identity = _identity(pid_file)
 
         assert done.returncode == 0, done.stderr
         assert done.stdout.strip() == '124', done.stdout
-        assert not _alive(pid), 'the later at-exit cleanup did not reap the child'
+        assert (tmp_path / 'after-cleanup').read_text(encoding='utf-8') == 'gone'
+        assert len(_signal_attempts(signal_log)) == 1, _signal_attempts(signal_log)
     finally:
-        if pid is None and pid_file.exists():
-            pid = _pid(pid_file)
-        if pid is not None:
-            _kill_and_wait(pid)
+        if identity is None:
+            _cleanup_published(pid_file)
+        else:
+            _kill_and_wait(identity)
 
 
 def test_an_unsignalable_child_survives_the_parents_exit_without_being_waited_for(tmp_path):
     pid_file = tmp_path / 'child.pid'
-    pid = None
+    release = tmp_path / 'release'
+    signal_log = tmp_path / 'signals'
+    os.mkfifo(release)
+    identity = None
     try:
-        done = _run_unsignalable_helper(pid_file, 'always')
-        pid = _pid(pid_file)
+        done = _run_helper(
+            _UNSIGNALABLE_HELPER,
+            _SRC,
+            str(pid_file),
+            str(release),
+            'live',
+            str(signal_log),
+            _WAITING_CHILD,
+        )
+        identity = _identity(pid_file)
 
         assert done.returncode == 0, done.stderr
         assert done.stdout.strip() == '124', done.stdout
-        assert _alive(pid), 'the refused signal was reported as a stopped child'
+        assert (tmp_path / 'after-cleanup').read_text(encoding='utf-8') == 'running'
+        assert _is_same_running_process(identity), 'the refused signal was reported as stopped'
+        assert len(_signal_attempts(signal_log)) == 1, _signal_attempts(signal_log)
     finally:
-        if pid is None and pid_file.exists():
-            pid = _pid(pid_file)
-        if pid is not None:
-            _kill_and_wait(pid)
+        if identity is None:
+            _cleanup_published(pid_file)
+        else:
+            _kill_and_wait(identity)

@@ -57,30 +57,55 @@ TRUSTED_TMP_PARENT = Path("/var/lib/agent-isolation")
 #: Children this user cannot signal, kept until they die on their own.
 #:
 #: process-kit hands a child that refused the signal back as a closed
-#: `LeftRunning` handle: the process inside it is not ours to poll, signal
-#: or reap directly, because the library keeps the child's number reserved
-#: while the handle holds it. So the handle itself is retained here, and
-#: the only end it is given is the library's own `stop_left_running`.
+#: `LeftRunning` handle. The Runner keeps the handle and uses only its public
+#: pid to ask whether that direct child has ended; the process itself is never
+#: signalled or reaped outside the library.
 #:
-#: They are NOT forgotten: look-at-exit below asks each handle once,
-#: best-effort. A child that died by then is reaped by that ask; a child
-#: that is still running is left to the OS — exit is not a place to wait,
-#: and a failed stop is never reported as a stopped child.
+#: They are NOT forgotten: look-at-exit below polls each handle once,
+#: best-effort. A child that died by then is reaped through the library;
+#: a child that is still running is left to the OS — exit is not a place to
+#: wait, and a failed stop is never reported as a stopped child.
 _LEFT_RUNNING: list[LeftRunning] = []
 
 
 def _reap_left_running() -> None:
-    """Ask once, at exit, whether each retained child is gone.
+    """Poll each retained child once at exit, and reap only an exited one.
 
-    `stop_left_running` stops and reaps what it can and says, truthfully,
-    whether everything the handle held is gone. One ask per handle: the
-    library gives a signalled child a bounded moment to be gone and then
-    leaves it — exit never waits out a child that is still running, and
-    this never claims a child was stopped when it was not.
+    This preserves the old at-exit contract: one best-effort look, no second
+    signal, no renewed grace period, and no wait for a live process. A direct
+    child that has ended is still a zombie, so process-kit can reap it without
+    signalling when `stop_left_running` is called. A child that is still alive
+    is left untouched for the OS.
     """
     for child in list(_LEFT_RUNNING):
         with contextlib.suppress(Exception):
-            stop_left_running(child)
+            if _left_running_exited(child) and stop_left_running(child):
+                _LEFT_RUNNING.remove(child)
+
+
+def _left_running_exited(child: LeftRunning) -> bool:
+    """Has this direct child ended, without reaping or signalling it?
+
+    process-kit 0.3.0 exposes the child's pid and `stop_left_running`, but no
+    public poll operation. `waitid(WNOWAIT)` is the minimal adapter: it asks
+    the kernel about exactly the child the handle owns and leaves it reapable
+    for process-kit. A group handle is never treated as an exited child.
+    """
+    if child.stands_for_group:
+        return False
+    try:
+        state = os.waitid(
+            os.P_PID,
+            child.pid,
+            os.WEXITED | os.WNOHANG | os.WNOWAIT,
+        )
+    except ChildProcessError:
+        # The child is no longer waitable, so process-kit can report the
+        # ownership as lost without touching a pid. It sends no signal.
+        return True
+    except OSError:
+        return False
+    return state is not None
 
 
 atexit.register(_reap_left_running)
@@ -90,7 +115,7 @@ def _retain_left_running(child: LeftRunning | None) -> None:
     """Keep a handed-back child as an owned resource until it is gone.
 
     The deadline is already spent, so nothing here waits: the handle is
-    retained for the best-effort ask at exit, and it is not discarded just
+    retained for the one-poll-at-exit path, and it is not discarded just
     because a stop did not take.
     """
     if child is not None:
