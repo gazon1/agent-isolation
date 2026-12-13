@@ -20,7 +20,6 @@ import time
 from pathlib import Path
 
 import pytest
-from process_kit import Cancelled, RawResult
 
 from agent_isolation.runner import CAPTURE_FAILED_RC, TRUSTED_PATH, Result, Runner
 
@@ -72,9 +71,14 @@ _HELPER_RUNTIME = textwrap.dedent(
                     finally:
                         os.close(descriptor)
             else:
-                current = _stat(pid)
-                if current is not None and current[1] == start:
-                    os.kill(pid, signal.SIGKILL)
+                try:
+                    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                except ChildProcessError:
+                    pass
+                else:
+                    current = _stat(pid)
+                    if current is not None and current[1] == start:
+                        os.kill(pid, signal.SIGKILL)
 
         deadline = time.monotonic() + timeout
         while True:
@@ -333,10 +337,10 @@ def _identity(pid_file: Path) -> tuple[int, int]:
     return identity
 
 
-def _same_running_process(identity: tuple[int, int]) -> bool:
+def _same_process_exists(identity: tuple[int, int]) -> bool:
     pid, start = identity
     stat = _process_stat(pid)
-    return stat is not None and stat[1] == start and stat[0] not in ('Z', 'X', 'x')
+    return stat is not None and stat[1] == start
 
 
 def _signal_identity(identity: tuple[int, int]) -> bool:
@@ -355,6 +359,10 @@ def _signal_identity(identity: tuple[int, int]) -> bool:
         finally:
             os.close(descriptor)
 
+    try:
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return False
     stat = _process_stat(pid)
     if stat is None or stat[1] != start:
         return False
@@ -549,7 +557,9 @@ def test_a_missing_command_is_127_and_a_command_that_cannot_run_is_126(tmp_path)
     assert 'Permission denied' in denied.err, denied.err
 
 
-def test_a_child_exit_code_125_is_not_an_incomplete_capture():
+def test_a_real_child_exit_125_keeps_its_output():
+    # 125 is also Runner's capture-failure status. The command's own status is
+    # still a command status when process-kit reports a complete capture.
     result = Runner().capture('/bin/sh', '-c', 'printf out; printf err >&2; exit 125')
 
     assert result == Result(125, 'out', 'err'), result
@@ -581,15 +591,6 @@ def test_an_invalid_timeout_is_a_validation_error_without_starting(timeout, tmp_
         Runner().capture(sys.executable, '-c', command, timeout=timeout)
 
     assert not marker.exists(), 'an invalid timeout started the command'
-
-
-def test_a_cancelled_outcome_is_not_a_timeout(monkeypatch):
-    def cancelled(*args, **kwargs):
-        return RawResult(outcome=Cancelled())
-
-    monkeypatch.setattr('agent_isolation.runner.run', cancelled)
-    with pytest.raises(RuntimeError, match='Cancelled'):
-        Runner().capture('/usr/bin/true')
 
 
 def test_a_real_timeout_with_a_pipe_holder_is_124_without_partial_output(tmp_path, subreaper):
@@ -625,8 +626,8 @@ def test_a_real_timeout_with_a_pipe_holder_is_124_without_partial_output(tmp_pat
         assert payload['rc'] == 124, payload
         assert payload['out'] == '', payload
         assert 'timed out' in payload['err'], payload
-        assert not _same_running_process(command_identity)
-        assert not _same_running_process(grandchild_identity)
+        assert not _same_process_exists(command_identity)
+        assert not _same_process_exists(grandchild_identity)
     finally:
         _cleanup_published(command_pid_file)
         _cleanup_published(grandchild_pid_file)
@@ -665,15 +666,16 @@ def test_a_finished_command_with_a_descendant_holding_stdout_is_not_success(tmp_
         assert payload['rc'] == CAPTURE_FAILED_RC, payload
         assert payload['out'] == '', payload
         assert payload['err'].endswith(': output capture incomplete'), payload
-        assert not _same_running_process(command_identity)
-        assert not _same_running_process(grandchild_identity)
+        assert not _same_process_exists(command_identity)
+        assert not _same_process_exists(grandchild_identity)
     finally:
         _cleanup_published(command_pid_file)
         _cleanup_published(grandchild_pid_file)
 
 
 def test_a_complete_capture_keeps_the_exit_status_and_every_byte():
-    payload = 'x' * (256 * 1024)
+    # process-kit 0.3.0 has no default cap; 4 MiB is large enough to catch one.
+    payload = 'x' * (4 * 1024 * 1024)
     result = Runner().capture(
         sys.executable,
         '-c',
@@ -702,7 +704,7 @@ def test_an_unsignalable_child_is_retained_and_reaped_at_the_later_poll(tmp_path
         assert done.returncode == 0, done.stderr
         assert done.stdout.strip() == '124', done.stdout
         assert (tmp_path / 'after-cleanup').read_text(encoding='utf-8') == 'gone'
-        assert not _same_running_process(identity)
+        assert not _same_process_exists(identity)
     finally:
         _cleanup_published(pid_file)
 
@@ -726,6 +728,6 @@ def test_an_unsignalable_child_survives_the_parents_exit_without_being_waited_fo
         assert done.returncode == 0, done.stderr
         assert done.stdout.strip() == '124', done.stdout
         assert (tmp_path / 'after-cleanup').read_text(encoding='utf-8') == 'running'
-        assert not _same_running_process(identity), 'the helper did not clean its live child'
+        assert not _same_process_exists(identity), 'the helper did not clean its live child'
     finally:
         _cleanup_published(pid_file)

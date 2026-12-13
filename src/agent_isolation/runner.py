@@ -38,9 +38,9 @@ from process_kit import (
 
 from .errors import AgentAccountError
 
-#: A command that ran but whose captured output is not whole is not a success.
-#: 125 is distinct from the command's own status and from the process-kit
-#: outcomes that already have Runner mappings (124 timeout, 126/127 spawn).
+#: Runner reports 125 when captured output is not whole. This is not a reserved
+#: command status: a real command may also exit 125. The cases are distinguished
+#: by the capture diagnostic and by Runner returning no partial output.
 CAPTURE_FAILED_RC = 125
 
 
