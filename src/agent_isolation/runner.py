@@ -276,9 +276,9 @@ class Runner:
             # answer, and the diagnostic names it.
             return Result(124, "", f"{shlex.join(argv)}: timed out after {timeout}s")
         if isinstance(raw.outcome, Cancelled):
-            # No caller here passes a cancel flag, so this is unreachable in
-            # practice; a stopped child is still a failed command.
-            return Result(124, "", f"{shlex.join(argv)}: timed out after {timeout}s")
+            # Runner has no cancellation source. A cancelled outcome here is
+            # a library/adaptor disagreement, not a timeout and not a result.
+            raise RuntimeError("process-kit returned Cancelled, but Runner supplied no cancellation")
         if isinstance(raw.outcome, IncompleteCapture):
             # The child may have exited 0, but a descendant still held a pipe
             # open: the bytes are a prefix, not the command's answer.
