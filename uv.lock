@@ -15,6 +15,7 @@ dependencies = [
     { name = "ansible-core", version = "2.22.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
     { name = "click" },
     { name = "packaging" },
+    { name = "process-kit" },
     { name = "pydantic" },
     { name = "pyyaml" },
 ]
@@ -23,7 +24,6 @@ dependencies = [
 dev = [
     { name = "hypothesis" },
     { name = "import-linter" },
-    { name = "process-kit" },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "ruff" },
@@ -34,6 +34,7 @@ requires-dist = [
     { name = "ansible-core", specifier = ">=2.21,<3" },
     { name = "click", specifier = ">=8.1,<9" },
     { name = "packaging", specifier = ">=23" },
+    { name = "process-kit", url = "https://github.com/gazon1/pgroups/releases/download/v0.4.0/process_kit-0.4.0-py3-none-any.whl" },
     { name = "pydantic", specifier = ">=2.6,<3" },
     { name = "pyyaml", specifier = ">=6,<7" },
 ]
@@ -42,7 +43,6 @@ requires-dist = [
 dev = [
     { name = "hypothesis", specifier = ">=6.170.27" },
     { name = "import-linter", specifier = ">=2.0,<3" },
-    { name = "process-kit", url = "https://github.com/gazon1/pgroups/releases/download/v0.3.0/process_kit-0.3.0-py3-none-any.whl" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "pytest-cov", specifier = ">=5.0" },
     { name = "ruff", specifier = ">=0.6" },
@@ -726,10 +726,10 @@ wheels = [
 
 [[package]]
 name = "process-kit"
-version = "0.3.0"
-source = { url = "https://github.com/gazon1/pgroups/releases/download/v0.3.0/process_kit-0.3.0-py3-none-any.whl" }
+version = "0.4.0"
+source = { url = "https://github.com/gazon1/pgroups/releases/download/v0.4.0/process_kit-0.4.0-py3-none-any.whl" }
 wheels = [
-    { url = "https://github.com/gazon1/pgroups/releases/download/v0.3.0/process_kit-0.3.0-py3-none-any.whl", hash = "sha256:b89255d90edb8e21ecad65ea9c7d886819dc8b56efd5a0e6e3ed2c19402bea9f" },
+    { url = "https://github.com/gazon1/pgroups/releases/download/v0.4.0/process_kit-0.4.0-py3-none-any.whl", hash = "sha256:1de16b24ff96a5865c9a318476b97d88df23a38c9cf45cc29e3e7fca225919d6" },
 ]
 
 [[package]]
