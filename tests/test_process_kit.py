@@ -308,6 +308,89 @@ _UNSIGNALABLE_HELPER = _HELPER_RUNTIME + textwrap.dedent(
     """
 )
 
+_EXCEPTION_HANDLE_HELPER = _HELPER_RUNTIME + textwrap.dedent(
+    """
+    import atexit
+
+    sys.path.insert(0, sys.argv[1])
+    pid_file = Path(sys.argv[2])
+    release = Path(sys.argv[3])
+    child_script = sys.argv[4]
+    watchdog = _start_watchdog(10.0, [pid_file])
+
+    def stop_watchdog():
+        watchdog.set()
+
+    def cleanup_child():
+        _cleanup(pid_file)
+
+    def observe_after_runner_cleanup():
+        identity = _identity(pid_file)
+        if identity is None:
+            observed = 'gone'
+        else:
+            stat = _stat(identity[0])
+            if stat is None or stat[1] != identity[1]:
+                observed = 'gone'
+            elif stat[0] in ('Z', 'X', 'x'):
+                observed = 'zombie'
+            else:
+                observed = 'running'
+        pid_file.with_name('after-cleanup').write_text(observed)
+
+    # Runner registers its poll when imported, so the LIFO order is: Runner
+    # poll, observe, fallback cleanup, watchdog stop.
+    atexit.register(stop_watchdog)
+    atexit.register(cleanup_child)
+    atexit.register(observe_after_runner_cleanup)
+
+    from agent_isolation import runner as runner_module
+    from agent_isolation.runner import Runner
+
+    real_kill = os.kill
+    kill_attempts = 0
+
+    def kill(pid, sig):
+        global kill_attempts
+        if sig == signal.SIGKILL:
+            kill_attempts += 1
+            if kill_attempts == 1:
+                raise PermissionError(1, 'Operation not permitted')
+        return real_kill(pid, sig)
+
+    os.kill = kill
+    real_run = runner_module.run
+
+    def fail_after_start(command, policy, **kwargs):
+        raw = real_run(command, policy, **kwargs)
+        assert raw.left_running is not None, raw
+        error = RuntimeError('simulated failure after spawn')
+        error.left_running = raw.left_running
+        raise error
+
+    runner_module.run = fail_after_start
+    try:
+        Runner().capture(
+            sys.executable,
+            '-c',
+            child_script,
+            str(pid_file),
+            str(release),
+            timeout=2.0,
+        )
+    except RuntimeError as error:
+        assert str(error) == 'simulated failure after spawn', error
+    else:
+        raise AssertionError('Runner did not propagate the post-spawn failure')
+
+    print('retained', flush=True)
+    with open(release, 'wb', buffering=0) as stream:
+        stream.write(b'x')
+    pid, _start = _identity(pid_file)
+    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+    """
+)
+
 _WAITING_CHILD = textwrap.dedent(
     """
     import os, sys
@@ -602,6 +685,18 @@ def test_a_missing_command_is_127_and_a_command_that_cannot_run_is_126(tmp_path)
     assert 'Permission denied' in denied.err, denied.err
 
 
+def test_an_exec_format_error_is_126(tmp_path):
+    command = tmp_path / 'bad-format'
+    command.write_bytes(b'not an executable format\n')
+    command.chmod(0o755)
+
+    result = Runner().capture(str(command))
+
+    assert result.rc == 126, result
+    assert result.kind is ResultKind.SPAWN_FAILED, result
+    assert 'Exec format error' in result.err, result.err
+
+
 def test_a_real_child_exit_125_keeps_its_output():
     # 125 is also Runner's capture-failure status. The command's own status is
     # still a command status when process-kit reports a complete capture.
@@ -730,7 +825,7 @@ def test_a_finished_command_with_a_descendant_holding_stdout_is_not_success(tmp_
 
 
 def test_a_complete_capture_keeps_the_exit_status_and_every_byte():
-    # process-kit 0.3.0 has no default cap; 4 MiB is large enough to catch one.
+    # process-kit 0.4.0 has no default cap; 4 MiB is large enough to catch one.
     payload = 'x' * (4 * 1024 * 1024)
     result = Runner().capture(
         sys.executable,
@@ -833,6 +928,29 @@ def test_a_crashing_helper_still_cleans_up_its_live_child(tmp_path):
         assert done.returncode != 0, done.stdout
         assert 'simulated helper crash' in done.stderr, done.stderr
         assert (tmp_path / 'after-cleanup').read_text(encoding='utf-8') == 'running'
+        assert not _same_process_exists(identity)
+    finally:
+        _cleanup_published(pid_file)
+
+
+def test_a_post_spawn_exception_keeps_the_left_running_handle(tmp_path):
+    pid_file = tmp_path / 'child.pid'
+    release = tmp_path / 'release'
+    os.mkfifo(release)
+    identity = None
+    try:
+        done = _run_helper(
+            _EXCEPTION_HANDLE_HELPER,
+            _SRC,
+            str(pid_file),
+            str(release),
+            _WAITING_CHILD,
+        )
+        identity = _identity(pid_file)
+
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.strip() == 'retained', done.stdout
+        assert (tmp_path / 'after-cleanup').read_text(encoding='utf-8') == 'gone'
         assert not _same_process_exists(identity)
     finally:
         _cleanup_published(pid_file)

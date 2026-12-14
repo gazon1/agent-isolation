@@ -34,7 +34,7 @@ dependencies = [
   # elevated half imports this module.
   "packaging>=23",
   # The shared process library, pinned to the immutable release (issue #86).
-  "process-kit @ https://github.com/gazon1/pgroups/releases/download/v0.3.0/process_kit-0.3.0-py3-none-any.whl#sha256=b89255d90edb8e21ecad65ea9c7d886819dc8b56efd5a0e6e3ed2c19402bea9f",
+  "process-kit @ https://github.com/gazon1/pgroups/releases/download/v0.4.0/process_kit-0.4.0-py3-none-any.whl#sha256=1de16b24ff96a5865c9a318476b97d88df23a38c9cf45cc29e3e7fca225919d6",
 ]
 
 [project.scripts]

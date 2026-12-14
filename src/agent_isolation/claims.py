@@ -64,6 +64,8 @@ operator is told. A migration that turned an old record into a confirmed
 one would hand a stranger's directory to a rollback.
 """
 
+import ctypes
+import errno
 import os
 import secrets
 import stat
@@ -84,6 +86,27 @@ CONFIRMED = "confirmed"
 ABSENT = "absent"
 FOREIGN = "foreign"
 UNKNOWN = "unknown"
+
+#: `linkat` constants: link the file a descriptor names, without a pathname
+#: between the descriptor and the new hard link.
+_AT_FDCWD = -100
+_AT_EMPTY_PATH = 0x1000
+
+_LIBC = ctypes.CDLL(None, use_errno=True)
+
+try:
+    _LINKAT = _LIBC.linkat
+except AttributeError:
+    _LINKAT = None
+else:
+    _LINKAT.restype = ctypes.c_int
+    _LINKAT.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    )
 
 #: The name of the file that carries the marker of a DIRECTORY. It lives
 #: inside the directory it marks, so the marker dies with the directory: a
@@ -317,7 +340,19 @@ def pin_a_descriptor(pins: Path, descriptor: int) -> str:
     os.chmod(pins, 0o700)
     token = new_marker()
     target = pins / token
-    os.link(f"/proc/self/fd/{descriptor}", target)
+    if _LINKAT is None:
+        raise OSError(errno.ENOSYS, "linkat is unavailable", target)
+    ctypes.set_errno(0)
+    result = _LINKAT(
+        descriptor,
+        b"",
+        _AT_FDCWD,
+        os.fsencode(target),
+        _AT_EMPTY_PATH,
+    )
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), target)
     return token
 
 
