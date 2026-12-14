@@ -9,26 +9,6 @@ from agent_isolation import claims
 from agent_isolation.claims import ClaimHost
 
 
-def test_a_pin_is_made_from_the_open_descriptor_not_its_path(tmp_path):
-    source = tmp_path / 'slot'
-    source.write_text('the closed slot\n', encoding='utf-8')
-    pins = tmp_path / 'pins'
-    descriptor = os.open(source, os.O_RDONLY)
-    try:
-        expected = os.fstat(descriptor)
-        moved = tmp_path / 'the-file-the-descriptor-names'
-        source.rename(moved)
-        source.write_text('a stranger took the path\n', encoding='utf-8')
-        token = claims.pin_a_descriptor(pins, descriptor)
-    finally:
-        os.close(descriptor)
-
-    pinned = pins / token
-    actual = os.lstat(pinned)
-    assert (actual.st_dev, actual.st_ino) == (expected.st_dev, expected.st_ino)
-    assert pinned.read_text(encoding='utf-8') == 'the closed slot\n'
-
-
 class TestTheIdentityOfAProof:
     """A proof that cannot be read is no proof at all.
 

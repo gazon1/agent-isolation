@@ -99,7 +99,7 @@ def _reap_left_running() -> None:
 def _left_running_exited(child: LeftRunning) -> bool:
     """Has this direct child ended, without reaping or signalling it?
 
-    process-kit 0.3.0 exposes the child's pid and `stop_left_running`, but no
+    process-kit 0.4.0 exposes the child's pid and `stop_left_running`, but no
     public poll operation. `waitid(WNOWAIT)` is the minimal adapter: it asks
     the kernel about exactly the child the handle owns and leaves it reapable
     for process-kit. A group handle is never treated as an exited child.

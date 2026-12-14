@@ -324,7 +324,7 @@ def the_numbers_the_scope_owns(cfg):
         if not root.is_dir():
             continue
         try:
-            remember(os.lstat(root))
+            remember(root.lstat())
         except OSError:
             continue
         for level, (directory, subdirectories, files) in enumerate(os.walk(root, followlinks=False)):
@@ -334,7 +334,7 @@ def the_numbers_the_scope_owns(cfg):
                 continue
             for name in list(subdirectories) + list(files):
                 try:
-                    remember(os.lstat(pathlib.Path(directory) / name))
+                    remember((pathlib.Path(directory) / name).lstat())
                 except OSError:
                     continue
     return uids, gids

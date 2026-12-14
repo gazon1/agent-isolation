@@ -999,7 +999,7 @@ class Provisioner:
         listing and the stat, and there is nothing left to own.
         """
         try:
-            return os.lstat(path)
+            return path.lstat()
         except FileNotFoundError:
             return None
         except OSError as error:

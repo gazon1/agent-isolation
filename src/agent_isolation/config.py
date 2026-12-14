@@ -7,7 +7,6 @@ this module has to ask whether a root is absolute or a name is a system name.
 from __future__ import annotations
 
 import os
-import stat
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated
@@ -40,26 +39,6 @@ DEFAULT_HOST_POLICY_PATH = Path("/etc/agent-isolation/policy.yaml")
 #: needs and nobody else may read. They are named HERE, so the apply that
 #: creates them and the rollback that takes them back name the SAME ones.
 PRIVATE_DIR_NAMES = (".gradle", ".android", ".cache")
-
-
-def _is_dir(path: Path) -> bool:
-    """Is this a directory, with an unreadable path still a refusal."""
-    try:
-        return stat.S_ISDIR(os.stat(path).st_mode)
-    except FileNotFoundError:
-        return False
-    except OSError as error:
-        raise AgentAccountError(f"{path} cannot be inspected: {error}") from error
-
-
-def _is_symlink(path: Path) -> bool:
-    """Is this a symlink, without turning an unreadable entry into absence."""
-    try:
-        return stat.S_ISLNK(os.lstat(path).st_mode)
-    except FileNotFoundError:
-        return False
-    except OSError as error:
-        raise AgentAccountError(f"{path} cannot be inspected: {error}") from error
 
 
 def _require_utf8(text: str) -> str:
@@ -427,7 +406,7 @@ class Config(BaseModel):
         parents: list[Path] = []
         optional = self.optional_toolchain_dirs
         for directory in self.shared_dirs:
-            if directory in optional and not _is_dir(directory):
+            if directory in optional and not directory.is_dir():
                 # An OPTIONAL resource that is NOT THERE grants nothing — not the
                 # leaf and not the way to it. Its ancestors are directories the
                 # operator never named, and a `--x` on them is traversal the
@@ -441,7 +420,7 @@ class Config(BaseModel):
                     if parent == parent.parent:
                         # The filesystem root itself.
                         continue
-                    if _is_symlink(parent):
+                    if parent.is_symlink():
                         # The link is not a directory the agent traverses: the
                         # kernel resolves it and checks the target, which is on
                         # the real chain above.
@@ -474,9 +453,9 @@ class Config(BaseModel):
         the leaf is unreachable through an ancestor that cannot be traversed, so
         an ancestor is part of what the agent is given.
         """
-        paths: list[Path] = [parent for parent in self.toolchain_parents if _is_dir(parent)]
+        paths: list[Path] = [parent for parent in self.toolchain_parents if parent.is_dir()]
         for directory in self.shared_dirs:
-            if not _is_dir(directory):
+            if not directory.is_dir():
                 continue
             target = self.grant_target(directory)
             if target not in paths:
